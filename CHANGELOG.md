@@ -1,5 +1,14 @@
 # Changelog
 
+## v3.8.1
+
+Patch release: a draft in Codex's composer no longer blocks a queue wake.
+
+### Changed
+
+- **Queue wake proceeds beside a composer draft (ht-162h).** On a seat with `programmatic_wake` on, a Codex queue wake is no longer refused while you have text typed in the composer: the queue adds the turn through Codex's app server and never types into, clears or submits the composer, so the draft stays where it is. It still waits while a picker or other overlay is open (for example `/model`), and a typed (native) wake still waits for an empty composer.
+- **Successful wakes are logged.** The daemon log now records `lane wakes: woke <seat> via queue|composer`, next to the existing refusals.
+
 ## v3.8.0
 
 Minor release: per-seat configuration, with queue wake switched on per seat, and Codex `/side` wake routing.
