@@ -1528,7 +1528,9 @@ model open work, and summary closure never changes receipt state or installs glo
   - *Drafts are deferred.* Attention never stashes, clears, retypes or submits a known draft, including
     soft-deadline pokes even if an old recipe declares composer stash. Existing adapter stash helpers
     are retained but the notification dispatcher never invokes them. A parked draft or unreadable
-    screen can defer attention indefinitely. Claude suggestions may also defer delivery where no styled
+    screen can defer typed (native) attention indefinitely. A programmatic (queue) wake is not deferred
+    by a draft the harness recognizes in its own composer: it never types into, clears or submits the
+    composer, so the draft is left as it was (ht-162h; see the `/side` queue-wake section). Claude suggestions may also defer delivery where no styled
     read is served, unless disabled through the existing user-approved setup option; this change never
     edits configuration.
   - *Verification is read-only.* A held marker yields an unsubmitted diagnostic/uncertain delivery;
@@ -4422,7 +4424,14 @@ hook turn state must be `Idle` (a root that turned `Busy` or `Unknown` after sel
 with no native fallback in that attempt and no receipt pending); identity, incarnation, epoch, budget and the
 modal/blocked refusal are kept; Herdr `working` admits only when the root's process has side bindings
 (`side_sessions`), a lone root keeps the refusal; an empty composer or an adapter-declared idle placeholder
-(`ComposerPolicy::is_idle_placeholder`; Codex: the `/side` placeholder) admits and typed text refuses; no focus
+(`ComposerPolicy::is_idle_placeholder`; Codex: the `/side` placeholder) admits. So does typed text the adapter
+recognizes as a draft in its own composer (`ComposerPolicy::queue_keeps_draft`, default never; Codex: the composer
+rows followed by a blank row and the `<model> <effort> · <cwd>` status footer, root or `/side`, single or split
+pane; ht-162h). Drafts block a typed wake only because typing could submit them; the queue types nothing, and the
+2026-11-14 spike (`draft_is_preserved`) observed the queued turn's prompt as exactly the wake marker, with the draft
+left in the composer and submitted intact later as its own prompt. Any other typed text refuses: an open picker
+or overlay that draws a row with the prompt glyph (the `/model` picker's `› 1. ...` reads as typed text and ends in
+a key-hint footer, `docs/evidence/codex-queue-draft/`) keeps the modal hold; no focus
 dwell, and native composer windows are neither read nor reset. The dispatcher lets a one-process queue candidate
 through its `ActiveTurn` and `HumanInput` observations (only a blocked pane is excluded before the queue) so this
 admission decides; any native path that follows still refuses a non-idle status and a non-empty composer in its own
@@ -4433,7 +4442,11 @@ side approval defers the root's queue wake until it clears; (2) a main-composer 
 placeholder text admits a queue wake (kept from ht-z41e.40; the queue does not touch the composer, so the draft
 survives); (3) with siblings, a pane `working` that is in fact the root's own turn is admitted when the root's hook
 reads `Idle` (the hook is the root's idle evidence; the observation-race limit of 2026-11-14 covers the residual
-extra turn). The native-fallback claim keeps native admission (`GuardFor::NativeFallback`).
+extra turn); (4) a queue wake beside a draft starts a turn while the user is composing: the agent's turn runs and
+the user's draft stays theirs to submit (Codex accepts typing during a turn); the draft recognizer is screen
+inference, and an overlay that drew a blank row and a model/path footer under a prompt-glyph row would read as a
+draft (none is known; a custom Codex statusline fails closed to the refusal). The native-fallback claim keeps native
+admission (`GuardFor::NativeFallback`), so a native fallback beside a draft still refuses.
 
 The intent's target is the root (`wake_intents.target_json`, unchanged); the other sessions of its process are
 recorded in the nullable `wake_intents.side_sessions` column (JSON array of native session ids, NULL when none;

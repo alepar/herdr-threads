@@ -180,6 +180,9 @@ pub struct WakeDriveOutcome {
     /// Per-drive reasons a sent wake typed the `inbox` marker instead of its harness's
     /// content-free text (ht-i5w2).
     pub text_fallbacks: Vec<(SeatId, String)>,
+    /// Per-drive wakes this drive sent (`Submitted` or `OutcomeUnknown`), with the transport that
+    /// carried them, so the daemon log shows a wake that went out, not only the refusals.
+    pub sent: Vec<(SeatId, WakeTransport, WakeOutcome)>,
     /// Earliest instant a seat in refusal backoff (or waiting on its ladder)
     /// can be tried again; the deadline/wake lane sleeps until then.
     pub next_due_at: Option<MonoInstant>,
@@ -463,6 +466,9 @@ impl<'a, D: DeadlinePort + ?Sized, W: WakePort + ?Sized, N: NotificationPort + ?
             }
             if let Some(why) = self.wakes.notifier.take_text_fallback(&candidate.seat) {
                 outcome.text_fallbacks.push((candidate.seat.clone(), why));
+            }
+            if let Some((transport, sent)) = self.wakes.take_sent(&candidate.seat) {
+                outcome.sent.push((candidate.seat.clone(), transport, sent));
             }
             if verification == Some(SubmissionVerification::Unsubmitted) {
                 self.wakes.arm_unsubmitted(&candidate.seat)?;
@@ -806,6 +812,8 @@ struct WakeRunnerState {
     pending: VecDeque<PendingCompletion>,
     /// Seats whose last wake this process submitted, until the session shows it ran.
     awaiting: HashMap<SeatId, AwaitingReceipt>,
+    /// The transport and outcome of a wake the last try sent, taken by the drive for the log.
+    sent: HashMap<SeatId, (WakeTransport, WakeOutcome)>,
 }
 
 /// A submitted wake whose receipt is not yet shown (ht-wake-loop). The session shows it by any
@@ -857,6 +865,7 @@ impl<'a, S: WakePort + ?Sized, N: NotificationPort + ?Sized> WakeRunner<'a, S, N
                 dispatch: DispatchState::new(config, boot_mono, daemon_boot),
                 pending: VecDeque::new(),
                 awaiting: HashMap::new(),
+                sent: HashMap::new(),
             }),
         }
     }
@@ -1114,6 +1123,12 @@ impl<'a, S: WakePort + ?Sized, N: NotificationPort + ?Sized> WakeRunner<'a, S, N
             } else {
                 state.dispatch.record_outcome(&seat, outcome, completed_at);
             }
+            if matches!(
+                outcome,
+                WakeOutcome::Submitted | WakeOutcome::OutcomeUnknown
+            ) {
+                state.sent.insert(seat.clone(), (transport, outcome));
+            }
             if (transport == WakeTransport::Composer || root_session.is_some())
                 && matches!(
                     outcome,
@@ -1320,6 +1335,11 @@ impl<'a, S: WakePort + ?Sized, N: NotificationPort + ?Sized> WakeRunner<'a, S, N
             self.settle_claimed(completion, &self.completion_budget())?;
         }
         Ok(Some(outcome))
+    }
+
+    /// The transport and outcome of the wake the last try for `seat` sent, once.
+    fn take_sent(&self, seat: &SeatId) -> Option<(WakeTransport, WakeOutcome)> {
+        self.state.lock().ok()?.sent.remove(seat)
     }
 
     fn has_pending_completions(&self) -> Result<bool, ApiError> {

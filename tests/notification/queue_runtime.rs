@@ -461,7 +461,7 @@ fn queue_admission_refusal_at_arm_falls_back_native_and_never_adds() {
     for refusal in [
         ApiError::new(
             ErrorCode::TargetUnsafe,
-            "queue wake refused before arm: composer has typed text",
+            "queue wake refused before arm: composer shows no recognized draft",
         ),
         default_refusal,
     ] {

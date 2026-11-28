@@ -289,6 +289,43 @@ fn drive_outcome_carries_the_refusal_detail() {
     assert_eq!(outcome.refusals[0].1, "composer is nonempty");
 }
 
+/// Submits every attempt through the queue, like `NativeWakeDispatcher` on an Accepted queue wake.
+struct QueueSubmitter;
+impl NotificationPort for QueueSubmitter {
+    fn attempt_wake(
+        &self,
+        _: WakeReservation,
+        _: &HostCallContext,
+    ) -> Result<WakeOutcome, ApiError> {
+        Ok(WakeOutcome::Submitted)
+    }
+    fn take_transport(
+        &self,
+        _: &crate::protocol::ids::WakeAttemptId,
+    ) -> crate::ports::WakeTransport {
+        crate::ports::WakeTransport::Queue
+    }
+}
+
+/// Kills (ht-162h): a sent wake that leaves no trace for daemon.log (only refusals were logged,
+/// so a successful queue wake looked like a failure), a refused one reported as sent, and the
+/// transport lost.
+#[test]
+fn drive_outcome_carries_sent_wakes_with_their_transport() {
+    let outcome = drive_once(&QueueSubmitter, &fake_wake_store());
+    assert_eq!(
+        outcome.sent,
+        vec![(
+            SeatId::new("seat"),
+            crate::ports::WakeTransport::Queue,
+            WakeOutcome::Submitted
+        )],
+        "{outcome:?}"
+    );
+    let refused = drive_once(&ExplainingRefuser, &fake_wake_store());
+    assert!(refused.sent.is_empty(), "{refused:?}");
+}
+
 /// Refuses like `ExplainingRefuser`, then makes the attempt's record fail, so
 /// the drive returns an error after the refusal.
 struct RefuserThenFailedRecord {

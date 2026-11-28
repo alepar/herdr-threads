@@ -328,6 +328,9 @@ const CODEX_SIDE: &str = include_str!(
 const CODEX_SIDE_DRAFT: &str = include_str!(
     "../../docs/evidence/ansi-composer/captures/codex-0.163.0-side-draft.read-detection.txt"
 );
+const CODEX_MODEL_PICKER: &str = include_str!(
+    "../../docs/evidence/codex-queue-draft/codex-0.172.0-model-picker.read-detection.txt"
+);
 
 /// Catches the dispatcher refusing a displayed empty `/side` composer's `HumanInput`
 /// observation before the queue is asked, or the queue admission refusing its placeholder.
@@ -360,19 +363,35 @@ fn displayed_side_composer_queue_wakes_the_root_through_the_real_dispatcher() {
     assert_eq!(seen.fallback, None);
 }
 
-/// Catches a side draft admitting a queue wake or native typing: the queue admission refuses typed
-/// text (what the native host answers for this capture), then the native fallback's own guard
-/// refuses the side read.
+/// Catches a displayed side draft blocking the queue wake of the root, or anything typed into it:
+/// the host's queue admission admits a recognized draft (ht-162h) and the queue types nothing.
 #[test]
-fn displayed_side_draft_refuses_the_queue_and_types_nothing() {
+fn displayed_side_draft_queue_wakes_the_root_and_types_nothing() {
     let seen = dispatch_with_pane(
         SIDE_LIFECYCLE,
         10,
         Pane {
             capture: Some(CODEX_SIDE_DRAFT),
+            ..Pane::default()
+        },
+    );
+    assert_eq!(seen.queue_admissions, 1);
+    assert_eq!(seen.outcome, crate::ports::WakeOutcome::Submitted);
+    assert!(seen.typed.is_empty(), "{:?}", seen.typed);
+}
+
+/// Catches an overlay the queue admission refuses (an open `/model` picker, whose selected row
+/// reads as typed text) admitting native typing: the native fallback's own guard refuses it too.
+#[test]
+fn open_picker_refuses_the_queue_and_types_nothing() {
+    let seen = dispatch_with_pane(
+        SIDE_LIFECYCLE,
+        10,
+        Pane {
+            capture: Some(CODEX_MODEL_PICKER),
             queue_refusal: Some(ApiError::new(
                 ErrorCode::TargetUnsafe,
-                "queue wake refused before arm: composer has typed text",
+                "queue wake refused before arm: composer shows no recognized draft",
             )),
             ..Pane::default()
         },

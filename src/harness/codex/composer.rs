@@ -84,6 +84,25 @@ fn split_panes(detection: &str) -> Option<(String, String)> {
     side_composer.then(|| (root.join("\n"), side.join("\n")))
 }
 
+/// Whether the last composer on a single-pane screen is followed by a blank row and the status
+/// footer, whose first row reads `  <model ...> · <path>` (a path starts with `~` or `/`).
+fn composer_over_footer(detection: &str) -> bool {
+    let detection = detection.replace('\u{a0}', " ");
+    let lines: Vec<&str> = detection.lines().map(str::trim_end).collect();
+    let Some((_, body)) = codex_rows(&lines) else {
+        return false;
+    };
+    let (Some(&""), Some(footer)) = (lines.get(body.end), lines.get(body.end + 1)) else {
+        return false;
+    };
+    let Some(footer) = footer.strip_prefix("  ") else {
+        return false;
+    };
+    footer.split_once(" · ").is_some_and(|(model, path)| {
+        !model.trim().is_empty() && (path.starts_with('~') || path.starts_with('/'))
+    })
+}
+
 pub(super) struct NativeComposer;
 impl NativeComposer {
     /// One single-pane screen.
@@ -124,6 +143,17 @@ impl ComposerPolicy for NativeComposer {
     /// matched whatever `Unsafe` reason the read carries (the native host reads with no pane width).
     fn is_idle_placeholder(&self, text: &str) -> bool {
         text == CODEX_SIDE_PLACEHOLDER
+    }
+    /// A draft in Codex's composer is followed by one blank row and the status footer
+    /// `  <model> <effort> · <cwd>` (`docs/evidence/codex-queue-draft/`, Codex 0.172.0). The
+    /// `/model` picker and similar views draw their selected row with the same `› ` glyph but end
+    /// in a key-hint footer (`enter select · esc back`), so they never pass. A split `/side`
+    /// layout passes only when both panes show that footer. A custom statusline fails closed.
+    fn queue_keeps_draft(&self, detection: &str) -> bool {
+        match split_panes(detection) {
+            Some((root, side)) => composer_over_footer(&root) && composer_over_footer(&side),
+            None => composer_over_footer(detection),
+        }
     }
     fn capabilities(&self, installed: Option<&str>) -> PokeCapabilities {
         let Some(installed) = installed else {
@@ -328,9 +358,69 @@ mod tests {
                 offset,
             ));
             assert_eq!(text_of(draft), "root draft", "{at}");
+            // Both panes end in their status footer: a queue wake may proceed beside the draft.
+            assert!(
+                NativeComposer.queue_keeps_draft(&screen(
+                    "› root draft",
+                    "› Ask a follow-up question",
+                    offset
+                )),
+                "{at}"
+            );
             // A side draft stays text and is not the placeholder.
             let side_draft = read(&screen("›", "› side draft", offset));
             assert_eq!(text_of(side_draft), "side draft", "{at}");
+        }
+    }
+
+    macro_rules! queue_capture {
+        ($name:literal) => {
+            include_str!(concat!(
+                "../../../docs/evidence/codex-queue-draft/codex-0.172.0-",
+                $name,
+                ".read-detection.txt"
+            ))
+        };
+    }
+
+    // Catches the `/model` picker (its selected row reads as typed text) admitted as a draft, which
+    // would let a queue wake start a turn under an open picker; and a real draft (one or more
+    // lines, a slash popup, a `/side` draft) refused, which blocks the queue on it (ht-162h).
+    #[test]
+    fn queue_keeps_draft_only_in_the_composer_over_its_status_footer() {
+        for (name, screen) in [
+            ("draft", queue_capture!("draft")),
+            ("draft-multiline", queue_capture!("draft-multiline")),
+            ("slash", queue_capture!("slash")),
+            ("0.163 draft", capture!("draft")),
+            ("0.163 side-draft", capture!("side-draft")),
+        ] {
+            assert!(
+                matches!(
+                    read_composer(Harness::Codex, screen, None),
+                    ComposerRead::Text(_) | ComposerRead::Unsafe { .. }
+                ),
+                "{name}"
+            );
+            assert!(NativeComposer.queue_keeps_draft(screen), "{name}");
+        }
+        let picker = queue_capture!("model-picker");
+        assert!(matches!(
+            read_composer(Harness::Codex, picker, None),
+            ComposerRead::Text(ref t) | ComposerRead::Unsafe { text: ref t, .. } if t.starts_with("1. ")
+        ));
+        for (name, screen) in [
+            ("model picker", picker),
+            ("unknown layout", "unknown layout"),
+            ("no footer", "› draft\n"),
+            (
+                "footer not after a blank row",
+                "› draft\n  GPT-6 low · ~/work\n",
+            ),
+            ("key hints", "› draft\n\n  enter select · esc back\n"),
+            ("custom statusline", "› draft\n\n  main | 42% context\n"),
+        ] {
+            assert!(!NativeComposer.queue_keeps_draft(screen), "{name}");
         }
     }
 

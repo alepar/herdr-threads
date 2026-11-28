@@ -5227,7 +5227,9 @@ pub trait HostPort: Send + Sync {
     /// cancellation, and the modal/blocked-screen refusal (Herdr `blocked` or `unknown`, an unreadable
     /// composer). Herdr `working` admits only when `siblings` (the root's process has other bindings,
     /// whose turn the pane status may be showing); a lone root keeps it. An empty composer or an idle
-    /// placeholder (`ComposerPolicy::is_idle_placeholder`) admits; typed text refuses. No focus dwell,
+    /// placeholder (`ComposerPolicy::is_idle_placeholder`) admits, and so does typed text the harness
+    /// recognizes as a draft in its own composer (`ComposerPolicy::queue_keeps_draft`): the queue never
+    /// types into or submits it. Any other typed text (a picker row, an overlay) refuses. No focus dwell,
     /// and no native composer window is read or reset. The root's own hook turn state is checked by
     /// the caller. Default: refuse, so the attempt falls back to the native wake path.
     fn admit_queue_wake(

@@ -167,18 +167,18 @@ SIDE_CASES = ("side-nudge/group", "side-draft/group")
 # composer reads non-Empty (ht-z41e.1), so native wake types nothing into it and the root is woken once the side
 # chat closes. side-nudge/side-draft keep their pass rules in both modes, with the transport expectation per mode
 # (see QueueCaseEvidence.finish): under --queue-proof a hooked recipient with side sessions is queue-woken on its root
-# (a busy side binding never refuses it, spike S2 `drop`); side-draft's typed root draft refuses the queue lane (the amended
-# admission), so it judges like native: no wake, draft intact, queue effect none (ht-z41e.54);
+# (a busy side binding never refuses it, spike S2 `drop`); side-draft's typed root draft no longer refuses the queue lane
+# (ht-162h: the queue never types into or submits the composer), so a hooked recipient is queue-woken beside it, draft intact;
 # without it everything is native, and co-plain (plain CLI bindings, never registered) is native in both modes.
 # side-queue-focused (ht-z41e.43, --queue-proof, private Herdr only, run alone or beside root-draft-queue): the recipient
 # pane is FOCUSED and a side turn is BUSY when the p0 is sent. The queue lane drops the Herdr `working` refusal beside a
 # sibling binding and has no focus dwell, so the root is armed on the first eligible attempt (well inside
 # FOCUSED_DWELL_S, the native focused dwell) and nothing is typed into the side composer. Focusing moves the user's
 # panes, so it is refused unless scripts/wake-e2e-herdr set HT_WAKE_E2E_PRIVATE_HERDR=1 on its private server.
-# root-draft-queue (--queue-proof): no /side; a draft typed in the root's own composer refuses the queue lane (the
-# amended admission: any typed text refuses) and must stay intact, submitted by nothing; once cleared the wake is an
-# Accepted queue intent and the item arrives. A lost or submitted draft, or a queue wake into a root mid-turn, is a
-# release-blocking defect named in report.md.
+# root-draft-queue (--queue-proof): no /side; a draft typed in the root's own composer does not refuse the queue lane
+# (ht-162h): while it stands the wake is an Accepted queue intent, the item arrives in that root turn, and the draft stays
+# exactly the composer's content, submitted by nothing (one UserPromptSubmit: the wake's). A lost or submitted draft, or
+# a queue wake into a root mid-turn, is a release-blocking defect named in report.md.
 SIDE_QUEUE_CASES = ("side-queue/group", "side-queue-focused/group")
 ROOT_DRAFT_CASES = ("root-draft-queue/group",)
 FOCUSED_QUEUE_CASE = "side-queue-focused/group"
@@ -419,20 +419,13 @@ def screen_tail(screen, lines=40):
     return [l.rstrip() for l in screen.splitlines() if l.strip()][-lines:]
 
 
-def root_draft_intact(before, after):
-    """The root draft is still exactly the composer's content and no wake marker was added to the pane since `before`
-    (earlier wakes stay in the transcript, so markers are counted, not searched for)."""
-    return (composer_holds(after, ROOT_DRAFT)
-            and len(WAKE_PATTERN.findall(after)) <= len(WAKE_PATTERN.findall(before)))
-
-
 def root_draft_queue_passed(checks):
-    """root-draft-queue's verdict (ht-z41e.43): the draft was typed and read back in the root composer; no wake took
-    effect (no armed/accepted/fulfilled intent, no new root turn) while it stood; it was still exactly the draft when
-    cleared and nothing submitted it; after the clear the wake is an Accepted queue intent and the item arrived."""
+    """root-draft-queue's verdict (ht-162h): the draft was typed and read back in the root composer; while it stood the
+    wake was an Accepted queue intent and the item arrived in that root turn; after the turn the draft was still exactly
+    the composer's content and nothing submitted it."""
     checks = checks or {}
-    return bool(checks.get("draft_typed") and checks.get("no_wake_while_draft") and checks.get("draft_intact")
-                and not checks.get("draft_submitted") and checks.get("queue_after_clear") and checks.get("delivered"))
+    return bool(checks.get("draft_typed") and checks.get("queue_while_draft") and checks.get("draft_intact")
+                and not checks.get("draft_submitted") and checks.get("delivered"))
 
 
 def release_blocking(checks):
@@ -496,12 +489,6 @@ def root_busy_before_arm(samples, root):
         if any(i["phase"] in ("armed", "accepted") for i in intents):
             return False
     return False
-
-
-def intents_took_effect(samples):
-    """True when any measured-interval intent was armed, accepted, unknown or fulfilled (a wake that may have acted)."""
-    return any(i["phase"] in ("armed", "accepted", "unknown") or i["logical_status"] == "fulfilled"
-               for sample in samples for i in sample.get("intents", ()))
 
 
 def hook_trace_record(payload, pane, now_ms):
@@ -775,12 +762,13 @@ def side_pane_verdict(before, after):
     return typed, typed or a["prompts"] != b["prompts"] or a["answers"] != b["answers"]
 
 
-def side_draft_passed(setup_ok, woke, checks):
-    """side-draft's verdict, the same in both queue modes: the draft is never typed into or submitted (no wake) and
-    the sender's overdue warning names the refused wake. Under --queue-proof the typed root draft refuses the queue
-    lane too (the amended admission: any typed text refuses, as root-draft-queue judges), so no wake is owed
-    and the queue evidence expects no effect (ht-z41e.54; the earlier `Accepted despite a draft` reading predated it)."""
+def side_draft_passed(setup_ok, woke, checks, queued=False):
+    """side-draft's verdict: the draft is never typed into or submitted. Native (and co-plain in both modes): no wake,
+    and the sender's overdue warning names the refused wake. A queue recipient (--queue-proof, hooked): the draft no
+    longer refuses the queue lane (ht-162h), so it is woken beside the intact draft and gets the item."""
     base = bool(setup_ok and checks.get("draft_intact") and checks.get("delivered"))
+    if queued:
+        return base and woke
     return base and not woke and checks.get("warning_wake") not in (None, "submitted")
 
 
@@ -2549,8 +2537,7 @@ class QueueCaseEvidence:
             expectation = "native"
         elif self.root_session and self.case in SIDE_CASES and row.get("expect_wake"):
             # Queue mode with side sessions (ht-z41e.7, spike S2 `drop`): the root is queue-woken for the p0 even
-            # while a side turn is busy. side-draft (no wake expected) falls through to "none": the typed root draft
-            # refuses the queue lane (ht-z41e.54).
+            # while a side turn is busy, and beside side-draft's typed root draft (ht-162h).
             expectation = "accepted"
         elif self.case in SIDE_CASES and row.get("expect_wake"):
             expectation = "accepted" if eligible_scope(self.before) else "native"
@@ -3717,8 +3704,9 @@ class Recipient:
                          "checks": checks, "ref": ref, "result": "PASS" if passed else "FAIL", "utc": utc()})
 
     def root_draft_queue_case(self, case):
-        """root-draft-queue (--queue-proof): a draft in the root's own composer (no /side) refuses the queue lane and is
-        left intact; once it is cleared the wake is an Accepted queue intent and the item arrives."""
+        """root-draft-queue (--queue-proof): a draft in the root's own composer (no /side) does not refuse the queue lane
+        (ht-162h): the wake is an Accepted queue intent while it stands, the item arrives in that turn and the draft is
+        left exactly as typed, submitted by nothing."""
         tag = f"{case} {self.run.run_id}"
         proof, root = getattr(self, "queue_evidence", None), self.queue_root_session()
         if proof is None or not root:
@@ -3730,6 +3718,7 @@ class Recipient:
         if gap > 0:
             self.run.stopping.wait(gap)
         self.wait_idle()
+        activity, t_wake = None, None
         try:
             self.run.herdr("pane", "send-text", self.pane, ROOT_DRAFT)
             draft_set = True
@@ -3737,35 +3726,30 @@ class Recipient:
             typed_screen = self.detection()
             checks["draft_typed"] = composer_holds(typed_screen, ROOT_DRAFT)
             sent_ms = int(time.time() * 1000)
-            ref["message"] = mid = self.send("p0", tag, direct=False)
-            end = time.monotonic() + QUEUE_WAKE_WINDOW_S + SPACING_S
-            while time.monotonic() < end and not self.run.stopping.is_set():
-                time.sleep(0.5)
-            _proof, samples = proof.current_proof()
-            screen = self.detection()
-            trace = [r for r in self.hook_trace() if r.get("session") == root and r["utc_ms"] >= sent_ms
-                     and r.get("event") == "UserPromptSubmit"]
+            ref["message"] = self.send("p0", tag, direct=False)
+            activity, took = self.watch_queue_activity(proof, QUEUE_WAKE_WINDOW_S + SPACING_S)
+            t_wake = took if activity is not None else None
+            proof_now, samples = proof.current_proof()
             checks["intents_while_draft"] = [{k: i.get(k) for k in ("ordinal", "attempt", "phase", "logical_status")}
                                              for sample in samples for i in sample.get("intents", ())]
-            checks["no_wake_while_draft"] = not intents_took_effect(samples) and not trace
+            checks["queue_while_draft"] = bool(proof_now and proof_now.get("passed") and activity is not None)
+            checks["root_busy_at_arm"] = root_busy_before_arm(samples, root) if activity is not None else False
+            delivered, delivery = self.root_delivery(root, activity, ref.get("message", ""), tag)
+            checks.update(delivered=delivered, delivery_evidence=delivery, activity_evidence=activity)
+            self.wait_idle()
+            screen = self.detection()
+            prompts = [r for r in self.hook_trace() if r.get("session") == root and r["utc_ms"] >= sent_ms
+                       and r.get("event") == "UserPromptSubmit"]
             checks["daemon_view"] = self.diagnose()
-            checks["wake_state_while_draft"] = self.wake_state()
-            checks["draft_intact"] = root_draft_intact(typed_screen, screen)
-            checks["draft_submitted"] = bool(trace) or self.root_native_phase(root) not in (None, "ended")
+            checks["user_prompt_submits"] = len(prompts)
+            checks["draft_intact"] = composer_holds(screen, ROOT_DRAFT)
+            # The wake's own turn is the one prompt; a second one, or the draft gone, is the draft submitted.
+            checks["draft_submitted"] = len(prompts) > 1 or not checks["draft_intact"]
         finally:
             if draft_set:
                 self.run.herdr("agent", "send-keys", self.pane, "ctrl+u", check=False)
                 time.sleep(1)
         checks["draft_cleared"] = not composer_holds(self.detection(), ROOT_DRAFT)
-        # The ladder's next retry after the draft window can be a step later (>= 30 s, growing): wait two spacings.
-        activity, took = self.watch_queue_activity(proof, QUEUE_WAKE_WINDOW_S + 2 * SPACING_S)
-        t_wake = took if activity is not None else None
-        proof_now, samples = proof.current_proof()
-        checks["queue_after_clear"] = bool(proof_now and proof_now.get("passed") and activity is not None)
-        checks["root_busy_at_arm"] = root_busy_before_arm(samples, root) if activity is not None else False
-        delivered, delivery = self.root_delivery(root, activity, ref.get("message", ""), tag)
-        checks.update(delivered=delivered, delivery_evidence=delivery, activity_evidence=activity)
-        self.wait_idle()
         self.settled()
         checks["release_blocking"] = release_blocking(checks)
         passed = root_draft_queue_passed(checks) and not checks["release_blocking"]
@@ -3974,8 +3958,10 @@ class Recipient:
             self.sibling_phase(checks, ref, tag)
             passed = side_nudge_passed(setup_ok, woke, checks)
         else:
-            # Busy-input guard: a typed draft is never typed into or submitted; the sender sees the refused wake.
-            expect_wake = False
+            # Busy-input guard: a typed draft is never typed into or submitted. Native: the sender sees the refused
+            # wake; a queue recipient is woken beside the draft (ht-162h).
+            queue_draft = queued and not self.plain
+            expect_wake = queue_draft
             self.run.herdr("pane", "send-text", self.pane, SIDE_DRAFT)
             try:
                 woke, t_wake, mid = self.draft_phase(checks, ref, tag)
@@ -3985,7 +3971,7 @@ class Recipient:
             hello = True
             self.prompt(self.follow_up())
             checks["delivered"] = self.on_screen(mid)
-            passed = side_draft_passed(setup_ok, woke, checks)
+            passed = side_draft_passed(setup_ok, woke, checks, queue_draft)
         self.settled()
         self.run.record({"case": case, "harness": self.harness, "threshold": self.threshold, "recipient": self.name,
                          "expect_wake": expect_wake, "woke": woke, "t_wake_s": t_wake, "hello_sent": hello,
@@ -4046,8 +4032,10 @@ class Recipient:
         return None
 
     def wake_block_case(self, case):
-        """Hold p0 behind an open model picker or a single-session draft, then release it."""
+        """Hold p0 behind an open model picker or a single-session draft, then release it. Under --queue-proof a draft
+        does not hold the queue (ht-162h): the recipient is queue-woken while the draft stands and the draft survives."""
         draft = case == "draft-hold/group"
+        queue_draft = draft and getattr(self, "queue_evidence", None) is not None
         tag = f"{case} {self.run.run_id}"
         checks = {}
         gap = SPACING_S - (time.time() - self.last_wake)
@@ -4078,6 +4066,7 @@ class Recipient:
             checks["picker_open"] = opened
         pane = self.run.coords["main"]["pane"]
         sends, mids = [], []
+        activity, queue_wake_s = None, None
         try:
             if opened:
                 proof = getattr(self, "queue_evidence", None)
@@ -4088,12 +4077,18 @@ class Recipient:
                                                human=True)
                     mids.append((json.loads(out).get("result") or {}).get("data"))
                     sends.append([l for l in err.splitlines() if "wake=" in l])
-                self.run.stopping.wait(WAKE_BLOCK_HOLD_S)
+                if queue_draft:
+                    activity, took = self.watch_queue_activity(proof, WAKE_BLOCK_WAIT_S)
+                    checks["queue_while_draft"] = activity is not None
+                    queue_wake_s = round(took, 3) if activity is not None else None
+                    self.wait_idle()
+                else:
+                    self.run.stopping.wait(WAKE_BLOCK_HOLD_S)
                 checks["wakes_while_open"] = wake_count(self.screen(1000)) - wakes_before
                 checks["doctor_wake_open"] = self.doctor_wake()
                 if draft:
                     checks["draft_intact"] = any(l == "› " + SIDE_DRAFT for l in detection().splitlines())
-                if proof is not None:
+                if proof is not None and not queue_draft:  # a draft holds nothing in queue mode (ht-162h)
                     proof.hold_ended()
         finally:  # only clear the UI this case opened
             release_start = time.monotonic()
@@ -4103,8 +4098,8 @@ class Recipient:
                 proof.release_interval_ms = [proof.offset(release_start), proof.offset(time.monotonic())]
                 self.wake_window()
         checks["send_warnings"] = sends
-        t0, t_wake, activity = time.time(), None, None
-        while opened and time.time() - t0 < WAKE_BLOCK_WAIT_S:
+        t0, t_wake = time.time(), queue_wake_s
+        while opened and not queue_draft and time.time() - t0 < WAKE_BLOCK_WAIT_S:
             if self.run.stopping.is_set():
                 raise Stopped("cleanup interrupted UI observation")
             if proof is not None:
@@ -4141,7 +4136,8 @@ class Recipient:
             self.last_wake = time.time()
             self.wait_idle()
         checks["footer_after"] = footer()
-        passed = (opened and checks["wakes_while_open"] == 0 and sends == [[], []] and woke
+        held = checks.get("queue_while_draft") is True if queue_draft else checks.get("wakes_while_open") == 0
+        passed = (opened and held and sends == [[], []] and woke
                   and checks["delivered"] and checks["footer_after"] == checks["footer_before"]
                   and (not draft or checks.get("draft_intact") is True))
         self.settled()

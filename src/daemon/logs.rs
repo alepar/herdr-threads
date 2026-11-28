@@ -45,6 +45,16 @@ pub trait LaneErrorLog: Send + Sync {
     /// with why (ht-i5w2). The default records nothing.
     fn record_wake_text_fallback(&self, _seat: &crate::protocol::ids::SeatId, _why: &str) {}
 
+    /// A wake that went out (`Submitted` or `OutcomeUnknown`) and the transport that carried it
+    /// (ht-162h). The default records nothing.
+    fn record_wake_sent(
+        &self,
+        _seat: &crate::protocol::ids::SeatId,
+        _transport: crate::ports::WakeTransport,
+        _outcome: crate::ports::WakeOutcome,
+    ) {
+    }
+
     /// A reconciliation transition the store refused for `seat`, with the
     /// refusing check (ht-kaw9). The default records nothing.
     fn record_reconciliation_refusal(
@@ -280,6 +290,30 @@ impl LaneErrorLog for RateLimitedLaneLog {
             "lane wakes".to_owned(),
             format!("{} wake text inbox marker", seat.as_str()),
             why,
+            0,
+        );
+    }
+
+    /// One line per seat and transport, then one summary per window while its wakes keep going
+    /// out: `lane wakes: woke SEAT via TRANSPORT: OUTCOME`, beside the refusal lines.
+    fn record_wake_sent(
+        &self,
+        seat: &crate::protocol::ids::SeatId,
+        transport: crate::ports::WakeTransport,
+        outcome: crate::ports::WakeOutcome,
+    ) {
+        let via = match transport {
+            crate::ports::WakeTransport::Composer => "composer",
+            crate::ports::WakeTransport::Queue => "queue",
+        };
+        let what = match outcome {
+            crate::ports::WakeOutcome::Submitted => "submitted",
+            _ => "outcome unknown",
+        };
+        self.note(
+            "lane wakes".to_owned(),
+            format!("woke {} via {via}", seat.as_str()),
+            what,
             0,
         );
     }

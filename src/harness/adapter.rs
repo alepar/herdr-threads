@@ -1487,6 +1487,14 @@ pub trait ComposerPolicy: Send + Sync {
     fn is_idle_placeholder(&self, _text: &str) -> bool {
         false
     }
+    /// Whether `detection`, whose composer read holds typed text, shows that text as a draft in
+    /// the harness's own composer (not a picker, menu or other overlay that reuses the prompt
+    /// glyph). Only the programmatic (queue) admission consults it: the queue never types into,
+    /// clears or submits the composer, so a draft does not block it; a typed wake still refuses
+    /// any draft. Positive evidence only; default: never.
+    fn queue_keeps_draft(&self, _detection: &str) -> bool {
+        false
+    }
     /// The composer of a styled `recent` screen; `None` keeps the detection read.
     fn read_styled(
         &self,

@@ -213,6 +213,25 @@ fn wake_refusal_lines_are_rate_limited_per_seat_and_check() {
     );
 }
 
+/// Kills (ht-162h): a sent wake missing from daemon.log, a line without its seat or transport, and
+/// one limiter for both transports (a queue wake would hide a later native one).
+#[test]
+fn sent_wake_lines_name_seat_transport_and_outcome() {
+    use crate::ports::{WakeOutcome, WakeTransport};
+    let (_clock, log, lines) = limiter();
+    let seat = crate::protocol::ids::SeatId::new("seat_a");
+    log.record_wake_sent(&seat, WakeTransport::Queue, WakeOutcome::Submitted);
+    log.record_wake_sent(&seat, WakeTransport::Queue, WakeOutcome::Submitted);
+    log.record_wake_sent(&seat, WakeTransport::Composer, WakeOutcome::OutcomeUnknown);
+    assert_eq!(
+        lines.lock().unwrap().clone(),
+        vec![
+            "lane wakes: woke seat_a via queue: submitted".to_owned(),
+            "lane wakes: woke seat_a via composer: outcome unknown".to_owned(),
+        ]
+    );
+}
+
 /// Kills (ht-kaw9): a refused reconciliation transition that never reaches
 /// daemon.log, a line without its seat or reason, and keying the limiter on
 /// the lane alone (a second seat's or reason's first line would be hidden).

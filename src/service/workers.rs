@@ -669,6 +669,19 @@ impl WorkerStatus {
             log.record_wake_text_fallback(seat, why);
         }
     }
+    /// Reports a wake that went out, with its transport, to the lane error log (rate limited
+    /// there, per seat and transport). A no-op when no log is set.
+    pub fn report_wake_sent(
+        &self,
+        seat: &crate::protocol::ids::SeatId,
+        transport: crate::ports::WakeTransport,
+        outcome: crate::ports::WakeOutcome,
+    ) {
+        let log = self.error_log.lock().ok().and_then(|slot| slot.clone());
+        if let Some(log) = log {
+            log.record_wake_sent(seat, transport, outcome);
+        }
+    }
     /// Reports a reconciliation transition the store refused to the lane
     /// error log (rate limited there, per seat and reason). A no-op when no
     /// log is set; Health counts refusals through `HostEvidenceStatus`.
@@ -1813,6 +1826,9 @@ impl<'a, P: WakePort + ?Sized> ObservedWakePort<'a, P> {
         }
         for (seat, why) in &outcome.text_fallbacks {
             self.status.report_wake_text_fallback(seat, why);
+        }
+        for (seat, transport, sent) in &outcome.sent {
+            self.status.report_wake_sent(seat, *transport, *sent);
         }
     }
     /// Poke driver errors reach worker health like wake driver errors.

@@ -3965,9 +3965,9 @@ class SideQueueCases(TempDir):
         root_changed = stale.replace("\u203a herdr-threads: wake up   ", "\u203a something else        ")
         self.assertEqual(W.side_pane_verdict(stale, root_changed), (False, True))
 
-    def test_side_draft_verdict_is_the_same_in_both_queue_modes(self):
-        """ht-z41e.54: the typed root draft refuses the queue lane as well, so a wake is never owed and the refusal
-        warning is (queue-mode rows read `queue_evidence` 'none', no armed/accepted intent)."""
+    def test_side_draft_verdict_per_queue_mode(self):
+        """Native: no wake and the refusal warning. Queue recipient (ht-162h): the draft no longer refuses the queue
+        lane, so it must be woken beside the intact draft and get the item."""
         checks = {"draft_intact": True, "delivered": True, "warning_wake": "refused"}
         self.assertTrue(W.side_draft_passed(True, False, checks))
         self.assertFalse(W.side_draft_passed(True, True, checks))  # a wake means it typed past the draft
@@ -3976,6 +3976,12 @@ class SideQueueCases(TempDir):
         self.assertFalse(W.side_draft_passed(True, False, dict(checks, draft_intact=False)))
         self.assertFalse(W.side_draft_passed(True, False, dict(checks, delivered=False)))
         self.assertFalse(W.side_draft_passed(False, False, checks))
+        queued = {"draft_intact": True, "delivered": True, "warning_wake": None}
+        self.assertTrue(W.side_draft_passed(True, True, queued, True))
+        self.assertFalse(W.side_draft_passed(True, False, queued, True))  # the draft held the queue
+        self.assertFalse(W.side_draft_passed(True, True, dict(queued, draft_intact=False), True))
+        self.assertFalse(W.side_draft_passed(True, True, dict(queued, delivered=False), True))
+        self.assertFalse(W.side_draft_passed(False, True, queued, True))
 
     def expectations(self, case, root, expect_wake):
         recipient = self.recipient()
@@ -4474,11 +4480,11 @@ class FocusedSideQueueAndRootDraft(unittest.TestCase):
         self.assertFalse(W.side_queue_focused_passed(None, FOCUS_PROOF, 3, True, True, False, False, **ROOT_OK))
 
     def test_root_draft_queue_verdict_needs_every_part(self):
-        ok = {"draft_typed": True, "no_wake_while_draft": True, "draft_intact": True, "draft_submitted": False,
-              "queue_after_clear": True, "delivered": True}
+        ok = {"draft_typed": True, "queue_while_draft": True, "draft_intact": True, "draft_submitted": False,
+              "delivered": True}
         self.assertTrue(W.root_draft_queue_passed(ok))
-        for key, bad in (("draft_typed", False), ("no_wake_while_draft", False), ("draft_intact", False),
-                         ("draft_submitted", True), ("queue_after_clear", False), ("delivered", False)):
+        for key, bad in (("draft_typed", False), ("queue_while_draft", False), ("draft_intact", False),
+                         ("draft_submitted", True), ("delivered", False)):
             self.assertFalse(W.root_draft_queue_passed(dict(ok, **{key: bad})), key)
         self.assertFalse(W.root_draft_queue_passed({}))
 
@@ -4499,14 +4505,6 @@ class FocusedSideQueueAndRootDraft(unittest.TestCase):
         self.assertFalse(W.composer_holds(screen.replace("kept", "lost"), W.ROOT_DRAFT))
         self.assertFalse(W.composer_holds("› " + W.ROOT_DRAFT + " herdr-threads: wake up\n", W.ROOT_DRAFT))
         self.assertFalse(W.composer_holds("› Ask a follow-up question\n", W.ROOT_DRAFT))
-
-    def test_root_draft_intact_counts_new_wake_markers_not_the_transcript_history(self):
-        history = "\u2022 earlier\n\u203a herdr-threads: wake up\n"
-        before = history + "\u203a " + W.ROOT_DRAFT + "\n"
-        self.assertTrue(W.root_draft_intact(before, before))  # an old wake line in the transcript is not a defect
-        self.assertFalse(W.root_draft_intact(before, before + "\u203a herdr-threads: wake up\n"))  # a new one is
-        self.assertFalse(W.root_draft_intact(before, history + "\u203a \n"))  # the draft is gone
-        self.assertFalse(W.root_draft_intact(before, history + "\u203a " + W.ROOT_DRAFT + " herdr-threads: wake up\n"))
 
     def test_arm_time_reads_the_first_armed_or_later_sample(self):
         self.assertIsNone(W.queue_arm_s([]))
@@ -4548,12 +4546,6 @@ class FocusedSideQueueAndRootDraft(unittest.TestCase):
                      native=[{"scope": {"native_session": "side"}, "phase": "started"},
                              {"scope": {"native_session": "root"}, "phase": "ended"}])]
         self.assertFalse(W.root_busy_before_arm(side, "root"))
-
-    def test_intents_took_effect_only_for_armed_accepted_unknown_or_fulfilled(self):
-        self.assertFalse(W.intents_took_effect([sample(1, [intent(1, "a", "prepared"), intent(2, "a", "no_effect")])]))
-        for phase in ("armed", "accepted", "unknown"):
-            self.assertTrue(W.intents_took_effect([sample(1, [intent(1, "a", phase)])]), phase)
-        self.assertTrue(W.intents_took_effect([sample(1, [intent(1, "a", "no_effect", "fulfilled")])]))
 
     def test_report_lists_release_blocking_defects(self):
         rows = [{"recipient": "co-t0", "case": "root-draft-queue/group", "result": "FAIL",

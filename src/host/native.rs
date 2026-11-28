@@ -2266,7 +2266,8 @@ impl NativeCli {
 
     /// The queue transport's admission (`HostPort::admit_queue_wake`): the identity, incarnation,
     /// epoch and budget checks of `idle_wake_gate`, then the status (`working` only beside
-    /// `siblings`) and the composer (empty or an adapter-declared idle placeholder). It never
+    /// `siblings`) and the composer (empty, an adapter-declared idle placeholder or a draft the
+    /// adapter recognizes in its own composer, `ComposerPolicy::queue_keeps_draft`). It never
     /// keeps, reads or resets a focus window: the queue types nothing, so a focused pane needs no
     /// dwell and a queue attempt must not qualify the native composer window.
     fn queue_wake_admission(
@@ -2354,15 +2355,18 @@ impl NativeCli {
             .and_then(|id| self.registry.agent(id).ok())
             .map(Harness::Agent)
             .ok_or_else(|| refuse("no bound harness for composer read"))?;
-        match self.read_composer_text(&target.target, harness, context)? {
+        // A draft never blocks the queue (it types nothing into, and submits nothing from, the
+        // composer); typed text the harness does not recognize as its own composer's draft (a
+        // picker row, an overlay) still refuses, as does an unreadable screen (ht-162h).
+        let (read, detection) = self.read_composer_detection(&target.target, harness, context)?;
+        match read {
             ComposerRead::Empty => {}
             ComposerRead::Unreadable => return Err(refuse("composer is unreadable")),
             ComposerRead::Text(text) | ComposerRead::Unsafe { text, .. } => {
-                if !self
-                    .composer_policy(harness)
-                    .is_some_and(|policy| policy.is_idle_placeholder(&text))
-                {
-                    return Err(refuse("composer has typed text"));
+                if !self.composer_policy(harness).is_some_and(|policy| {
+                    policy.is_idle_placeholder(&text) || policy.queue_keeps_draft(&detection)
+                }) {
+                    return Err(refuse("composer shows no recognized draft"));
                 }
             }
         }
@@ -2632,8 +2636,20 @@ impl NativeCli {
         harness: Harness,
         context: &HostCallContext,
     ) -> Result<ComposerRead, ApiError> {
+        self.read_composer_detection(target, harness, context)
+            .map(|(read, _)| read)
+    }
+
+    /// `read_composer_text` with the detection text it was read from (empty when the harness has
+    /// no composer policy and nothing was read).
+    fn read_composer_detection(
+        &self,
+        target: &HostTargetId,
+        harness: Harness,
+        context: &HostCallContext,
+    ) -> Result<(ComposerRead, String), ApiError> {
         if self.composer_policy(harness).is_none() {
-            return Ok(ComposerRead::Unreadable);
+            return Ok((ComposerRead::Unreadable, String::new()));
         }
         let limit = composer_limit(self, context)?;
         let started = Instant::now();
@@ -2657,9 +2673,10 @@ impl NativeCli {
         let text = text("text")
             .ok_or_else(|| error(ErrorCode::InvalidRequest, "composer read has no text"))?;
         self.check_after_parse_unfenced(&context.budget, started, limit)?;
-        composer::read_composer_with(self.registry, harness, text, None, || {
+        let read = composer::read_composer_with(self.registry, harness, text, None, || {
             self.read_styled_screen(target, context)
-        })
+        })?;
+        Ok((read, text.to_owned()))
     }
 
     /// One bounded `agent read --source recent --format ansi` (detection
@@ -5207,13 +5224,41 @@ pub(crate) mod tests {
         }
     }
 
-    /// Catches a typed draft (side or root), an unreadable screen, a blocked or unknown status
-    /// (even beside siblings), another terminal or harness kind, or a stale context admitting a
-    /// queue wake.
+    /// Catches a queue wake blocked on a typed draft (root or side, focused or not): the queue
+    /// types nothing into the composer and submits nothing from it, so a draft is no reason to
+    /// defer it (ht-162h). Native typing still refuses a draft
+    /// (`check_idle_wake_refuses_drafts_and_unreadable_screens`).
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     #[test]
-    fn admit_queue_wake_refuses_typed_text_modal_blocked_and_identity() {
-        for screen in [CODEX_DRAFT, CODEX_SIDE_DRAFT, "unknown layout"] {
+    fn admit_queue_wake_admits_beside_a_draft() {
+        for screen in [CODEX_DRAFT, CODEX_SIDE_DRAFT, CODEX_172_DRAFT] {
+            for focused in [false, true] {
+                let (result, methods) = cooperative_wake_submit(
+                    registry::builtins(),
+                    vec![
+                        recheck_exchange(codex_agent("idle", focused)),
+                        detection_exchange(screen),
+                    ],
+                    None,
+                    |target, _| target.bound_harness = Some("codex".into()),
+                    |cli, target, context, _| cli.admit_queue_wake(target, false, context),
+                );
+                result.unwrap_or_else(|error| panic!("focused={focused}: {error:?}"));
+                assert_eq!(
+                    *methods.lock().unwrap(),
+                    ["pane.get", "agent.get", "agent.read"]
+                );
+            }
+        }
+    }
+
+    /// Catches an open picker (its selected row reads as typed text), an unreadable screen, a
+    /// blocked or unknown status (even beside siblings), another terminal or harness kind, or a
+    /// stale context admitting a queue wake.
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[test]
+    fn admit_queue_wake_refuses_modal_blocked_and_identity() {
+        for screen in [CODEX_172_MODEL_PICKER, "unknown layout"] {
             let (result, methods) = cooperative_wake_submit(
                 registry::builtins(),
                 vec![
@@ -7082,6 +7127,12 @@ pub(crate) mod tests {
     );
     const CODEX_DRAFT: &str = include_str!(
         "../../docs/evidence/ansi-composer/captures/codex-0.163.0-draft.read-detection.txt"
+    );
+    const CODEX_172_DRAFT: &str = include_str!(
+        "../../docs/evidence/codex-queue-draft/codex-0.172.0-draft.read-detection.txt"
+    );
+    const CODEX_172_MODEL_PICKER: &str = include_str!(
+        "../../docs/evidence/codex-queue-draft/codex-0.172.0-model-picker.read-detection.txt"
     );
     const CODEX_EMPTY: &str =
         include_str!("../../docs/evidence/poke-spike/captures/codex-q6-workers.read-detection.txt");
