@@ -2,6 +2,23 @@
 
 ## Current release status
 
+[v3.8.1 is published](https://github.com/alepar/herdr-threads/releases/tag/v3.8.1) from source `f5ba474ad`, a patch release: **a Codex queue wake proceeds beside a composer draft** (ht-162h). No store schema change and no peer wire change; peer wire frozen in `tests/fixtures/peer_wire/3.8.1` (generated at `43f119f8f`). Changes:
+- Queue admission accepts typed text that Codex shows as a draft in its own composer (`ComposerPolicy::queue_keeps_draft`: the composer rows, a blank row, then the `<model> · <cwd>` status footer). The queue adds the turn through Codex's app server and never types into, clears or submits the composer.
+- A `/model` picker or other overlay still refuses, and so does an unrecognized footer. Native typed wake still refuses every draft.
+- Successful wakes are logged (`lane wakes: woke <seat> via queue|composer`).
+- TRUST-POLICY *Drafts are deferred* and the `/side` queue admission are amended, with a new accepted limit, in the same commit.
+
+The user decided the rule: a draft blocks a wake only because typing could submit it, so a transport that cannot submit it must not wait on it. This came from a live check on blacky, where a queue-wake seat waited on a typed draft. The fixer showed on a real Codex (0.167 and 0.172) that the queued turn leaves the draft intact; captures are in `docs/evidence/codex-queue-draft/`. Its unfiltered suite passed 10086/10086 on the branch tip with clean leak checks.
+
+**Qualification** on `43f119f8f`: the full suite was not rerun, since the fixer's run on the same source and CI cover it. Candidate build passed. Wake e2e self-test passed. Wake e2e against Herdr 0.9.5: Codex 60/60, Claude 60/60, and `--queue-proof` Codex `root-draft-queue`, `side-draft`, `draft-hold` and `modal-hold` 7/7.
+
+**CI**:
+- Run [46188191851](https://github.com/alepar/herdr-threads/actions/runs/46188191851) on `b615df089` failed once in an unrelated sync test, `incarnations_scenarios::s1_restore_without_fork` (flake, ht-55b8), and passed on rerun.
+- Run [46194239771](https://github.com/alepar/herdr-threads/actions/runs/46194239771) passed on `f5ba474ad`.
+- Release run [46195954922](https://github.com/alepar/herdr-threads/actions/runs/46195954922) passed.
+
+The archives check out: digests, 14 files, VERSION 3.8.1, modes, licenses, install.sh equals main's, clean credential scan.
+
 [v3.8.0 is published](https://github.com/alepar/herdr-threads/releases/tag/v3.8.0) from source `7f9c95f9f`, a minor release: **per-seat configuration with queue wake switched on per seat, and Codex `/side` wake routing** (ht-z41e), plus **agy idle wake under a custom statusline** (ht-rot9). One-way store upgrade to node schema 23 (migrations 0021-0023: `seat_config`, `/side` queue routing, binding auxiliary session). New capability `seat.config_v1`; no peer wire struct change; peer wire frozen in `tests/fixtures/peer_wire/3.8.0` (generated at `848f11ee7`; the `--at v3.8.0 --check` differs only in the MANIFEST's `at`/`commit` lines). Changes:
 - `ht config seat list|get|set|unset` and `ht human config seat set|unset [--seat S]`; settings `nudge_threshold` (agent tier) and `programmatic_wake` (human tier, default off), with operator provenance.
 - The node-level `programmatic_wake` is obsolete (parsed and ignored; `doctor` says so). Queue wake is enabled per seat.
