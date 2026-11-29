@@ -1372,8 +1372,9 @@ pub trait LaunchPolicy: Send + Sync {
         ))
     }
     /// Optional adapter-owned model selection: the caller argv with the harness's own
-    /// model option for `model` applied. The model passes through unchanged, never checked
-    /// against a known list or version; absence is an honest refusal.
+    /// model option for `model` applied. Full model IDs pass through unchanged, never gated
+    /// on a version; adapters may resolve documented aliases and degrade to pass-through
+    /// when a catalog cannot be read. Absence is an honest refusal.
     fn apply_model(
         &self,
         _: Vec<String>,
@@ -1382,6 +1383,16 @@ pub trait LaunchPolicy: Send + Sync {
         Err(crate::protocol::results::ApiError::unsupported(
             "selected harness has no model selection",
         ))
+    }
+    /// Like [`Self::apply_model`], passing an explicit `--harness-binary` path when given so
+    /// adapters that resolve aliases from the harness executable query that binary.
+    fn apply_model_with_binary(
+        &self,
+        caller: Vec<String>,
+        model: &str,
+        _harness_binary: Option<&str>,
+    ) -> Result<Vec<String>, crate::protocol::results::ApiError> {
+        self.apply_model(caller, model)
     }
     /// Optional pure original-caller grammar. Absence is honest unsupported handoff.
     fn prepare_startup_input(

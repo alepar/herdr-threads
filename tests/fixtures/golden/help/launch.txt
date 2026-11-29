@@ -28,18 +28,20 @@ Options:
           The stable `key: value` text form for scripts and models (the default when stdout is not a terminal)
       --cooperative-seat <COOPERATIVE_SEAT>
           Explicit seat ID for a cooperative agent call; requires all four --cooperative-* options
-      --name <NAME>
-          Herdr agent name (default: the pane's Herdr label, else the compact seat ID, or `seat-<short seat id>` for a persisted seat). Fitted to Herdr's `[a-z][a-z0-9_-]{0,31}`
+      --model <MODEL>
+          Model for the launched agent, mapped to the harness's own model option
       --cooperative-target <COOPERATIVE_TARGET>
           Exact live pane ID or scoped name bound to the cooperative seat
-      --new-tab <LABEL>
-          A new tab labelled LABEL to launch in: in --space, else the caller's workspace on Herdr; a herdr-core needs --space
+      --name <NAME>
+          Herdr agent name (default: the pane's Herdr label, else the compact seat ID, or `seat-<short seat id>` for a persisted seat). Fitted to Herdr's `[a-z][a-z0-9_-]{0,31}`
       --cooperative-harness <COOPERATIVE_HARNESS>
           Agent harness making the cooperative call [possible values: claude, codex, hermes, agy, opencode, pi, synthetic_fourth]
-      --new-terminal
-          A new terminal on a herdr-core host, parented on the calling terminal (no app labels)
+      --new-tab <LABEL>
+          A new tab labelled LABEL to launch in: in --space, else the caller's workspace on Herdr; a herdr-core needs --space
       --cooperative-role <COOPERATIVE_ROLE>
           Agent role for the cooperative call [possible values: top-level, subagent]
+      --new-terminal
+          A new terminal on a herdr-core host, parented on the calling terminal (no app labels)
       --cwd <DIR>
           With --new-terminal --space @MACHINE: the absolute working directory on that machine
   -h, --help
@@ -115,7 +117,7 @@ positions. Resume, TUI/native/oneshot, arbitrary subcommands, plugin suppression
 approval bypass forms refuse. Launch never enables a plugin or grants native consent.
 A hint or observed launch is neither callback activation nor model consumption. No composer stash/restore.
 
-agy launch accepts --add-dir, --agent, --conversation, --effort, --mode, --model, --project, --log-file, -i/--prompt-interactive, -c/--continue and --new-project (Go flag grammar: --name value or --name=value). It refuses -p/--print/--prompt, --dangerously-skip-permissions, --sandbox, --remote-control, the print-only flags, single-dash long forms, unknown flags, positionals, subcommands, `--`, and -c together with --conversation. -c continues the most recent conversation; it is not an alias of --conversation. Extra arguments come from HERDR_THREADS_AGY_OPTS in the same grammar.
+agy launch accepts --add-dir, --agent, --conversation, --effort, --mode, --model, --project, --log-file, -i/--prompt-interactive, -c/--continue and --new-project (Go flag grammar: --name value or --name=value). It refuses -p/--print/--prompt, --dangerously-skip-permissions, --sandbox, --remote-control, the print-only flags, single-dash long forms, unknown flags, positionals, subcommands, `--`, and -c together with --conversation. -c continues the most recent conversation; it is not an alias of --conversation. Extra arguments come from HERDR_THREADS_AGY_OPTS in the same grammar. launch/handoff --model maps to agy --model: a full ID passes through unchanged; a family alias (<family> or <family>:<effort>, e.g. neon, neon:xhigh, carbon, argon, hydrogen, flash; bare default effort high, then medium) resolves via `agy models` and degrades to pass-through if the list cannot be read.
 
 opencode launch accepts -m/--model, --agent, -c/--continue, -s/--session, --fork (with -c or -s) and --prompt (--name value or --name=value). It refuses positionals and so every subcommand (run, serve, attach, acp, ...), --pure, --auto/--yolo/--dangerously-skip-permissions, --port/--hostname/--mdns, --mini, unknown flags and `--`. opencode creates its session at the first prompt, so a launch without --prompt starts with the prompt "herdr-threads: wake up". Extra arguments come from HERDR_THREADS_OPENCODE_OPTS in the same grammar.
 

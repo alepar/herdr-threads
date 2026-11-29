@@ -2216,6 +2216,9 @@ struct LaunchArgs {
     /// harness's executable on PATH, which Herdr starts by name).
     #[arg(long, value_name = "PATH")]
     harness_binary: Option<String>,
+    /// Model for the launched agent, mapped to the harness's own model option.
+    #[arg(long, value_name = "MODEL")]
+    model: Option<String>,
     /// Herdr agent name (default: the pane's Herdr label, else the compact
     /// seat ID, or `seat-<short seat id>` for a persisted seat). Fitted to
     /// Herdr's `[a-z][a-z0-9_-]{0,31}`.
@@ -2288,7 +2291,7 @@ struct HandoffArgs {
     kind: Option<String>,
     #[arg(long)]
     harness_binary: Option<String>,
-    /// Model for the launched agent, passed unchanged to the harness's own model option.
+    /// Model for the launched agent, mapped to the harness's own model option.
     #[arg(long, conflicts_with = "existing")]
     model: Option<String>,
     /// Herdr agent name, distinct from --thread-name.
@@ -2505,11 +2508,12 @@ fn harness_arg(
 
 /// Folds `--model` into the caller argv through the selected adapter, before any plan is
 /// frozen, so first-run, retry and automatic launches all carry it. Only the argument's shape
-/// is checked here; the value is never matched against a known model list or version.
+/// is checked here; the adapter maps full IDs unchanged and may resolve its own aliases.
 fn model_argv(
     kind: &str,
     model: Option<String>,
     argv: Vec<String>,
+    harness_binary: Option<&str>,
     registry: &crate::harness::registry::Registry,
 ) -> Result<Vec<String>, ApiError> {
     let Some(model) = model else {
@@ -2526,7 +2530,7 @@ fn model_argv(
     crate::harness::launch::launch_registration(registry, harness.occupant())?
         .launch_policy()
         .expect("checked provider")
-        .apply_model(argv, &model)
+        .apply_model_with_binary(argv, &model, harness_binary)
         .map_err(|mut error| {
             error.detail = format!("--model: {}", error.detail);
             error
@@ -3927,6 +3931,7 @@ fn parse_cli_in_registry(
                 ));
             }
             let cwd = remote_terminal_cwd(args.cwd)?;
+            let argv = model_argv(&args.kind, args.model, args.agent_args, None, registry)?;
             CliAction::RemoteLaunch(Box::new(super::peer_launch::RemoteLaunch {
                 machine,
                 plan: crate::sync::frame::LaunchPlan {
@@ -3934,7 +3939,7 @@ fn parse_cli_in_registry(
                         label: args.kind.clone(),
                     },
                     kind: args.kind,
-                    argv: args.agent_args,
+                    argv,
                     cwd: Some(cwd),
                     profile_dir: None,
                     handoff_prompt: None,
@@ -3965,6 +3970,13 @@ fn parse_cli_in_registry(
                      ([a-z][a-z0-9_-]{{0,31}})"
                 )));
             }
+            let argv = model_argv(
+                &args.kind,
+                args.model,
+                args.agent_args,
+                args.harness_binary.as_deref(),
+                registry,
+            )?;
             CliAction::LaunchNew(Box::new(super::launch_new::LaunchNew {
                 launch: super::launch::LaunchRequest {
                     directory_context: None,
@@ -3973,7 +3985,7 @@ fn parse_cli_in_registry(
                     target: HostTargetId::new("new-target"),
                     harness,
                     harness_binary: args.harness_binary,
-                    argv: args.agent_args,
+                    argv,
                     name: args.name,
                     pane_label: None,
                 },
@@ -3990,12 +4002,13 @@ fn parse_cli_in_registry(
                 ));
             }
             let (machine, target) = remote_pane_target(&args.selector)?;
+            let argv = model_argv(&args.kind, args.model, args.agent_args, None, registry)?;
             CliAction::RemoteLaunch(Box::new(super::peer_launch::RemoteLaunch {
                 machine,
                 plan: crate::sync::frame::LaunchPlan {
                     target,
                     kind: args.kind,
-                    argv: args.agent_args,
+                    argv,
                     cwd: None,
                     profile_dir: None,
                     handoff_prompt: None,
@@ -4014,12 +4027,19 @@ fn parse_cli_in_registry(
                      ([a-z][a-z0-9_-]{{0,31}})"
                 )));
             }
+            let argv = model_argv(
+                &args.kind,
+                args.model,
+                args.agent_args,
+                args.harness_binary.as_deref(),
+                registry,
+            )?;
             CliAction::Launch(super::launch::LaunchRequest {
                 directory_context: None,
                 target: locator_hint(args.selector.pane.expect("explicit pane validated")),
                 harness,
                 harness_binary: args.harness_binary,
-                argv: args.agent_args,
+                argv,
                 name: args.name,
                 pane_label: None,
             })
@@ -4086,6 +4106,7 @@ fn parse_cli_in_registry(
                     args.kind.as_deref().expect("kind required"),
                     args.model.take(),
                     std::mem::take(&mut args.agent_args),
+                    args.harness_binary.as_deref(),
                     registry,
                 )?;
             }

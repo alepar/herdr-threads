@@ -210,6 +210,17 @@ impl LaunchPolicy for AgyLaunch {
     fn native_options_env(&self) -> Option<&'static str> {
         Some(OPTIONS_ENV)
     }
+    fn apply_model(&self, caller: Vec<String>, model: &str) -> Result<Vec<String>, ApiError> {
+        super::model::apply_model(caller, model, None)
+    }
+    fn apply_model_with_binary(
+        &self,
+        caller: Vec<String>,
+        model: &str,
+        harness_binary: Option<&str>,
+    ) -> Result<Vec<String>, ApiError> {
+        super::model::apply_model(caller, model, harness_binary)
+    }
     fn prepare_startup_input(
         &self,
         caller: &[String],

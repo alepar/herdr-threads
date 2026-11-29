@@ -736,9 +736,271 @@ fn launch_notes_name_the_accepted_and_refused_flags() {
         "--dangerously-skip-permissions",
         "--sandbox",
         "--remote-control",
+        "agy models",
+        "neon:xhigh",
     ] {
         assert!(notes.contains(needle), "launch_notes lacks {needle}");
     }
+}
+
+// ------------------------------------------------------------------ model selection & aliases
+
+const SAMPLE_AGY_MODELS: &str = "\
+gemini-4-neon-high\tGemini 4 Neon (High)
+gemini-4-neon-xhigh\tGemini 4 Neon (XHigh)
+gemini-4-neon-medium\tGemini 4 Neon (Medium)
+gemini-4-neon-low\tGemini 4 Neon (Low)
+gemini-4-carbon-medium\tGemini 4 Carbon (Medium)
+gemini-4-carbon-high\tGemini 4 Carbon (High)
+gemini-4-carbon-low\tGemini 4 Carbon (Low)
+gemini-4-argon-medium\tGemini 4 Argon (Medium)
+gemini-4-argon-high\tGemini 4 Argon (High)
+gemini-4-argon-low\tGemini 4 Argon (Low)
+gemini-4-hydrogen-high\tGemini 4 Hydrogen (High)
+gemini-4-hydrogen-xhigh\tGemini 4 Hydrogen (XHigh)
+gemini-4-hydrogen-medium\tGemini 4 Hydrogen (Medium)
+gemini-4-hydrogen-low\tGemini 4 Hydrogen (Low)
+gemini-pro-orchestrator-neon\tOrchestrator (Neon)
+gemini-pro-orchestrator\tOrchestrator (Carbon)
+gemini-pro-orchestrator-argon\tOrchestrator (Argon)
+gemini-3.8-flash-high\tGemini 3.8 Flash (High)
+gemini-3.8-flash-medium\tGemini 3.8 Flash (Medium)
+gemini-3.8-flash-low\tGemini 3.8 Flash (Low)
+claude-opus-5-5-low\tClaude Opus 5.5 (Low)
+claude-opus-5-5-medium\tClaude Opus 5.5 (Medium)
+claude-opus-5-5-high\tClaude Opus 5.5 (High)
+claude-sonnet-5-5-low\tClaude Sonnet 5.5 (Low)
+claude-sonnet-5-5-medium\tClaude Sonnet 5.5 (Medium)
+claude-sonnet-5-5-high\tClaude Sonnet 5.5 (High)
+gpt-oss-120b-medium\tGPT-OSS 120B (Medium)
+";
+
+#[test]
+fn parse_models_output_handles_tsv_spaces_and_spinner_prefix() {
+    let raw = b"\r\xe2\xa0\x8b Fetching...\rgemini-4-neon-high\tGemini 4 Neon (High)\n\n  gemini-4-carbon-medium   Gemini 4 Carbon (Medium)\n";
+    assert_eq!(
+        crate::harness::agy::model::parse_models_output(raw),
+        vec!["gemini-4-neon-high", "gemini-4-carbon-medium"]
+    );
+    let parsed = crate::harness::agy::model::parse_models_output(SAMPLE_AGY_MODELS.as_bytes());
+    assert_eq!(parsed.len(), 27);
+    assert_eq!(parsed[0], "gemini-4-neon-high");
+    assert_eq!(parsed[26], "gpt-oss-120b-medium");
+}
+
+#[test]
+fn model_aliases_resolve_families_efforts_and_future_ids_without_hardcoded_versions() {
+    let catalog = crate::harness::agy::model::parse_models_output(SAMPLE_AGY_MODELS.as_bytes());
+    let resolve = |m: &str| {
+        crate::harness::agy::model::resolve_with_loader(m, || Some(catalog.clone())).unwrap()
+    };
+    // Bare family aliases pick the documented default effort (high).
+    assert_eq!(resolve("neon"), "gemini-4-neon-high");
+    assert_eq!(resolve("carbon"), "gemini-4-carbon-high");
+    assert_eq!(resolve("argon"), "gemini-4-argon-high");
+    assert_eq!(resolve("hydrogen"), "gemini-4-hydrogen-high");
+    assert_eq!(resolve("flash"), "gemini-3.8-flash-high");
+    assert_eq!(resolve("opus"), "claude-opus-5-5-high");
+    assert_eq!(resolve("sonnet"), "claude-sonnet-5-5-high");
+
+    // Explicit :effort overrides (including case-insensitive spelling).
+    assert_eq!(resolve("neon:xhigh"), "gemini-4-neon-xhigh");
+    assert_eq!(resolve("Neon:XHigh"), "gemini-4-neon-xhigh");
+    assert_eq!(resolve("carbon:medium"), "gemini-4-carbon-medium");
+    assert_eq!(resolve("argon:low"), "gemini-4-argon-low");
+    assert_eq!(resolve("hydrogen:xhigh"), "gemini-4-hydrogen-xhigh");
+    assert_eq!(resolve("flash:low"), "gemini-3.8-flash-low");
+    assert_eq!(resolve("opus:medium"), "claude-opus-5-5-medium");
+
+    // Orchestrator entries are not falsely matched by bare family aliases.
+    assert_eq!(resolve("pro"), "pro");
+    assert_ne!(resolve("neon"), "gemini-pro-orchestrator-neon");
+
+    // Bare fallback when high is absent prefers medium, then low.
+    let no_high = vec![
+        "gemini-5-krypton-low".to_owned(),
+        "gemini-5-krypton-medium".to_owned(),
+        "gemini-5-helium-low".to_owned(),
+        "gemini-5-neon-ultra".to_owned(),
+    ];
+    assert_eq!(
+        crate::harness::agy::model::resolve_with_loader("krypton", || Some(no_high.clone()))
+            .unwrap(),
+        "gemini-5-krypton-medium"
+    );
+    assert_eq!(
+        crate::harness::agy::model::resolve_with_loader("helium", || Some(no_high.clone()))
+            .unwrap(),
+        "gemini-5-helium-low"
+    );
+    assert_eq!(
+        crate::harness::agy::model::resolve_with_loader("neon:ultra", || Some(no_high.clone()))
+            .unwrap(),
+        "gemini-5-neon-ultra"
+    );
+
+    // Exact catalog ID wins over family matching; unmatched bare word passes through.
+    let exact = vec!["neon".to_owned(), "gemini-4-neon-high".to_owned()];
+    assert_eq!(
+        crate::harness::agy::model::resolve_with_loader("neon", || Some(exact)).unwrap(),
+        "neon"
+    );
+    assert_eq!(resolve("m"), "m");
+}
+
+#[test]
+fn full_model_ids_pass_through_without_invoking_catalog_and_bad_aliases_refuse() {
+    let catalog = crate::harness::agy::model::parse_models_output(SAMPLE_AGY_MODELS.as_bytes());
+    for full in [
+        "gemini-4-neon-xhigh",
+        "gemini-3.8-flash-low",
+        "gemini-pro-orchestrator-neon",
+        "claude-opus-5-5-high",
+        "pick model",
+        "gemini-3",
+    ] {
+        let out = crate::harness::agy::model::resolve_with_loader(full, || {
+            panic!("full id `{full}` must not read `agy models`")
+        })
+        .unwrap();
+        assert_eq!(out, full);
+    }
+
+    // Malformed family:effort forms refuse before reading the catalog.
+    for bad in ["neon:", ":high", "neon:x:y", "neon:high!"] {
+        let err = crate::harness::agy::model::resolve_with_loader(bad, || {
+            panic!("malformed alias `{bad}` must not read `agy models`")
+        })
+        .unwrap_err();
+        assert_eq!(err.code, ErrorCode::InvalidRequest, "{bad}");
+    }
+
+    // Unknown effort against a readable catalog refuses and names available efforts.
+    let err = crate::harness::agy::model::resolve_with_loader("neon:max", || Some(catalog.clone()))
+        .unwrap_err();
+    assert_eq!(err.code, ErrorCode::InvalidRequest);
+    assert!(
+        err.detail.contains("available efforts for neon"),
+        "{}",
+        err.detail
+    );
+    assert!(err.detail.contains("xhigh"), "{}", err.detail);
+
+    let err = crate::harness::agy::model::resolve_with_loader("bogus:high", || Some(catalog))
+        .unwrap_err();
+    assert_eq!(err.code, ErrorCode::InvalidRequest);
+    assert!(err.detail.contains("no matching model"), "{}", err.detail);
+
+    // When `agy models` cannot be read, only alias resolution degrades (pass-through).
+    for alias in ["neon", "neon:xhigh", "flash:low"] {
+        let out = crate::harness::agy::model::resolve_with_loader(alias, || None).unwrap();
+        assert_eq!(out, alias);
+    }
+}
+
+#[test]
+fn apply_model_with_binary_resolves_degrades_and_skips_full_ids() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir =
+        crate::test_support::scratch::temp_path(format!("ht-agy-model-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let write_bin = |name: &str, body: &str| {
+        let path = dir.join(name);
+        std::fs::write(&path, body).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
+        path
+    };
+
+    let good = write_bin(
+        "agy-good",
+        &format!(
+            "#!/bin/sh\nif [ \"$1\" = \"models\" ]; then\nprintf '%s' '{}'\nexit 0\nfi\nexit 2\n",
+            SAMPLE_AGY_MODELS
+        ),
+    );
+    let broken = write_bin("agy-broken", "#!/bin/sh\nexit 1\n");
+    let empty = write_bin("agy-empty", "#!/bin/sh\nexit 0\n");
+    let slow = write_bin("agy-slow", "#!/bin/sh\nsleep 30\n");
+    let sentinel = dir.join("invoked");
+    let trap = write_bin(
+        "agy-trap",
+        &format!("#!/bin/sh\ntouch '{}'\nexit 99\n", sentinel.display()),
+    );
+
+    assert_eq!(
+        POLICY
+            .apply_model_with_binary(argv(&["-c"]), "neon", Some(good.to_str().unwrap()))
+            .unwrap(),
+        argv(&["--model", "gemini-4-neon-high", "-c"])
+    );
+    assert_eq!(
+        POLICY
+            .apply_model_with_binary(argv(&[]), "neon:xhigh", Some(good.to_str().unwrap()))
+            .unwrap(),
+        argv(&["--model", "gemini-4-neon-xhigh"])
+    );
+    assert_eq!(
+        POLICY
+            .apply_model_with_binary(argv(&[]), "carbon", Some(good.to_str().unwrap()))
+            .unwrap(),
+        argv(&["--model", "gemini-4-carbon-high"])
+    );
+
+    // Unreadable catalogs degrade only the alias, never the launch.
+    for bin in [&broken, &empty] {
+        assert_eq!(
+            POLICY
+                .apply_model_with_binary(argv(&["-c"]), "neon", Some(bin.to_str().unwrap()))
+                .unwrap(),
+            argv(&["--model", "neon", "-c"])
+        );
+        assert_eq!(
+            POLICY
+                .apply_model_with_binary(argv(&[]), "neon:xhigh", Some(bin.to_str().unwrap()))
+                .unwrap(),
+            argv(&["--model", "neon:xhigh"])
+        );
+    }
+
+    // A hanging `agy models` degrades on timeout and kills its process group.
+    assert_eq!(
+        crate::harness::agy::model::apply_model_with_timeout(
+            argv(&[]),
+            "neon",
+            Some(slow.to_str().unwrap()),
+            std::time::Duration::from_millis(100),
+        )
+        .unwrap(),
+        argv(&["--model", "neon"])
+    );
+
+    // Full model ID never invokes `agy models`.
+    assert_eq!(
+        POLICY
+            .apply_model_with_binary(
+                argv(&["--effort", "high"]),
+                "gemini-4-neon-xhigh",
+                Some(trap.to_str().unwrap())
+            )
+            .unwrap(),
+        argv(&["--model", "gemini-4-neon-xhigh", "--effort", "high"])
+    );
+    assert!(
+        !sentinel.exists(),
+        "full model id must not invoke agy models"
+    );
+
+    // Duplicate --model with caller args is refused by agy's native grammar.
+    let doubled = POLICY
+        .apply_model_with_binary(
+            argv(&["--model", "gemini-4-carbon-medium"]),
+            "neon",
+            Some(good.to_str().unwrap()),
+        )
+        .unwrap();
+    assert!(POLICY.validate_native_argv(&doubled).is_err());
+
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 // Kills: treating plugin readiness as authority to refuse a safe native argv.

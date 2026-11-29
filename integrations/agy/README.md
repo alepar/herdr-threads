@@ -84,10 +84,25 @@ Agents should run each command as one plain `herdr-threads ...` command. Chainin
 ## Launch and handoff
 
 ```sh
-herdr-threads launch --kind agy --pane <pane> -- --model gemini-3
+herdr-threads launch --kind agy --pane <pane> --model neon
+herdr-threads handoff --new-tab <label> --kind agy --model neon:xhigh -- "<durable message>"
 herdr-threads handoff --pane <pane> --new-thread --topic <topic> --goal <goal> --kind agy \
-  --agent-arg=--model --agent-arg=gemini-3 -- "<durable message>"
+  --model gemini-4-neon-xhigh -- "<durable message>"
 ```
+
+`launch --model` and `handoff --model` map to agy's `--model <id>` option before caller arguments:
+
+- a full model ID (for example `gemini-4-neon-xhigh` or `claude-opus-5-5-high`) passes through
+  unchanged without running `agy models`;
+- a family alias (`neon`, `carbon`, `argon`, `hydrogen`, `flash`, or another family listed by
+  `agy models`) resolves against `agy models` using the default effort order (`high`, then
+  `medium`, then remaining efforts);
+- an explicit effort suffix `<family>:<effort>` (for example `neon:xhigh`, `carbon:medium`,
+  `flash:low`) selects that exact effort from `agy models` and refuses an unknown effort when the
+  list is readable;
+- when `agy models` cannot be read (missing executable, non-zero exit, timeout or empty output),
+  only alias resolution degrades: the value passes through unchanged so launch is never gated on
+  the list.
 
 Launch requires the plugin installed, current and enabled. A missing or stale plugin is refused
 with "run herdr-threads setup agy"; a disabled one with the `agy plugin enable` hint. The accepted

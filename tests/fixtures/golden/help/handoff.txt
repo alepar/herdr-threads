@@ -63,7 +63,7 @@ Options:
       --harness-binary <HARNESS_BINARY>
           
       --model <MODEL>
-          Model for the launched agent, passed unchanged to the harness's own model option
+          Model for the launched agent, mapped to the harness's own model option
       --name <NAME>
           Herdr agent name, distinct from --thread-name
       --agent-arg <AGENT_ARGS>

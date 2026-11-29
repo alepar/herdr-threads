@@ -1319,15 +1319,15 @@ fn new_tab_model_reaches_first_start_and_retry() {
 #[test]
 fn handoff_model_refusals_precede_effects() {
     let f = Fixture::new();
-    let agy = f.iso.path("agy");
+    let hermes = f.iso.path("hermes");
     let codex = f.iso.path("codex");
     for (args, needle) in [
         (
             vec![
                 "--kind",
-                "agy",
+                "hermes",
                 "--harness-binary",
-                agy.to_str().unwrap(),
+                hermes.to_str().unwrap(),
                 "--model",
                 "m",
             ],
@@ -1342,6 +1342,17 @@ fn handoff_model_refusals_precede_effects() {
                 "--model=-x",
             ],
             "invalid --model",
+        ),
+        (
+            vec![
+                "--kind",
+                "agy",
+                "--harness-binary",
+                f.iso.path("agy").to_str().unwrap(),
+                "--model",
+                "neon:",
+            ],
+            "invalid agy model alias",
         ),
     ] {
         let mut full = vec!["handoff", "--new-tab", "Picked"];
@@ -1368,6 +1379,168 @@ fn handoff_model_refusals_precede_effects() {
     assert!(!out.status.success());
     assert!(f.host.requests("agent.start").is_empty());
     assert!(f.host.requests("tab.create").is_empty());
+}
+
+// agy `handoff --model` and `launch --model` resolve family aliases via `agy models`,
+// pass full IDs through unchanged, freeze the resolved model across retries, and
+// degrade only the alias (never the launch) when `agy models` cannot be read.
+#[test]
+fn agy_handoff_and_launch_model_aliases_and_degradation() {
+    let python = spawn::command("/usr/bin/which")
+        .arg("python3")
+        .output()
+        .unwrap();
+    assert!(python.status.success());
+    let python = String::from_utf8(python.stdout).unwrap();
+    let catalog_script = format!(
+        "#!{}\nimport json,os,sys\nif sys.argv[1:] == ['models']:\n    print('gemini-4-neon-high\\tGemini 4 Neon (High)')\n    print('gemini-4-neon-xhigh\\tGemini 4 Neon (XHigh)')\n    print('gemini-4-carbon-medium\\tGemini 4 Carbon (Medium)')\n    print('gemini-4-carbon-high\\tGemini 4 Carbon (High)')\n    print('gemini-pro-orchestrator-neon\\tOrchestrator (Neon)')\n    print('gemini-3.8-flash-high\\tGemini 3.8 Flash (High)')\n    print('gemini-3.8-flash-low\\tGemini 3.8 Flash (Low)')\n    sys.exit(0)\nprint(json.dumps({{'argv':sys.argv[1:],'home':os.environ['HOME'],'cwd':os.getcwd()}}))\n",
+        python.trim()
+    );
+    let broken_script = format!(
+        "#!{}\nimport json,os,sys\nif sys.argv[1:] == ['models']:\n    sys.exit(1)\nprint(json.dumps({{'argv':sys.argv[1:],'home':os.environ['HOME'],'cwd':os.getcwd()}}))\n",
+        python.trim()
+    );
+
+    // 1. New-tab handoff with family alias resolves before freeze and survives retry even if
+    //    `agy models` is unavailable during retry; full ID passes through unchanged.
+    for (input_model, expected_model, broken) in [
+        ("neon", "gemini-4-neon-high", false),
+        ("neon:xhigh", "gemini-4-neon-xhigh", false),
+        ("flash:low", "gemini-3.8-flash-low", false),
+        ("gemini-4-neon-xhigh", "gemini-4-neon-xhigh", true),
+        ("neon", "neon", true),
+    ] {
+        let f = Fixture::new();
+        let binary = f.iso.path("agy");
+        let _ = fs::remove_file(&binary);
+        install_helper(
+            &binary,
+            if broken {
+                &broken_script
+            } else {
+                &catalog_script
+            },
+        );
+        f.setup("agy");
+        let args = vec![
+            "handoff",
+            "--new-tab",
+            "AgyModel",
+            "--kind",
+            "agy",
+            "--harness-binary",
+            binary.to_str().unwrap(),
+            "--model",
+            input_model,
+            "--",
+            BODY,
+        ];
+        f.host.state.lock().unwrap().busy_starts = usize::MAX;
+        let refused = f.run(&args, "");
+        assert!(
+            !refused.status.success(),
+            "expected busy refusal for {input_model}"
+        );
+        let frame: Value = serde_json::from_slice(&refused.stdout).unwrap_or_else(|e| {
+            panic!(
+                "invalid json for {input_model}: {e}\nstdout: {}\nstderr: {}",
+                String::from_utf8_lossy(&refused.stdout),
+                String::from_utf8_lossy(&refused.stderr),
+            )
+        });
+        let pending = frame
+            .get("bootstrap")
+            .or_else(|| frame.get("handoff"))
+            .unwrap_or(&frame);
+        let recovery = pending["recovery_ref"].as_str().unwrap().to_owned();
+        f.host.state.lock().unwrap().busy_starts = 0;
+        let done = successful(f.run(&["retry", &recovery], ""));
+        assert!(done.to_string().contains("started"), "{done}");
+        let starts = f.host.requests("agent.start");
+        assert!(starts.len() > 1);
+        for start in &starts {
+            assert_eq!(
+                &start["params"]["args"].as_array().unwrap()[..2],
+                &[json!("--model"), json!(expected_model)],
+                "{input_model} -> {start}"
+            );
+        }
+        let state = f.host.state.lock().unwrap();
+        assert_eq!(
+            &state.helpers[0]["capture"]["argv"].as_array().unwrap()[..2],
+            &[json!("--model"), json!(expected_model)]
+        );
+    }
+
+    // 2. Plain `launch --model` works for agy (alias & full ID), codex, and refuses hermes.
+    {
+        let f = Fixture::new();
+        let agy_bin = f.iso.path("agy");
+        let _ = fs::remove_file(&agy_bin);
+        install_helper(&agy_bin, &catalog_script);
+        f.setup("agy");
+        let mut command = f.command();
+        command
+            .args([
+                "launch",
+                "--pane",
+                "w4:p2",
+                "--kind",
+                "agy",
+                "--harness-binary",
+                agy_bin.to_str().unwrap(),
+                "--model",
+                "carbon",
+                "--",
+                "-c",
+            ])
+            .env("HERDR_THREADS_AGY_OPTS", "");
+        let out = successful(f.capture(command));
+        assert_eq!(out["launch"]["outcome"], "started");
+        let starts = f.host.requests("agent.start");
+        assert_eq!(
+            starts[0]["params"]["args"],
+            json!(["--model", "gemini-4-carbon-high", "-c"])
+        );
+    }
+    {
+        let f = Fixture::new();
+        let codex_bin = f.iso.path("codex");
+        let mut command = f.command();
+        command
+            .args([
+                "launch",
+                "--pane",
+                "w4:p2",
+                "--kind",
+                "codex",
+                "--harness-binary",
+                codex_bin.to_str().unwrap(),
+                "--model",
+                "astra",
+            ])
+            .env("HERDR_THREADS_CODEX_OPTS", "");
+        let out = successful(f.capture(command));
+        assert_eq!(out["launch"]["outcome"], "started");
+        let starts = f.host.requests("agent.start");
+        assert_eq!(starts[0]["params"]["args"], json!(["-m", "astra"]));
+    }
+    {
+        let f = Fixture::new();
+        let out = f.run(
+            &[
+                "launch", "--pane", "w4:p2", "--kind", "hermes", "--model", "m",
+            ],
+            "",
+        );
+        assert!(!out.status.success());
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains("--model: selected harness has no model selection"),
+            "{stderr}"
+        );
+        assert!(f.host.requests("agent.start").is_empty());
+    }
 }
 
 // Plain launch into a fresh shell uses the same bounded product retry.
