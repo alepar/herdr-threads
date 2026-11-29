@@ -1,5 +1,13 @@
 # Changelog
 
+## v3.8.2
+
+Patch release: `--model` for agy launches.
+
+### Added
+
+- **`launch`/`handoff --model` for agy, with family aliases (ht-40hp).** `--model` maps to agy's own `--model`. A full id (`gemini-4-neon-xhigh`) passes through unchanged. A family alias, `<family>` or `<family>:<effort>` (`neon`, `neon:xhigh`, `carbon`, `argon`, `hydrogen`, `flash`), is resolved against `agy models`. A bare family takes effort `high`, else `medium`. An unknown effort is refused with the efforts that exist. If `agy models` cannot be read, the value is passed through unresolved and the launch goes ahead. `launch` now accepts `--model` too, as `handoff` already did.
+
 ## v3.8.1
 
 Patch release: a draft in Codex's composer no longer blocks a queue wake.
