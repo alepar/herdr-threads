@@ -2,6 +2,28 @@
 
 ## Current release status
 
+[v3.8.2 is published](https://github.com/alepar/herdr-threads/releases/tag/v3.8.2) from source `4541a7ff1`, a patch release: **`launch`/`handoff --model` for agy, with family aliases** (ht-40hp). No store schema change and no peer wire change; peer wire frozen in `tests/fixtures/peer_wire/3.8.2` (generated at `b44ddb65a`).
+- `--model` maps to agy's `--model`. Full ids pass through without running `agy models`.
+- `<family>[:<effort>]` resolves against `agy models` (bounded 10 s / 64 KiB). A bare family takes effort `high`, else `medium`.
+- An unknown effort on a readable catalog is refused with the efforts that exist. An unreadable catalog passes the value through, so the launch is never gated on it.
+- `launch` gains `--model`, which `handoff` already had.
+
+Requested by the durak training session (relays the user). The user had main hand it to an agy tab. The fixer's unfiltered suite passed 10091/10091 with clean leak checks. Follow-up: ht-oygt, a remote launch resolves the alias against the calling machine's agy.
+
+**Qualification** on `b44ddb65a`:
+- The full suite was not rerun; the fixer's run on the same source and CI cover it.
+- Candidate build passed.
+- A live alias check passed: `launch --kind agy --model neon:bogus` refused before effects and listed neon's real efforts from `agy models`.
+- Wake e2e self-test passed.
+- Wake e2e against Herdr 0.9.5 passed: Codex 60/60, Claude 60/60.
+
+**CI**:
+- Run [46246078005](https://github.com/alepar/herdr-threads/actions/runs/46246078005) passed on `285fbdf10`.
+- Run [46250455502](https://github.com/alepar/herdr-threads/actions/runs/46250455502) passed on `4541a7ff1`.
+- Release run [46252867656](https://github.com/alepar/herdr-threads/actions/runs/46252867656) passed.
+
+The archives check out: digests, 14 files, VERSION 3.8.2, modes, licenses, install.sh equals main's, clean credential scan.
+
 [v3.8.1 is published](https://github.com/alepar/herdr-threads/releases/tag/v3.8.1) from source `f5ba474ad`, a patch release: **a Codex queue wake proceeds beside a composer draft** (ht-162h). No store schema change and no peer wire change; peer wire frozen in `tests/fixtures/peer_wire/3.8.1` (generated at `43f119f8f`). Changes:
 - Queue admission accepts typed text that Codex shows as a draft in its own composer (`ComposerPolicy::queue_keeps_draft`: the composer rows, a blank row, then the `<model> · <cwd>` status footer). The queue adds the turn through Codex's app server and never types into, clears or submits the composer.
 - A `/model` picker or other overlay still refuses, and so does an unrecognized footer. Native typed wake still refuses every draft.
