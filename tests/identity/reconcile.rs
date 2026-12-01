@@ -1872,6 +1872,7 @@ mod fake_port {
         invalidation_revision: u64,
         fail_invalidation: bool,
         refuse_seats: Vec<SeatId>,
+        own_history_hold_seats: Vec<SeatId>,
         /// When non-empty, `saved_seats_page_for_invalidation` serves these
         /// seats one per page for whatever fence is asked.
         invalidation_seats: Vec<SnapshotSavedSeat>,
@@ -2119,6 +2120,12 @@ mod fake_port {
             _: &CallBudget,
         ) -> Result<ReconciliationOutcome, ApiError> {
             let mut state = self.state.lock().unwrap();
+            if state.own_history_hold_seats.contains(&transition.seat) {
+                return Err(ApiError::new(
+                    crate::protocol::results::ErrorCode::ServiceBusy,
+                    "own history catching up",
+                ));
+            }
             if state.refuse_seats.contains(&transition.seat) {
                 return Ok(ReconciliationOutcome::Stale(
                     crate::ports::StaleReason::new("test"),
@@ -2149,6 +2156,106 @@ mod fake_port {
             deadline: MonoInstant(1000),
             cancellation: Cancellation::default(),
         }
+    }
+
+    #[test]
+    fn reconcile_published_page_isolates_own_history_hold_retirement_error() {
+        let publication = PublishedSnapshot {
+            id: SnapshotGenerationId::store_issued("stage-a".into()),
+            instance: "instance-a".into(),
+            host_id: crate::test_support::test_host_id(),
+            boot: HostBootId::new("boot-a"),
+            epoch: 2,
+            observation_sequence: 1,
+            incarnation: "inc-a".into(),
+            target_count: 1,
+            invalidation_revision: 0,
+        };
+        let closed_seat = SnapshotSavedSeat {
+            restored_pane: RestoredPane::None,
+            ordinal: 1,
+            seat: SeatId::new("closed-seat"),
+            state: SeatState::Resolved,
+            unresolved_reason: None,
+            prior_published_observation: None,
+            structural_proof: None,
+            target: Some(HostTargetId::new("w1:p1")),
+            terminal: Some(TerminalId::new("term-1")),
+            binding_generation: 1,
+            binding_execution: None,
+            active_binding_execution: None,
+            bound_epoch: Some(1),
+            bound_boot: Some(HostBootId::new("boot-a")),
+            bound_incarnation: Some("inc-a".into()),
+            latest_binding_evidence: None,
+            observed_match: None,
+        };
+        let healthy_seat = SnapshotSavedSeat {
+            restored_pane: RestoredPane::None,
+            ordinal: 2,
+            seat: SeatId::new("healthy-seat"),
+            state: SeatState::Resolved,
+            unresolved_reason: None,
+            prior_published_observation: None,
+            structural_proof: None,
+            target: Some(HostTargetId::new("w1:p2")),
+            terminal: Some(TerminalId::new("term-2")),
+            binding_generation: 1,
+            binding_execution: None,
+            active_binding_execution: None,
+            bound_epoch: Some(1),
+            bound_boot: Some(HostBootId::new("boot-a")),
+            bound_incarnation: Some("inc-a".into()),
+            latest_binding_evidence: None,
+            observed_match: Some(SnapshotTargetMatch {
+                target: HostTargetId::new("w1:p2"),
+                terminal: Some(TerminalId::new("term-2")),
+                structural_generation: 1,
+                observation_sequence: 1,
+                connection_epoch: Some(1),
+                incarnation_source: Some(EvidenceKind::CoherentEnumeration),
+                occupancy: StructuralOccupancy::Unknown,
+                verified_execution: None,
+                top_level_occupant: false,
+            }),
+        };
+        let store = FakeStore::new();
+        {
+            let mut state = store.state.lock().unwrap();
+            state.page = Some(SnapshotSeatPage {
+                publication: publication.clone(),
+                high_water_ordinal: 2,
+                after_ordinal: 2,
+                visited: 2,
+                has_more: false,
+                seats: vec![closed_seat, healthy_seat],
+            });
+            state
+                .own_history_hold_seats
+                .push(SeatId::new("closed-seat"));
+        }
+        let progress = reconcile_published_page_for(
+            &store,
+            &publication,
+            0,
+            None,
+            &budget(),
+            crate::ports::ClosureAuthority::Closing,
+        )
+        .expect(
+            "own-history-hold on one seat's retirement must not abort the page for healthy seats",
+        );
+        assert_eq!(progress.transitions_refused, 1);
+        assert_eq!(progress.transition_count, 1);
+        assert_eq!(progress.refusals.len(), 1);
+        assert_eq!(progress.refusals[0].seat, SeatId::new("closed-seat"));
+        assert_eq!(progress.refusals[0].reason.as_str(), "own_history_hold");
+        let actions = store.state.lock().unwrap().actions.clone();
+        assert_eq!(
+            actions.len(),
+            1,
+            "healthy higher-ordinal seat must reconcile"
+        );
     }
 
     struct FakeHost {

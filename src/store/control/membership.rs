@@ -21,7 +21,7 @@ use crate::protocol::authority::{MutationPermit, ObligationRef};
 use crate::protocol::commands::Leave;
 use crate::protocol::ids::{SeatId, ThreadId};
 use crate::protocol::results::{ApiError, CommandResult, ErrorCode};
-use crate::protocol::time::CallBudget;
+use crate::protocol::time::{CallBudget, UtcMillis};
 use crate::store::attribution;
 use crate::store::connection::{DecisionInstant, StoreContext, api_error, store_error};
 use crate::store::materialize::{FactRoute, MaterializeInput, journaled_route};
@@ -538,7 +538,7 @@ pub(crate) fn materialize_joined(
         bump_membership(tx, t.thread, t.seat)?;
     }
     if t.settle {
-        settle_superseded_invitations(tx, t.thread, t.seat, t.n)?;
+        settle_superseded_invitations(tx, t.thread, t.seat, t.n, m.decision.utc)?;
     }
     Ok(())
 }
@@ -664,10 +664,31 @@ pub fn settle_superseded_invitations(
     thread: &ThreadId,
     seat: &SeatId,
     n: u64,
+    decision_at: UtcMillis,
 ) -> Result<usize, ApiError> {
-    tx.execute(
-        "UPDATE invitations SET state='already_joined' WHERE thread_id=?1 AND seat_id=?2 AND state='pending' AND invitee_n<?3",
-        params![thread.as_str(), seat.as_str(), ordinal(n)?],
-    )
-    .map_err(store_error)
+    let invitee_n = ordinal(n)?;
+    let ids: Vec<String> = {
+        let mut statement = tx
+            .prepare_cached(
+                "SELECT id FROM invitations WHERE thread_id=?1 AND seat_id=?2 AND state='pending' AND invitee_n<?3 ORDER BY id",
+            )
+            .map_err(store_error)?;
+        statement
+            .query_map(params![thread.as_str(), seat.as_str(), invitee_n], |r| {
+                r.get(0)
+            })
+            .map_err(store_error)?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(store_error)?
+    };
+    let settled = tx
+        .execute(
+            "UPDATE invitations SET state='already_joined' WHERE thread_id=?1 AND seat_id=?2 AND state='pending' AND invitee_n<?3",
+            params![thread.as_str(), seat.as_str(), invitee_n],
+        )
+        .map_err(store_error)?;
+    for id in &ids {
+        schema::clear_warning_condition_for_invitation(tx, id, decision_at)?;
+    }
+    Ok(settled)
 }

@@ -1849,7 +1849,7 @@ pub fn unoffered_open_origin_warnings(
     let frontier = notice_frontier(db, seat_id)?;
     let settled_wake: Option<(i64, i64)> = db
         .prepare_cached(
-            "SELECT last_warning_seq,last_warning_offset FROM wake_work WHERE seat_id=?1 AND reservation_id IS NULL AND last_warning_seq IS NOT NULL AND last_warning_offset IS NOT NULL",
+            "SELECT last_warning_seq,last_warning_offset FROM wake_work WHERE seat_id=?1 AND reservation_id IS NULL AND last_outcome IN ('submitted','unreceived') AND last_warning_seq IS NOT NULL AND last_warning_offset IS NOT NULL",
         )
         .map_err(store_error)?
         .query_row([seat_id], |r| Ok((r.get(0)?, r.get(1)?)))

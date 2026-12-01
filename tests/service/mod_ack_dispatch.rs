@@ -1066,3 +1066,50 @@ fn q3_completion_hint_successful_presentation_confirm_is_inert() {
         "Hook confirmation adds no channel health evidence"
     );
 }
+
+#[test]
+fn subagent_calls_do_not_record_wake_contact() {
+    use crate::ports::HookPullOutlook;
+    use crate::protocol::commands::AttentionDigestQuery;
+    let f = fixture();
+    let mut subagent_claim = claim("s", "p", Harness::Codex, "parent-session", 0);
+    subagent_claim.role = CallerRole::Subagent;
+    subagent_claim.agent_id = Some(AgentId::new("child-1"));
+    let _ = f.service.handle(
+        Command::AttentionDigest(AttentionDigestQuery {
+            seat: SeatId::new("s"),
+            lazy: false,
+            claim: Some(subagent_claim.clone()),
+            cli_hint: false,
+        }),
+        peer(),
+        &budget(),
+    );
+    let _ = f.service.handle(
+        Command::CheckIn(CheckIn {
+            mode: CheckInMode::Current,
+            claim: subagent_claim,
+            operation: OperationId::new("subagent-checkin"),
+            lineage_parent: None,
+            readonly: false,
+            continuity_key: None,
+        }),
+        peer(),
+        &budget(),
+    );
+    let pull = &f.service.delivery_pull;
+    assert_eq!(
+        pull.contacted_since(&SeatId::new("s"), UtcMillis(0)),
+        Some(false),
+        "subagent calls must not count as top-level seat contact"
+    );
+    assert_eq!(
+        pull.contacted_since_session(
+            &SeatId::new("s"),
+            &NativeSessionId::new("parent-session"),
+            UtcMillis(0),
+        ),
+        Some(false),
+        "subagent calls sharing parent session_id must not clear queued root AwaitingReceipt"
+    );
+}

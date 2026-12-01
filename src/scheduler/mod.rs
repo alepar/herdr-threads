@@ -1019,6 +1019,7 @@ impl<'a, S: WakePort + ?Sized, N: NotificationPort + ?Sized> WakeRunner<'a, S, N
                 .as_ref()
                 .is_some_and(|w| w.programmatic_wake());
             let silent = awaiting.armed
+                && !(candidate.programmatic_fallback_due && awaiting.root_session.is_some())
                 && awaiting.programmatic_wake == programmatic_wake
                 && awaiting.targets == target_bindings(&candidate.targets)
                 && !frontier.advanced_beyond(&awaiting.frontier)

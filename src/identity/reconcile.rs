@@ -553,7 +553,13 @@ pub fn reconcile_published_page_for(
         let generation = transition.expected_binding_generation;
         let action = std::mem::discriminant(&transition.action);
         let excludable = transition.action.may_complete_past_refusal();
-        let result = store.apply_reconciliation_transition(transition, budget)?;
+        let result = match store.apply_reconciliation_transition(transition, budget) {
+            Ok(outcome) => outcome,
+            Err(error) if crate::store::materialize::is_own_history_hold(&error) => {
+                ReconciliationOutcome::Stale(crate::ports::StaleReason::OWN_HISTORY_HOLD)
+            }
+            Err(error) => return Err(error),
+        };
         match result {
             // A refused transition is that seat's alone (D2): its guarded
             // decision changed nothing, so it is recorded and skipped, and

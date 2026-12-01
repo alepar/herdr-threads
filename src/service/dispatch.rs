@@ -2151,9 +2151,12 @@ impl LocalService for DomainService {
             output: output.clone(),
             operation_scope: None,
         };
-        // Any call claiming a seat shows its session ran after a wake (ht-wake-loop); a hint for
-        // the wake lane's receipt check, never authority.
-        if let Some(claim) = contact_claim(&command) {
+        // Any top-level call claiming a seat shows its session ran after a wake (ht-wake-loop);
+        // a hint for the wake lane's receipt check, never authority. Subagent calls share the
+        // parent's native session id and must not clear top-level wake contact.
+        if let Some(claim) = contact_claim(&command)
+            && !claim.is_subagent()
+        {
             self.delivery_pull.record_contact(
                 &claim.seat,
                 &claim.native_session,

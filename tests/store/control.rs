@@ -14717,6 +14717,84 @@ fn continuity_keys_alert_only_row_clears_when_its_owner_moves() {
     let _ = std::fs::remove_file(path);
 }
 
+#[test]
+fn superseded_already_joined_invitation_clears_warning_condition() {
+    use crate::protocol::commands::InvitationConfirmation;
+    use crate::store::attention;
+    let (context, mut conn, path, clock, thread, invitation) =
+        rejection_offer_with_policy(Harness::Codex, Some(InvitationConfirmation::RequireAck));
+    clock.0.store(110, Ordering::SeqCst);
+    assert_eq!(
+        crate::store::invitation_due::scan_invitation_due_batch(&context, &mut conn, None, 100)
+            .unwrap()
+            .warnings_added,
+        1
+    );
+    let open_before: i64 = conn
+        .query_row(
+            "SELECT count(*) FROM warning_conditions WHERE condition_kind='invitation' AND condition_id=?1 AND clear_warning_id IS NULL",
+            [invitation.as_str()],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(open_before, 1);
+
+    // Invitee `s2` joins via membership materialization (e.g., concurrent join
+    // fact) instead of answering the overdue invitation, superseding it to
+    // `already_joined`.
+    clock.0.store(120, Ordering::SeqCst);
+    context
+        .execute_decision(
+            &mut conn,
+            |_| Ok(()),
+            |tx, decision, ()| {
+                membership::author_membership(
+                    tx,
+                    &context,
+                    decision,
+                    Transition::Joined,
+                    &crate::sync::facts::membership::MembershipPayload {
+                        thread: thread.clone(),
+                        seat: SeatId::new("s2"),
+                        n: 1,
+                        actor: None,
+                        at: 120,
+                    },
+                )
+            },
+        )
+        .unwrap();
+
+    let state: String = conn
+        .query_row(
+            "SELECT state FROM invitations WHERE id=?1",
+            [invitation.as_str()],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(state, "already_joined");
+    let open_after: i64 = conn
+        .query_row(
+            "SELECT count(*) FROM warning_conditions WHERE condition_kind='invitation' AND condition_id=?1 AND clear_warning_id IS NULL",
+            [invitation.as_str()],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(
+        open_after, 0,
+        "superseding an overdue invitation via direct join must clear its warning_conditions row"
+    );
+    assert!(
+        attention::open_invitation_origin_warnings(&conn, "s1")
+            .unwrap()
+            .items
+            .is_empty(),
+        "inviter must not retain a permanently open origin warning after direct join"
+    );
+    drop(conn);
+    let _ = std::fs::remove_file(path);
+}
+
 #[path = "restore_hold_targets.rs"]
 mod restore_hold_targets;
 

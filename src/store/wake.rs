@@ -1122,7 +1122,7 @@ pub fn validate_reservation(
             candidate.has_pending_invitation
                 || candidate.has_pending_receipt
                 || candidate.actionable_warning_seq.is_some(),
-            false,
+            candidate.pending_lazy().is_some(),
         ),
     )?;
     // The target list is the frozen delivery plan: a binding reading its mail since the

@@ -4612,6 +4612,40 @@ fn refusal_backoff_of_a_seat_that_left_the_listing_stops_reporting_a_due_time() 
 }
 
 #[test]
+fn stale_refusal_on_silenced_seat_stops_reporting_past_due_time() {
+    let mut state = DispatchState::new(RetryConfig::default(), MonoInstant(0), daemon_boot());
+    let seat = SeatId::new("seat");
+    state
+        .restore(
+            seat.clone(),
+            DurableRetry {
+                retry_step: 0,
+                minimum_delay_ms: 0,
+                effective_delay_ms: 0,
+                ever_reserved: false,
+            },
+        )
+        .unwrap();
+    state.record_outcome(
+        &seat,
+        WakeOutcome::Refused(RefusalCause::Unavailable),
+        MonoInstant(1_000),
+    );
+    let retry_at = state
+        .next_due_at(MonoInstant(1_000))
+        .expect("future refusal retry is reported");
+    assert!(retry_at.0 > 1_000);
+    // Once `now` passes `retry_at` and the seat took an early return (keeping
+    // its refusal state), `next_due_at` must not report a past due time that
+    // would spin the wake lane every 100 ms.
+    assert_eq!(
+        state.next_due_at(MonoInstant(retry_at.0 + 1_000)),
+        None,
+        "past refusal due time must not spin wake_wait"
+    );
+}
+
+#[test]
 fn refused_warning_wake_is_retried_not_offered() {
     // Kills: treating a refused warning wake as an offer (the work would drop
     // out of selection and never be retried).

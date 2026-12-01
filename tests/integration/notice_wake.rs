@@ -630,3 +630,108 @@ fn departed_origin_without_projected_notice_wakes_once_and_retries_on_refusal() 
     );
     assert_eq!(f.wake_warning("author"), None);
 }
+
+#[test]
+fn departed_origin_retries_after_outcome_unknown() {
+    use herdr_threads::ports::WakeOutcome;
+
+    let mut f = Fixture::new();
+    let _message = f.send_with_deadline();
+    f.settle();
+    f.clock.0.store(1000 + 120_000, Ordering::Relaxed);
+    f.settle();
+    f.db.execute(
+        "DELETE FROM digest_programmatic_warnings WHERE seat_id='author'",
+        [],
+    )
+    .unwrap();
+    f.db.execute("DELETE FROM warning_recipients WHERE seat_id='author'", [])
+        .unwrap();
+
+    let first = f
+        .candidate("author")
+        .expect("departed origin without projected notice wakes");
+    let context = f.store.context();
+    let host = herdr_threads::test_support::test_host_id();
+    let boot = uuid::Uuid::new_v4();
+    let reservation = store::wake::reserve(
+        context,
+        &mut f.db,
+        "34750f98bd59fcfc946da45aaabe933b",
+        host,
+        &first,
+        boot,
+        30_000,
+    )
+    .unwrap()
+    .expect("first wake reserves");
+    assert!(
+        !store::wake::complete(
+            context,
+            &mut f.db,
+            host,
+            &reservation.attempt,
+            &boot,
+            WakeOutcome::OutcomeUnknown,
+            None,
+            &budget(),
+        )
+        .unwrap()
+    );
+    assert!(
+        f.candidate("author").is_some(),
+        "departed-origin wake ending in OutcomeUnknown must remain retryable instead of dropping permanently"
+    );
+}
+
+#[test]
+fn validate_reservation_uses_lazy_target_scope_for_mixed_process_bindings() {
+    let mut f = Fixture::new();
+    // Add an unregistered same-process binding alongside `agent`'s registered binding
+    // and stage a p0 lazy message unread only by the unregistered binding.
+    f.db.execute(
+        "UPDATE occupant_bindings SET liveness_pid=4242,liveness_start=99,liveness_boot='boot-1' WHERE seat_id='agent' AND ended_at IS NULL",
+        [],
+    )
+    .unwrap();
+    f.db.execute(
+        "INSERT INTO occupant_bindings(binding_id,seat_id,generation,target_id,host_boot,host_epoch,target_generation,harness,native_session,execution_id,observation_provenance,observed_at,registered_at,terminal_id,incarnation,liveness_pid,liveness_start,liveness_boot) VALUES('agent-unreg','agent',1,'agent','b',1,0,'codex','session-agent-2','00000000-0000-4000-8000-000000000088','plain_cli',1001,NULL,'term-agent','inc',4242,99,'boot-1')",
+        [],
+    )
+    .unwrap();
+    f.db.execute_batch(
+        "INSERT INTO send_preparations(id,instance_id,operation_scope,operation_key,digest,thread_id,captured_membership_revision,captured_lifecycle_revision,captured_eligibility_revision,captured_timeline_revision,captured_config_revision,interval_high_water,recipient_high_water,status,delivery_mode,priority) VALUES('prep-lazy','34750f98bd59fcfc946da45aaabe933b','scope','prep-lazy',zeroblob(32),'t',0,0,0,0,0,0,0,'building','lazy',0);
+         INSERT INTO lazy_recipients(preparation_id,message_id,thread_id,seat_id,priority) VALUES('prep-lazy','msg-lazy','t','agent',0);
+         INSERT INTO messages(id,instance_id,thread_id,sequence,kind,actor_seat_id,body,decision_at,decision_seq,delivery_mode,priority) VALUES('msg-lazy','34750f98bd59fcfc946da45aaabe933b','t',10,'ordinary','author','urgent lazy',1005,500,'lazy',0);
+         INSERT INTO send_manifests(preparation_id,message_id,instance_id,thread_id,decision_seq,decision_at,base_sequence,interval_high_water,recipient_count,warning_count) VALUES('prep-lazy','msg-lazy','34750f98bd59fcfc946da45aaabe933b','t',500,1005,10,0,1,0);
+         INSERT INTO binding_cursors(binding_id,thread_id,seq) VALUES((SELECT binding_id FROM occupant_bindings WHERE seat_id='agent' AND registered_at IS NOT NULL),'t',10);
+         INSERT INTO binding_cursors(binding_id,thread_id,seq) VALUES('agent-unreg','t',0);
+         UPDATE lazy_recipients SET decision_seq=500 WHERE preparation_id='prep-lazy';
+         UPDATE local_node SET decision_seq=500 WHERE id='34750f98bd59fcfc946da45aaabe933b';",
+    )
+    .unwrap();
+
+    let candidate = f
+        .candidate("agent")
+        .expect("lazy p0 item on unregistered same-process binding produces candidate");
+    assert!(candidate.pending_lazy().is_some());
+    let context = f.store.context();
+    let host = herdr_threads::test_support::test_host_id();
+    let boot = uuid::Uuid::new_v4();
+    let reservation = store::wake::reserve(
+        context,
+        &mut f.db,
+        "34750f98bd59fcfc946da45aaabe933b",
+        host,
+        &candidate,
+        boot,
+        30_000,
+    )
+    .unwrap()
+    .expect("lazy wake reserves");
+    assert!(
+        store::wake::validate_reservation(&f.db, "34750f98bd59fcfc946da45aaabe933b", &reservation)
+            .unwrap(),
+        "validate_reservation must pass lazy=true so mixed same-process bindings keep matching TargetScope::Process"
+    );
+}

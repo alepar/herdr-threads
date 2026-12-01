@@ -1422,6 +1422,8 @@ impl StaleReason {
     pub const PUBLICATION_SUPERSEDED: Self = Self("publication_superseded");
     /// The active publication differs from the transition's. Transient.
     pub const PUBLICATION_CHANGED: Self = Self("publication_changed");
+    /// The seat's retirement was held off by the store's restore-window own-history hold.
+    pub const OWN_HISTORY_HOLD: Self = Self("own_history_hold");
 
     pub const fn new(slug: &'static str) -> Self {
         Self(slug)

@@ -1153,6 +1153,7 @@ impl DispatchState {
                 match state.refusal.next_retry_at() {
                     Some(refusal) if state.refusal.attempts() > 0 => {
                         Some(MonoInstant(refusal.0.max(ladder.map_or(0, |at| at.0))))
+                            .filter(|at| at.0 > now.0)
                     }
                     _ => ladder.filter(|at| at.0 > now.0),
                 }

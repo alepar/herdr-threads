@@ -22,6 +22,8 @@ struct LadderStore {
     newest: AtomicU64,
     /// The seat's `programmatic_wake` as the candidate's attention witness reports it.
     programmatic: AtomicBool,
+    /// Whether `programmatic_fallback_due` is active on the candidate.
+    programmatic_fallback_due: AtomicBool,
     /// A warning-only liveness fixture; ordinary tests keep their invitation source.
     warning_only: bool,
 }
@@ -34,6 +36,7 @@ impl LadderStore {
             targets: Mutex::new(vec!["binding_a"]),
             newest: AtomicU64::new(1),
             programmatic: AtomicBool::new(false),
+            programmatic_fallback_due: AtomicBool::new(false),
             warning_only: false,
         }
     }
@@ -85,6 +88,7 @@ impl LadderStore {
                 },
             ));
         }
+        candidate.programmatic_fallback_due = self.programmatic_fallback_due.load(Ordering::SeqCst);
         candidate.targets = self
             .targets
             .lock()
@@ -544,6 +548,25 @@ fn queued_retry(
 
 // Kills: a queued wake settled, or its `unreceived` record lifted, by a `/side` session of the
 // same seat (race R5: side contact is not root arrival), and a retype loop it would re-arm.
+#[test]
+fn programmatic_fallback_due_bypasses_queued_awaiting_receipt_suppression() {
+    let typed = Arc::new(Mutex::new(Vec::new()));
+    let notifier = QueueNotifier::queued(WakeOutcome::Submitted, "root", typed.clone());
+    queued_retry(notifier, &[], |drive, store, events| {
+        // The queued wake got no root contact for 30s, so the store escalates
+        // to `programmatic_fallback_due = true` for native fallback.
+        store
+            .programmatic_fallback_due
+            .store(true, Ordering::SeqCst);
+        assert_eq!(
+            drive(),
+            1,
+            "programmatic_fallback_due must reach reserve_wake / NativeFallback instead of suppressing"
+        );
+        assert_eq!(drain(events), ["reserve attempt-2"]);
+    });
+}
+
 #[test]
 fn a_queued_root_wake_with_only_side_contact_is_unreceived_and_not_retyped() {
     let typed = Arc::new(Mutex::new(Vec::new()));
