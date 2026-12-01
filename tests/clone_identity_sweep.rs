@@ -612,20 +612,15 @@ fn reserve_launch_close_unretire_relaunch() {
     );
     // No re-acceptance: the seat acts on the thread, and the frozen request reaches it.
     s.m.agent_ht(&relaunched, &format!("send {thread} --body back"));
-    // The check-in names the frozen request; displaying it settles it.
+    // SessionStart's context-reset check-in names the frozen request, and the turn's Stop
+    // hook delivers its full body in-turn (`inbox_peer_data`) and settles it via hook_context.
     let log = s.m.log_of(&relaunched);
     assert!(
-        log.iter()
-            .any(|e| e["kind"] == "hook"
-                && e["context"].as_str().is_some_and(|c| c.contains(&message))),
-        "the check-in does not name the frozen request: {log:?}"
-    );
-    let inbox = s.m.agent_run(&relaunched, "herdr-threads inbox");
-    assert!(
-        inbox["stdout"]
-            .as_str()
-            .is_some_and(|out| out.contains("clone-identity-ack")),
-        "{inbox}"
+        log.iter().any(|e| e["kind"] == "hook"
+            && e["context"]
+                .as_str()
+                .is_some_and(|c| c.contains(&message) && c.contains("clone-identity-ack"))),
+        "the relaunched hooks did not deliver the frozen request body: {log:?}"
     );
     wait_for("the frozen request is acknowledged", WAIT, || {
         let recipient = s.recipient(&sender, &message);
@@ -635,6 +630,8 @@ fn reserve_launch_close_unretire_relaunch() {
             Err(recipient.to_string())
         }
     });
+    let inbox = s.m.agent_run(&relaunched, "herdr-threads inbox");
+    assert_eq!(inbox["stdout"].as_str(), Some("empty\n"), "{inbox}");
 }
 
 /// Kills: a second seat for a live key, a failing hook, a repeated alert, a conflict not surfaced.

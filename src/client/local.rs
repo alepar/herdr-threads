@@ -977,10 +977,15 @@ mod tests {
                 let pipe = Arc::clone(&cancel_pipe);
                 move || pipe.wake()
             }));
+            let mut reader = reader;
             let body = vec![b'x'; MAX_FRAME_BYTES];
             let canceller = std::thread::spawn(move || {
-                std::thread::sleep(Duration::from_millis(20));
+                // Wait until write_request_sync has put an incomplete frame prefix on the wire
+                // before cancelling, and keep the peer open until after the write returns.
+                let mut prefix_and_one = [0u8; 5];
+                reader.read_exact(&mut prefix_and_one).unwrap();
                 cancellation.cancel();
+                reader
             });
             let started = Instant::now();
             let err = client
@@ -988,7 +993,7 @@ mod tests {
                 .unwrap_err();
             assert_eq!(err.code, ErrorCode::HostUnavailable);
             assert!(started.elapsed() < Duration::from_secs(1));
-            canceller.join().unwrap();
+            let reader = canceller.join().unwrap();
             drop(reader);
         }
     }

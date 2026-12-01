@@ -967,10 +967,12 @@ fn candidate_and_job_queries_use_the_retention_indexes() {
 #[test]
 fn triggers_allow_discard_then_delete() {
     let fx = Fx::new("triggers");
-    // Only these observational archival triggers and the schema-46
-    // presentation warning fence (one singleton bump per job write, no
-    // projection fanout) may touch pruned tables. Exercise their live effects
-    // below: pruning must succeed, invalidate archival certificates for
+    // Only these observational archival triggers, the schema-46 presentation
+    // warning fence (one singleton bump per job write, no projection fanout),
+    // and the ht-mryt `attention_pending` clearing/update triggers on
+    // `work_jobs` (which only flip `prepared_unavailable_warnings.attention_pending`
+    // and never block deletion) may touch pruned tables. Exercise their live
+    // effects below: pruning must succeed, invalidate archival certificates for
     // removed releases, and retain every trigger.
     let triggers: Vec<(String, String)> = {
         let db = fx.db();
@@ -1016,6 +1018,22 @@ fn triggers_allow_discard_then_delete() {
                 "recovery_baseline_releases"
             ),
             ("archival_snapshot_structure", "snapshot_targets"),
+            (
+                "prepared_unavailable_warnings_pending_work_activate",
+                "work_jobs"
+            ),
+            (
+                "prepared_unavailable_warnings_pending_work_delete",
+                "work_jobs"
+            ),
+            (
+                "prepared_unavailable_warnings_pending_work_finish",
+                "work_jobs"
+            ),
+            (
+                "prepared_unavailable_warnings_pending_work_insert",
+                "work_jobs"
+            ),
             ("presentation_fence_work_jobs_insert", "work_jobs"),
             ("presentation_fence_work_jobs_update", "work_jobs"),
             ("presentation_fence_work_jobs_delete", "work_jobs"),
@@ -1132,6 +1150,54 @@ fn work_job_fk_trigger_audit() {
     assert_eq!(fx.db().total_changes() - before_changes, 3 + 3);
     assert_eq!(dump(&fx), before_digests);
     assert_eq!(fx.count("work_jobs"), 0);
+}
+
+#[test]
+fn send_attention_job_prune_clears_pending_warning_without_blocking() {
+    let fx = Fx::new("job-prune-pending-warning");
+    {
+        let db = fx.db();
+        let foreign_keys: i64 = db
+            .query_row("PRAGMA foreign_keys", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(foreign_keys, 1);
+        db.execute(
+            "INSERT INTO seats(id,instance_id,state,role,generation,created_at,home_node,is_local,host_id) VALUES ('s','34750f98bd59fcfc946da45aaabe933b','resolved','native',1,0,(SELECT id FROM local_node),1,(SELECT min(host_id) FROM herdr_hosts))",
+            [],
+        )
+        .unwrap();
+        seed_preparation(&db, "prep-warn", T0);
+        publish_preparation(&db, "prep-warn");
+        add_job(
+            &db,
+            "w-sa",
+            "send_attention",
+            "complete",
+            Some(T0 - 30 * HOUR_MS),
+        );
+        db.execute(
+            "UPDATE work_jobs SET subject_id='prep-warn' WHERE id='w-sa'",
+            [],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO prepared_unavailable_warnings(preparation_id,warning_key,warning_id,affected_seat_id,unavailability_episode,warning_offset,event_json,attention_pending) \
+             VALUES ('prep-warn','k','w-unavail','s',1,1,'{\"kind\":\"unavailable\"}',1)",
+            [],
+        )
+        .unwrap();
+    }
+    assert_eq!(fx.drain().jobs, 1);
+    assert_eq!(fx.count("work_jobs"), 0);
+    let pending: i64 = fx
+        .db()
+        .query_row(
+            "SELECT attention_pending FROM prepared_unavailable_warnings WHERE warning_id='w-unavail'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(pending, 0);
 }
 
 #[test]

@@ -3047,8 +3047,9 @@ fn inbox_history_fixture_at(history_count: i64, stage: Stage) -> Fixture {
 /// candidates) is reachable only through this shape. Settled real-traffic history (see
 /// `inbox_history_fixture_at`) is skipped by the v2 reader without walking it, whatever the
 /// pending mail's shape (checked with plain, require-ACK, displayed and undisplayed history), so
-/// real sends cannot drive 800+ scanned candidates. The rows are history the reader only skips:
-/// the useful mail itself is a real send and no ACK writes a journaled entity for them.
+/// real sends cannot drive 800+ scanned candidates. Seat-scoped non-actionable warnings in
+/// `digest_programmatic_warnings` drive the seat-scoped warning walk (ht-xe2x) across 8+ bounded
+/// source pages before reaching the real pending mail.
 fn inbox_history_fixture_physical(history_count: i64) -> Fixture {
     let fx = inbox_history_fixture_base(Stage::Sent);
     inbox_physical_history(&fx, history_count);
@@ -3102,6 +3103,7 @@ fn inbox_physical_history(fx: &Fixture, history_count: i64) {
         db.execute("INSERT INTO receipts(message_id,thread_id,seat_id,state,frozen_duration_ms) VALUES (?1,?2,?3,'acked',300)", rusqlite::params![id,fx.thread,fx.b]).unwrap();
         let warning = format!("historical-warning-{n}");
         db.execute("INSERT INTO messages(id,instance_id,thread_id,sequence,kind,event_json,decision_seq,event_offset,decision_at) VALUES (?1,?2,?3,?4,'warn','{}',?5,?6,0)", rusqlite::params![warning,instance,fx.thread,seq+history_count+n,high,1000+history_count+n]).unwrap();
+        db.execute("INSERT INTO digest_programmatic_warnings(seat_id,warning_id,thread_id,event_seq,event_offset) VALUES (?1,?2,?3,?4,?5)", rusqlite::params![fx.b,warning,fx.thread,high,1000+history_count+n]).unwrap();
     }
     db.execute(
         "UPDATE threads SET next_sequence=?2 WHERE id=?1",
@@ -3110,7 +3112,7 @@ fn inbox_physical_history(fx: &Fixture, history_count: i64) {
     .unwrap();
     db.commit().unwrap();
     eprintln!(
-        "VERSION-BOUND CLI+DAEMON {} physical-settled={history_count} unrelated-warnings={history_count}",
+        "VERSION-BOUND CLI+DAEMON {} physical-settled={history_count} seat-warnings={history_count}",
         fx.world.binary
     );
 }
