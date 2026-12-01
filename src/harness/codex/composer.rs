@@ -3,8 +3,11 @@ use crate::harness::{
     adapter::ComposerPolicy,
     composer::{self, ComposerRead},
     recipe::PokeCapabilities,
+    sgr,
 };
 use std::ops::Range;
+use unicode_width::UnicodeWidthChar;
+
 const CODEX_PROMPT: &str = "›";
 /// Codex's empty-composer placeholder, exact text: the main conversation's (Codex 0.163
 /// `chatwidget/constructor.rs` `PLACEHOLDER`; captured in `docs/evidence/ansi-composer/`).
@@ -18,6 +21,16 @@ const CODEX_PLACEHOLDERS: &[&str] = &["Ask Codex to do anything"];
 /// The `/side` chat's empty composer (Codex 0.163 `SIDE_PLACEHOLDER`); absent from
 /// `CODEX_PLACEHOLDERS` on purpose, see there.
 const CODEX_SIDE_PLACEHOLDER: &str = "Ask a follow-up question";
+/// The sub-agent view's disabled composer placeholder (absent from `CODEX_PLACEHOLDERS` on
+/// purpose: Codex blocks a typed submit there).
+const CODEX_SUBAGENT_DISABLED: &str = "Viewing sub-agent — direct input is disabled";
+/// Why styled Codex composer text is neither empty nor a pure draft.
+const CODEX_MIXED_STYLE: &str = "Codex composer text mixes dim and other styles";
+
+fn is_fixed_non_empty_placeholder(rows: &[String]) -> bool {
+    rows.len() == 1 && (rows[0] == CODEX_SIDE_PLACEHOLDER || rows[0] == CODEX_SUBAGENT_DISABLED)
+}
+
 /// The rows of the last `› ` composer: its first row and two-space rows until
 /// a blank row.
 fn codex_rows(lines: &[&str]) -> Option<(Vec<String>, Range<usize>)> {
@@ -43,21 +56,31 @@ fn codex_rows(lines: &[&str]) -> Option<(Vec<String>, Range<usize>)> {
     Some((rows, start..end))
 }
 
-/// Codex's side-by-side layout: a wide terminal shows the root conversation and the `/side` chat
-/// in two panes split by `│` (observed live on 0.172.0, ht-z41e.43), so the composer row reads
-/// `›  ...  │› Ask a follow-up question`. The divider is the column that holds a `│` on at least
-/// three rows and on at least half of the non-blank rows, and the screen is split when a row to
-/// its right starts with the side pane's own composer prompt. The two composers need not share a
-/// row: each pane draws its composer below its own content and the narrower one wraps its footer
-/// onto more rows (ht-z41e.53). The screen is cut at the divider's column into the root pane and
-/// the side pane (a row without the divider there keeps its text in the root pane). `None` for an
-/// ordinary single-pane screen.
-fn split_panes(detection: &str) -> Option<(String, String)> {
-    let lines: Vec<&str> = detection.lines().collect();
+/// Locates `│` at terminal display column `target_col`, returning `(char_idx, byte_idx)`.
+fn split_at_display_column(line: &str, target_col: usize) -> Option<(usize, usize)> {
+    let mut col = 0;
+    for (char_idx, (byte_idx, ch)) in line.char_indices().enumerate() {
+        if ch == '│' && col == target_col {
+            return Some((char_idx, byte_idx));
+        }
+        col += ch.width().unwrap_or(0);
+        if col > target_col {
+            break;
+        }
+    }
+    None
+}
+
+/// The display column of the side-by-side `│` divider, or `None` for a single-pane screen.
+fn find_divider_column(lines: &[&str]) -> Option<usize> {
     let mut dividers = std::collections::BTreeMap::<usize, usize>::new();
-    for line in &lines {
-        for (column, _) in line.chars().enumerate().filter(|&(_, c)| c == '│') {
-            *dividers.entry(column).or_default() += 1;
+    for line in lines {
+        let mut col = 0;
+        for ch in line.chars() {
+            if ch == '│' {
+                *dividers.entry(col).or_default() += 1;
+            }
+            col += ch.width().unwrap_or(0);
         }
     }
     let non_blank = lines.iter().filter(|line| !line.trim().is_empty()).count();
@@ -69,19 +92,95 @@ fn split_panes(detection: &str) -> Option<(String, String)> {
     if rows < 3 || rows * 2 < non_blank {
         return None;
     }
-    let (mut root, mut side, mut side_composer) = (Vec::new(), Vec::new(), false);
+    let side_composer = lines.iter().any(|line| {
+        split_at_display_column(line, column).is_some_and(|(_, byte_idx)| {
+            line[byte_idx + '│'.len_utf8()..].starts_with(CODEX_PROMPT)
+        })
+    });
+    side_composer.then_some(column)
+}
+
+/// Codex's side-by-side layout: a wide terminal shows the root conversation and the `/side` chat
+/// in two panes split by `│` (observed live on 0.172.0, ht-z41e.43), so the composer row reads
+/// `›  ...  │› Ask a follow-up question`. The divider is the display column that holds a `│` on
+/// at least three rows and on at least half of the non-blank rows, and the screen is split when a
+/// row to its right starts with the side pane's own composer prompt. The two composers need not
+/// share a row: each pane draws its composer below its own content and the narrower one wraps its
+/// footer onto more rows (ht-z41e.53). The screen is cut at the divider's display column into the
+/// root pane and the side pane (a row without the divider there keeps its text in the root pane).
+/// `None` for an ordinary single-pane screen.
+fn split_panes(detection: &str) -> Option<(String, String)> {
+    let lines: Vec<&str> = detection.lines().collect();
+    let column = find_divider_column(&lines)?;
+    let (mut root, mut side) = (
+        Vec::with_capacity(lines.len()),
+        Vec::with_capacity(lines.len()),
+    );
     for line in lines {
-        if line.chars().nth(column) == Some('│') {
-            root.push(line.chars().take(column).collect::<String>());
-            let right = line.chars().skip(column + 1).collect::<String>();
-            side_composer |= right.starts_with(CODEX_PROMPT);
-            side.push(right);
+        if let Some((_, byte_idx)) = split_at_display_column(line, column) {
+            root.push(line[..byte_idx].trim_end().to_owned());
+            side.push(line[byte_idx + '│'.len_utf8()..].to_owned());
         } else {
             root.push(line.to_owned());
             side.push(String::new());
         }
     }
-    side_composer.then(|| (root.join("\n"), side.join("\n")))
+    Some((root.join("\n"), side.join("\n")))
+}
+
+/// Splits a styled screen at the side-by-side divider display column while keeping cell styles.
+fn split_styled_panes(
+    screen: &[sgr::StyledLine],
+) -> Option<(Vec<sgr::StyledLine>, Vec<sgr::StyledLine>)> {
+    let lines: Vec<&str> = screen.iter().map(|line| line.text.as_str()).collect();
+    let column = find_divider_column(&lines)?;
+    let (mut root, mut side) = (
+        Vec::with_capacity(screen.len()),
+        Vec::with_capacity(screen.len()),
+    );
+    for line in screen {
+        if let Some((char_idx, byte_idx)) = split_at_display_column(&line.text, column) {
+            let trimmed_root = line.text[..byte_idx].trim_end();
+            let root_chars = trimmed_root.chars().count();
+            root.push(sgr::StyledLine {
+                text: trimmed_root.to_owned(),
+                styles: line.styles[..root_chars].to_vec(),
+            });
+            side.push(sgr::StyledLine {
+                text: line.text[byte_idx + '│'.len_utf8()..].to_owned(),
+                styles: line.styles[char_idx + 1..].to_vec(),
+            });
+        } else {
+            root.push(line.clone());
+            side.push(sgr::StyledLine {
+                text: String::new(),
+                styles: Vec::new(),
+            });
+        }
+    }
+    Some((root, side))
+}
+
+fn is_working_line(line: &str) -> bool {
+    let line = line.trim();
+    line.trim_start_matches('•')
+        .trim_start()
+        .starts_with("Working (")
+        && line.contains("esc to interrupt")
+}
+
+fn has_working_line(lines: &[&str], composer_start: Option<usize>) -> bool {
+    let search = match composer_start {
+        Some(start) => &lines[..start],
+        None => lines,
+    };
+    search
+        .iter()
+        .map(|line| line.trim())
+        .filter(|line| !line.is_empty())
+        .rev()
+        .take(WORKING_TAIL_ROWS)
+        .any(is_working_line)
 }
 
 /// Whether the last composer on a single-pane screen is followed by a blank row and the status
@@ -103,6 +202,60 @@ fn composer_over_footer(detection: &str) -> bool {
     })
 }
 
+/// How the composer's non-blank characters are drawn.
+enum RowStyle {
+    Blank,
+    /// Every character SGR 2 dim (with optional composer background): placeholder or autosuggest.
+    Dim,
+    /// Every character default fg (with optional composer background): typed text.
+    Plain,
+    Mixed,
+}
+
+fn codex_row_style(
+    screen: &[sgr::StyledLine],
+    rows: &[String],
+    body: &Range<usize>,
+) -> Option<RowStyle> {
+    if screen[body.start].styles.first()?.is_dim() {
+        return None;
+    }
+    let mut style = RowStyle::Blank;
+    for (row, line) in rows.iter().zip(&screen[body.clone()]) {
+        let cells = line.text.chars().zip(&line.styles).skip(2);
+        for (_, cell) in cells
+            .take(row.chars().count())
+            .filter(|(c, _)| !c.is_whitespace())
+        {
+            style = match (
+                style,
+                cell.is_dim_ignoring_bg(),
+                cell.is_plain_ignoring_bg(),
+            ) {
+                (RowStyle::Blank | RowStyle::Dim, true, _) => RowStyle::Dim,
+                (RowStyle::Blank | RowStyle::Plain, _, true) => RowStyle::Plain,
+                _ => return Some(RowStyle::Mixed),
+            };
+        }
+    }
+    Some(style)
+}
+
+/// Strips trailing box-fill whitespace cells that carry an explicit background colour, so
+/// Codex's painted composer rectangle (`\x1b[48;2;...m   `) does not read as user-typed trailing
+/// whitespace while unstyled trailing spaces keep triggering the safety guard.
+fn strip_bg_trailing_whitespace(line: &sgr::StyledLine) -> &str {
+    let mut end = line.text.len();
+    for ((byte_idx, ch), style) in line.text.char_indices().rev().zip(line.styles.iter().rev()) {
+        if ch.is_whitespace() && style.bg().is_some() {
+            end = byte_idx;
+        } else {
+            break;
+        }
+    }
+    &line.text[..end]
+}
+
 pub(super) struct NativeComposer;
 impl NativeComposer {
     /// One single-pane screen.
@@ -113,6 +266,9 @@ impl NativeComposer {
         let Some((rows, body)) = codex_rows(&lines) else {
             return ComposerRead::Unreadable;
         };
+        if !is_fixed_non_empty_placeholder(&rows) && has_working_line(&lines, Some(body.start)) {
+            return ComposerRead::Unreadable;
+        }
         let empty = rows.len() == 1 && CODEX_PLACEHOLDERS.contains(&rows[0].as_str());
         composer::validate_rows(
             &raw,
@@ -124,8 +280,85 @@ impl NativeComposer {
             CODEX_PROMPT,
         )
     }
+
+    fn read_styled_pane(
+        &self,
+        screen: &[sgr::StyledLine],
+        pane_width: Option<u16>,
+    ) -> Option<ComposerRead> {
+        let raw: Vec<&str> = screen.iter().map(strip_bg_trailing_whitespace).collect();
+        let lines: Vec<&str> = raw.iter().map(|line| line.trim_end()).collect();
+        let (rows, body) = codex_rows(&lines)?;
+        if is_fixed_non_empty_placeholder(&rows) {
+            return Some(composer::validate_rows(
+                &raw,
+                &lines,
+                rows,
+                body,
+                pane_width.map(usize::from),
+                false,
+                CODEX_PROMPT,
+            ));
+        }
+        if has_working_line(&lines, Some(body.start)) {
+            return Some(ComposerRead::Unreadable);
+        }
+        let empty = match codex_row_style(screen, &rows, &body)? {
+            RowStyle::Blank | RowStyle::Dim => true,
+            RowStyle::Plain => false,
+            RowStyle::Mixed => {
+                return Some(ComposerRead::Unsafe {
+                    text: rows.join("\n"),
+                    reason: CODEX_MIXED_STYLE,
+                });
+            }
+        };
+        Some(composer::validate_rows(
+            &raw,
+            &lines,
+            rows,
+            body,
+            pane_width.map(usize::from),
+            empty,
+            CODEX_PROMPT,
+        ))
+    }
 }
 impl ComposerPolicy for NativeComposer {
+    fn wants_styled(&self, detection: &ComposerRead) -> bool {
+        match detection {
+            ComposerRead::Text(text) => {
+                text != CODEX_SIDE_PLACEHOLDER && text != CODEX_SUBAGENT_DISABLED
+            }
+            ComposerRead::Unsafe { text, reason } => {
+                text != CODEX_SIDE_PLACEHOLDER
+                    && text != CODEX_SUBAGENT_DISABLED
+                    && *reason != "image placeholder in the composer"
+                    && *reason != "pasted-text placeholder in the composer"
+            }
+            ComposerRead::Empty | ComposerRead::Unreadable => false,
+        }
+    }
+    fn read_styled(
+        &self,
+        screen: &[sgr::StyledLine],
+        pane_width: Option<u16>,
+    ) -> Option<ComposerRead> {
+        let screen: Vec<sgr::StyledLine> = screen
+            .iter()
+            .map(|line| sgr::StyledLine {
+                text: line.text.replace('\u{a0}', " "),
+                styles: line.styles.clone(),
+            })
+            .collect();
+        let Some((root, side)) = split_styled_panes(&screen) else {
+            return self.read_styled_pane(&screen, pane_width);
+        };
+        match self.read_styled_pane(&root, None)? {
+            ComposerRead::Empty => self.read_styled_pane(&side, None),
+            other => Some(other),
+        }
+    }
     fn read(&self, detection: &str, pane_width: Option<u16>) -> ComposerRead {
         let Some((root, side)) = split_panes(detection) else {
             return self.read_pane(detection, pane_width);
@@ -176,27 +409,30 @@ impl ComposerPolicy for NativeComposer {
     /// anything else cannot be told.
     fn screen_turn_running(&self, screen: &str) -> Option<bool> {
         let screen = screen.replace('\u{a0}', " ");
-        let running = screen
-            .lines()
-            .map(str::trim)
-            .filter(|line| !line.is_empty())
-            .rev()
-            .take(WORKING_TAIL_ROWS)
-            .any(|line| {
-                line.trim_start_matches('•')
-                    .trim_start()
-                    .starts_with("Working (")
-                    && line.contains("esc to interrupt")
-            });
-        if running {
+        if let Some((root, side)) = split_panes(&screen) {
+            let root_lines: Vec<&str> = root.lines().map(str::trim_end).collect();
+            let side_lines: Vec<&str> = side.lines().map(str::trim_end).collect();
+            let root_start = codex_rows(&root_lines).map(|(_, b)| b.start);
+            let side_start = codex_rows(&side_lines).map(|(_, b)| b.start);
+            if has_working_line(&root_lines, root_start)
+                || has_working_line(&side_lines, side_start)
+            {
+                return Some(true);
+            }
+            return (self.read(&screen, None) != ComposerRead::Unreadable).then_some(false);
+        }
+        let lines: Vec<&str> = screen.lines().map(str::trim_end).collect();
+        let composer_start = codex_rows(&lines).map(|(_, b)| b.start);
+        if has_working_line(&lines, composer_start) {
             return Some(true);
         }
         (self.read(&screen, None) != ComposerRead::Unreadable).then_some(false)
     }
 }
 
-/// How many trailing non-empty rows can hold the working status line and the composer.
-const WORKING_TAIL_ROWS: usize = 8;
+/// How many non-empty rows above the composer (or at the tail when no composer is shown) are
+/// scanned for `• Working (Ns • esc to interrupt)`.
+const WORKING_TAIL_ROWS: usize = 24;
 
 #[cfg(test)]
 mod tests {
@@ -495,5 +731,137 @@ mod tests {
             NativeComposer.screen_blocked("› Ask Codex to do anything\n"),
             None
         );
+    }
+
+    #[test]
+    fn styled_autosuggest_reads_empty_while_bg_draft_stays_text_and_side_stays_nonempty() {
+        use crate::harness::{composer::read_composer_with, registry::builtins, sgr};
+        let registry = builtins();
+        let footer = "  GPT-6.2-Sol low · ~/work\n";
+        let bg_empty_plain = "› Ask Codex to do anything\n\n";
+        let bg_autosuggest_plain = "› run cargo test --locked\n\n";
+        let bg_autosuggest_ansi = format!(
+            "\x1b[1m\x1b[48;2;55;54;52m›\x1b[0m \x1b[2m\x1b[48;2;55;54;52mrun cargo test --locked        \x1b[0m\r\n\r\n{footer}"
+        );
+        let read_styled = |plain: &str, ansi: &str, width: Option<u16>| {
+            let parsed = sgr::parse(ansi).unwrap();
+            read_composer_with(registry, Harness::Codex, plain, width, || {
+                Ok::<_, ()>(Some(parsed))
+            })
+            .unwrap()
+        };
+        assert_eq!(
+            read_styled(
+                &format!("{bg_autosuggest_plain}{footer}"),
+                &bg_autosuggest_ansi,
+                Some(120)
+            ),
+            ComposerRead::Empty
+        );
+        assert_eq!(
+            read_styled(
+                &format!("{bg_empty_plain}{footer}"),
+                "\x1b[1m\x1b[48;2;55;54;52m›\x1b[0m \x1b[2m\x1b[48;2;55;54;52mAsk Codex to do anything   \x1b[0m\r\n\r\n  GPT-6.2-Sol low · ~/work\n",
+                Some(120)
+            ),
+            ComposerRead::Empty
+        );
+        // Typed user draft (non-dim plain fg on composer bg + bg-padded spaces) stays Text.
+        let bg_draft_plain = format!("› hello draft\n\n{footer}");
+        let bg_draft_ansi = format!(
+            "\x1b[1m\x1b[48;2;55;54;52m›\x1b[0m \x1b[0m\x1b[48;2;55;54;52mhello draft              \x1b[0m\r\n\r\n{footer}"
+        );
+        assert_eq!(
+            read_styled(&bg_draft_plain, &bg_draft_ansi, Some(120)),
+            ComposerRead::Text("hello draft".into())
+        );
+        // Inline mixed typed text + dim autosuggest stays Unsafe (never Empty).
+        let mixed_plain = format!("› git status\n\n{footer}");
+        let mixed_ansi = format!(
+            "\x1b[1m\x1b[48;2;55;54;52m›\x1b[0m \x1b[0m\x1b[48;2;55;54;52mgit \x1b[2mstatus               \x1b[0m\r\n\r\n{footer}"
+        );
+        assert!(matches!(
+            read_styled(&mixed_plain, &mixed_ansi, Some(120)),
+            ComposerRead::Unsafe { .. }
+        ));
+        // Even with dim SGR 2 styling in ANSI, /side placeholder and sub-agent disabled stay non-empty.
+        assert_eq!(
+            read_styled(
+                capture!("side"),
+                include_str!(
+                    "../../../docs/evidence/ansi-composer/captures/codex-0.163.0-side.visible-ansi.txt"
+                ),
+                Some(120)
+            ),
+            ComposerRead::Text("Ask a follow-up question".into())
+        );
+        assert_eq!(
+            read_styled(
+                "› Viewing sub-agent — direct input is disabled\n\n  footer\n",
+                "\x1b[1m›\x1b[0m \x1b[2mViewing sub-agent — direct input is disabled\x1b[0m\n\n  footer\n",
+                Some(120)
+            ),
+            ComposerRead::Text("Viewing sub-agent — direct input is disabled".into())
+        );
+    }
+
+    #[test]
+    fn busy_screen_is_unreadable_in_read_and_deep_working_line_still_detected() {
+        // An active turn showing `• Working (... esc to interrupt)` must not read Empty.
+        assert_eq!(
+            NativeComposer.read(running_fixture!("running"), None),
+            ComposerRead::Unreadable
+        );
+        // Many queued messages + multiline draft + wrapped footer (> 8 trailing rows).
+        let deep_running = concat!(
+            "• Working (14s • esc to interrupt)\n\n",
+            "• Messages to be submitted after next tool call\n",
+            "  ↳ queued one\n",
+            "  ↳ queued two\n",
+            "  ↳ queued three\n",
+            "  ↳ queued four\n\n",
+            "› draft line one\n",
+            "  draft line two\n",
+            "  draft line three\n\n",
+            "  GPT-6.2-Sol medium · Context 12% used\n",
+            "  ~/work/project\n",
+            "  ? for shortcuts\n",
+        );
+        assert_eq!(NativeComposer.screen_turn_running(deep_running), Some(true));
+        assert_eq!(
+            NativeComposer.read(deep_running, None),
+            ComposerRead::Unreadable
+        );
+    }
+
+    #[test]
+    fn split_panes_uses_display_width_for_wide_left_content_and_checks_side_working() {
+        use unicode_width::UnicodeWidthStr;
+        let pad_col = |s: &str, target: usize| {
+            let w = s.width();
+            format!("{s}{}", " ".repeat(target - w))
+        };
+        let row = |l: &str, r: &str| format!("{}│{r}\n", pad_col(l, 79));
+        let mut screen = String::new();
+        screen += &row("• 漢字 wide one", "• Running side tool");
+        screen += &row("  漢字 😀 wide two", "• Step two");
+        screen += &row("  漢字 😀 漢字 three", "• Working (5s • esc to interrupt)");
+        screen += &row("› 漢", "› Ask a follow-up question");
+        screen += &row("", "");
+        screen += &row(
+            "  GPT-6.2-Sol default · ~/work",
+            "  GPT-6.2-Sol default · ~/work",
+        );
+        // Must split cleanly without leaking `│` into root text.
+        let read = read_composer(Harness::Codex, &screen, Some(160));
+        assert_eq!(
+            read,
+            ComposerRead::Unsafe {
+                text: "漢".into(),
+                reason: "pane width unknown",
+            }
+        );
+        // Right pane showing `• Working (...)` must report a running turn.
+        assert_eq!(NativeComposer.screen_turn_running(&screen), Some(true));
     }
 }

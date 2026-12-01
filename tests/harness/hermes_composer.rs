@@ -177,3 +177,23 @@ fn stashing_is_unsupported() {
 fn screen_blocked_is_unsupported() {
     assert_eq!(HermesComposer.screen_blocked("anything"), None);
 }
+
+#[test]
+fn narrow_wrapped_italic_placeholder_reads_empty_and_multiline_footer_stays_readable() {
+    let rule = "─".repeat(48);
+    let wrapped_plain = format!(
+        "{rule}\n❯ Type / to browse commands, or Ctrl+P for\nthe palette\n{rule}\n ☤ gpt-6.1-sol · 16.5K/500K · ~/work\n  / commands · @ files · ! shell\n"
+    );
+    let wrapped_ansi = format!(
+        "\x1b[38;5;102m{rule}\r\n\x1b[38;5;230m❯ \x1b[0m\x1b[3m\x1b[38;5;136mType / to browse commands, or Ctrl+P for\r\nthe palette\x1b[0m\r\n\x1b[38;5;102m{rule}\r\n ☤ gpt-6.1-sol · 16.5K/500K · ~/work\r\n  / commands · @ files · ! shell\r\n"
+    );
+    assert_eq!(read((&wrapped_plain, &wrapped_ansi)), ComposerRead::Empty);
+
+    let wrapped_footer_empty = format!(
+        "{rule}\n❯\n{rule}\n ☤ gpt-6.1-sol · 16.5K/500K · ~/work\n  / commands · @ files · ! shell\n"
+    );
+    assert_eq!(
+        HermesComposer.read(&wrapped_footer_empty, None),
+        ComposerRead::Empty
+    );
+}

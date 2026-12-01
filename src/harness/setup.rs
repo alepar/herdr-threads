@@ -3564,7 +3564,7 @@ pub(crate) mod legacy {
         projection: &Value,
     ) -> Vec<crate::harness::adapter::SetupDiagnostic> {
         use crate::harness::adapter::{DiagnosticSeverity, SetupDiagnostic};
-        let mut diagnostics: Vec<_> = projection["warnings"]
+        let diagnostics: Vec<_> = projection["warnings"]
             .as_array()
             .into_iter()
             .flatten()
@@ -3574,13 +3574,7 @@ pub(crate) mod legacy {
                 SetupDiagnostic::new("legacy_setup_warning", DiagnosticSeverity::Warning, text)
             })
             .collect();
-        if let Some(text) = projection["prompt_suggestions"]["note"].as_str() {
-            diagnostics.push(SetupDiagnostic::new(
-                "prompt_suggestions_advice",
-                DiagnosticSeverity::Info,
-                text,
-            ));
-        }
+        let mut diagnostics = diagnostics;
         if let Some(text) = projection["trust"]["note"].as_str() {
             diagnostics.push(SetupDiagnostic::new(
                 "native_trust_manual",
@@ -3664,7 +3658,7 @@ pub(crate) mod legacy {
                 harness,
                 SetupVerb::Status,
                 request.native_binary.as_deref(),
-                PromptSuggestionPolicy::Ask,
+                PromptSuggestionPolicy::Keep,
             )?;
             harness_binary(&legacy, &env).map_err(adapter_failure)?;
             let mut projection = status(&legacy, &env).map_err(adapter_failure)?;

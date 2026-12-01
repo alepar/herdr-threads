@@ -335,9 +335,7 @@ pub(super) fn legacy_claude_projection(
         limitations,
         manual_repairs,
         safe_repairs,
-        repair_options: [("keep-prompt-suggestions".into(), true)]
-            .into_iter()
-            .collect(),
+        repair_options: Default::default(),
     }
 }
 

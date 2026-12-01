@@ -23,7 +23,6 @@ hooks.claude.installed.admission: contract_declared
 hooks.claude.installed.recipe: claude-hooks-2.1.283
 hooks.claude.permissions: not_installed
 hooks.claude.prompt_suggestions: default (enabled) (`promptSuggestionEnabled` in <root>/claude config/settings.json)
-hooks.claude.prompt_suggestions.note: Claude soft-deadline pokes skip a pane that shows a prompt suggestion; run `herdr-threads setup claude --disable-prompt-suggestions` to turn them off
 hooks.claude.observed: unknown
 hooks.claude.recipes: claude-hooks-2.1.283 [2.1.283, 2.1.286]; claude-hooks-2.1.287 {2.1.287}
 hooks.claude.compaction_recovery: unavailable until current runtime is separately qualified; use resume/clear or herdr-threads summary

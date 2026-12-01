@@ -225,24 +225,39 @@ impl ComposerPolicy for NativeComposer {
         }
         (self.read(&screen, None) != ComposerRead::Unreadable).then_some(false)
     }
-    /// A running turn adds `esc to interrupt` to the footer, the last non-empty row
+    /// A running turn adds `esc to interrupt` among the footer rows below the composer
     /// (`tests/fixtures/screen_turn_running/claude/`). A readable composer without it is idle;
     /// anything else cannot be told.
     fn screen_turn_running(&self, screen: &str) -> Option<bool> {
         let screen = screen.replace('\u{a0}', " ");
-        let footer = screen
-            .lines()
-            .map(str::trim)
-            .rfind(|line| !line.is_empty())?;
-        if footer.contains("esc to interrupt") {
-            return Some(true);
+        let lines: Vec<&str> = screen.lines().map(str::trim_end).collect();
+        if let Some((_, body, _)) = claude_rows(&lines) {
+            if lines[body.end + 1..]
+                .iter()
+                .map(|line| line.trim())
+                .filter(|line| !line.is_empty())
+                .take(FOOTER_TAIL_ROWS)
+                .any(|line| line.contains("esc to interrupt"))
+            {
+                return Some(true);
+            }
+            return (self.read(&screen, None) != ComposerRead::Unreadable).then_some(false);
         }
-        (self.read(&screen, None) != ComposerRead::Unreadable).then_some(false)
+        lines
+            .iter()
+            .map(|line| line.trim())
+            .filter(|line| !line.is_empty())
+            .rev()
+            .take(FOOTER_TAIL_ROWS)
+            .any(|line| line.contains("esc to interrupt"))
+            .then_some(true)
     }
 }
 
 /// How many trailing non-empty rows can hold a permission dialog's options and footer.
-const DIALOG_TAIL_ROWS: usize = 8;
+const DIALOG_TAIL_ROWS: usize = 16;
+/// How many non-empty footer rows are scanned for `esc to interrupt`.
+const FOOTER_TAIL_ROWS: usize = 8;
 
 #[cfg(test)]
 mod tests {
@@ -415,5 +430,34 @@ mod tests {
             NativeComposer.screen_turn_running("not a claude screen"),
             None
         );
+    }
+
+    #[test]
+    fn screen_turn_running_finds_interrupt_above_custom_statusline() {
+        let rule = "─".repeat(80);
+        let screen = format!(
+            "{rule}\n❯\u{a0}\n{rule}\n  esc to interrupt\n  custom statusline row 1\n  model usage banner\n"
+        );
+        assert_eq!(NativeComposer.screen_turn_running(&screen), Some(true));
+    }
+
+    #[test]
+    fn wrapped_eighty_column_approval_dialog_stays_blocked() {
+        let wrapped_approval = "\
+────────────────────────────────────────────────────────────────────────────────
+ Do you want to proceed?
+ ❯ 1. Yes
+   2. Yes, and switch to auto mode · auto mode handles these prompts for you in
+      this repository across sessions
+   3. Yes, and always allow commands matching 'herdr-threads --state-dir ...'
+      for the remainder of this session
+   4. No, tell Claude what to do instead and explain why we should skip this
+      step safely
+
+ Esc to cancel · Tab to amend
+ statusline: Opus 5.5 · 12% context
+ extra statusline row
+";
+        assert_eq!(NativeComposer.screen_blocked(wrapped_approval), Some(true));
     }
 }

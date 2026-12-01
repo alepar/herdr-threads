@@ -2183,11 +2183,12 @@ struct SetupArgs {
     #[arg(long, value_name = "PATH")]
     harness_binary: Option<String>,
     /// setup (claude): set Claude's `promptSuggestionEnabled` to false without
-    /// asking (unsetup reverts it). Default: ask on a terminal, else advise.
+    /// asking (unsetup reverts it). Not needed by default because ANSI-styled
+    /// composer reads distinguish dim prompt suggestions from typed drafts.
     #[arg(long, conflicts_with = "keep_prompt_suggestions")]
     disable_prompt_suggestions: bool,
-    /// setup (claude): leave Claude's prompt suggestions as they are, without
-    /// asking or advising.
+    /// setup (claude): leave Claude's prompt suggestions as they are (already
+    /// the default; kept for CLI compatibility).
     #[arg(long)]
     keep_prompt_suggestions: bool,
     /// setup (claude): install or keep the hooks but not the delivery mod;
@@ -2399,10 +2400,8 @@ fn setup_action(
     };
     let prompt_suggestions = if args.disable_prompt_suggestions {
         PromptSuggestionPolicy::Disable
-    } else if args.keep_prompt_suggestions {
-        PromptSuggestionPolicy::Keep
     } else {
-        PromptSuggestionPolicy::Ask
+        PromptSuggestionPolicy::Keep
     };
     let registration = args
         .harness

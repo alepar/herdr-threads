@@ -28,11 +28,14 @@ use crate::harness::{
     adapter::ComposerPolicy,
     composer::{self, ComposerRead},
     recipe::PokeCapabilities,
+    sgr,
 };
 
 const PROMPT: &str = ">";
 /// The shortest run of `─` taken for a rule.
 const MIN_RULE: usize = 10;
+/// Why styled agy composer text mixes incompatible renditions.
+const AGY_MIXED_STYLE: &str = "agy composer text mixes placeholder and typed styles";
 
 /// agy's empty-composer mode placeholders, exact text.
 const AGY_PLACEHOLDERS: &[&str] = &[
@@ -202,9 +205,198 @@ fn turn_running(lines: &[&str], frame: &Frame) -> bool {
             .is_some_and(|line| is_spinner_row(line))
 }
 
+enum StyledComposerBody {
+    Empty,
+    Typed(Vec<String>),
+    Mixed,
+}
+
+fn is_muted_style(style: &sgr::Style) -> bool {
+    style.is_dim_ignoring_bg() || style.is_muted_fg()
+}
+
+/// Inspects the composer's styled cells to distinguish dim/muted-gray placeholders, autosuggest and
+/// right-aligned hints from plain user-typed drafts. Returns `None` if the prompt glyph itself is
+/// dimmed.
+fn inspect_styled_body(
+    screen: &[sgr::StyledLine],
+    rows: &[String],
+    body_start: usize,
+    rule: usize,
+) -> Option<StyledComposerBody> {
+    if screen[body_start].styles.first()?.is_dim() {
+        return None;
+    }
+    let mut saw_plain = false;
+    let mut saw_muted = false;
+    for (row, line) in rows.iter().zip(&screen[body_start..]) {
+        let cells = line.text.chars().zip(&line.styles).skip(2);
+        for (_, style) in cells
+            .take(row.chars().count())
+            .filter(|(c, _)| !c.is_whitespace())
+        {
+            if is_muted_style(style) {
+                saw_muted = true;
+            } else if style.is_plain_ignoring_bg() {
+                saw_plain = true;
+            } else {
+                return Some(StyledComposerBody::Mixed);
+            }
+        }
+    }
+    if !saw_plain {
+        return Some(StyledComposerBody::Empty);
+    }
+    if !saw_muted {
+        let mut adjusted = rows.to_vec();
+        adjusted[0] = strip_prompt_hint(&adjusted[0], rule).to_owned();
+        return Some(StyledComposerBody::Typed(adjusted));
+    }
+    // Continuation rows holding muted text alongside plain text are ambiguous.
+    for (row, line) in rows.iter().zip(&screen[body_start..]).skip(1) {
+        if line
+            .text
+            .chars()
+            .zip(&line.styles)
+            .skip(2)
+            .take(row.chars().count())
+            .any(|(c, s)| !c.is_whitespace() && !s.is_plain_ignoring_bg())
+        {
+            return Some(StyledComposerBody::Mixed);
+        }
+    }
+    // Row 0 holds both plain and muted characters: permit only a clean plain prefix + >=2-space gap
+    // + right-aligned muted hint at the end of row 0.
+    let first = &rows[0];
+    let first_line = &screen[body_start];
+    let row0_styles: Vec<&sgr::Style> = first_line
+        .styles
+        .iter()
+        .skip(2)
+        .take(first.chars().count())
+        .collect();
+    let row0_chars: Vec<(usize, char)> = first.char_indices().collect();
+    let mut last_plain = None;
+    let mut first_muted = None;
+    for (idx, ((_, ch), style)) in row0_chars.iter().zip(&row0_styles).enumerate() {
+        if ch.is_whitespace() {
+            continue;
+        }
+        if style.is_plain_ignoring_bg() {
+            if first_muted.is_some() {
+                return Some(StyledComposerBody::Mixed);
+            }
+            last_plain = Some(idx);
+        } else if is_muted_style(style) {
+            first_muted.get_or_insert(idx);
+        } else {
+            return Some(StyledComposerBody::Mixed);
+        }
+    }
+    let (Some(last_plain), Some(first_muted)) = (last_plain, first_muted) else {
+        return Some(StyledComposerBody::Mixed);
+    };
+    let gap_chars = first_muted.saturating_sub(last_plain + 1);
+    if gap_chars < 2 {
+        return Some(StyledComposerBody::Mixed);
+    }
+    let right_byte = row0_chars[first_muted].0;
+    let right_text = first[right_byte..].trim_end();
+    if !is_prompt_hint(right_text) && 2 + row0_chars.len() + 2 < rule {
+        return Some(StyledComposerBody::Mixed);
+    }
+    let left_end_byte = row0_chars
+        .get(last_plain + 1)
+        .map_or(first.len(), |(b, _)| *b);
+    let mut adjusted = rows.to_vec();
+    adjusted[0] = first[..left_end_byte].to_owned();
+    Some(StyledComposerBody::Typed(adjusted))
+}
+
+fn raw_body_rows(body: &[&str]) -> Option<Vec<String>> {
+    let first = body.first()?;
+    let first = if *first == PROMPT {
+        String::new()
+    } else {
+        first.strip_prefix("> ")?.to_owned()
+    };
+    let mut rows = vec![first];
+    for line in &body[1..] {
+        match line.strip_prefix("  ") {
+            Some(row) => rows.push(row.to_owned()),
+            None if line.is_empty() => rows.push(String::new()),
+            None => return None,
+        }
+    }
+    while rows.len() > 1 && rows.last().is_some_and(String::is_empty) {
+        rows.pop();
+    }
+    Some(rows)
+}
+
 impl ComposerPolicy for AgyComposer {
     fn capabilities(&self, _: Option<&str>) -> PokeCapabilities {
         PokeCapabilities::NONE
+    }
+    fn wants_styled(&self, detection: &ComposerRead) -> bool {
+        match detection {
+            ComposerRead::Text(_) => true,
+            ComposerRead::Unsafe { reason, .. } => {
+                *reason != "image placeholder in the composer"
+                    && *reason != "pasted-text placeholder in the composer"
+            }
+            ComposerRead::Empty | ComposerRead::Unreadable => false,
+        }
+    }
+    fn read_styled(
+        &self,
+        screen: &[sgr::StyledLine],
+        pane_width: Option<u16>,
+    ) -> Option<ComposerRead> {
+        let screen: Vec<sgr::StyledLine> = screen
+            .iter()
+            .map(|line| sgr::StyledLine {
+                text: line.text.replace('\u{a0}', " "),
+                styles: line.styles.clone(),
+            })
+            .collect();
+        let raw: Vec<&str> = screen.iter().map(|line| line.text.as_str()).collect();
+        let lines: Vec<&str> = raw.iter().map(|line| line.trim_end()).collect();
+        let frame = frame(&lines)?;
+        if turn_running(&lines, &frame)
+            || lines[frame.bottom + 1..]
+                .iter()
+                .any(|line| is_agent_row(line))
+        {
+            return Some(ComposerRead::Unreadable);
+        }
+        let Frame {
+            top, bottom, rule, ..
+        } = frame;
+        let rows = raw_body_rows(&lines[top + 1..bottom])?;
+        let (rows, empty) = match inspect_styled_body(&screen, &rows, top + 1, rule)? {
+            StyledComposerBody::Empty => (rows, true),
+            StyledComposerBody::Typed(adjusted) => {
+                let empty = adjusted.iter().all(String::is_empty)
+                    || (adjusted.len() == 1 && AGY_PLACEHOLDERS.contains(&adjusted[0].as_str()));
+                (adjusted, empty)
+            }
+            StyledComposerBody::Mixed => {
+                return Some(ComposerRead::Unsafe {
+                    text: rows.join("\n"),
+                    reason: AGY_MIXED_STYLE,
+                });
+            }
+        };
+        Some(composer::validate_rows(
+            &raw,
+            &lines,
+            rows,
+            top + 1..bottom,
+            pane_width.map(usize::from).or(Some(rule)),
+            empty,
+            PROMPT,
+        ))
     }
     fn read(&self, detection: &str, pane_width: Option<u16>) -> ComposerRead {
         let detection = detection.replace('\u{a0}', " ");
@@ -223,29 +415,10 @@ impl ComposerPolicy for AgyComposer {
         let Frame {
             top, bottom, rule, ..
         } = frame;
-        let body = &lines[top + 1..bottom];
-        let Some(first) = body.first() else {
+        let Some(mut rows) = raw_body_rows(&lines[top + 1..bottom]) else {
             return ComposerRead::Unreadable;
         };
-        let first = if *first == PROMPT {
-            String::new()
-        } else if let Some(text) = first.strip_prefix("> ") {
-            strip_prompt_hint(text, rule).to_owned()
-        } else {
-            return ComposerRead::Unreadable;
-        };
-        let mut rows = vec![first];
-        for line in &body[1..] {
-            match line.strip_prefix("  ") {
-                Some(row) => rows.push(row.to_owned()),
-                None if line.is_empty() => rows.push(String::new()),
-                None => return ComposerRead::Unreadable,
-            }
-        }
-        // Trailing empty rows are padding (a cleared last line), not typed text.
-        while rows.len() > 1 && rows.last().is_some_and(String::is_empty) {
-            rows.pop();
-        }
+        rows[0] = strip_prompt_hint(&rows[0], rule).to_owned();
         let empty = rows.iter().all(String::is_empty)
             || (rows.len() == 1 && AGY_PLACEHOLDERS.contains(&rows[0].as_str()));
         composer::validate_rows(
@@ -324,7 +497,7 @@ impl ComposerPolicy for AgyComposer {
 }
 
 /// How many trailing non-empty rows can hold a permission prompt's options and hint.
-const DIALOG_TAIL_ROWS: usize = 8;
+const DIALOG_TAIL_ROWS: usize = 16;
 
 #[cfg(test)]
 #[path = "../../../tests/harness/agy_composer.rs"]

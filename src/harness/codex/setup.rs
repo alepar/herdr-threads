@@ -1321,7 +1321,7 @@ pub(crate) fn setup(
         Harness::Codex,
         request,
         codex_install,
-        crate::cli::setup::PromptSuggestionPolicy::Ask,
+        crate::cli::setup::PromptSuggestionPolicy::Keep,
         false,
     )
 }

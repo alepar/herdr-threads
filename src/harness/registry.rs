@@ -2027,7 +2027,7 @@ mod tests {
         let report = execute_all_registered(
             &registry,
             SetupVerb::Status,
-            PromptSuggestionPolicy::Ask,
+            PromptSuggestionPolicy::Keep,
             &environment,
         )
         .unwrap();
@@ -2043,7 +2043,7 @@ mod tests {
         let skipped = execute_all_registered(
             &registry,
             SetupVerb::Install,
-            PromptSuggestionPolicy::Ask,
+            PromptSuggestionPolicy::Keep,
             &environment,
         )
         .unwrap();
@@ -2091,7 +2091,7 @@ mod tests {
                 let report = execute_all_registered(
                     &registry,
                     verb,
-                    PromptSuggestionPolicy::Ask,
+                    PromptSuggestionPolicy::Keep,
                     &environment,
                 )
                 .unwrap();
@@ -2216,7 +2216,7 @@ mod tests {
         let installed = execute_all_registered(
             &registry,
             SetupVerb::Install,
-            PromptSuggestionPolicy::Ask,
+            PromptSuggestionPolicy::Keep,
             &environment,
         )
         .expect("independent ConfigRoot provider must not require host state");
@@ -2233,7 +2233,7 @@ mod tests {
         let status = execute_all_registered(
             &registry,
             SetupVerb::Status,
-            PromptSuggestionPolicy::Ask,
+            PromptSuggestionPolicy::Keep,
             &environment,
         )
         .unwrap();
@@ -2245,7 +2245,7 @@ mod tests {
         let removed = execute_all_registered(
             &registry,
             SetupVerb::Remove,
-            PromptSuggestionPolicy::Ask,
+            PromptSuggestionPolicy::Keep,
             &environment,
         )
         .unwrap();
@@ -2283,7 +2283,7 @@ mod tests {
             let report = execute_all_registered(
                 &registry,
                 SetupVerb::Install,
-                PromptSuggestionPolicy::Ask,
+                PromptSuggestionPolicy::Keep,
                 &environment,
             )
             .unwrap();
@@ -2369,7 +2369,7 @@ mod tests {
             let report = execute_all_registered(
                 &registry,
                 SetupVerb::Install,
-                PromptSuggestionPolicy::Ask,
+                PromptSuggestionPolicy::Keep,
                 &environment,
             )
             .unwrap();
@@ -2451,7 +2451,7 @@ mod tests {
                 let report = execute_all_registered(
                     &registry,
                     verb,
-                    PromptSuggestionPolicy::Ask,
+                    PromptSuggestionPolicy::Keep,
                     &environment,
                 )
                 .unwrap();
@@ -2471,7 +2471,7 @@ mod tests {
         let report = execute_all_registered(
             &registry,
             SetupVerb::Install,
-            PromptSuggestionPolicy::Ask,
+            PromptSuggestionPolicy::Keep,
             &absent,
         )
         .unwrap();
@@ -2577,7 +2577,7 @@ mod tests {
         let report = execute_all_registered(
             &registry,
             SetupVerb::Install,
-            PromptSuggestionPolicy::Ask,
+            PromptSuggestionPolicy::Keep,
             &environment,
         )
         .unwrap();

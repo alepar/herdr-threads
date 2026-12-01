@@ -740,9 +740,10 @@ pub const HERDR_THREADS_ALLOW_RULE: &str = "Bash(herdr-threads *)";
 /// (<https://code.claude.com/docs/en/settings-reference#promptsuggestionenabled>)
 /// and used by the native summary smoke
 /// (`docs/evidence/summary-smoke/captures/state/claude-scratch-settings.json`).
-/// herdr-threads cannot tell a suggestion from typed text, so it never pokes a
-/// pane that shows one (TRUST-POLICY A4); `setup claude` offers to set it
-/// `false` ([`crate::harness::prompt_suggestion`]).
+/// ANSI-styled composer reads distinguish dim prompt suggestions from typed
+/// drafts (TRUST-POLICY A4), so `setup claude` leaves it untouched by default
+/// and `--disable-prompt-suggestions` sets it `false` opt-in
+/// ([`crate::harness::claude::prompt_suggestion`]).
 pub const PROMPT_SUGGESTION_SETTING: &str = "promptSuggestionEnabled";
 
 /// The per-session environment override of [`PROMPT_SUGGESTION_SETTING`]
@@ -908,12 +909,10 @@ static TEXT: AdapterText = AdapterText {
           rules. A rule you already have is left as yours.",
     setup_foreground: "Claude: merge `disableAgentView: true` into
 user settings.json, or set its env.CLAUDE_CODE_DISABLE_AGENT_VIEW to `1`.",
-    setup_notes: "Claude prompt suggestions: Claude shows a dim prompt suggestion in its input box after every
-turn, which herdr-threads cannot tell from typed text, so it never pokes a Claude pane that shows
-one. Unless `promptSuggestionEnabled` is already false, `setup claude` (and bare `setup`) asks
-`Disable prompt suggestions? [y/N]` on a terminal and writes `promptSuggestionEnabled: false` only
-on yes; without a terminal it only advises. --disable-prompt-suggestions / --keep-prompt-suggestions
-decide without asking. The write is recorded; unsetup reverts it if setup set it.",
+    setup_notes: "Claude prompt suggestions: ANSI-styled screen reads distinguish Claude's dim
+prompt suggestions from typed drafts on Herdr and tmux, so setup leaves `promptSuggestionEnabled`
+untouched by default. Pass --disable-prompt-suggestions to turn them off explicitly (recorded
+and reverted by unsetup), or --keep-prompt-suggestions to leave the setting unchanged explicitly.",
     config_root_hint: "CLAUDE_CONFIG_DIR",
     version_history_note: "runtime metadata source: newest runtime-written Claude transcript entry (optional)",
     ..AdapterText::NONE
@@ -1354,8 +1353,7 @@ impl HarnessAdapter for ClaudeAdapter {
         writer: &mut dyn std::io::Write,
     ) -> Result<(), SetupFailure> {
         let env = crate::cli::setup::SetupEnv::from_snapshot(environment);
-        setup::settle_prompt_suggestions(&env, projection, reader, writer)
-            .and_then(|()| setup::settle_permissions(&env, projection, reader, writer))
+        setup::settle_permissions(&env, projection, reader, writer)
             .map_err(super::setup::legacy::adapter_failure)
     }
     fn setup(&self, request: &SetupRequest, _: &CallBudget) -> Result<SetupOutcome, SetupFailure> {

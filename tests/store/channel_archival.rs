@@ -1647,9 +1647,9 @@ mod archival_actual_producer_base_fixture {
         let empty = include_str!(
             "../../docs/evidence/poke-spike/captures/claude-q1-empty.read-detection.txt"
         );
-        // `reads`: composer reads the archival observation makes. Claude's draft is
-        // not decidable from detection text and asks for the styled read, which
-        // this peer refuses; Hermes has a reader, so its row is a kind mismatch.
+        // `reads`: composer reads the archival observation makes. Non-empty Codex and Claude drafts
+        // are refined by a styled read, which this peer refuses; Hermes has a reader, so its row is
+        // a kind mismatch.
         for (binding, kind, capture, status, want_ui, reads) in [
             ("codex", "claude", empty, "idle", HostUiState::Idle, 1),
             (
@@ -1677,7 +1677,7 @@ mod archival_actual_producer_base_fixture {
                 ),
                 "idle",
                 HostUiState::HumanInput,
-                1,
+                2,
             ),
             (
                 "claude",

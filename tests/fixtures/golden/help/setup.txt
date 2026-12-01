@@ -23,13 +23,13 @@ Options:
       --human
           Human-readable tables and transcripts (the default on a terminal)
       --disable-prompt-suggestions
-          setup (claude): set Claude's `promptSuggestionEnabled` to false without asking (unsetup reverts it). Default: ask on a terminal, else advise
+          setup (claude): set Claude's `promptSuggestionEnabled` to false without asking (unsetup reverts it). Not needed by default because ANSI-styled composer reads distinguish dim prompt suggestions from typed drafts
       --machine
           The stable `key: value` text form for scripts and models (the default when stdout is not a terminal)
       --cooperative-seat <COOPERATIVE_SEAT>
           Explicit seat ID for a cooperative agent call; requires all four --cooperative-* options
       --keep-prompt-suggestions
-          setup (claude): leave Claude's prompt suggestions as they are, without asking or advising
+          setup (claude): leave Claude's prompt suggestions as they are (already the default; kept for CLI compatibility)
       --cooperative-target <COOPERATIVE_TARGET>
           Exact live pane ID or scoped name bound to the cooperative seat
       --hooks-only
@@ -126,12 +126,10 @@ supports and forwards it. Otherwise setup never sets these choices;
 configured settings, environment and arguments do not prove foreground execution and overrides
 may change them.
 
-Claude prompt suggestions: Claude shows a dim prompt suggestion in its input box after every
-turn, which herdr-threads cannot tell from typed text, so it never pokes a Claude pane that shows
-one. Unless `promptSuggestionEnabled` is already false, `setup claude` (and bare `setup`) asks
-`Disable prompt suggestions? [y/N]` on a terminal and writes `promptSuggestionEnabled: false` only
-on yes; without a terminal it only advises. --disable-prompt-suggestions / --keep-prompt-suggestions
-decide without asking. The write is recorded; unsetup reverts it if setup set it.
+Claude prompt suggestions: ANSI-styled screen reads distinguish Claude's dim
+prompt suggestions from typed drafts on Herdr and tmux, so setup leaves `promptSuggestionEnabled`
+untouched by default. Pass --disable-prompt-suggestions to turn them off explicitly (recorded
+and reverted by unsetup), or --keep-prompt-suggestions to leave the setting unchanged explicitly.
 
 Herdr instance: --state-dir and --host-endpoint, else HERDR_PLUGIN_STATE_DIR and
 HERDR_SOCKET_PATH (set inside Herdr), else Herdr's defaults when they exist

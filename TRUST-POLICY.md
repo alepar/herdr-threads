@@ -1486,19 +1486,37 @@ model open work, and summary closure never changes receipt state or installs glo
     reads empty, wholly unstyled text is typed input, and any other mix is unsafe typed input. A failed,
     plain-text, other-source or unparsable styled read, a dim glyph or no composer on the styled screen keeps
     the detection read. Accepted limit: a Claude release that drew typed text dim behind an undimmed glyph
-    would read as empty, and a wake would be typed after that draft. Codex's empty placeholder is
-    exactly its main one; its `/side` placeholder reads as text (native typing defers) and is admitted
-    classified as an idle placeholder only by the queue admission (`ComposerPolicy::is_idle_placeholder`; see the `/side` queue-wake section); its sub-agent view's placeholder, under which Codex blocks a typed
-    submit, is typed input. The Hermes reader (`docs/evidence/hermes-composer/`): Hermes 0.22 runs its
+    would read as empty, and a wake would be typed after that draft. Claude's busy-turn guard scans up to 8
+    non-empty footer lines below the composer rule (or tail when unreadable) and up to 16 tail rows for
+    approval dialogs. Codex's empty placeholder is
+    exactly its main one (`Ask Codex to do anything`); non-empty or uncaptured text other than the fixed
+    `/side` placeholder (`Ask a follow-up question`) or sub-agent disabled placeholder
+    (`Viewing sub-agent — direct input is disabled`) and image/pasted placeholders is refined by the styled
+    read (`read_styled`): dim (SGR 2, ignoring composer background) behind an undimmed `›` glyph and with
+    background-filled trailing spaces stripped reads as empty (main placeholder or autosuggest), non-dim
+    default-fg text (ignoring composer background) reads as `Text` (draft), and any mixed style reads as
+    `Unsafe`. Active `• Working (... esc to interrupt)` lines in the 24 non-empty lines above the composer
+    make composer reads `Unreadable` (except beside the `/side` placeholder, so queue wakes beside busy
+    `/side` keep admitting); `/side` split-pane cutting locates `│` by Unicode display width in both
+    composer reads and running-turn checks. Codex's `/side` placeholder reads as text on both plain and
+    styled reads (native typing defers) and is
+    classified as an idle placeholder only by queue admission (`ComposerPolicy::is_idle_placeholder`; see the `/side` queue-wake section); its sub-agent view's placeholder, under which Codex blocks a typed
+    submit, is typed input. `agy`'s composer reads use the same styled refinement whenever detection text is
+    non-empty or unreadable: dim (`SGR 2`) or muted-gray (`90`, `38;5;7`, `38;5;8`, or grayscale/low-saturation
+    indexed/RGB) composer characters without default-fg draft characters read as empty (placeholders and
+    autosuggest), default-fg text with an optional whitespace-separated right-aligned muted hint on the
+    first row reads as `Text`, and inline mixed styles read as `Unsafe`; wrapped 80-column approval dialogs
+    remain blocked over the tail 16 rows. Accepted limit: an `agy` release drawing typed user text in muted
+    gray or dim would read as empty. The Hermes reader (`docs/evidence/hermes-composer/`): Hermes 0.22 runs its
     agent loop and hooks in an auto-spawned gateway (a child of the first pane's TUI), so a Hermes
     binding's process is never the pane's foreground process; Hermes declares `process_spans_seats`, so
     the composer choice matches the binding's own pane instead (the second exception above, ht-f0xn).
     Herdr reports a Hermes pane `idle` throughout a turn, so the reader is
     the busy guard: it reads a composer only on the idle screen shape
-    (a top rule with no live status, exactly one footer line, no overlay panel right above the top rule); a
+    (a top rule with no live status, up to three wrapped footer lines below the bottom rule, no overlay panel right above the top rule); a
     busy turn (with any in-turn approval, clarify, sudo or secret prompt), the model picker, the command
     palette and the first-run consent screen are unreadable. Hermes draws a random example prompt in its empty composer, so composer text there is refined
-    by the same styled read: italic text on the first row is the placeholder and reads empty, wholly unstyled
+    by the same styled read: italic text across wrapped composer rows is the placeholder and reads empty, wholly unstyled
     text is typed input, any other mix is unsafe. Accepted limits: a Hermes release that drew typed text
     italic, or showed a busy turn or an overlay in that exact idle shape, would read as empty; Hermes'
     classic layout and a hidden status bar are unreadable, so such a Hermes is never woken. An unreadable composer, a failed read or any other status is
@@ -3240,16 +3258,15 @@ These are decisions, not bugs. Each is safe to rely on only as stated.
   failure; success cannot clear it. Empty or missing session identity records a bounded parse diagnostic
   without inventing a session. Codex rollout creator metadata never identifies the current runtime,
   including startup and known resume. Exact attributed historical evidence remains unchanged.
-- **Pokes skip Claude panes that show typed composer text.** A Claude pane whose composer shows typed
-  text is not poked or woken. A prompt suggestion (or an uncaptured placeholder) is told from a draft by
-  the styled composer read (A4): dim-only text reads empty and the poke or wake is sent. Only where that
-  read fails (a Herdr that serves no styled read, an unparsable screen) does a suggestion count as typed
-  text; the skip is then for that poke only and is retried after the wake retry spacing, and only the
-  hard-deadline warning reaches a pane that keeps showing a suggestion (ht-1ip.46). With
-  `promptSuggestionEnabled: false` an idle Claude composer reads empty either way. `setup claude` explains
-  this and offers to turn suggestions off; it writes the setting only on an interactive yes or
-  `--disable-prompt-suggestions`, never silently, and `unsetup` reverts what it set (ht-6jt). A project or
-  managed setting, or the session's `CLAUDE_CODE_ENABLE_PROMPT_SUGGESTION`, can turn them back on.
+- **Pokes skip panes that show typed composer text.** A pane whose composer shows typed
+  text is not poked or woken. A prompt suggestion or placeholder on Claude, Codex, `agy`, or Hermes is told from
+  a draft by the styled composer read (A4): styled-empty text reads empty and the poke or wake is sent. Only
+  where that read fails (a Herdr that serves no styled read, an unparsable screen) does a suggestion count as
+  typed text; the skip is then for that poke only and is retried after the wake retry spacing, and only the
+  hard-deadline warning reaches a pane that keeps showing a suggestion (ht-1ip.46). `setup claude` leaves
+  `promptSuggestionEnabled` untouched by default because both Herdr and tmux serve styled composer reads;
+  `--disable-prompt-suggestions` remains available as an explicit opt-in (`unsetup` reverts what it set, ht-6jt). A project or
+  managed setting, or the session's `CLAUDE_CODE_ENABLE_PROMPT_SUGGESTION`, can turn suggestions back on.
 - **Dim composer text reads empty.** The styled read (A4) takes Claude composer text drawn only dim,
   behind an undimmed prompt glyph, for a suggestion or placeholder. A Claude release or input mode that
   drew typed text that way would read as empty, and a wake or poke would be typed after that draft

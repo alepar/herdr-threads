@@ -1,9 +1,10 @@
 //! Hermes composer policy, read from `agent read` captures of the default (modern)
 //! prompt_toolkit layout of Hermes 0.22.5 (`docs/evidence/hermes-composer/`).
 //!
-//! The live screen, bottom up: one footer line (model, context, cwd and, when they fit,
-//! key hints), a full-width `─` rule, the composer rows (`❯ ` first row, unindented continuation rows), a top rule
-//! of the same width (`───…`, the session title may sit at its right end):
+//! The live screen, bottom up: one to [`MAX_FOOTER_ROWS`] footer lines (model, context, cwd
+//! and, when they fit, key hints, wrapping on narrow panes), a full-width `─` rule, the composer
+//! rows (`❯ ` first row, unindented continuation rows), a top rule of the same width (`───…`, the
+//! session title may sit at its right end):
 //!
 //! ```text
 //! ─────────────────────────────────────── Count slowly from 1 to 40 ─
@@ -61,16 +62,23 @@ fn is_panel_row(line: &str) -> bool {
     line.starts_with(['│', '╰', '╭', '┃', '┗', '└'])
 }
 
+/// Maximum non-empty footer rows below the bottom rule (allows narrow wrapped footers while
+/// excluding overlays).
+const MAX_FOOTER_ROWS: usize = 3;
+
 /// The composer rows of an idle screen, their line range and the rule width.
 fn hermes_rows(lines: &[&str]) -> Option<(Vec<String>, Range<usize>, usize)> {
     let bottom = lines.iter().rposition(|line| is_rule(line))?;
     let width = lines[bottom].width();
-    // Exactly one footer line follows the bottom rule; the model picker and the command
-    // palette leave it blank.
-    let mut footer = lines[bottom + 1..].iter().filter(|line| !line.is_empty());
-    let (Some(_), None) = (footer.next(), footer.next()) else {
+    // At least one footer line follows the bottom rule (up to `MAX_FOOTER_ROWS` when narrow);
+    // the model picker and the command palette leave it blank.
+    let footer_rows = lines[bottom + 1..]
+        .iter()
+        .filter(|line| !line.is_empty())
+        .count();
+    if !(1..=MAX_FOOTER_ROWS).contains(&footer_rows) {
         return None;
-    };
+    }
     // The first `─`-led line above the bottom rule must be the idle top rule: a busy top
     // rule (live status) must not let an older rule further up stand in for it.
     let top = lines[..bottom]
@@ -127,8 +135,8 @@ fn hermes_row_style(
             .take(row.chars().count())
             .filter(|(c, _)| !c.is_whitespace())
         {
-            // The placeholder is drawn on the first row only.
-            let placeholder = index == 0 && cell.is_italic();
+            // Italic placeholder styling may wrap across multiple composer rows on narrow panes.
+            let placeholder = cell.is_italic();
             style = match (style, placeholder, cell.is_plain()) {
                 (RowStyle::Blank | RowStyle::Placeholder, true, _) => RowStyle::Placeholder,
                 (RowStyle::Blank | RowStyle::Plain, _, true) => RowStyle::Plain,
@@ -166,8 +174,8 @@ impl ComposerPolicy for HermesComposer {
             }
         )
     }
-    /// Italic first-row text is the placeholder (empty), unstyled text a draft, anything
-    /// else unsafe.
+    /// Italic placeholder text (including wrapped rows) reads empty, unstyled text a draft,
+    /// anything else unsafe.
     fn read_styled(
         &self,
         screen: &[sgr::StyledLine],

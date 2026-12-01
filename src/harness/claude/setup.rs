@@ -26,24 +26,6 @@ use std::{
     path::{Path, PathBuf},
     time::Duration,
 };
-pub const PROMPT_SUGGESTION_EXPLANATION: &str = "Claude Code shows a dim prompt suggestion in \
-its input box after every turn (on by default). herdr-threads tells it from text you typed by its \
-dim style, so wakes and soft-deadline reminders (pokes) still reach an idle Claude pane that shows \
-one. Where Herdr's styled screen read fails, the suggestion counts as typed text and only the \
-hard-deadline warning reaches the pane; with prompt suggestions off \
-(`promptSuggestionEnabled: false` in Claude's user settings), an idle Claude pane reads empty either \
-way. unsetup reverts the setting if setup set it.";
-
-/// The non-interactive advice (nothing was changed).
-pub(crate) fn prompt_suggestion_advice(settings: &Path) -> String {
-    format!(
-        "{PROMPT_SUGGESTION_EXPLANATION} Prompt suggestions are on in {} and were left \
-         unchanged: re-run `herdr-threads setup claude --disable-prompt-suggestions` to turn them \
-         off (or turn off Prompt suggestions in Claude's /config), or pass \
-         --keep-prompt-suggestions to keep them without this note",
-        settings.display()
-    )
-}
 
 /// The hook groups Claude declares, composed into `bytes` (a proposal; nothing is written).
 pub fn plan_claude(bytes: &[u8], hook_argv: &[String]) -> Result<JsonSetupPlan, SetupError> {
@@ -177,7 +159,7 @@ pub(crate) fn claude_install(request: &SetupRequest, env: &SetupEnv) -> Result<V
         let permissions = permission_step(request.permissions, env, &settings, &permissions)?;
         let command = shared_command(&installed.owned).unwrap_or_default();
         let prompt_suggestions =
-            prompt_suggestion_step(request.prompt_suggestions, env, &settings, &mut warnings)?;
+            prompt_suggestion_step(request.prompt_suggestions, env, &settings)?;
         let delivery_mod = mod_install_step(request, env, &settings, &mut warnings)?;
         mod_done = true;
         Ok(json!({
@@ -407,9 +389,8 @@ pub fn settle_permissions<R: io::BufRead + ?Sized, W: Write + ?Sized>(
     Ok(())
 }
 
-/// The one-line summary `setup`/`unsetup` with no harness print for Claude's
-/// prompt suggestions; `None` when there is nothing to say (the advice is a
-/// warning).
+/// The one-line summary `setup`/`unsetup` with no harness prints for Claude's
+/// prompt suggestions; `None` when nothing changed (`kept`).
 pub(crate) fn prompt_suggestion_line(value: &Value) -> Option<String> {
     let setting = claude::PROMPT_SUGGESTION_SETTING;
     Some(match value {
@@ -425,10 +406,6 @@ pub(crate) fn prompt_suggestion_line(value: &Value) -> Option<String> {
         Value::Object(_) => match value["action"].as_str()? {
             "disabled" => format!("prompt suggestions: disabled (`{setting}: false`)"),
             "already_disabled" => "prompt suggestions: already disabled".to_owned(),
-            "kept" => format!(
-                "prompt suggestions: kept ({}); Claude pokes skip a pane that shows one",
-                crate::cli::setup::scalar(&value["state"])
-            ),
             _ => return None,
         },
         _ => return None,
@@ -483,13 +460,11 @@ pub(crate) fn prompt_suggestion_json(
     })
 }
 
-/// `setup claude`, after the hooks: apply the policy. `advised` means the
-/// setting is on and nothing was changed (an interactive run then asks).
+/// `setup claude`, after the hooks: apply the requested prompt-suggestion policy.
 pub(crate) fn prompt_suggestion_step(
     policy: PromptSuggestionPolicy,
     env: &SetupEnv,
     settings: &Path,
-    warnings: &mut Vec<String>,
 ) -> Result<Value, RunError> {
     let manifest = prompt_suggestion_manifest(env, settings)?;
     let error = |e| prompt_suggestion_error(e, settings);
@@ -506,47 +481,7 @@ pub(crate) fn prompt_suggestion_step(
             prompt_suggestion_json(SuggestionState::Disabled, "disabled", true)
         }
         PromptSuggestionPolicy::Keep => prompt_suggestion_json(state, "kept", recorded),
-        PromptSuggestionPolicy::Ask => {
-            warnings.push(prompt_suggestion_advice(settings));
-            prompt_suggestion_json(state, "advised", recorded)
-        }
     })
-}
-
-/// Ask for explicit interactive consent and record only a yes; otherwise keep
-/// the suggestion setting untouched. Noninteractive setup only advises.
-pub fn settle_prompt_suggestions<R: io::BufRead + ?Sized, W: Write + ?Sized>(
-    env: &SetupEnv,
-    report: &mut Value,
-    input: &mut R,
-    out: &mut W,
-) -> Result<(), RunError> {
-    if report["prompt_suggestions"]["action"] != "advised" {
-        return Ok(());
-    }
-    let settings = claude_settings(env)?;
-    writeln!(out, "{PROMPT_SUGGESTION_EXPLANATION}")?;
-    write!(out, "Disable prompt suggestions? [y/N] ")?;
-    out.flush()?;
-    let mut answer = String::new();
-    input.read_line(&mut answer)?;
-    let yes = matches!(answer.trim().to_ascii_lowercase().as_str(), "y" | "yes");
-    let advice = prompt_suggestion_advice(&settings);
-    if let Some(warnings) = report["warnings"].as_array_mut() {
-        warnings.retain(|warning| warning.as_str() != Some(advice.as_str()));
-    }
-    let suggestions = &mut report["prompt_suggestions"];
-    if yes {
-        let manifest = prompt_suggestion_manifest(env, &settings)?;
-        prompt_suggestion::disable(&settings, &manifest)
-            .map_err(|e| prompt_suggestion_error(e, &settings))?;
-        suggestions["action"] = json!("disabled");
-        suggestions["state"] = json!(SuggestionState::Disabled.as_str());
-        suggestions["set_by_setup"] = json!(true);
-    } else {
-        suggestions["action"] = json!("kept");
-    }
-    Ok(())
 }
 
 pub(crate) fn claude_remove(env: &SetupEnv) -> Result<Value, RunError> {
@@ -674,12 +609,6 @@ pub fn prompt_suggestion_status(
             value.to_string_lossy()
         ));
     }
-    if state != Ok(SuggestionState::Disabled) {
-        report["note"] = json!(
-            "Claude soft-deadline pokes skip a pane that shows a prompt suggestion; run \
-             `herdr-threads setup claude --disable-prompt-suggestions` to turn them off"
-        );
-    }
     report
 }
 
@@ -688,10 +617,8 @@ pub(crate) fn setup(
 ) -> Result<crate::harness::adapter::SetupOutcome, crate::harness::adapter::SetupFailure> {
     let policy = if request.options.get("disable-prompt-suggestions") == Some(&true) {
         PromptSuggestionPolicy::Disable
-    } else if request.options.get("keep-prompt-suggestions") == Some(&true) {
-        PromptSuggestionPolicy::Keep
     } else {
-        PromptSuggestionPolicy::Ask
+        PromptSuggestionPolicy::Keep
     };
     let hooks_only = request.options.get(HOOKS_ONLY_OPTION) == Some(&true);
     legacy_adapter_setup(Harness::Claude, request, claude_install, policy, hooks_only)
@@ -1057,7 +984,7 @@ pub(crate) fn complete_setup_status(
         Harness::Claude,
         SetupVerb::Status,
         native_binary,
-        PromptSuggestionPolicy::Ask,
+        PromptSuggestionPolicy::Keep,
     ) else {
         return;
     };

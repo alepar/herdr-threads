@@ -3002,9 +3002,10 @@ fn doctor_flags_legacy_event_registration_without_degrading() {
 }
 
 // ---------------------------------------------------------------------------
-// Claude prompt suggestions (ht-6jt). Children are never on a terminal here,
-// so the bare command is the non-interactive path; the y/N question itself is
-// covered in src/cli/setup.rs (`settle_prompt_suggestions`).
+// Claude prompt suggestions (ht-6jt, updated by ht-d5pq: ANSI-styled reads
+// handle dim suggestions automatically, so setup leaves suggestions enabled
+// by default without advising or prompting; --disable-prompt-suggestions
+// remains an explicit opt-in).
 // ---------------------------------------------------------------------------
 
 const SUGGESTION_KEY: &str = "promptSuggestionEnabled";
@@ -3013,11 +3014,10 @@ fn settings_json(s: &Scratch) -> serde_json::Value {
     serde_json::from_slice(&fs::read(s.settings()).unwrap()).unwrap()
 }
 
-/// Non-interactive `setup claude` never changes the setting: it reports
-/// `advised` and prints the explanation as a warning; nothing is asked.
-/// Kills: writing the key silently, or dropping the advice.
+/// Default `setup claude` keeps prompt suggestions untouched with no prompt,
+/// no warning, and no doctor/setup-status recommendation to disable them.
 #[test]
-fn non_interactive_setup_advises_and_leaves_prompt_suggestions() {
+fn default_setup_keeps_prompt_suggestions_without_warning_or_prompt() {
     let s = Scratch::new();
     s.harness("claude", "2.1.284 (Claude Code)");
     fs::create_dir(&s.claude_config).unwrap();
@@ -3026,20 +3026,28 @@ fn non_interactive_setup_advises_and_leaves_prompt_suggestions() {
     assert_eq!(out.status.code(), Some(0), "{}", text(&out.stderr));
     let report = text(&out.stdout);
     assert!(
-        report.contains("prompt_suggestions.action: advised\n"),
+        report.contains("prompt_suggestions.action: kept\n"),
         "{report}"
     );
     assert!(
         report.contains("prompt_suggestions.state: default (enabled)\n"),
         "{report}"
     );
-    assert!(
-        report.contains("tells it from text you typed by its dim style"),
-        "{report}"
-    );
-    assert!(report.contains("--disable-prompt-suggestions"), "{report}");
-    assert!(!text(&out.stderr).contains("[y/N]"), "never asks off a TTY");
+    assert!(!report.contains("--disable-prompt-suggestions"), "{report}");
+    assert!(!text(&out.stderr).contains("[y/N]"), "never asks");
     assert!(settings_json(&s).get(SUGGESTION_KEY).is_none());
+
+    let doctor = text(&s.run(&["doctor", "--debug"]).stdout);
+    assert!(
+        !doctor.contains("hooks.claude.prompt_suggestions.note"),
+        "{doctor}"
+    );
+    let status = json(&s.run(&["--json", "setup-status", "claude"]));
+    assert!(
+        status["prompt_suggestions"].get("note").is_none(),
+        "{status}"
+    );
+
     // unsetup restores the original bytes: nothing of the setting to revert.
     let unsetup = s.run(&["unsetup", "claude", "--json"]);
     assert_eq!(unsetup.status.code(), Some(0), "{}", text(&unsetup.stderr));
@@ -3383,10 +3391,7 @@ fn legacy_adapter_backends_reopen_owned_manifests_and_preserve_consent() {
             1
         );
         if name == "claude" {
-            assert_eq!(
-                installed.projection["prompt_suggestions"]["action"],
-                "advised"
-            );
+            assert_eq!(installed.projection["prompt_suggestions"]["action"], "kept");
             let settings: serde_json::Value =
                 serde_json::from_slice(&fs::read(s.settings()).unwrap()).unwrap();
             assert!(settings.get("promptSuggestionEnabled").is_none());
@@ -3443,11 +3448,12 @@ fn legacy_adapter_backends_reopen_owned_manifests_and_preserve_consent() {
         );
         if name == "claude" {
             assert!(
-                status
+                !status
                     .diagnostics
                     .iter()
                     .any(|d| d.code == "prompt_suggestions_advice"),
-                "adapter status must retain prompt suggestion guidance"
+                "adapter status must not advise disabling prompt suggestions: {:?}",
+                status.diagnostics
             );
         }
         if name == "codex" {

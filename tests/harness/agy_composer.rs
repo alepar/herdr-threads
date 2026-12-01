@@ -363,3 +363,79 @@ fn background_timer_status_box_below_composer_reads_composer_and_keeps_busy_and_
         ComposerRead::Text("first\nAgent(x) helper".into())
     );
 }
+
+#[test]
+fn styled_autosuggest_placeholders_and_right_hints_distinguish_drafts() {
+    use crate::harness::{composer::read_composer_with, registry::builtins, sgr};
+    let registry = builtins();
+    let agy_harness = Harness::Agent(registry.agent("agy").unwrap());
+    let rule = format!("\x1b[38;5;8m{}\x1b[0m", "─".repeat(80));
+    let plain_rule = "─".repeat(80);
+    let prompt = "\x1b[38;5;12m>\x1b[0m ";
+    let footer = "\x1b[38;5;8m? for shortcuts\x1b[0m";
+    let read_ansi = |plain_body: &str, ansi_body: &str| {
+        let plain = format!("{plain_rule}\n{plain_body}\n{plain_rule}\n? for shortcuts\n");
+        let ansi = format!("{rule}\r\n{ansi_body}\r\n{rule}\r\n{footer}\r\n");
+        let parsed = sgr::parse(&ansi).expect("valid ansi");
+        read_composer_with(registry, agy_harness, &plain, None, || {
+            Ok::<_, ()>(Some(parsed))
+        })
+        .unwrap()
+    };
+
+    // Uncaptured autosuggest/placeholder in 38;5;8, 38;5;7, 90, or dim -> Empty.
+    for style in ["\x1b[38;5;8m", "\x1b[38;5;7m", "\x1b[90m", "\x1b[2m"] {
+        assert_eq!(
+            read_ansi(
+                "> Try asking about recent changes",
+                &format!("{prompt}{style}Try asking about recent changes\x1b[0m")
+            ),
+            ComposerRead::Empty,
+            "{style:?}"
+        );
+    }
+
+    // Typed plain user draft -> Text.
+    assert_eq!(
+        read_ansi("> hello draft", &format!("{prompt}hello draft")),
+        ComposerRead::Text("hello draft".into())
+    );
+
+    // Typed plain draft on the left + clean right-aligned muted hint -> Text(left).
+    let draft_right_plain = right_align(80, "> hello draft", "2 files · /review");
+    let gap =
+        " ".repeat(80 - "> hello draft".chars().count() - "2 files · /review".chars().count());
+    let draft_right_ansi = format!("{prompt}hello draft{gap}\x1b[38;5;8m2 files · /review\x1b[0m");
+    assert_eq!(
+        read_ansi(&draft_right_plain, &draft_right_ansi),
+        ComposerRead::Text("hello draft".into())
+    );
+
+    // Ambiguous/mixed inline style (plain + inline muted not right-aligned) -> Unsafe.
+    assert!(matches!(
+        read_ansi(
+            "> hello suggestion",
+            &format!("{prompt}hello \x1b[90msuggestion\x1b[0m")
+        ),
+        ComposerRead::Unsafe { .. }
+    ));
+}
+
+#[test]
+fn wrapped_eighty_column_approval_dialog_stays_blocked() {
+    let wrapped_approval = "\
+────────────────────────────────────────────────────────────────────────────────
+Run this command?
+> 1. Yes, allow once
+  2. Yes, and always allow in this conversation for commands that start with
+     'herdr-threads --state-dir /home/example/workspace/state'
+  3. Yes, and always allow for commands that start with
+     'herdr-threads --state-dir /home/example/workspace/state' (Persist to
+     settings.json)
+  4. No, cancel
+
+  ↑/↓ Navigate · tab Amend · ctrl+g edit/expand command
+esc to cancel                                              Gemini 3.1 Pro · low
+";
+    assert_eq!(AgyComposer.screen_blocked(wrapped_approval), Some(true));
+}

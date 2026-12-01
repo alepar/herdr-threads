@@ -5238,6 +5238,7 @@ pub(crate) mod tests {
                     vec![
                         recheck_exchange(codex_agent("idle", focused)),
                         detection_exchange(screen),
+                        styled_exchange(None),
                     ],
                     None,
                     |target, _| target.bound_harness = Some("codex".into()),
@@ -5246,7 +5247,7 @@ pub(crate) mod tests {
                 result.unwrap_or_else(|error| panic!("focused={focused}: {error:?}"));
                 assert_eq!(
                     *methods.lock().unwrap(),
-                    ["pane.get", "agent.get", "agent.read"]
+                    ["pane.get", "agent.get", "agent.read", "agent.read"]
                 );
             }
         }
@@ -5258,13 +5259,18 @@ pub(crate) mod tests {
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     #[test]
     fn admit_queue_wake_refuses_modal_blocked_and_identity() {
-        for screen in [CODEX_172_MODEL_PICKER, "unknown layout"] {
+        for (screen, expected_reads) in [(CODEX_172_MODEL_PICKER, true), ("unknown layout", false)]
+        {
+            let mut exchanges = vec![
+                recheck_exchange(codex_agent("idle", false)),
+                detection_exchange(screen),
+            ];
+            if expected_reads {
+                exchanges.push(styled_exchange(None));
+            }
             let (result, methods) = cooperative_wake_submit(
                 registry::builtins(),
-                vec![
-                    recheck_exchange(codex_agent("idle", false)),
-                    detection_exchange(screen),
-                ],
+                exchanges,
                 None,
                 |target, _| target.bound_harness = Some("codex".into()),
                 |cli, target, context, _| cli.admit_queue_wake(target, true, context),
@@ -5278,10 +5284,11 @@ pub(crate) mod tests {
                 "{}",
                 error.detail
             );
-            assert_eq!(
-                *methods.lock().unwrap(),
-                ["pane.get", "agent.get", "agent.read"]
-            );
+            let mut expected = vec!["pane.get", "agent.get", "agent.read"];
+            if expected_reads {
+                expected.push("agent.read");
+            }
+            assert_eq!(*methods.lock().unwrap(), expected);
         }
         for agent in [
             codex_agent("blocked", false),
@@ -5606,6 +5613,140 @@ pub(crate) mod tests {
                 "agent.read",
                 "agent.prompt"
             ]
+        );
+    }
+
+    /// Catches Codex dim autosuggest (on composer bg) still refusing wakes, and ensures plain
+    /// typed text on the same bg continues refusing native wakes.
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[test]
+    fn codex_nudge_safety_wakes_over_dim_autosuggest_and_refuses_bg_draft() {
+        let prompt: Exchange = Box::new(|stream: &mut UnixStream, request: Value| {
+            assert_eq!(request["method"], "agent.prompt");
+            answer(
+                stream,
+                &request,
+                json!({"type":"agent_prompted","agent":codex_agent("idle", false)}),
+            );
+        });
+        let footer = "  gpt-5.4 · ~/repo";
+        let autosuggest_detection = format!("› run cargo test --locked\n\n{footer}\n");
+        let autosuggest_ansi =
+            format!("\x1b[48;2;55;54;52m› \x1b[2mrun cargo test --locked   \x1b[0m\n\n{footer}\n");
+        let (result, methods) = cooperative_wake_submit(
+            registry::builtins(),
+            vec![
+                recheck_exchange(codex_agent("idle", false)),
+                detection_exchange(autosuggest_detection),
+                styled_exchange(Some(styled_read(&autosuggest_ansi))),
+                prompt,
+            ],
+            None,
+            |target, _| target.bound_harness = Some("codex".into()),
+            |cli, target, context, _| cli.submit_prompt(target, "wake", context),
+        );
+        assert_eq!(result.unwrap(), ports::PromptOutcome::Submitted);
+        assert_eq!(
+            *methods.lock().unwrap(),
+            [
+                "pane.get",
+                "agent.get",
+                "agent.read",
+                "agent.read",
+                "agent.prompt"
+            ]
+        );
+
+        let draft_detection = format!("› check this\n\n{footer}\n");
+        let draft_ansi = format!(
+            "\x1b[48;2;55;54;52m› \x1b[0m\x1b[48;2;55;54;52mcheck this   \x1b[0m\n\n{footer}\n"
+        );
+        let (result, methods) = cooperative_wake_submit(
+            registry::builtins(),
+            vec![
+                recheck_exchange(codex_agent("idle", false)),
+                detection_exchange(draft_detection),
+                styled_exchange(Some(styled_read(&draft_ansi))),
+            ],
+            None,
+            |target, _| target.bound_harness = Some("codex".into()),
+            |cli, target, context, _| cli.submit_prompt(target, "wake", context),
+        );
+        assert_eq!(result.unwrap_err().code, ErrorCode::TargetUnsafe);
+        assert_eq!(
+            *methods.lock().unwrap(),
+            ["pane.get", "agent.get", "agent.read", "agent.read"]
+        );
+    }
+
+    /// Catches agy muted-gray autosuggest refusing native wakes, and ensures plain typed drafts
+    /// continue refusing native wakes.
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[test]
+    fn agy_nudge_safety_wakes_over_muted_autosuggest_and_refuses_plain_draft() {
+        let prompt: Exchange = Box::new(|stream: &mut UnixStream, request: Value| {
+            assert_eq!(request["method"], "agent.prompt");
+            answer(
+                stream,
+                &request,
+                json!({"type":"agent_prompted","agent":wake_agent("idle", Some("agy"), "term_1")}),
+            );
+        });
+        let rule = "─".repeat(40);
+        let autosuggest_detection =
+            format!("{rule}\n> Try asking about recent changes\n{rule}\n  footer\n");
+        let autosuggest_ansi = format!(
+            "\x1b[38;5;8m{rule}\x1b[0m\n\
+             \x1b[38;5;12m>\x1b[0m \x1b[38;5;8mTry asking about recent changes\x1b[0m\n\
+             \x1b[38;5;8m{rule}\x1b[0m\n\
+               footer\n"
+        );
+        let (result, methods) = cooperative_wake_submit(
+            registry::builtins(),
+            vec![
+                recheck_exchange(wake_agent("idle", Some("agy"), "term_1")),
+                detection_exchange(autosuggest_detection),
+                styled_exchange(Some(styled_read(&autosuggest_ansi))),
+                prompt,
+            ],
+            None,
+            |target, _| target.bound_harness = Some("agy".into()),
+            |cli, target, context, _| cli.submit_prompt(target, "wake", context),
+        );
+        assert_eq!(result.unwrap(), ports::PromptOutcome::Submitted);
+        assert_eq!(
+            *methods.lock().unwrap(),
+            [
+                "pane.get",
+                "agent.get",
+                "agent.read",
+                "agent.read",
+                "agent.prompt"
+            ]
+        );
+
+        let draft_detection = format!("{rule}\n> check this\n{rule}\n  footer\n");
+        let draft_ansi = format!(
+            "\x1b[38;5;8m{rule}\x1b[0m\n\
+             \x1b[38;5;12m>\x1b[0m check this\n\
+             \x1b[38;5;8m{rule}\x1b[0m\n\
+               footer\n"
+        );
+        let (result, methods) = cooperative_wake_submit(
+            registry::builtins(),
+            vec![
+                recheck_exchange(wake_agent("idle", Some("agy"), "term_1")),
+                detection_exchange(draft_detection),
+                styled_exchange(Some(styled_read(&draft_ansi))),
+            ],
+            None,
+            |target, _| target.bound_harness = Some("agy".into()),
+            |cli, target, context, _| cli.submit_prompt(target, "wake", context),
+        );
+        assert_eq!(result.unwrap_err().code, ErrorCode::TargetUnsafe);
+        assert_eq!(
+            *methods.lock().unwrap(),
+            ["pane.get", "agent.get", "agent.read", "agent.read"]
         );
     }
 
@@ -6145,6 +6286,7 @@ pub(crate) mod tests {
             "agy",
             vec![
                 detection_exchange(wake.clone()),
+                styled_exchange(None),
                 clear_exchange(),
                 detection_exchange(AGY_EMPTY),
             ],
@@ -6152,15 +6294,23 @@ pub(crate) mod tests {
         assert!(cleared.unwrap());
         assert_eq!(
             methods,
-            ["pane.get", "agent.read", "pane.send_keys", "agent.read"]
+            [
+                "pane.get",
+                "agent.read",
+                "agent.read",
+                "pane.send_keys",
+                "agent.read"
+            ]
         );
 
         let (cleared, methods) = clear_wake_as(
             "agy",
             vec![
                 detection_exchange(wake.clone()),
+                styled_exchange(None),
                 clear_exchange(),
                 detection_exchange(wake.clone()),
+                styled_exchange(None),
                 clear_exchange(),
                 detection_exchange(AGY_EMPTY),
             ],
@@ -6173,10 +6323,15 @@ pub(crate) mod tests {
             format!("{}x", crate::notification::policy::WAKE_UP),
             "hello draft".to_owned(),
         ] {
-            let (cleared, methods) =
-                clear_wake_as("agy", vec![detection_exchange(agy_holding(&held))]);
+            let (cleared, methods) = clear_wake_as(
+                "agy",
+                vec![
+                    detection_exchange(agy_holding(&held)),
+                    styled_exchange(None),
+                ],
+            );
             assert!(!cleared.unwrap(), "{held}");
-            assert_eq!(methods, ["pane.get", "agent.read"], "{held}");
+            assert_eq!(methods, ["pane.get", "agent.read", "agent.read"], "{held}");
         }
 
         // Still the wake after every allowed press: give up without a further key.
@@ -6184,10 +6339,13 @@ pub(crate) mod tests {
             "agy",
             vec![
                 detection_exchange(wake.clone()),
+                styled_exchange(None),
                 clear_exchange(),
                 detection_exchange(wake.clone()),
+                styled_exchange(None),
                 clear_exchange(),
-                detection_exchange(wake),
+                detection_exchange(wake.clone()),
+                styled_exchange(None),
             ],
         );
         assert!(!cleared.unwrap());

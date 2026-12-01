@@ -7,6 +7,35 @@
 //! unparsable (`None`), and so does a screen without a single SGR sequence:
 //! a reader that cannot be sure it sees the styles keeps the plain read.
 
+/// An ANSI SGR foreground, background or underline colour.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Color {
+    /// Standard (`30..=37` / `40..=47` => `0..=7`) or bright (`90..=97` / `100..=107` => `8..=15`)
+    /// palette slot.
+    Standard(u8),
+    /// 256-colour indexed palette (`38;5;n` / `48;5;n` / `58;5;n`).
+    Indexed(u8),
+    /// 24-bit RGB colour (`38;2;r;g;b` / `48;2;r;g;b` / `58;2;r;g;b`).
+    Rgb(u8, u8, u8),
+}
+
+impl Color {
+    /// Muted gray palette or neutral mid-gray RGB colours used for placeholders,
+    /// hints and autosuggest (never bright white or chromatic text).
+    pub fn is_muted_gray(self) -> bool {
+        match self {
+            Self::Standard(7 | 8) => true,
+            Self::Indexed(7 | 8 | 59 | 102 | 145 | 238..=250) => true,
+            Self::Rgb(r, g, b) => {
+                let min = r.min(g).min(b);
+                let max = r.max(g).max(b);
+                max - min <= 12 && (70..=190).contains(&r)
+            }
+            Self::Standard(_) | Self::Indexed(_) => false,
+        }
+    }
+}
+
 /// The attributes in effect for one character. `dim` is SGR 2; every other
 /// attribute and any foreground, background or underline colour is tracked
 /// separately so its own reset (22, 23, 39, ...) clears only it.
@@ -21,15 +50,21 @@ pub struct Style {
     hidden: bool,
     strike: bool,
     overline: bool,
-    fg: bool,
-    bg: bool,
-    underline_colour: bool,
+    fg: Option<Color>,
+    bg: Option<Color>,
+    underline_colour: Option<Color>,
 }
 
 impl Style {
     /// No attribute and no colour: the terminal's default rendition.
     pub fn is_plain(&self) -> bool {
         *self == Self::default()
+    }
+
+    /// Default rendition ignoring only background colour (e.g. typed text inside
+    /// a composer with an active background colour).
+    pub fn is_plain_ignoring_bg(&self) -> bool {
+        Self { bg: None, ..*self } == Self::default()
     }
 
     /// SGR 2 and nothing else.
@@ -41,6 +76,36 @@ impl Style {
             }
     }
 
+    /// SGR 2 and nothing else besides an optional background colour.
+    pub fn is_dim_ignoring_bg(&self) -> bool {
+        Self { bg: None, ..*self }
+            == Self {
+                dim: true,
+                ..Self::default()
+            }
+    }
+
+    /// Foreground is a muted gray without emphasis/inversion/underline attributes.
+    pub fn is_muted_fg(&self) -> bool {
+        !self.bold
+            && !self.underline
+            && !self.blink
+            && !self.inverse
+            && !self.hidden
+            && !self.strike
+            && !self.overline
+            && self.underline_colour.is_none()
+            && self.fg.is_some_and(Color::is_muted_gray)
+    }
+
+    pub fn fg(&self) -> Option<Color> {
+        self.fg
+    }
+
+    pub fn bg(&self) -> Option<Color> {
+        self.bg
+    }
+
     pub fn is_dim(&self) -> bool {
         self.dim
     }
@@ -49,66 +114,99 @@ impl Style {
         self.italic
     }
 
+    fn parse_colon_extended(fields: &[&str]) -> Option<Color> {
+        match fields.get(1).copied()? {
+            "5" if fields.len() == 3 => Some(Color::Indexed(fields[2].parse().ok()?)),
+            "2" if fields.len() == 5 => Some(Color::Rgb(
+                fields[2].parse().ok()?,
+                fields[3].parse().ok()?,
+                fields[4].parse().ok()?,
+            )),
+            "2" if fields.len() == 6 => Some(Color::Rgb(
+                fields[3].parse().ok()?,
+                fields[4].parse().ok()?,
+                fields[5].parse().ok()?,
+            )),
+            _ => None,
+        }
+    }
+
     /// Applies one SGR parameter list; `None` on a code this reader does not know.
     fn apply(&mut self, params: &str) -> Option<()> {
-        // `38:2:r:g:b` (colon sub-parameters) is one parameter.
-        let mut codes = params.split(';').map(|param| {
-            let head = param.split(':').next().unwrap_or_default();
-            let sub = param.contains(':');
-            (
-                if head.is_empty() {
-                    Some(0)
+        // `38:2:r:g:b` (colon sub-parameters) is one `;`-delimited item.
+        let mut items = params.split(';');
+        while let Some(item) = items.next() {
+            if item.contains(':') {
+                let fields: Vec<&str> = item.split(':').collect();
+                let code = if fields[0].is_empty() {
+                    0
                 } else {
-                    head.parse::<u16>().ok()
-                },
-                sub,
-            )
-        });
-        while let Some((code, sub)) = codes.next() {
-            match code? {
-                0 => *self = Self::default(),
-                1 => self.bold = true,
-                2 => self.dim = true,
-                3 => self.italic = true,
-                4 | 21 => self.underline = true,
-                5 | 6 => self.blink = true,
-                7 => self.inverse = true,
-                8 => self.hidden = true,
-                9 => self.strike = true,
-                22 => (self.bold, self.dim) = (false, false),
-                23 => self.italic = false,
-                24 => self.underline = false,
-                25 => self.blink = false,
-                27 => self.inverse = false,
-                28 => self.hidden = false,
-                29 => self.strike = false,
-                30..=37 | 90..=97 => self.fg = true,
-                39 => self.fg = false,
-                40..=47 | 100..=107 => self.bg = true,
-                49 => self.bg = false,
-                53 => self.overline = true,
-                55 => self.overline = false,
-                59 => self.underline_colour = false,
+                    fields[0].parse::<u16>().ok()?
+                };
+                match code {
+                    38 => self.fg = Some(Self::parse_colon_extended(&fields)?),
+                    48 => self.bg = Some(Self::parse_colon_extended(&fields)?),
+                    58 => self.underline_colour = Some(Self::parse_colon_extended(&fields)?),
+                    _ => self.apply_simple(code)?,
+                }
+                continue;
+            }
+            let code = if item.is_empty() {
+                0
+            } else {
+                item.parse::<u16>().ok()?
+            };
+            match code {
                 extended @ (38 | 48 | 58) => {
-                    // `;`-separated: `5;n` or `2;r;g;b` follow as their own parameters.
-                    if !sub {
-                        let arguments = match codes.next()?.0? {
-                            5 => 1,
-                            2 => 3,
-                            _ => return None,
-                        };
-                        for _ in 0..arguments {
-                            codes.next()?.0?;
-                        }
-                    }
+                    let color = match items.next()?.parse::<u16>().ok()? {
+                        5 => Color::Indexed(items.next()?.parse().ok()?),
+                        2 => Color::Rgb(
+                            items.next()?.parse().ok()?,
+                            items.next()?.parse().ok()?,
+                            items.next()?.parse().ok()?,
+                        ),
+                        _ => return None,
+                    };
                     match extended {
-                        38 => self.fg = true,
-                        48 => self.bg = true,
-                        _ => self.underline_colour = true,
+                        38 => self.fg = Some(color),
+                        48 => self.bg = Some(color),
+                        _ => self.underline_colour = Some(color),
                     }
                 }
-                _ => return None,
+                _ => self.apply_simple(code)?,
             }
+        }
+        Some(())
+    }
+
+    fn apply_simple(&mut self, code: u16) -> Option<()> {
+        match code {
+            0 => *self = Self::default(),
+            1 => self.bold = true,
+            2 => self.dim = true,
+            3 => self.italic = true,
+            4 | 21 => self.underline = true,
+            5 | 6 => self.blink = true,
+            7 => self.inverse = true,
+            8 => self.hidden = true,
+            9 => self.strike = true,
+            22 => (self.bold, self.dim) = (false, false),
+            23 => self.italic = false,
+            24 => self.underline = false,
+            25 => self.blink = false,
+            27 => self.inverse = false,
+            28 => self.hidden = false,
+            29 => self.strike = false,
+            30..=37 => self.fg = Some(Color::Standard((code - 30) as u8)),
+            90..=97 => self.fg = Some(Color::Standard((code - 90 + 8) as u8)),
+            39 => self.fg = None,
+            40..=47 => self.bg = Some(Color::Standard((code - 40) as u8)),
+            100..=107 => self.bg = Some(Color::Standard((code - 100 + 8) as u8)),
+            49 => self.bg = None,
+            53 => self.overline = true,
+            55 => self.overline = false,
+            59 => self.underline_colour = None,
+            _ => return None,
         }
         Some(())
     }
@@ -231,5 +329,47 @@ mod tests {
         ] {
             assert_eq!(parse(screen), None, "{screen:?}");
         }
+    }
+
+    #[test]
+    fn distinct_colors_and_predicates_work_across_representations() {
+        let gray_vs_red = styles("\x1b[38;5;8ma\x1b[38;5;1mb\x1b[90mc\x1b[31md\n");
+        assert_ne!(gray_vs_red[0].1, gray_vs_red[1].1);
+        assert_ne!(gray_vs_red[2].1, gray_vs_red[3].1);
+        assert_ne!(gray_vs_red[0].1, gray_vs_red[2].1);
+        assert_eq!(gray_vs_red[0].1.fg(), Some(Color::Indexed(8)));
+        assert_eq!(gray_vs_red[1].1.fg(), Some(Color::Indexed(1)));
+        assert_eq!(gray_vs_red[2].1.fg(), Some(Color::Standard(8)));
+        assert_eq!(gray_vs_red[3].1.fg(), Some(Color::Standard(1)));
+        assert!(gray_vs_red[0].1.is_muted_fg());
+        assert!(!gray_vs_red[1].1.is_muted_fg());
+        assert!(gray_vs_red[2].1.is_muted_fg());
+        assert!(!gray_vs_red[3].1.is_muted_fg());
+
+        // Composer bg on dim autosuggest vs plain draft (Codex capture pattern).
+        let codex = styles("\x1b[2m\x1b[48;2;55;54;52ma\x1b[0m\x1b[48;2;55;54;52mb\n");
+        assert!(codex[0].1.is_dim_ignoring_bg());
+        assert!(!codex[0].1.is_dim_only());
+        assert!(!codex[0].1.is_plain_ignoring_bg());
+        assert_eq!(codex[0].1.bg(), Some(Color::Rgb(55, 54, 52)));
+        assert!(codex[1].1.is_plain_ignoring_bg());
+        assert!(!codex[1].1.is_plain());
+        assert!(!codex[1].1.is_dim_ignoring_bg());
+
+        // Bold/chromatic fg never counts as muted gray, and bright white/blue don't either.
+        let non_muted = styles(
+            "\x1b[1;90ma\x1b[0m\x1b[38;5;12mb\x1b[97mc\x1b[38;2;255;255;255md\x1b[38:5:7me\x1b[38;2;128;128;128mf\n",
+        );
+        assert!(!non_muted[0].1.is_muted_fg());
+        assert!(!non_muted[1].1.is_muted_fg());
+        assert!(!non_muted[2].1.is_muted_fg());
+        assert!(!non_muted[3].1.is_muted_fg());
+        assert!(non_muted[4].1.is_muted_fg());
+        assert!(non_muted[5].1.is_muted_fg());
+
+        // Out-of-range channel/index values are rejected.
+        assert_eq!(parse("\x1b[38;5;256mx\n"), None);
+        assert_eq!(parse("\x1b[38;2;1;2;256mx\n"), None);
+        assert_eq!(parse("\x1b[38:5:256mx\n"), None);
     }
 }

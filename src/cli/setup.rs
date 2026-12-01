@@ -165,17 +165,16 @@ impl PaneEnvPolicy {
 }
 
 /// `setup claude`: whether to set Claude's [`claude::PROMPT_SUGGESTION_SETTING`]
-/// to `false` (ht-6jt). Setup never changes it silently.
+/// to `false` (ht-6jt). Default is `Keep` because ANSI-styled composer reads
+/// distinguish dim prompt suggestions from typed drafts on Herdr and tmux.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum PromptSuggestionPolicy {
-    /// Ask on an interactive terminal ([`settle_prompt_suggestions`]);
-    /// otherwise only advise (report and warning, no change).
+    /// Leave it untouched without asking or advising (default, and
+    /// `--keep-prompt-suggestions`).
     #[default]
-    Ask,
+    Keep,
     /// `--disable-prompt-suggestions`: set it `false` without asking.
     Disable,
-    /// `--keep-prompt-suggestions`: leave it, without asking or advising.
-    Keep,
 }
 
 /// The setup option behind `setup <harness> --hooks-only`; the adapter that declares it through
@@ -543,9 +542,7 @@ pub fn run<W: Write>(
     let env = SetupEnv::from_process(output, site)?;
     let mut report = execute(request, &env)?;
     if request.verb == SetupVerb::Install
-        && (request.prompt_suggestions == PromptSuggestionPolicy::Ask
-            || request.permissions == PermissionPolicy::Ask
-            || request.pane_env == PaneEnvPolicy::Ask)
+        && (request.permissions == PermissionPolicy::Ask || request.pane_env == PaneEnvPolicy::Ask)
         && interactive()
     {
         let registry = crate::harness::registry::builtins();
@@ -632,14 +629,8 @@ pub fn execute(request: &SetupRequest, env: &SetupEnv) -> Result<Value, RunError
         .map_err(|e| invalid(e.to_string()))?;
     let snapshot = env.snapshot();
     let mut options = crate::harness::adapter::SetupOptions::new();
-    match request.prompt_suggestions {
-        PromptSuggestionPolicy::Disable => {
-            options.insert("disable-prompt-suggestions".into(), true);
-        }
-        PromptSuggestionPolicy::Keep => {
-            options.insert("keep-prompt-suggestions".into(), true);
-        }
-        _ => {}
+    if request.prompt_suggestions == PromptSuggestionPolicy::Disable {
+        options.insert("disable-prompt-suggestions".into(), true);
     }
     if request.hooks_only {
         options.insert(HOOKS_ONLY_OPTION.into(), true);
@@ -817,9 +808,7 @@ pub fn run_all<W: Write>(
     let env = SetupEnv::from_process(output, site)?;
     let mut report = execute_all(verb, prompt_suggestions, permissions, pane_env, &env)?;
     if verb == SetupVerb::Install
-        && (prompt_suggestions == PromptSuggestionPolicy::Ask
-            || permissions == PermissionPolicy::Ask
-            || pane_env == PaneEnvPolicy::Ask)
+        && (permissions == PermissionPolicy::Ask || pane_env == PaneEnvPolicy::Ask)
         && interactive()
         && let Some(entries) = report["harnesses"].as_array_mut()
     {
@@ -1010,10 +999,14 @@ pub fn execute_all_registered_with(
         for option in registration.setup_options() {
             let enabled = match option.name {
                 "disable-prompt-suggestions" => {
-                    prompt_suggestions == PromptSuggestionPolicy::Disable
+                    verb == SetupVerb::Install
+                        && prompt_suggestions == PromptSuggestionPolicy::Disable
                 }
-                "keep-prompt-suggestions" => prompt_suggestions == PromptSuggestionPolicy::Keep,
-                name => permissions.option() == Some(name) || pane_env.option() == Some(name),
+                "keep-prompt-suggestions" => false,
+                name => {
+                    verb == SetupVerb::Install
+                        && (permissions.option() == Some(name) || pane_env.option() == Some(name))
+                }
             };
             if enabled {
                 options.insert(option.name.into(), true);
@@ -1473,9 +1466,12 @@ mod tests {
         fs::remove_dir_all(&dir).unwrap();
     }
 
-    /// An isolated state directory and Claude config dir, with `settings`
-    /// as the user settings, and an `advised` install report for them.
-    fn suggestion_fixture(settings: &[u8]) -> (PathBuf, SetupEnv, Value) {
+    /// An isolated state directory and Claude config dir with `settings`
+    /// as user settings, and a `prompt_suggestion_step` report for `policy`.
+    fn suggestion_fixture(
+        settings: &[u8],
+        policy: PromptSuggestionPolicy,
+    ) -> (PathBuf, SetupEnv, Value) {
         let root = crate::test_support::scratch::temp_path(format!(
             "setup-suggestions-{}",
             uuid::Uuid::new_v4()
@@ -1487,40 +1483,37 @@ mod tests {
         env.config_roots
             .insert("claude".into(), root.join("claude"));
         let path = root.join("claude/settings.json");
-        let mut warnings = Vec::new();
         let report = json!({
-            "prompt_suggestions": prompt_suggestion_step(
-                PromptSuggestionPolicy::Ask, &env, &path, &mut warnings
-            )
-            .unwrap(),
-            "warnings": warnings,
+            "prompt_suggestions": prompt_suggestion_step(policy, &env, &path).unwrap(),
         });
         (root, env, report)
     }
 
-    fn settle(env: &SetupEnv, report: &mut Value, answer: &str) -> String {
-        let mut out = Vec::new();
-        settle_prompt_suggestions(env, report, &mut io::Cursor::new(answer), &mut out).unwrap();
-        String::from_utf8(out).unwrap()
+    /// Default policy keeps user settings untouched without warnings or consent prompts.
+    #[test]
+    fn default_keep_leaves_settings_untouched_without_warnings() {
+        let (root, env, report) =
+            suggestion_fixture(b"{\"model\":\"x\"}", PromptSuggestionPolicy::default());
+        assert_eq!(report["prompt_suggestions"]["action"], "kept");
+        assert_eq!(report["prompt_suggestions"]["set_by_setup"], false);
+        let settings = root.join("claude/settings.json");
+        assert_eq!(fs::read(&settings).unwrap(), b"{\"model\":\"x\"}");
+        assert!(
+            !prompt_suggestion_manifest(&env, &settings)
+                .unwrap()
+                .exists()
+        );
+        fs::remove_dir_all(root).unwrap();
     }
 
-    /// Interactive yes: the explanation and `[y/N]` are printed, the key is
-    /// written false and recorded (so unsetup can revert it), and the advice
-    /// warning is dropped. Kills: writing without a yes, not recording.
+    /// Explicit `--disable-prompt-suggestions` sets the key false and records it so unsetup can
+    /// revert it byte for byte.
     #[test]
-    fn interactive_yes_disables_and_records() {
-        let (root, env, mut report) = suggestion_fixture(b"{\"model\":\"x\"}");
-        assert_eq!(report["prompt_suggestions"]["action"], "advised");
-        assert_eq!(report["warnings"].as_array().unwrap().len(), 1);
-        let asked = settle(&env, &mut report, "y\n");
-        assert!(asked.contains(PROMPT_SUGGESTION_EXPLANATION), "{asked}");
-        assert!(
-            asked.ends_with("Disable prompt suggestions? [y/N] "),
-            "{asked}"
-        );
+    fn explicit_disable_writes_false_and_revert_restores_bytes() {
+        let (root, env, report) =
+            suggestion_fixture(b"{\"model\":\"x\"}", PromptSuggestionPolicy::Disable);
         assert_eq!(report["prompt_suggestions"]["action"], "disabled");
         assert_eq!(report["prompt_suggestions"]["set_by_setup"], true);
-        assert_eq!(report["warnings"], json!([]));
         let settings = root.join("claude/settings.json");
         let value: Value = serde_json::from_slice(&fs::read(&settings).unwrap()).unwrap();
         assert_eq!(
@@ -1536,35 +1529,20 @@ mod tests {
         fs::remove_dir_all(root).unwrap();
     }
 
-    /// Interactive no (and the default: an empty answer or end of input)
-    /// keeps the setting untouched. Kills: treating anything but y/yes as yes.
+    /// An existing `false` is reported `already_disabled` and never recorded for revert.
     #[test]
-    fn interactive_no_and_default_keep() {
-        for answer in ["n\n", "\n", "", "maybe\n"] {
-            let (root, env, mut report) = suggestion_fixture(b"{}");
-            settle(&env, &mut report, answer);
-            assert_eq!(report["prompt_suggestions"]["action"], "kept", "{answer:?}");
-            assert_eq!(report["warnings"], json!([]));
-            assert_eq!(fs::read(root.join("claude/settings.json")).unwrap(), b"{}");
-            assert!(
-                !prompt_suggestion_manifest(&env, &root.join("claude/settings.json"))
-                    .unwrap()
-                    .exists()
-            );
-            fs::remove_dir_all(root).unwrap();
-        }
-        let (root, env, mut report) = suggestion_fixture(b"{}");
-        settle(&env, &mut report, "YES\n");
-        assert_eq!(report["prompt_suggestions"]["action"], "disabled");
-        fs::remove_dir_all(root).unwrap();
-    }
-
-    /// Nothing is asked when the setting is already false or a flag decided.
-    #[test]
-    fn no_question_unless_advised() {
-        let (root, env, mut report) = suggestion_fixture(b"{\"promptSuggestionEnabled\":false}");
+    fn already_disabled_reports_without_recording() {
+        let (root, env, report) = suggestion_fixture(
+            b"{\"promptSuggestionEnabled\":false}",
+            PromptSuggestionPolicy::Disable,
+        );
         assert_eq!(report["prompt_suggestions"]["action"], "already_disabled");
-        assert_eq!(settle(&env, &mut report, "y\n"), "");
+        assert_eq!(report["prompt_suggestions"]["set_by_setup"], false);
+        assert!(
+            !prompt_suggestion_manifest(&env, &root.join("claude/settings.json"))
+                .unwrap()
+                .exists()
+        );
         fs::remove_dir_all(root).unwrap();
     }
 }
@@ -1710,10 +1688,7 @@ pub(crate) use crate::harness::setup::legacy::user_inspection;
 
 #[cfg(test)]
 use crate::harness::{
-    claude::setup::{
-        PROMPT_SUGGESTION_EXPLANATION, prompt_suggestion_manifest, prompt_suggestion_step,
-        settle_prompt_suggestions,
-    },
+    claude::setup::{prompt_suggestion_manifest, prompt_suggestion_step},
     codex::setup::{
         codex_home_from, codex_layer_paths, codex_layer_paths_with, observe_codex_layer, snake,
         toml_hook_events,

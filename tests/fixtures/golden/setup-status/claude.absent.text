@@ -41,7 +41,6 @@ permissions.ask: []
 permissions.manifest: <root>/state/setup/claude-permissions-<hash32>.json
 permissions.pre_existing: []
 permissions.state: not_installed
-prompt_suggestions.note: Claude soft-deadline pokes skip a pane that shows a prompt suggestion; run `herdr-threads setup claude --disable-prompt-suggestions` to turn them off
 prompt_suggestions.set_by_setup: false
 prompt_suggestions.setting: promptSuggestionEnabled
 prompt_suggestions.state: default (enabled)
