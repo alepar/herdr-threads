@@ -594,11 +594,12 @@ pub(super) fn rebind_unresolved_seat(
     }
     crate::store::continuity_keys::clear_conflict_on_target(tx, host, target)?;
     reversible::delete_row(tx, seat)?;
-    tx.execute(
-        "UPDATE occupant_bindings SET ended_at=?1 WHERE seat_id=?2 AND ended_at IS NULL",
-        params![at.0, seat.as_str()],
-    )
-    .map_err(store_error)?;
+    crate::store::bindings::end_open_bindings(
+        tx,
+        seat,
+        crate::store::bindings::DisconnectReason::SeatRebound,
+        at,
+    )?;
     catch_up::supersede_ended_bindings(tx, seat, at)?;
     tx.execute(
         "DELETE FROM warning_offer WHERE seat_id=?1",

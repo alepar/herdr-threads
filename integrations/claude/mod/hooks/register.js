@@ -577,18 +577,22 @@ export function createCore(io) {
         persistTurns()
       }
       const items = S.queue.filter((q) => !passive(q) && !q.inflight && q.run === S.run && !predHas(q.id))
-      if (!(items.length || S.turns.wake) || S.submitInflight) return
+      if (!(items.length || S.turns.wake) || S.submitInflight || S.appendInflight) return
       if (busy()) return
       const ids = items.map((i) => i.id)
       if (io.now() < S.submitBackoffUntil) return held('backoff', ids)
       if (S.turns.abortHoldSince != null) return held('post_abort', ids)
-      let box = { text: '' }
+      let box
+      let readFailed = false
       try {
         box = await io.promptRead()
-      } catch {}
-      if (S.disposed || !S.live || S.submitInflight || busy()) return
+      } catch {
+        readFailed = true
+      }
+      if (S.disposed || !S.live || S.submitInflight || S.appendInflight || busy()) return
       if (S.turns.abortHoldSince != null) return held('post_abort', ids)
-      if (box && box.text !== '') {
+      if (readFailed || !box || typeof box.text !== 'string') return held('prompt_read_failed', ids)
+      if (box.text !== '') {
         if (S.draftSince == null) S.draftSince = io.now()
         if (io.now() - S.draftSince < DRAFT_WAIT_MS) return held('draft', ids)
       }
@@ -617,6 +621,12 @@ export function createCore(io) {
   async function deliverIdle(batch, gen) {
     const bids = batch.map((i) => i.id)
     if (batch.text) {
+      if (S.appendInflight) {
+        S.submitInflight = false
+        releaseBatch(batch)
+        return
+      }
+      S.appendInflight = true
       let p
       try {
         p = Promise.resolve(io.append(batch.text))
@@ -631,6 +641,7 @@ export function createCore(io) {
       if (S.disposed) return
       // a resolution from before a session change touches nothing
       if (gen !== S.gen) return
+      S.appendInflight = false
       releaseBatch(batch)
       if (r.missing) {
         S.submitInflight = false
@@ -649,6 +660,8 @@ export function createCore(io) {
       S.turns.wake = { sid: S.sid, at: io.now() }
       persistTurns()
       await S.stateChain
+      if (S.disposed || gen !== S.gen) return
+      void pumpLazy()
     }
     if (S.disposed || gen !== S.gen) return
     // Every gate the write may have changed is checked again. A bail submits nothing; the wake stays pending.
@@ -722,19 +735,26 @@ export function createCore(io) {
         (err) => (err && err.apiMissing ? { missing: true } : { deny: `error:${String(err)}` }),
       )
       .then((r) => {
-        if (gen !== S.gen) return
+        if (S.disposed || gen !== S.gen) return false
         S.appendInflight = false
         releaseBatch(batch)
-        if (r.missing) return goInert()
+        if (r.missing) {
+          goInert()
+          return false
+        }
         if (r.deny !== undefined) {
           discardStale(batch, 'late_deny')
           S.appendBackoffUntil = io.now() + DROP_BACKOFF_MS
           ledger('refused', { ids, via: 'append', reason: `deny:${r.deny}` })
-          return
+          return false
         }
-        return completeBatch(batch, 'append', rowOf(r))
+        return Promise.resolve(completeBatch(batch, 'append', rowOf(r))).then(() => true)
       })
-      .then(() => pumpLazy())
+      .then((cont) => {
+        if (S.disposed || gen !== S.gen) return
+        if (cont) void pumpLazy()
+        if (cont || S.turns.wake) void pump()
+      })
   }
 
   // ---- predecessor submit (reload mid-submit, ht-j16.29) -----------------
@@ -1024,7 +1044,13 @@ export function createCore(io) {
     S.settleUntil = 0
     S.provisional = []
     S.heldProv = []
+    S.turns.open = []
+    S.turns.assumedBusy = false
+    S.turns.abortHoldSince = null
     S.turns.provisional = []
+    if (reason === 'clear') S.turns.wake = null
+    S.turnRejected = false
+    persistTurns()
     for (const it of S.queue) it.inflight = false
     dropQueued(`session_end:${reason}`)
     S.stopped = false

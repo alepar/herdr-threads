@@ -1227,3 +1227,94 @@ test('the watch spawner splits JSON lines and reports the exit code', async () =
   assert.deepEqual(lines, ['a', 'b'])
   assert.equal(code, 2)
 })
+
+// ---- ht-s7mv regressions ---------------------------------------------------------------------
+
+test('onCompacted serializes append with pump() via S.appendInflight', async () => {
+  const h = await harness().boot(A)
+  h.hookReply = (event, p) => ({ code: 0, stdout: p.source === 'compact' ? '<compact re-entry>' : CHECKIN })
+  let release
+  const gate = new Promise((r) => { release = r })
+  const origPrompt = h.client.session.prompt
+  let hold = true
+  h.client.session.prompt = async (args) => {
+    if (hold) {
+      hold = false
+      await gate
+    }
+    return origPrompt(args)
+  }
+  const linePromise = h.line(msg('m1'))
+  await flush()
+  // pump()'s append is in flight; compaction must wait rather than overlap prompt()
+  const compactPromise = h.core.onEvent({ type: 'session.compacted', properties: { sessionID: A } })
+  await flush()
+  assert.equal(h.appends().length, 0)
+  release()
+  await linePromise
+  await compactPromise
+  await flush()
+  assert.equal(h.appends().length, 2)
+  assert.ok(h.appends().some((a) => a.text.includes('body of m1')))
+  assert.ok(h.appends().some((a) => a.text === '<compact re-entry>'))
+
+  // Reverse direction: onCompacted's append in flight holds pump()'s append until done
+  const h2 = await harness().boot(A)
+  h2.hookReply = (event, p) => ({ code: 0, stdout: p.source === 'compact' ? '<compact re-entry>' : CHECKIN })
+  let release2
+  const gate2 = new Promise((r) => { release2 = r })
+  const origPrompt2 = h2.client.session.prompt
+  let hold2 = true
+  h2.client.session.prompt = async (args) => {
+    if (hold2) {
+      hold2 = false
+      await gate2
+    }
+    return origPrompt2(args)
+  }
+  h2.core.onEvent({ type: 'session.compacted', properties: { sessionID: A } })
+  await flush()
+  await h2.line(msg('m2'))
+  assert.equal(h2.appends().length, 0)
+  release2()
+  await flush()
+  assert.equal(h2.appends().length, 2)
+})
+
+test('maybeWake retries boundedly when promptAsync resolves without starting a turn', async () => {
+  const h = await harness().boot(A)
+  await h.line(waking('m1'))
+  assert.equal(h.wakes().length, 1)
+  // Within the settle window, idle does not double-wake
+  await h.idle(A)
+  await h.core.onTick()
+  assert.equal(h.wakes().length, 1)
+  // After WAKE_SETTLE_MS without turn-start evidence, onTick retries
+  h.t += 10_000
+  await h.core.onTick()
+  assert.equal(h.wakes().length, 2)
+  // Retries are bounded so a dead promptAsync never loops forever
+  for (let i = 0; i < 5; i++) {
+    h.t += 10_000
+    await h.core.onTick()
+  }
+  assert.equal(h.wakes().length, 3)
+  assert.ok(h.ledger.some((e) => e.reason === 'wake_unconfirmed'))
+
+  // When turn-start evidence arrives (e.g. session.status busy), no retry fires after settle
+  const h2 = await harness().boot(A)
+  await h2.line(waking('m2'))
+  assert.equal(h2.wakes().length, 1)
+  await h2.busy(A)
+  await h2.idle(A)
+  h2.t += 30_000
+  await h2.core.onTick()
+  assert.equal(h2.wakes().length, 1)
+})
+
+test('opencode STOP_REASONS does not treat not_claude as a terminal stop reason', async () => {
+  const h = await harness().boot(A)
+  await h.line(statusLine('refused', 'not_claude', 3))
+  h.watch().cb.exit(3)
+  assert.equal(h.core.snapshot().stopped, false)
+})

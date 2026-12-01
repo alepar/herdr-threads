@@ -1976,6 +1976,7 @@ mod liveness {
             (DisconnectReason::Superseded, "superseded"),
             (DisconnectReason::SeatRetired, "seat_retired"),
             (DisconnectReason::SeatUnresolved, "seat_unresolved"),
+            (DisconnectReason::SeatRebound, "seat_rebound"),
             (DisconnectReason::Replaced, "replaced"),
         ];
         for (i, (why, text)) in all.into_iter().enumerate() {

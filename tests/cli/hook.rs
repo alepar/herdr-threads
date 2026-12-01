@@ -7186,6 +7186,83 @@ mod mod_channel_live {
         let context = stdout(&ev, &done);
         assert!(context.contains("receipts=1 [A@t1]"), "{context}");
     }
+
+    // Kills (ht-s7mv): Codex Stop (`turn_end: true`, `EventKind::Tool`) passing `coalesce: true`
+    // to `tool_boundary_check_in` after `TurnEndDue` returned `due: true`, so an attention mark
+    // already stored earlier in the turn suppresses the owed continuation item.
+    #[test]
+    fn codex_turn_end_due_emits_despite_existing_attention_mark() {
+        struct StopDaemon {
+            inner: Daemon,
+        }
+        impl LocalClient for StopDaemon {
+            fn supports_capability(&self, name: &str, budget: &CallBudget) -> bool {
+                name == crate::protocol::capabilities::TURN_END_DUE
+                    || self.inner.supports_capability(name, budget)
+            }
+            fn call_with_output(
+                &self,
+                command: Command,
+                output: &crate::protocol::output::OutputSpec,
+                budget: &CallBudget,
+            ) -> Result<CommandResult, ApiError> {
+                self.inner.call_with_output(command, output, budget)
+            }
+            fn call(
+                &self,
+                command: Command,
+                budget: &CallBudget,
+            ) -> Result<CommandResult, ApiError> {
+                match command {
+                    Command::TurnEndDue(_) => Ok(CommandResult::TurnEndDue { due: true }),
+                    other => self.inner.call(other, budget),
+                }
+            }
+        }
+        let pane = Pane::new();
+        let daemon = StopDaemon {
+            inner: Daemon::default(),
+        };
+        let mut user_prompt = LifecycleEvent {
+            harness: crate::harness::context::Harness::Codex,
+            source: "UserPromptSubmit".into(),
+            kind: EventKind::Tool,
+            native_session: Some("sess-codex-stop".into()),
+            role: Role::TopLevel,
+            event_id: uuid::Uuid::new_v4().to_string(),
+            capability: Capability::SourceSupported,
+            agent_id: None,
+            auxiliary_session: false,
+        };
+        let first = pane
+            .call(&daemon)
+            .check_in_seat(&user_prompt, &seat(), 0)
+            .map_err(describe)
+            .expect("UserPromptSubmit check-in");
+        first
+            .attention
+            .expect("first boundary seeds attention mark")
+            .commit()
+            .unwrap();
+        assert!(first.summary.is_some());
+
+        // Now Stop arrives in the same turn with TurnEndDue { due: true } and the same digest token.
+        user_prompt.source = "Stop".into();
+        user_prompt.event_id = uuid::Uuid::new_v4().to_string();
+        let mut call = pane.call(&daemon);
+        call.turn_end = true;
+        let stop = call
+            .check_in_seat(&user_prompt, &seat(), 1)
+            .map_err(describe)
+            .expect("Stop check-in");
+        assert!(
+            stop.summary
+                .as_deref()
+                .is_some_and(|s| s.contains("receipts=1 [A@t1]")),
+            "due turn_end must emit owed item instead of coalescing on attention_mark: {:?}",
+            stop.summary
+        );
+    }
 }
 
 // Generic composition must deliver canonical routing through the registered Hermes

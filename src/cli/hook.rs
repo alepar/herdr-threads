@@ -2964,7 +2964,7 @@ impl PaneCall<'_> {
                 clock.as_ref(),
                 &output,
                 &budget(deadline, clock.as_ref()),
-                event.kind == EventKind::Tool,
+                !self.turn_end && event.kind == EventKind::Tool,
             )
             .map_err(bridge_failure)?;
             // The inbox page rides only with a presented offer; a live mod

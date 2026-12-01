@@ -8658,6 +8658,101 @@ fn continuity_keys_rebind_clears_the_targets_conflict_row() {
 }
 
 #[test]
+fn rebind_unresolved_seat_ends_open_bindings_through_disconnect_transition() {
+    use crate::{
+        ports::{OperatorRequest, OperatorTargetGuard},
+        protocol::commands::{OperatorCommand, OperatorRebind},
+        store::seats,
+    };
+    let (context, mut conn, path, _) = fixture(100);
+    // Seed an open connected binding and a binding_pending row on s1 before it becomes unresolved.
+    conn.execute_batch(
+        "INSERT INTO occupant_bindings(seat_id,generation,target_generation,target_id,terminal_id,incarnation,host_boot,host_epoch,harness,native_session,execution_id,observation_provenance,observed_at,binding_id,liveness) \
+         VALUES ('s1',1,1,'s1','term-s1','inc','b',1,'codex','sess-old','exec-old','cooperative_top_level',50,'bind-old','connected'); \
+         INSERT INTO threads(id,instance_id,topic,goal,created_at,updated_at,journaled) \
+         VALUES ('t-rebind','34750f98bd59fcfc946da45aaabe933b','topic','goal',0,0,0); \
+         INSERT INTO binding_cursors(binding_id,thread_id,seq) VALUES ('bind-old','t-rebind',0); \
+         INSERT INTO send_preparations(id,instance_id,operation_scope,operation_key,digest,thread_id,captured_membership_revision,captured_lifecycle_revision,captured_eligibility_revision,captured_timeline_revision,captured_config_revision,interval_high_water,recipient_high_water,status,delivery_mode,priority) \
+         VALUES ('prep-1','34750f98bd59fcfc946da45aaabe933b','scope','prep-1',zeroblob(32),'t-rebind',0,0,0,0,0,0,0,'building','lazy',1); \
+         INSERT INTO lazy_recipients(preparation_id,message_id,thread_id,seat_id,priority) \
+         VALUES ('prep-1','msg-1','t-rebind','s1',1); \
+         INSERT INTO messages(id,instance_id,thread_id,sequence,kind,decision_seq,body,decision_at,delivery_mode,actor_seat_id,priority) \
+         VALUES ('msg-1','34750f98bd59fcfc946da45aaabe933b','t-rebind',1,'ordinary',1,'passive',0,'lazy','s2',1); \
+         INSERT INTO send_manifests(preparation_id,message_id,instance_id,thread_id,decision_seq,decision_at,base_sequence,interval_high_water,recipient_count,warning_count) \
+         VALUES ('prep-1','msg-1','34750f98bd59fcfc946da45aaabe933b','t-rebind',1,0,1,0,1,0);",
+    )
+    .unwrap();
+    {
+        let tx = conn.transaction().unwrap();
+        crate::store::lazy_delivery::note_published(&tx, "prep-1").unwrap();
+        tx.commit().unwrap();
+    }
+    let seeded_pending: i64 = conn
+        .query_row(
+            "SELECT count(*) FROM binding_pending WHERE binding_id='bind-old'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(seeded_pending, 1);
+    b5_published_baseline(&context, &mut conn, &["new-target"]);
+    conn.execute(
+        "INSERT INTO observed_targets(host_id,target_id,host_boot,epoch,generation,observation_sequence,observed_at,provenance,terminal_id,incarnation,incarnation_source_kind,connection_epoch) VALUES ((SELECT min(host_id) FROM herdr_hosts),'new-target','b',1,1,3,100,'fresh','term-new-target','inc','coherent_enumeration',1)",
+        [],
+    )
+    .unwrap();
+    let host = crate::test_support::test_host_id();
+    let command = OperatorRebind {
+        host: crate::test_support::test_host_locator(),
+        seat: SeatId::new("s1"),
+        target: HostTargetId::new("new-target"),
+        operation: OperationId::new("rebind-ends-open"),
+    };
+    let guard = OperatorTargetGuard::try_new(
+        "34750f98bd59fcfc946da45aaabe933b",
+        host,
+        &OperatorCommand::Rebind(command.clone()),
+        b5_fresh_observation("new-target"),
+    )
+    .unwrap();
+    seats::mutate_operator(
+        &context,
+        &mut conn,
+        "34750f98bd59fcfc946da45aaabe933b",
+        OperatorRequest::Rebind(command, guard),
+        b5_actor(),
+        None,
+    )
+    .unwrap();
+    let (ended_at, liveness, disconnected_at, disconnect_reason): (
+        Option<i64>,
+        String,
+        Option<i64>,
+        Option<String>,
+    ) = conn
+        .query_row(
+            "SELECT ended_at,liveness,disconnected_at,disconnect_reason FROM occupant_bindings WHERE binding_id='bind-old'",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+        )
+        .unwrap();
+    assert_eq!(ended_at, Some(100));
+    assert_eq!(liveness, "disconnected");
+    assert_eq!(disconnected_at, Some(100));
+    assert_eq!(disconnect_reason.as_deref(), Some("seat_rebound"));
+    let pending_count: i64 = conn
+        .query_row(
+            "SELECT count(*) FROM binding_pending WHERE binding_id='bind-old'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(pending_count, 0);
+    drop(conn);
+    let _ = std::fs::remove_file(path);
+}
+
+#[test]
 fn record_reconciliation_pass_writes_marker_only_for_current_recovery_publication() {
     use crate::store::seats;
     let (context, mut conn, path, _) = fixture(100);

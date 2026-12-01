@@ -966,7 +966,7 @@ model open work, and summary closure never changes receipt state or installs glo
   fingerprint and no connected lifecycle-claimed top-level binding (a `managed_launch` placeholder does not
   count) of the same instance and harness (and seat, for a process that spans seats; see same-process
   supersede below) already holds that fingerprint (spec §3). A binding disconnected `superseded`, `liveness_end_event`, `seat_retired`,
-  `seat_unresolved` or `replaced` never reconnects on a plain call: the call is served as that binding
+  `seat_unresolved`, `seat_rebound` or `replaced` never reconnects on a plain call: the call is served as that binding
   (attribution and cursor) and its liveness is unchanged, so a stale caller never flaps it. A plain reconnect records the call's fingerprint and keeps the binding's lifecycle claim
   time, placement, provenance and cursors; it runs no enroll hook, so it never supersedes, never replaces a
   placeholder and never fast-forwards; a session unresolved with its seat and seen again after the seat is rebound reopens
@@ -998,7 +998,7 @@ model open work, and summary closure never changes receipt state or installs glo
   binding, moves a seat or merges seats, and every disconnect (end event, process exit, pane close,
   supersede, seat retirement or unresolve) goes through the one `store::bindings::disconnect`
   transition, which records the reason (`liveness_process_exit`, `liveness_end_event`, `seat_retired`,
-  `seat_unresolved`, `superseded`, plus `replaced` and `migrated`) and runs the registered side-effect
+  `seat_unresolved`, `seat_rebound`, `superseded`, plus `replaced` and `migrated`) and runs the registered side-effect
   hooks. A binding (re)connects on enrollment, on a lifecycle check-in, or on a plain call
   carrying its fingerprint after it was disconnected because its process exited or by migration
   (re-adoption), unless a connected lifecycle-claimed binding already holds that process. A binding

@@ -467,6 +467,10 @@ function runSchedule(seed: number) {
     }],
     [2, 'session end', async () => {
       const reason = r.pick(['clear', 'resume', 'branch'])
+      m.mainOpen = null
+      m.lingering = []
+      m.hold = false
+      m.rejected = false
       m.provisional = []
       m.entering = 0
       m.settleUntil = 0

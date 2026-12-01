@@ -1026,6 +1026,7 @@ impl Step<'_> {
             return Vec::new();
         };
         let (mut state, existed) = ConversationState::load(&self.state_path);
+        let injected_before = state.injected.clone();
         let previous_digest =
             read_capped(&self.state_path, MAX_STATE_BYTES).map(|bytes| hex_digest(&bytes));
         if self.payload.invocation == Some(0) {
@@ -1130,6 +1131,9 @@ impl Step<'_> {
                         return Vec::new();
                     }
                     if page.items.is_empty() && page.text.is_empty() && page.output_bytes == 0 {
+                        if existed && state.injected != injected_before {
+                            state.save(&self.state_path);
+                        }
                         return Vec::new(); // obsolete-empty replay is not an emitted control
                     }
                     selected_step = Some(step);
@@ -1153,7 +1157,12 @@ impl Step<'_> {
                 Ok(CommandResult::DeliveryPulledV2(DeliveryPullReplyV2::Refused { reason })) => {
                     (DeliveryPullReply::Refused { reason }, None)
                 }
-                _ => return Vec::new(),
+                _ => {
+                    if existed && state.injected != injected_before {
+                        state.save(&self.state_path);
+                    }
+                    return Vec::new();
+                }
             }
         } else {
             let reply = daemon.call(Command::DeliveryPull(DeliveryPull {
@@ -1182,6 +1191,9 @@ impl Step<'_> {
             }
             DeliveryPullReply::Unchanged { attention_version } => {
                 if modern {
+                    if existed && state.injected != injected_before {
+                        state.save(&self.state_path);
+                    }
                     return Vec::new();
                 }
                 state.seen_attention_version = Some(attention_version);

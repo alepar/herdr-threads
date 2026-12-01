@@ -53,6 +53,7 @@ const APPEND_MARK_GRACE_MS = 5000
 const WAKE_MARK_GRACE_MS = 30000
 // After a wake was accepted the session counts as busy until its next status event, or this long.
 const WAKE_SETTLE_MS = 10000
+const WAKE_CONFIRM_MAX_ATTEMPTS = 3
 // Bounds on opencode SDK calls (the in-process client never times out by itself): a call past
 // its bound is a failure and takes the call's existing retry or fallback path.
 const SDK_WRITE_TIMEOUT_MS = 15000 // session.prompt (append), session.promptAsync (wake)
@@ -68,7 +69,7 @@ const APPEND_MAX_BYTES = 64 * 1024
 const SESSION_ID = /^ses_[0-9A-Za-z]{1,64}$/
 const ROW_ID = /^[A-Za-z0-9_-]{1,128}$/
 const INTENTS = new Set(['query', 'request', 'rule'])
-const STOP_REASONS = ['not_claude', 'disabled', 'replaced', 'no_pane', 'env_disabled', 'unsupported']
+const STOP_REASONS = ['disabled', 'replaced', 'no_pane', 'env_disabled', 'unsupported']
 
 // ---- framing (a third copy of src/delivery/frame.rs and the Claude mod's frame(); pinned by
 // tests/fixtures/delivery goldens) ----------------------------------------------------------
@@ -251,11 +252,13 @@ function createCore(io) {
     recs: new Map(),
     rec: emptyRec(),
     appendInflight: false,
+    appendWaiters: [],
     appendBackoffUntil: 0,
     wakePending: null, // { sid, after: stored id of the append }
     wakeInflight: false,
     wakeBackoffUntil: 0,
     wakeSettling: null, // { sid, until }
+    wakeConfirm: null, // { sid, after, until, attempts }
     pluginTurn: null, // a session running a turn the plugin's wake started
     lastAckRetry: 0,
     acking: new Set(),
@@ -445,6 +448,7 @@ function createCore(io) {
     }
     // The plugin's own wake carries the recorded fields already: it never replaces them.
     if (!(mark && mark.kind === 'wake')) recordPrompt(sid, input, output?.message)
+    else if (S.wakeConfirm && S.wakeConfirm.sid === sid) S.wakeConfirm = null
     S.status.set(sid, 'busy')
     S.turnStart = { sid, until: io.now() + TURN_START_MS }
     const bound = S.bound && S.bound.sid === sid
@@ -457,6 +461,11 @@ function createCore(io) {
     await lifecycle(sid, sourceFor(sid), output)
   }
 
+  function freeAppend() {
+    S.appendInflight = false
+    for (const resolve of S.appendWaiters.splice(0)) resolve()
+  }
+
   /** `session.compacted` of the bound session: the compact re-entry, appended (D3, D4). */
   async function onCompacted(sid) {
     if (!S.bound || S.bound.sid !== sid) return
@@ -464,8 +473,19 @@ function createCore(io) {
     if (S.disposed) return
     if (r.ok && S.bound && S.bound.sid === sid) S.bound.ok = true
     if (r.text && S.prompts.has(sid)) {
-      const a = await append(sid, r.text)
-      if (a.id) S.ownIds.add(a.id)
+      while (S.appendInflight && !S.disposed && S.bound && S.bound.sid === sid) {
+        await new Promise((res) => S.appendWaiters.push(res))
+      }
+      if (S.disposed || !S.bound || S.bound.sid !== sid || !S.prompts.has(sid)) return
+      const gen = S.gen
+      S.appendInflight = true
+      try {
+        const a = await append(sid, r.text)
+        if (!S.disposed && a.id) S.ownIds.add(a.id)
+      } finally {
+        if (gen === S.gen) freeAppend()
+      }
+      void pump()
     }
   }
 
@@ -520,10 +540,11 @@ function createCore(io) {
     S.gen++
     for (const it of S.queue) it.inflight = false
     S.queue = []
-    S.appendInflight = false
+    freeAppend()
     S.wakeInflight = false
     S.wakePending = null
     S.wakeSettling = null
+    S.wakeConfirm = null
     S.pluginTurn = null
     S.chanSid = sid
     if (!S.recs.has(sid)) S.recs.set(sid, emptyRec())
@@ -847,8 +868,9 @@ function createCore(io) {
     stopChild()
     S.gen++
     S.queue = []
-    S.appendInflight = false
+    freeAppend()
     S.wakePending = null
+    S.wakeConfirm = null
   }
 
   async function refreshStatus(sid) {
@@ -868,7 +890,7 @@ function createCore(io) {
   }
 
   async function pump() {
-    if (S.disposed || S.channelless || !S.live || S.appendInflight || !S.chanSid) return
+    if (S.disposed || S.channelless || !S.live || S.appendInflight || S.appendWaiters.length || !S.chanSid) return
     if (io.now() < S.appendBackoffUntil) return
     const sid = S.chanSid
     // No real message of this session seen yet (unreachable: a session binds at one): nothing is
@@ -886,7 +908,7 @@ function createCore(io) {
     const waking = batch.some((it) => !passive(it))
     const r = await append(sid, batch.text)
     if (S.disposed || gen !== S.gen) return
-    S.appendInflight = false
+    freeAppend()
     releaseBatch(batch)
     if (r.missing) return goChannelless('append')
     if (r.noId) return goChannelless('append_row')
@@ -899,7 +921,10 @@ function createCore(io) {
     for (const item of batch.deferred) item.recoveryOffered = true
     // A waking item is guaranteed a turn: cleared by a model step starting after this append,
     // else the wake is sent once the session is idle (C1).
-    if (waking) S.wakePending = { sid, after: r.id }
+    if (waking) {
+      S.wakePending = { sid, after: r.id }
+      if (S.wakeConfirm && S.wakeConfirm.sid === sid) S.wakeConfirm = null
+    }
     void complete(batch, r.id)
     // An append that landed just after the turn ended starts no turn: re-read the status.
     if (waking) await refreshStatus(sid)
@@ -950,6 +975,7 @@ function createCore(io) {
     }
     if (S.wakePending === w) S.wakePending = null
     S.wakeSettling = { sid: w.sid, until: io.now() + WAKE_SETTLE_MS }
+    S.wakeConfirm = { sid: w.sid, after: w.after, until: io.now() + WAKE_SETTLE_MS, attempts: (w.attempts ?? 0) + 1 }
   }
 
   // ---- events --------------------------------------------------------------------------------
@@ -1001,6 +1027,7 @@ function createCore(io) {
         S.status.set(sid, type)
         if (S.turnStart && S.turnStart.sid === sid) S.turnStart = null
         if (S.wakeSettling && S.wakeSettling.sid === sid) S.wakeSettling = null
+        if ((type === 'busy' || type === 'retry') && S.wakeConfirm && S.wakeConfirm.sid === sid) S.wakeConfirm = null
         if (type === 'idle') {
           if (S.pluginTurn === sid) S.pluginTurn = null
           S.asks.delete(sid)
@@ -1020,6 +1047,9 @@ function createCore(io) {
         // newest user message read, so a step id after the append proves nothing; its parent does.
         if (w && info && info.role === 'assistant' && info.sessionID === w.sid
             && typeof info.parentID === 'string' && info.parentID >= w.after) S.wakePending = null
+        const c = S.wakeConfirm
+        if (c && info && info.role === 'assistant' && info.sessionID === c.sid
+            && typeof info.parentID === 'string' && info.parentID >= c.after) S.wakeConfirm = null
         return
       }
       case 'permission.asked':
@@ -1054,10 +1084,30 @@ function createCore(io) {
     }
     await pump()
     await maybeWake()
+    const c = S.wakeConfirm
+    if (c && !S.disposed && !S.channelless && S.live && !S.wakePending && !S.wakeInflight
+        && S.bound && S.bound.sid === c.sid && S.chanSid === c.sid
+        && now >= c.until && io.now() >= S.wakeBackoffUntil && idle(c.sid) && S.prompts.has(c.sid)) {
+      await refreshStatus(c.sid)
+      const st = S.status.get(c.sid)
+      if (st === 'busy' || st === 'retry') {
+        if (S.wakeConfirm === c) S.wakeConfirm = null
+      } else if (!S.disposed && !S.channelless && S.live && S.wakeConfirm === c && !S.wakePending && !S.wakeInflight && idle(c.sid)) {
+        S.wakeConfirm = null
+        if (c.attempts < WAKE_CONFIRM_MAX_ATTEMPTS) {
+          S.wakePending = { sid: c.sid, after: c.after, attempts: c.attempts }
+          await maybeWake()
+        } else {
+          ledger('refused', { via: 'submit', reason: 'wake_unconfirmed' })
+        }
+      }
+    }
   }
 
   function dispose() {
     S.disposed = true
+    freeAppend()
+    S.wakeConfirm = null
     stopChild()
   }
 

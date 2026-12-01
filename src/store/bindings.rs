@@ -68,6 +68,7 @@ pub enum DisconnectReason {
     Superseded,
     SeatRetired,
     SeatUnresolved,
+    SeatRebound,
     Replaced,
     /// TRUST-POLICY C1 host session continuity (ht-iygh D1): the binding the decision opens for
     /// the session Herdr reports in the seat's saved pane, disconnected until that session's own
@@ -83,6 +84,7 @@ impl DisconnectReason {
             Self::Superseded => "superseded",
             Self::SeatRetired => "seat_retired",
             Self::SeatUnresolved => "seat_unresolved",
+            Self::SeatRebound => "seat_rebound",
             Self::Replaced => "replaced",
             Self::HostSessionRestore => "host_session_restore",
         }

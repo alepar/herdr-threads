@@ -3205,3 +3205,40 @@ fn completion_rejects_duplicate_captured_control_stamps() {
         "duplicate captured controls must be refused before confirmation or local hint writes"
     );
 }
+
+#[test]
+fn v2_unchanged_persists_confirmed_injected_removals() {
+    let rig = Rig::new();
+    let mut state = ConversationState {
+        generation: Some(0),
+        injected: vec![Injected {
+            id: "msg-a1".into(),
+            offset: 0,
+            turn: 1,
+            user: false,
+        }],
+        ..Default::default()
+    };
+    state.save(&rig.state_file());
+    rig.append(&frame_line());
+    let fake = modern_fake(vec![
+        confirmed(&["msg-a1"]),
+        Ok(CommandResult::DeliveryPulledV2(
+            DeliveryPullReplyV2::Unchanged {
+                attention_version: 12,
+            },
+        )),
+    ]);
+    let prepared = rig.prepare(
+        "PreInvocation",
+        json!({"invocationNum": 0}),
+        Some(&fake),
+        &runtime(1000, &ident("a")),
+    );
+    assert!(prepared.stdout.is_empty());
+    assert_eq!(fake.confirmed(), vec![vec!["msg-a1".to_owned()]]);
+    assert!(
+        rig.conversation().injected.is_empty(),
+        "confirmed ids must be persisted as removed even when DeliveryPullV2 returns Unchanged"
+    );
+}
