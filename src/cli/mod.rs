@@ -11,6 +11,7 @@ pub mod doctor;
 pub mod exit;
 pub mod follow;
 pub mod handoff;
+mod handoff_core;
 pub mod handoff_delivery;
 pub mod hc_target;
 pub mod help;

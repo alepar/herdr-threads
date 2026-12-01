@@ -1,6 +1,5 @@
 //! Frozen new-tab handoff preparation and linked automatic bootstrap execution.
-use super::{RunError, panes::PaneSelector};
-use crate::store::connection::DurableSync;
+use super::{RunError, handoff_core, panes::PaneSelector};
 mod automatic;
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub struct Request {
@@ -58,19 +57,12 @@ pub(crate) fn require_directory_capability<C: crate::ports::LocalClient + ?Sized
     client: &C,
     clock: &dyn crate::protocol::time::Clock,
 ) -> Result<(), RunError> {
-    use crate::protocol::{commands::Command, results::CommandResult};
-    match client.call(Command::Capabilities, &super::cooperative_budget(clock))? {
-        CommandResult::Capabilities(c)
-            if c.capabilities.iter().any(|name| {
-                name == crate::protocol::capabilities::HANDOFF_LAUNCH_DIRECTORIES_V1
-            }) =>
-        {
-            Ok(())
-        }
-        _ => Err(super::unsupported(
-            "daemon lacks handoff launch directories capability",
-        )),
-    }
+    handoff_core::require_capability(
+        client,
+        clock,
+        crate::protocol::capabilities::HANDOFF_LAUNCH_DIRECTORIES_V1,
+        "daemon lacks handoff launch directories capability",
+    )
 }
 
 /// The daemon must understand V3 automatic bootstrap records before one is reserved.
@@ -78,19 +70,12 @@ pub(crate) fn require_target_capability<C: crate::ports::LocalClient + ?Sized>(
     client: &C,
     clock: &dyn crate::protocol::time::Clock,
 ) -> Result<(), RunError> {
-    use crate::protocol::{commands::Command, results::CommandResult};
-    match client.call(Command::Capabilities, &super::cooperative_budget(clock))? {
-        CommandResult::Capabilities(c)
-            if c.capabilities
-                .iter()
-                .any(|name| name == crate::protocol::capabilities::AUTOMATIC_TARGET_V1) =>
-        {
-            Ok(())
-        }
-        _ => Err(super::unsupported(
-            "daemon lacks automatic target handoff capability",
-        )),
-    }
+    handoff_core::require_capability(
+        client,
+        clock,
+        crate::protocol::capabilities::AUTOMATIC_TARGET_V1,
+        "daemon lacks automatic target handoff capability",
+    )
 }
 
 /// The exact id of the space `value` names in `topology`: an exact id, else a unique label.
@@ -217,6 +202,70 @@ pub(crate) fn check_bootstrap_directories(
     Ok(())
 }
 
+fn resolve_bootstrap_cwd(
+    explicit: Option<&std::path::Path>,
+    invocation_cwd: &std::path::Path,
+) -> Result<std::path::PathBuf, RunError> {
+    let cwd = explicit.unwrap_or(invocation_cwd);
+    if !cwd.is_absolute() || !cwd.is_dir() {
+        return Err(super::invalid_request(
+            "--cwd must be an absolute existing directory",
+        ));
+    }
+    Ok(if explicit.is_some() {
+        cwd.to_path_buf()
+    } else {
+        cwd.canonicalize()?
+    })
+}
+
+fn resolve_bootstrap_namespace(
+    namespace: &crate::protocol::handoff::HandoffNamespace,
+) -> Result<crate::protocol::handoff::HandoffNamespace, RunError> {
+    let runtime = crate::daemon::paths::RuntimeContext::explicit(
+        namespace.state_dir.clone(),
+        namespace.host_endpoint.clone(),
+        None,
+    )?;
+    Ok(crate::protocol::handoff::HandoffNamespace {
+        instance: namespace.instance.clone(),
+        host_endpoint: runtime.require_host()?.to_path_buf(),
+        state_dir: runtime.state_dir,
+    })
+}
+
+fn select_topology_workspace(
+    topology: &crate::host::observation::HostTopology,
+    space_selector: Option<&str>,
+    caller_target: &crate::protocol::ids::HostTargetId,
+) -> Result<crate::protocol::ids::HostTargetId, RunError> {
+    let fail = super::invalid_request;
+    let workspace = if let Some(value) = space_selector {
+        return select_space(topology, value);
+    } else {
+        let caller = topology
+            .panes
+            .iter()
+            .find(|pane| &pane.target == caller_target)
+            .ok_or_else(|| fail("caller pane is absent from live topology"))?;
+        &topology
+            .spaces
+            .iter()
+            .find(|space| space.id == caller.space)
+            .ok_or_else(|| fail("caller workspace is absent from live topology"))?
+            .id
+    };
+    crate::protocol::ids::HostTargetId::parse(workspace).map_err(fail)
+}
+
+fn sanitize_agent_name(name: Option<&str>) -> Result<Option<String>, RunError> {
+    name.map(|name| {
+        crate::ports::sanitize_agent_name(name)
+            .ok_or_else(|| super::invalid_request("invalid agent --name"))
+    })
+    .transpose()
+}
+
 pub fn prepare_automatic<C: crate::ports::LocalClient + ?Sized>(
     request: &Request,
     inputs: Preparation<'_, C>,
@@ -257,26 +306,9 @@ pub fn prepare_automatic<C: crate::ports::LocalClient + ?Sized>(
         .ok_or_else(|| fail("invalid bootstrap harness"))?;
     // `--new-terminal` takes no label: the harness kind, as `launch` and the remote branch use.
     let label = request.new_tab.as_deref().unwrap_or(kind);
-    let cwd = request.cwd.as_deref().unwrap_or(inputs.invocation_cwd);
-    if !cwd.is_absolute() || !cwd.is_dir() {
-        return Err(fail("--cwd must be an absolute existing directory"));
-    }
-    let cwd = if request.cwd.is_some() {
-        cwd.to_path_buf()
-    } else {
-        cwd.canonicalize()?
-    };
+    let cwd = resolve_bootstrap_cwd(request.cwd.as_deref(), inputs.invocation_cwd)?;
     let directory_context = capture_directories(request, &inputs, harness, &cwd)?;
-    let runtime = crate::daemon::paths::RuntimeContext::explicit(
-        inputs.namespace.state_dir.clone(),
-        inputs.namespace.host_endpoint.clone(),
-        None,
-    )?;
-    let namespace = HandoffNamespace {
-        instance: inputs.namespace.instance.clone(),
-        host_endpoint: runtime.require_host()?.to_path_buf(),
-        state_dir: runtime.state_dir,
-    };
+    let namespace = resolve_bootstrap_namespace(inputs.namespace)?;
     let target_placement = match &request.target {
         None => None,
         Some(target) => Some(match &target.placement {
@@ -289,44 +321,11 @@ pub fn prepare_automatic<C: crate::ports::LocalClient + ?Sized>(
     let workspace_id: HostTargetId = if let Some(placement) = &target_placement {
         placement.anchor().clone()
     } else {
-        let workspace = if let Some(value) = &request.selector.space {
-            if let Some(exact) = inputs
-                .topology
-                .spaces
-                .iter()
-                .find(|space| &space.id == value)
-            {
-                &exact.id
-            } else {
-                let mut found = inputs
-                    .topology
-                    .spaces
-                    .iter()
-                    .filter(|space| space.label.as_ref() == Some(value));
-                let selected = found
-                    .next()
-                    .ok_or_else(|| fail("workspace is absent from live topology"))?;
-                if found.next().is_some() {
-                    return Err(fail("ambiguous workspace; use its exact ID"));
-                }
-                &selected.id
-            }
-        } else {
-            let caller = inputs
-                .topology
-                .panes
-                .iter()
-                .find(|pane| pane.target == inputs.claim.target)
-                .ok_or_else(|| fail("caller pane is absent from live topology"))?;
-            &inputs
-                .topology
-                .spaces
-                .iter()
-                .find(|space| space.id == caller.space)
-                .ok_or_else(|| fail("caller workspace is absent from live topology"))?
-                .id
-        };
-        HostTargetId::parse(workspace).map_err(fail)?
+        select_topology_workspace(
+            inputs.topology,
+            request.selector.space.as_deref(),
+            &inputs.claim.target,
+        )?
     };
     let launch = super::launch::LaunchRequest {
         directory_context: None,
@@ -457,14 +456,7 @@ pub fn prepare_automatic<C: crate::ports::LocalClient + ?Sized>(
                 launch: BootstrapLaunch {
                     harness: harness.occupant(),
                     binary: frozen_binary,
-                    name: launch
-                        .name
-                        .as_deref()
-                        .map(|name| {
-                            crate::ports::sanitize_agent_name(name)
-                                .ok_or_else(|| fail("invalid agent --name"))
-                        })
-                        .transpose()?,
+                    name: sanitize_agent_name(launch.name.as_deref())?,
                     argv: frozen_argv,
                     // The automatic plan freezes its startup input on the payload, not the V2 launch.
                     composed_argv: None,
@@ -558,7 +550,7 @@ pub fn prepare<C: crate::ports::LocalClient + ?Sized>(
     use crate::protocol::{
         commands::{Command, ResolveThreadQuery},
         handoff::*,
-        ids::{HostTargetId, OperationId},
+        ids::OperationId,
         results::CommandResult,
     };
     if request.automatic {
@@ -594,63 +586,14 @@ pub fn prepare<C: crate::ports::LocalClient + ?Sized>(
     let harness =
         crate::harness::launch::bootstrap_target(crate::harness::registry::builtins(), kind)
             .ok_or_else(|| fail("invalid bootstrap harness"))?;
-    let cwd = request.cwd.as_deref().unwrap_or(inputs.invocation_cwd);
-    if !cwd.is_absolute() || !cwd.is_dir() {
-        return Err(fail("--cwd must be an absolute existing directory"));
-    }
-    let cwd = if request.cwd.is_some() {
-        cwd.to_path_buf()
-    } else {
-        cwd.canonicalize()?
-    };
+    let cwd = resolve_bootstrap_cwd(request.cwd.as_deref(), inputs.invocation_cwd)?;
     let directory_context = capture_directories(request, &inputs, harness, &cwd)?;
-    let runtime = crate::daemon::paths::RuntimeContext::explicit(
-        inputs.namespace.state_dir.clone(),
-        inputs.namespace.host_endpoint.clone(),
-        None,
+    let namespace = resolve_bootstrap_namespace(inputs.namespace)?;
+    let workspace = select_topology_workspace(
+        inputs.topology,
+        request.selector.space.as_deref(),
+        &inputs.claim.target,
     )?;
-    let namespace = HandoffNamespace {
-        instance: inputs.namespace.instance.clone(),
-        host_endpoint: runtime.require_host()?.to_path_buf(),
-        state_dir: runtime.state_dir,
-    };
-    let workspace = if let Some(value) = &request.selector.space {
-        if let Some(exact) = inputs
-            .topology
-            .spaces
-            .iter()
-            .find(|space| &space.id == value)
-        {
-            &exact.id
-        } else {
-            let mut found = inputs
-                .topology
-                .spaces
-                .iter()
-                .filter(|space| space.label.as_ref() == Some(value));
-            let selected = found
-                .next()
-                .ok_or_else(|| fail("workspace is absent from live topology"))?;
-            if found.next().is_some() {
-                return Err(fail("ambiguous workspace; use its exact ID"));
-            }
-            &selected.id
-        }
-    } else {
-        let caller = inputs
-            .topology
-            .panes
-            .iter()
-            .find(|pane| pane.target == inputs.claim.target)
-            .ok_or_else(|| fail("caller pane is absent from live topology"))?;
-        &inputs
-            .topology
-            .spaces
-            .iter()
-            .find(|space| space.id == caller.space)
-            .ok_or_else(|| fail("caller workspace is absent from live topology"))?
-            .id
-    };
     let channel = if let Some(selector) = &request.thread {
         let result = inputs.client.call(
             Command::ResolveThread(ResolveThreadQuery {
@@ -711,7 +654,7 @@ pub fn prepare<C: crate::ports::LocalClient + ?Sized>(
             channel,
             body: request.body.clone(),
         },
-        workspace: HostTargetId::parse(workspace).map_err(fail)?,
+        workspace,
         cwd,
         label: label.clone(),
         focus: false,
@@ -719,14 +662,7 @@ pub fn prepare<C: crate::ports::LocalClient + ?Sized>(
         launch: BootstrapLaunch {
             harness: harness.occupant(),
             binary: launch.harness_binary,
-            name: launch
-                .name
-                .as_deref()
-                .map(|name| {
-                    crate::ports::sanitize_agent_name(name)
-                        .ok_or_else(|| fail("invalid agent --name"))
-                })
-                .transpose()?,
+            name: sanitize_agent_name(launch.name.as_deref())?,
             // V2 freezes the adapter's own composition; V1 plans carry none.
             composed_argv: if crate::harness::launch::bootstrap_v1_harness(harness.occupant()) {
                 None
@@ -1006,6 +942,78 @@ impl BootstrapSubmissionInputs<'_> {
     }
 }
 
+pub(super) fn reconcile_local_attempt(
+    local: Option<(crate::protocol::handoff::BootstrapAttempt, bool)>,
+    canonical_attempt: crate::protocol::handoff::BootstrapAttempt,
+    detail: &str,
+) -> Result<bool, RunError> {
+    let Some((local_attempt, has_creation)) = local else {
+        return Ok(false);
+    };
+    if local_attempt > canonical_attempt || (local_attempt < canonical_attempt && has_creation) {
+        return Err(super::invalid_request(detail));
+    }
+    Ok(local_attempt == canonical_attempt)
+}
+
+pub(super) fn verify_submission_authorization(
+    authorization: &crate::protocol::handoff::BootstrapSubmissionAuthorization,
+    compound: &crate::protocol::ids::OperationId,
+    attempt: crate::protocol::handoff::BootstrapAttempt,
+    detail: &str,
+) -> Result<(), RunError> {
+    let operation = attempt
+        .operation(compound, "reserve")
+        .map_err(super::invalid_request)?;
+    if authorization.compound != *compound
+        || authorization.attempt != attempt
+        || authorization.reservation != operation
+    {
+        return Err(super::invalid_request(detail));
+    }
+    Ok(())
+}
+
+pub(super) fn verify_submission_checked(
+    checked: &crate::protocol::handoff::BootstrapSubmissionChecked,
+    compound: &crate::protocol::ids::OperationId,
+    attempt: crate::protocol::handoff::BootstrapAttempt,
+    admin_rev: u64,
+    detail: &str,
+) -> Result<(), RunError> {
+    if checked.compound != *compound
+        || checked.attempt != attempt
+        || checked.administrative_revision != admin_rev
+    {
+        return Err(super::invalid_request(detail));
+    }
+    Ok(())
+}
+
+pub(super) fn validate_created_tab(
+    created: &crate::ports::CreatedTab,
+    request: &crate::ports::CreateTabRequest,
+) -> bool {
+    created.validate().is_ok()
+        && created.correlation == request.correlation
+        && created.workspace == request.workspace
+        && created.witness == request.expected_witness
+}
+
+pub(super) fn call_or_reconcile_status<R>(
+    primary: Result<R, RunError>,
+    status: impl FnOnce() -> Result<R, RunError>,
+    accept: impl FnOnce(&R) -> bool,
+) -> Result<R, RunError> {
+    match primary {
+        Ok(result) => Ok(result),
+        Err(error) => match status() {
+            Ok(saved) if accept(&saved) => Ok(saved),
+            _ => Err(error),
+        },
+    }
+}
+
 /// Internal live coordinator through canonical exact attachment. Public routes
 /// remain Unsupported; activation owns actor admission and the fresh daemon guard.
 #[allow(clippy::too_many_arguments)]
@@ -1082,31 +1090,23 @@ pub fn resume_to_attachment<
     let begin = call(Command::BeginBootstrap(Box::new(BeginBootstrap {
         operation: identity.payload.handoff.keys.begin.clone(),
         identity: identity.clone(),
-    })));
-    let mut current = match begin {
-        Ok(v) => bootstrap_result(&identity, v)?,
-        Err(error) => match status() {
-            Ok(v) => v,
-            Err(_) => return Err(error),
-        },
-    };
+    })))
+    .and_then(|v| bootstrap_result(&identity, v));
+    let mut current = call_or_reconcile_status(begin, status, |_| true)?;
     if current.state == BootstrapState::Completed {
         return Ok(current);
     }
     if current.state == BootstrapState::Cancelled {
         return Err(super::invalid_request("bootstrap is cancelled"));
     }
-    if let Some(local) = &progress {
-        if local.attempt > current.attempt
-            || (local.attempt < current.attempt && local.creation.is_some())
-        {
-            return Err(super::invalid_request(
-                "bootstrap local evidence contradicts canonical attempt",
-            ));
-        }
-        if local.attempt < current.attempt {
-            progress = None;
-        }
+    if !reconcile_local_attempt(
+        progress
+            .as_ref()
+            .map(|local| (local.attempt, local.creation.is_some())),
+        current.attempt,
+        "bootstrap local evidence contradicts canonical attempt",
+    )? {
+        progress = None;
     }
     let mut local = progress.unwrap_or_else(|| BootstrapProgress {
         version: 1,
@@ -1167,7 +1167,7 @@ pub fn resume_to_attachment<
     let reserved = call(Command::ReserveBootstrapAttempt(Box::new(
         ReserveBootstrapAttempt {
             identity: identity.clone(),
-            operation: operation.clone(),
+            operation,
             expected_attempt: current.attempt,
         },
     )));
@@ -1199,14 +1199,12 @@ pub fn resume_to_attachment<
             return Err(error);
         }
     };
-    if authorization.compound != identity.compound
-        || authorization.attempt != current.attempt
-        || authorization.reservation != operation
-    {
-        return Err(super::invalid_request(
-            "bootstrap submission authorization differs",
-        ));
-    }
+    verify_submission_authorization(
+        &authorization,
+        &identity.compound,
+        current.attempt,
+        "bootstrap submission authorization differs",
+    )?;
     let request = CreateTabRequest {
         correlation: HostCallId::new(uuid::Uuid::new_v4().to_string()),
         workspace: identity.payload.workspace.clone(),
@@ -1237,14 +1235,13 @@ pub fn resume_to_attachment<
             "unexpected bootstrap submission check",
         ));
     };
-    if checked.compound != identity.compound
-        || checked.attempt != current.attempt
-        || checked.administrative_revision != authorization.administrative_revision
-    {
-        return Err(super::invalid_request(
-            "fresh bootstrap submission check differs",
-        ));
-    }
+    verify_submission_checked(
+        &checked,
+        &identity.compound,
+        current.attempt,
+        authorization.administrative_revision,
+        "fresh bootstrap submission check differs",
+    )?;
     let outcome = match check_bootstrap_directories(
         identity.payload.launch.harness,
         &identity.payload.cwd,
@@ -1266,11 +1263,7 @@ pub fn resume_to_attachment<
             Err(creation_unknown(reference, &identity, current.attempt))
         }
         CreateTabOutcome::Created(created) => {
-            if created.validate().is_err()
-                || created.correlation != request.correlation
-                || created.workspace != request.workspace
-                || created.witness != request.expected_witness
-            {
+            if !validate_created_tab(&created, &request) {
                 return Err(creation_unknown(reference, &identity, current.attempt));
             }
             local.creation = Some(*created);
@@ -1567,30 +1560,15 @@ fn load_bootstrap_progress(
     reference: &super::journal::IntentRef,
     identity: &crate::protocol::handoff::BootstrapIdentity,
 ) -> Result<Option<BootstrapProgress>, RunError> {
-    use std::{io::Read, os::unix::fs::OpenOptionsExt};
-    let file = match std::fs::OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-        .open(super::handoff::progress_path(journal, reference))
-    {
-        Ok(file) => file,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(e) => return Err(e.into()),
+    let Some(progress) = handoff_core::read_exact_json_run::<BootstrapProgress>(
+        &super::handoff::progress_path(journal, reference),
+        MAX_BOOTSTRAP_PROGRESS,
+        "bootstrap progress",
+    )?
+    else {
+        return Ok(None);
     };
-    if !file.metadata()?.is_file() {
-        return Err(super::invalid_request("unsafe bootstrap progress"));
-    }
-    let mut bytes = Vec::new();
-    file.take((MAX_BOOTSTRAP_PROGRESS + 1) as u64)
-        .read_to_end(&mut bytes)?;
-    if bytes.len() > MAX_BOOTSTRAP_PROGRESS {
-        return Err(super::invalid_request("oversized bootstrap progress"));
-    }
-    let progress: BootstrapProgress =
-        serde_json::from_slice(&bytes).map_err(std::io::Error::other)?;
-    if serde_json::from_slice::<serde_json::Value>(&bytes).map_err(std::io::Error::other)?
-        != serde_json::to_value(&progress).map_err(std::io::Error::other)?
-        || progress.version != 1
+    if progress.version != 1
         || &progress.identity != identity
         || (!progress.possible_creation
             && (progress.request.is_some()
@@ -1768,53 +1746,17 @@ pub(crate) const MAX_BOOTSTRAP_TERMINAL_BYTES: usize =
         + 2 * super::journal::MAX_BOOTSTRAP_ORIGIN_BYTES
         + 4096;
 fn read_linked_bytes(path: &std::path::Path, limit: usize) -> Result<Option<Vec<u8>>, RunError> {
-    use std::{io::Read, os::unix::fs::OpenOptionsExt};
-    let file = match std::fs::OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-        .open(path)
-    {
-        Ok(file) => file,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(e) => return Err(e.into()),
-    };
-    if !file.metadata()?.is_file() || file.metadata()?.len() > limit as u64 {
-        return Err(super::invalid_request(
-            "unsafe or oversized bootstrap retained record",
-        ));
-    }
-    let mut bytes = vec![];
-    file.take((limit + 1) as u64).read_to_end(&mut bytes)?;
-    if bytes.len() > limit {
-        return Err(super::invalid_request(
-            "oversized bootstrap retained record",
-        ));
-    }
-    Ok(Some(bytes))
+    handoff_core::read_bounded_bytes_run(path, limit, "bootstrap retained record")
 }
 fn decode_linked<T: serde::de::DeserializeOwned + serde::Serialize>(
     bytes: &[u8],
     limit: usize,
 ) -> Result<T, RunError> {
-    if bytes.len() > limit {
-        return Err(super::invalid_request(
-            "oversized bootstrap retained record",
-        ));
-    }
-    let value: T = serde_json::from_slice(bytes).map_err(std::io::Error::other)?;
-    if serde_json::from_slice::<serde_json::Value>(bytes).map_err(std::io::Error::other)?
-        != serde_json::to_value(&value).map_err(std::io::Error::other)?
-    {
-        return Err(super::invalid_request(
-            "unexpected bootstrap retained fields",
-        ));
-    }
-    Ok(value)
+    handoff_core::decode_exact_json_run(bytes, limit, "bootstrap retained record")
 }
 
 fn same_record<T: serde::Serialize>(a: &T, b: &T) -> Result<bool, RunError> {
-    Ok(serde_json::to_value(a).map_err(std::io::Error::other)?
-        == serde_json::to_value(b).map_err(std::io::Error::other)?)
+    handoff_core::same_record(a, b)
 }
 fn load_child_progress(
     journal: &super::journal::Journal,
@@ -2003,16 +1945,13 @@ fn read_terminal(
         return Ok(None);
     };
     let saved = decode_bootstrap_terminal(reference, &bytes)?;
-    match journal.snapshot_bootstrap_origin(reference) {
-        Ok(original) if original != saved.original.as_bytes() => {
-            return Err(super::invalid_request(
-                "bootstrap terminal origin contradiction",
-            ));
-        }
-        Ok(_) => {}
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-        Err(e) => return Err(e.into()),
-    }
+    handoff_core::verify_retained_origin(
+        journal,
+        reference,
+        saved.original.as_bytes(),
+        super::journal::Journal::snapshot_bootstrap_origin,
+        "bootstrap terminal",
+    )?;
     Ok(Some(saved))
 }
 /// Pure retained terminal decoder shared by pinned archival reads and producer paths.
@@ -2052,47 +1991,13 @@ pub(crate) fn resolve_recovery_ref(
     journal: &super::journal::Journal,
     value: &str,
 ) -> Result<super::journal::IntentRef, RunError> {
-    let ordinal: u64 = value
-        .strip_prefix("local:")
-        .and_then(|v| v.parse().ok())
-        .filter(|v| *v > 0)
-        .ok_or_else(|| super::invalid_request("invalid bootstrap reference"))?;
-    if value != format!("local:{ordinal}") {
-        return Err(super::invalid_request("noncanonical bootstrap reference"));
-    }
-    let mut found = None;
-    for entry in std::fs::read_dir(journal.root())? {
-        let name = entry?.file_name().to_string_lossy().into_owned();
-        if let Some(operation) = name
-            .strip_prefix(&format!("bootstrap-{ordinal:020}-"))
-            .and_then(|v| v.strip_suffix(".terminal"))
-            .or_else(|| {
-                name.strip_prefix(&format!("{ordinal:020}-"))
-                    .and_then(|v| v.strip_suffix(".intent"))
-            })
-        {
-            let reference = super::journal::IntentRef {
-                ordinal,
-                operation: crate::protocol::ids::OperationId::parse(operation.to_owned())
-                    .map_err(super::invalid_request)?,
-            };
-            load_original(journal, &reference)?;
-            if found
-                .as_ref()
-                .is_some_and(|previous| previous != &reference)
-            {
-                return Err(super::invalid_request("ambiguous bootstrap reference"));
-            }
-            found = Some(reference);
-        }
-    }
-    found.ok_or_else(|| {
-        std::io::Error::new(
-            std::io::ErrorKind::NotFound,
-            "bootstrap reference not found",
-        )
-        .into()
-    })
+    handoff_core::resolve_terminal_or_intent_ref(
+        journal,
+        value,
+        "bootstrap",
+        "bootstrap",
+        load_original,
+    )
 }
 fn terminal_bytes(terminal: &BootstrapTerminal) -> Result<Vec<u8>, RunError> {
     let bytes = serde_json::to_vec(terminal).map_err(std::io::Error::other)?;
@@ -2108,28 +2013,14 @@ fn save_terminal(
     reference: &super::journal::IntentRef,
     terminal: &BootstrapTerminal,
 ) -> Result<(), RunError> {
-    use std::{io::Write, os::unix::fs::OpenOptionsExt};
-    let bytes = terminal_bytes(terminal)?;
-    let temp = journal
-        .root()
-        .join(format!(".bootstrap-terminal-{}", uuid::Uuid::new_v4()));
-    let result = (|| -> std::io::Result<()> {
-        let mut file = std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .custom_flags(libc::O_NOFOLLOW)
-            .open(&temp)?;
-        file.write_all(&bytes)?;
-        file.durable_sync()?;
-        std::fs::hard_link(&temp, terminal_path(journal, reference))?;
-        std::fs::File::open(journal.root())?.durable_sync()
-    })();
-    let cleanup = std::fs::remove_file(temp);
-    result?;
-    cleanup?;
-    std::fs::File::open(journal.root())?.durable_sync()?;
-    Ok(())
+    handoff_core::save_terminal_exclusive(
+        journal,
+        &terminal_path(journal, reference),
+        ".bootstrap-terminal-",
+        MAX_BOOTSTRAP_TERMINAL_BYTES,
+        "bootstrap terminal record",
+        terminal,
+    )
 }
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn resume_to_writer<
@@ -2527,18 +2418,14 @@ pub(crate) fn write_pending_observed<W: std::io::Write>(
     }
     let progress = progress.filter(|_| current.is_some());
     let namespace = &identity.payload.handoff.namespace;
-    let context = crate::protocol::output::ContinuationContext {
-        state_dir: Some(namespace.state_dir.to_string_lossy().into_owned()),
-        host: Some(namespace.host_endpoint.to_string_lossy().into_owned()),
-    };
+    let context = handoff_core::continuation_context(namespace);
     let prefix = super::hook::cli_prefix(&context);
-    let mut retry = vec!["env".to_owned()];
-    retry.extend(super::caller_location::claim_recovery_env(
+    let retry = handoff_core::retry_recovery_argv(
         &identity.claim.host,
-        identity.claim.target.as_str(),
-    ));
-    retry.extend(prefix.clone());
-    retry.extend(["retry".into(), reference.recovery_ref()]);
+        &identity.claim.target,
+        &context,
+        reference,
+    );
     let mut inspect = prefix.clone();
     inspect.push("pending-ops".into());
     let unknown_creation = current.is_some_and(|current| {
@@ -2614,35 +2501,15 @@ pub(crate) fn write_pending_observed<W: std::io::Write>(
             "created_pane_argv":created,"not_created_argv":absent,"cancel_argv":human
         });
     }
-    let bytes = if output.format == crate::protocol::output::OutputFormat::Json {
-        format!("{}\n", serde_json::json!({"bootstrap":report})).into_bytes()
-    } else {
-        // Render commands with real shell quoting, retaining JSON argv arrays above.
-        let map = report.as_object_mut().unwrap();
-        for (key, value) in map.iter_mut() {
-            if key.ends_with("_argv")
-                && let Ok(argv) = serde_json::from_value::<Vec<String>>(value.clone())
-            {
-                *value = crate::protocol::output::format_command_argv(&argv).into();
-            }
-        }
-        if let Some(recovery) = report["conditional_human_recovery"].as_object_mut() {
-            for (key, value) in recovery.iter_mut() {
-                if key.ends_with("_argv")
-                    && let Ok(argv) = serde_json::from_value::<Vec<String>>(value.clone())
-                {
-                    *value = crate::protocol::output::format_command_argv(&argv).into();
-                }
-            }
-        }
-        super::setup::render_text(&report).into_bytes()
-    };
-    if bytes.len() > 1024 * 1024 {
-        return Err(super::invalid_request("oversized bootstrap pending report"));
-    }
-    writer.write_all(&bytes)?;
-    writer.flush()?;
-    Ok(())
+    handoff_core::write_report_value(
+        &report,
+        Some("bootstrap"),
+        true,
+        Some(1024 * 1024),
+        "bootstrap pending report",
+        output,
+        writer,
+    )
 }
 
 /// Exact terminal presentation precedes every fresh host or caller read.
@@ -2725,44 +2592,30 @@ fn present_completed<W: std::io::Write>(
         save_terminal(journal, reference, &terminal)?;
     }
     // Reestablish exclusive terminal publication durability after lost local sync.
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        let file = std::fs::OpenOptions::new()
-            .read(true)
-            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-            .open(terminal_path(journal, reference))?;
-        if !file.metadata()?.is_file() {
-            return Err(super::invalid_request(
-                "unsafe bootstrap terminal durability record",
-            ));
-        }
-        file.durable_sync()?;
-    }
-    std::fs::File::open(journal.root())?.durable_sync()?;
+    handoff_core::sync_terminal(
+        journal,
+        &terminal_path(journal, reference),
+        "bootstrap terminal durability record",
+    )?;
     let report = serde_json::json!({"outcome":"started","thread":done.retained.thread,"seat":done.retained.recipient,"pane":done.retained.pane,"launch":done.retained.report,"bootstrap_compound":identity.compound,"child_compound":done.attachment.handoff.compound,"tab":done.attachment.created.tab,"attempt":done.attachment.attempt,"recovery_ref":reference.recovery_ref()});
-    let bytes = if output.format == crate::protocol::output::OutputFormat::Json {
-        format!("{}\n", serde_json::json!({"handoff":report})).into_bytes()
-    } else {
-        super::setup::render_text(&report).into_bytes()
-    };
-    writer.write_all(&bytes)?;
-    writer.flush()?;
-    for path in [
-        child_progress_path(journal, reference),
-        super::handoff::progress_path(journal, reference),
-    ] {
-        match std::fs::remove_file(path) {
-            Ok(()) => {}
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(e) => return Err(e.into()),
-        }
-    }
-    match journal.complete(reference) {
-        Ok(()) => {}
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-        Err(e) => return Err(e.into()),
-    }
-    std::fs::File::open(journal.root())?.durable_sync()?;
+    handoff_core::write_report_value(
+        &report,
+        Some("handoff"),
+        false,
+        None,
+        "bootstrap report",
+        output,
+        writer,
+    )?;
+    handoff_core::cleanup_completed_files(
+        journal,
+        reference,
+        &[
+            child_progress_path(journal, reference),
+            super::handoff::progress_path(journal, reference),
+        ],
+        true,
+    )?;
     Ok(current)
 }
 

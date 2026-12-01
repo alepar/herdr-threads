@@ -1,11 +1,11 @@
 //! New-tab V2 producer. Canonical parent and child commands retain all authority;
 //! these local records only preserve the original native submission boundary.
 use super::{BootstrapSubmissionInputs, RunError};
-use crate::store::connection::DurableSync;
 use crate::{
     cli::{
         actor_route::InvocationActor,
         handoff::HandoffLauncher,
+        handoff_core,
         journal::{IntentRef, Journal},
     },
     ports::{
@@ -15,7 +15,7 @@ use crate::{
         commands::Command,
         handoff::*,
         ids::{HostCallId, ThreadId},
-        output::{OutputFormat, OutputSpec},
+        output::OutputSpec,
         results::{ApiError, CommandResult, ErrorCode},
         time::Clock,
     },
@@ -107,11 +107,7 @@ fn exact_namespace(
     id: &AutomaticBootstrapIdentity,
     namespace: &HandoffNamespace,
 ) -> Result<(), RunError> {
-    let saved = &id.plan.payload.handoff.namespace;
-    if saved.instance != namespace.instance
-        || saved.state_dir.as_os_str() != namespace.state_dir.as_os_str()
-        || saved.host_endpoint.as_os_str() != namespace.host_endpoint.as_os_str()
-    {
+    if !handoff_core::same_namespace(&id.plan.payload.handoff.namespace, namespace) {
         return Err(invalid("automatic bootstrap selected namespace differs"));
     }
     Ok(())
@@ -477,21 +473,19 @@ fn resolve_and_attach<C: LocalClient + ?Sized>(
     {
         return Err(invalid("automatic canonical attachment differs"));
     }
-    let result = call(
-        client,
-        clock,
-        parent_request(
-            id,
-            AutomaticBootstrapAction::Attach(Box::new(attachment.clone())),
-        ),
-    );
-    let result = match result {
-        Ok(value) => parent_result(id, value)?,
-        Err(error) => match status(client, clock, id) {
-            Ok(saved) if saved.attachment.as_ref() == Some(&attachment) => saved,
-            _ => return Err(error),
-        },
-    };
+    let result = super::call_or_reconcile_status(
+        call(
+            client,
+            clock,
+            parent_request(
+                id,
+                AutomaticBootstrapAction::Attach(Box::new(attachment.clone())),
+            ),
+        )
+        .and_then(|value| parent_result(id, value)),
+        || status(client, clock, id),
+        |saved| saved.attachment.as_ref() == Some(&attachment),
+    )?;
     if result.attachment.as_ref() != Some(&attachment)
         || !matches!(
             result.state,
@@ -503,14 +497,6 @@ fn resolve_and_attach<C: LocalClient + ?Sized>(
     Ok(result)
 }
 
-/// The outcome of one submission, whatever the host: the V2 tab path and the V3 target path
-/// meet here.
-enum Submitted {
-    Refused,
-    Unknown,
-    Created(Box<AutomaticCreation>),
-}
-
 fn record_created<C: LocalClient + ?Sized>(
     client: &C,
     clock: &dyn Clock,
@@ -518,24 +504,22 @@ fn record_created<C: LocalClient + ?Sized>(
     attempt: BootstrapAttempt,
     created: &AutomaticCreation,
 ) -> Result<AutomaticBootstrapResult, RunError> {
-    let recorded = call(
-        client,
-        clock,
-        parent_request(
-            id,
-            AutomaticBootstrapAction::RecordCreated {
-                attempt,
-                evidence: created.clone(),
-            },
-        ),
-    );
-    let saved = match recorded {
-        Ok(value) => parent_result(id, value)?,
-        Err(error) => match status(client, clock, id) {
-            Ok(saved) if saved.creation.as_ref() == Some(created) => saved,
-            _ => return Err(error),
-        },
-    };
+    let saved = super::call_or_reconcile_status(
+        call(
+            client,
+            clock,
+            parent_request(
+                id,
+                AutomaticBootstrapAction::RecordCreated {
+                    attempt,
+                    evidence: created.clone(),
+                },
+            ),
+        )
+        .and_then(|value| parent_result(id, value)),
+        || status(client, clock, id),
+        |saved| saved.creation.as_ref() == Some(created),
+    )?;
     if saved.creation.as_ref() != Some(created) {
         return Err(invalid("automatic recorded creation differs"));
     }
@@ -572,18 +556,16 @@ fn resume_to_attachment<C: LocalClient + ?Sized, N: CreateTargetPort + ?Sized>(
         )?;
     }
     let mut local = load_local(journal, reference, &id)?;
-    let begun = call(
-        client,
-        clock,
-        parent_request(&id, AutomaticBootstrapAction::Begin),
-    );
-    let current = match begun {
-        Ok(result) => parent_result(&id, result)?,
-        Err(error) => match status(client, clock, &id) {
-            Ok(saved) => saved,
-            Err(_) => return Err(error),
-        },
-    };
+    let current = super::call_or_reconcile_status(
+        call(
+            client,
+            clock,
+            parent_request(&id, AutomaticBootstrapAction::Begin),
+        )
+        .and_then(|result| parent_result(&id, result)),
+        || status(client, clock, &id),
+        |_| true,
+    )?;
     if matches!(
         current.state,
         BootstrapState::Attached | BootstrapState::Completed
@@ -593,17 +575,14 @@ fn resume_to_attachment<C: LocalClient + ?Sized, N: CreateTargetPort + ?Sized>(
     if current.state == BootstrapState::Cancelled {
         return Err(invalid("automatic bootstrap is cancelled"));
     }
-    if let Some(progress) = &local {
-        if progress.attempt() > current.attempt
-            || (progress.attempt() < current.attempt && progress.creation().is_some())
-        {
-            return Err(invalid(
-                "automatic local attempt contradicts canonical attempt",
-            ));
-        }
-        if progress.attempt() < current.attempt {
-            local = None;
-        }
+    if !super::reconcile_local_attempt(
+        local
+            .as_ref()
+            .map(|p| (p.attempt(), p.creation().is_some())),
+        current.attempt,
+        "automatic local attempt contradicts canonical attempt",
+    )? {
+        local = None;
     }
     let mut local = local.unwrap_or_else(|| Local::new(&id, current.attempt));
     if current.creation.is_some() {
@@ -689,16 +668,12 @@ fn resume_to_attachment<C: LocalClient + ?Sized, N: CreateTargetPort + ?Sized>(
         }
         return Err(unknown(reference, current.attempt));
     };
-    let operation = current
-        .attempt
-        .operation(&id.plan.payload.keys.compound, "reserve")
-        .map_err(invalid)?;
-    if authorization.compound != id.plan.payload.keys.compound
-        || authorization.attempt != current.attempt
-        || authorization.reservation != operation
-    {
-        return Err(invalid("automatic native authorization differs"));
-    }
+    super::verify_submission_authorization(
+        &authorization,
+        &id.plan.payload.keys.compound,
+        current.attempt,
+        "automatic native authorization differs",
+    )?;
     // The request is saved before `CheckSubmission`: a crash after the host call resumes from
     // it and never submits twice.
     let correlation = HostCallId::new(uuid::Uuid::new_v4().to_string());
@@ -756,38 +731,59 @@ fn resume_to_attachment<C: LocalClient + ?Sized, N: CreateTargetPort + ?Sized>(
     let CommandResult::BootstrapSubmissionChecked(checked) = checked else {
         return Err(invalid("unexpected automatic submission check"));
     };
-    if checked.compound != id.plan.payload.keys.compound
-        || checked.attempt != current.attempt
-        || checked.administrative_revision != authorization.administrative_revision
-    {
-        return Err(invalid("automatic submission check differs"));
-    }
-    let outcome = match super::check_bootstrap_directories(
+    super::verify_submission_checked(
+        &checked,
+        &id.plan.payload.keys.compound,
+        current.attempt,
+        authorization.administrative_revision,
+        "automatic submission check differs",
+    )?;
+    let creation = match super::check_bootstrap_directories(
         id.plan.payload.launch.harness,
         &id.plan.payload.cwd,
         id.plan.payload.directory_context.as_ref(),
     ) {
-        Err(_) => Submitted::Refused,
+        Err(_) => None,
         Ok(()) => match (&v2_request, &v3_request) {
             (Some(request), _) => {
                 match crate::ports::create_tab_through(native, request, submission.context) {
-                    CreateTabOutcome::NotSubmitted(_) => Submitted::Refused,
-                    CreateTabOutcome::OutcomeUnknown(_) => Submitted::Unknown,
+                    CreateTabOutcome::NotSubmitted(_) => None,
+                    CreateTabOutcome::OutcomeUnknown(_) => {
+                        let _ = call(
+                            client,
+                            clock,
+                            parent_request(
+                                &id,
+                                AutomaticBootstrapAction::RecordOutcomeUnknown {
+                                    attempt: current.attempt,
+                                },
+                            ),
+                        );
+                        return Err(unknown(reference, current.attempt));
+                    }
                     CreateTabOutcome::Created(created) => {
-                        if created.validate().is_err()
-                            || created.correlation != request.correlation
-                            || created.workspace != request.workspace
-                            || created.witness != request.expected_witness
-                        {
+                        if !super::validate_created_tab(&created, request) {
                             return Err(unknown(reference, current.attempt));
                         }
-                        Submitted::Created(Box::new(AutomaticCreation::Tab(*created)))
+                        Some(AutomaticCreation::Tab(*created))
                     }
                 }
             }
             (None, Some(request)) => match native.create_target(request, submission.context) {
-                CreateTargetOutcome::NotSubmitted(_) => Submitted::Refused,
-                CreateTargetOutcome::OutcomeUnknown(_) => Submitted::Unknown,
+                CreateTargetOutcome::NotSubmitted(_) => None,
+                CreateTargetOutcome::OutcomeUnknown(_) => {
+                    let _ = call(
+                        client,
+                        clock,
+                        parent_request(
+                            &id,
+                            AutomaticBootstrapAction::RecordOutcomeUnknown {
+                                attempt: current.attempt,
+                            },
+                        ),
+                    );
+                    return Err(unknown(reference, current.attempt));
+                }
                 CreateTargetOutcome::Created(created) => {
                     if created.validate().is_err()
                         || created.correlation != request.correlation
@@ -796,14 +792,14 @@ fn resume_to_attachment<C: LocalClient + ?Sized, N: CreateTargetPort + ?Sized>(
                     {
                         return Err(unknown(reference, current.attempt));
                     }
-                    Submitted::Created(Box::new(AutomaticCreation::Target(*created)))
+                    Some(AutomaticCreation::Target(*created))
                 }
             },
             (None, None) => return Err(invalid("automatic local progress lacks its request")),
         },
     };
-    match outcome {
-        Submitted::Refused => {
+    match creation {
+        None => {
             local.mark_not_submitted();
             local
                 .save(journal, reference)
@@ -822,21 +818,8 @@ fn resume_to_attachment<C: LocalClient + ?Sized, N: CreateTargetPort + ?Sized>(
                 )?,
             )
         }
-        Submitted::Unknown => {
-            let _ = call(
-                client,
-                clock,
-                parent_request(
-                    &id,
-                    AutomaticBootstrapAction::RecordOutcomeUnknown {
-                        attempt: current.attempt,
-                    },
-                ),
-            );
-            Err(unknown(reference, current.attempt))
-        }
-        Submitted::Created(created) => {
-            match (&mut local, &*created) {
+        Some(created) => {
+            match (&mut local, &created) {
                 (Local::V2(progress), AutomaticCreation::Tab(tab)) => {
                     progress.creation = Some(tab.clone());
                 }
@@ -893,7 +876,6 @@ fn retained_report(
     thread: &ThreadId,
     report: &serde_json::Value,
 ) -> Result<LinkedBootstrapReport, RunError> {
-    use sha2::{Digest, Sha256};
     let result = LinkedBootstrapReport {
         thread: thread.clone(),
         recipient: attachment.resolved_seat.clone(),
@@ -901,10 +883,7 @@ fn retained_report(
         kind: "launch".into(),
         launch: id.plan.payload.launch.clone(),
         report: report.clone(),
-        report_digest: format!(
-            "{:x}",
-            Sha256::digest(serde_json::to_vec(report).map_err(std::io::Error::other)?)
-        ),
+        report_digest: handoff_core::retained_digest(report)?,
         terminal: attachment.created.terminal().clone(),
         host_incarnation: attachment.created.host_incarnation().clone(),
     };
@@ -1167,14 +1146,13 @@ fn read_terminal(journal: &Journal, reference: &IntentRef) -> Result<Option<Term
     if saved.completed.identity != id {
         return Err(invalid("automatic terminal original differs"));
     }
-    match journal.snapshot_bootstrap_origin(reference) {
-        Ok(bytes) if bytes != saved.original.as_bytes() => {
-            return Err(invalid("automatic terminal origin contradiction"));
-        }
-        Ok(_) => {}
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-        Err(error) => return Err(error.into()),
-    }
+    handoff_core::verify_retained_origin(
+        journal,
+        reference,
+        saved.original.as_bytes(),
+        Journal::snapshot_bootstrap_origin,
+        "automatic terminal",
+    )?;
     Ok(Some(saved))
 }
 pub(super) fn load_original(
@@ -1193,41 +1171,13 @@ pub(super) fn load_original(
     Ok(pending)
 }
 pub(super) fn resolve_recovery_ref(journal: &Journal, value: &str) -> Result<IntentRef, RunError> {
-    let ordinal: u64 = value
-        .strip_prefix("local:")
-        .and_then(|v| v.parse().ok())
-        .filter(|v| *v > 0 && value == format!("local:{v}"))
-        .ok_or_else(|| invalid("invalid automatic bootstrap reference"))?;
-    let mut found = None;
-    for entry in std::fs::read_dir(journal.root())? {
-        let name = entry?.file_name().to_string_lossy().into_owned();
-        if let Some(operation) = name
-            .strip_prefix(&format!("automatic-bootstrap-{ordinal:020}-"))
-            .and_then(|v| v.strip_suffix(".terminal"))
-            .or_else(|| {
-                name.strip_prefix(&format!("{ordinal:020}-"))
-                    .and_then(|v| v.strip_suffix(".intent"))
-            })
-        {
-            let reference = IntentRef {
-                ordinal,
-                operation: crate::protocol::ids::OperationId::parse(operation.to_owned())
-                    .map_err(invalid)?,
-            };
-            load_original(journal, &reference)?;
-            if found.as_ref().is_some_and(|prior| prior != &reference) {
-                return Err(invalid("ambiguous automatic bootstrap reference"));
-            }
-            found = Some(reference);
-        }
-    }
-    found.ok_or_else(|| {
-        std::io::Error::new(
-            std::io::ErrorKind::NotFound,
-            "automatic bootstrap reference not found",
-        )
-        .into()
-    })
+    handoff_core::resolve_terminal_or_intent_ref(
+        journal,
+        value,
+        "automatic-bootstrap",
+        "automatic bootstrap",
+        load_original,
+    )
 }
 pub(super) fn try_completed<C: LocalClient + ?Sized, W: Write>(
     journal: &Journal,
@@ -1386,50 +1336,29 @@ pub(super) fn write_pending<C: LocalClient + ?Sized, W: Write>(
             "guidance": super::super::handoff::AUTOMATIC_BOOTSTRAP_GUIDANCE
         }
     });
-    let bytes = if output.format == OutputFormat::Json {
-        format!("{report}\n").into_bytes()
-    } else {
-        crate::cli::setup::render_text(&report).into_bytes()
-    };
-    if bytes.len() > 1024 * 1024 {
-        return Err(invalid("oversized automatic pending report"));
-    }
-    writer.write_all(&bytes)?;
-    writer.flush()?;
-    Ok(())
+    handoff_core::write_report_value(
+        &report,
+        None,
+        false,
+        Some(1024 * 1024),
+        "automatic pending report",
+        output,
+        writer,
+    )
 }
 fn save_terminal(
     journal: &Journal,
     reference: &IntentRef,
     terminal: &Terminal,
 ) -> Result<(), RunError> {
-    use std::{io::Write, os::unix::fs::OpenOptionsExt};
-    let bytes = serde_json::to_vec(terminal).map_err(std::io::Error::other)?;
-    if bytes.len() > super::MAX_BOOTSTRAP_TERMINAL_BYTES {
-        return Err(invalid("oversized automatic bootstrap terminal"));
-    }
-    let path = terminal_path(journal, reference);
-    let temp = journal.root().join(format!(
-        ".automatic-bootstrap-terminal-{}",
-        uuid::Uuid::new_v4()
-    ));
-    let result = (|| -> std::io::Result<()> {
-        let mut file = std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .custom_flags(libc::O_NOFOLLOW)
-            .open(&temp)?;
-        file.write_all(&bytes)?;
-        file.durable_sync()?;
-        std::fs::hard_link(&temp, &path)?;
-        std::fs::File::open(journal.root())?.durable_sync()
-    })();
-    let cleanup = std::fs::remove_file(&temp);
-    result?;
-    cleanup?;
-    std::fs::File::open(journal.root())?.durable_sync()?;
-    Ok(())
+    handoff_core::save_terminal_exclusive(
+        journal,
+        &terminal_path(journal, reference),
+        ".automatic-bootstrap-terminal-",
+        super::MAX_BOOTSTRAP_TERMINAL_BYTES,
+        "automatic bootstrap terminal",
+        terminal,
+    )
 }
 fn present_completed<W: Write>(
     journal: &Journal,
@@ -1529,25 +1458,30 @@ fn present_completed<W: Write>(
     if message.is_none() {
         report["bootstrap"]["message_status"] = serde_json::json!("unavailable");
     }
-    if let Some(retained) = &completed.completed
-        && retained.report["format"] == "automatic_launch_summary_v1"
-    {
-        report["bootstrap"]["local_diagnostics"] =
-            super::super::handoff::automatic_diagnostics_marker(
-                journal,
-                reference,
-                &retained.report,
-            );
-        report["bootstrap"]["launch"] =
-            super::super::handoff::automatic_launch_presentation(&retained.report);
+    if let Some(retained) = &completed.completed {
+        let mut diagnostics = serde_json::Value::Null;
+        let mut launch = report["bootstrap"]["launch"].clone();
+        handoff_core::apply_automatic_launch_presentation(
+            journal,
+            reference,
+            &retained.report,
+            &mut launch,
+            &mut diagnostics,
+        );
+        if !diagnostics.is_null() {
+            report["bootstrap"]["local_diagnostics"] = diagnostics;
+            report["bootstrap"]["launch"] = launch;
+        }
     }
-    let bytes = if output.format == OutputFormat::Json {
-        format!("{report}\n").into_bytes()
-    } else {
-        super::super::setup::render_text(&report).into_bytes()
-    };
-    writer.write_all(&bytes)?;
-    writer.flush()?;
+    handoff_core::write_report_value(
+        &report,
+        None,
+        false,
+        None,
+        "automatic bootstrap report",
+        output,
+        writer,
+    )?;
     match journal.complete(reference) {
         Ok(()) => {}
         Err(error) if error.kind() == std::io::ErrorKind::NotFound && terminal.is_some() => {}

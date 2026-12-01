@@ -3,8 +3,7 @@ use super::{Assertion, Request};
 use crate::{
     cli::{
         RunError,
-        actor_route::InvocationActor,
-        journal::{IntentRef, IntentScope, Journal, OriginalActor, SemanticMutation},
+        journal::{IntentRef, Journal, OriginalActor, SemanticMutation},
     },
     ports::LocalClient,
     protocol::{
@@ -58,23 +57,17 @@ fn original(
     journal: &Journal,
     reference: &str,
 ) -> Result<(IntentRef, AutomaticBootstrapIdentity), RunError> {
-    let pending = crate::cli::retry::load_original_for_actor(journal, reference)?;
-    if crate::cli::journal::classify_original_actor(&pending.header.scope, &pending.semantic)?
-        != OriginalActor::Agent
-    {
-        return Err(crate::cli::invalid_request(
-            "recovery requires original agent automatic bootstrap",
-        ));
-    }
+    let pending = super::load_agent_original(
+        journal,
+        reference,
+        "recovery requires original agent automatic bootstrap",
+    )?;
     let identity = crate::cli::topology_handoff::automatic_bootstrap_identity(&pending)?;
     Ok((pending.header.reference, identity))
 }
 
 fn exact_namespace(id: &AutomaticBootstrapIdentity, ns: &HandoffNamespace) -> bool {
-    let frozen = &id.plan.payload.handoff.namespace;
-    frozen.instance == ns.instance
-        && frozen.state_dir.as_os_str() == ns.state_dir.as_os_str()
-        && frozen.host_endpoint.as_os_str() == ns.host_endpoint.as_os_str()
+    crate::cli::handoff_core::same_namespace(&id.plan.payload.handoff.namespace, ns)
 }
 
 pub(crate) fn require_capability<C: LocalClient + ?Sized>(
@@ -146,13 +139,15 @@ fn validate_original(
     if reference != plan.original_ref
         || identity != plan.request.identity
         || !exact_namespace(&identity, namespace)
-        || plan.operator_uid != unsafe { libc::geteuid() }
     {
         return Err(crate::cli::invalid_request(
             "automatic operator decision original, namespace or local user differs",
         ));
     }
-    Ok(())
+    super::check_operator_uid(
+        plan.operator_uid,
+        "automatic operator decision original, namespace or local user differs",
+    )
 }
 
 pub(crate) fn publish_under_guard(
@@ -163,14 +158,13 @@ pub(crate) fn publish_under_guard(
     _guard: &std::fs::File,
 ) -> Result<IntentRef, RunError> {
     validate_original(journal, plan, namespace)?;
-    Ok(journal.record(
-        IntentScope::Operator {
-            instance: namespace.instance.clone(),
-            local_user_uid: plan.operator_uid,
-        },
+    super::publish_operator_decision(
+        journal,
+        namespace,
+        plan.operator_uid,
         SemanticMutation::OperatorRecoverAutomaticBootstrap(Box::new(plan.clone())),
         created_at_millis,
-    )?)
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -215,18 +209,12 @@ pub(crate) fn retry_under_guard<C: LocalClient + ?Sized, W: Write>(
     writer: &mut W,
     _guard: &std::fs::File,
 ) -> Result<CommandResult, RunError> {
-    if crate::cli::retry::preflight_original_actor(
-        journal.root(),
-        &reference.recovery_ref(),
-        InvocationActor::Human,
-        &output.context,
-    )? != OriginalActor::HumanOrOperator
-    {
-        return Err(crate::cli::invalid_request(
-            "automatic recovery retry needs operator decision",
-        ));
-    }
-    let pending = journal.load(reference)?;
+    let pending = super::preflight_operator_retry(
+        journal,
+        reference,
+        output,
+        "automatic recovery retry needs operator decision",
+    )?;
     let SemanticMutation::OperatorRecoverAutomaticBootstrap(plan) = pending.semantic else {
         return Err(crate::cli::invalid_request(
             "not an automatic operator decision",
@@ -272,13 +260,14 @@ pub(crate) fn retry_under_guard<C: LocalClient + ?Sized, W: Write>(
     }
     // A live parent can carry the identity, the exact derived child and a
     // cancellation decision retaining that child again.
-    crate::cli::output::write_selected(
+    super::finish_operator_recovery(
+        journal,
+        reference,
         &result,
         output,
         4 * crate::store::topology_handoff::MAX_IDENTITY_BYTES as u32 + 4096,
         writer,
     )?;
-    journal.complete(reference)?;
     Ok(result)
 }
 

@@ -71,6 +71,21 @@ pub fn run_delivery_retry_to_writer<C: crate::ports::LocalClient + ?Sized, W: Wr
     )
 }
 
+fn preflight_bootstrap_original(
+    journal: &Journal,
+    reference: &IntentRef,
+    actor: super::actor_route::InvocationActor,
+    context: &crate::protocol::output::ContinuationContext,
+    mismatch_detail: &str,
+) -> Result<super::journal::PendingIntent, super::RunError> {
+    preflight_original_actor(journal.root(), &reference.recovery_ref(), actor, context)?;
+    let original = load_original_for_actor(journal, &reference.recovery_ref())?;
+    if original.header.reference != *reference {
+        return Err(super::invalid_request(mismatch_detail));
+    }
+    Ok(original)
+}
+
 /// V1 bootstrap retry consumer; V2 automatic bootstrap has a separate executor.
 #[allow(clippy::too_many_arguments)]
 pub fn run_bootstrap_retry<
@@ -86,17 +101,14 @@ pub fn run_bootstrap_retry<
     clock: &dyn crate::protocol::time::Clock,
     submission: super::topology_handoff::BootstrapSubmissionInputs<'_>,
 ) -> Result<crate::protocol::handoff::BootstrapResult, super::RunError> {
-    let context = crate::protocol::output::ContinuationContext {
-        state_dir: Some(namespace.state_dir.to_string_lossy().into_owned()),
-        host: Some(namespace.host_endpoint.to_string_lossy().into_owned()),
-    };
-    preflight_original_actor(journal.root(), &reference.recovery_ref(), actor, &context)?;
-    let original = load_original_for_actor(journal, &reference.recovery_ref())?;
-    if original.header.reference != *reference {
-        return Err(super::invalid_request(
-            "bootstrap original reference mismatch",
-        ));
-    }
+    let context = super::handoff_core::continuation_context(namespace);
+    preflight_bootstrap_original(
+        journal,
+        reference,
+        actor,
+        &context,
+        "bootstrap original reference mismatch",
+    )?;
     super::topology_handoff::resume_to_attachment(
         journal, reference, namespace, client, native, clock, submission,
     )
@@ -121,17 +133,14 @@ pub fn run_bootstrap_retry_to_writer<
     output: &OutputSpec,
     writer: &mut W,
 ) -> Result<crate::protocol::handoff::BootstrapResult, super::RunError> {
-    let context = crate::protocol::output::ContinuationContext {
-        state_dir: Some(namespace.state_dir.to_string_lossy().into_owned()),
-        host: Some(namespace.host_endpoint.to_string_lossy().into_owned()),
-    };
-    preflight_original_actor(journal.root(), &reference.recovery_ref(), actor, &context)?;
-    let original = load_original_for_actor(journal, &reference.recovery_ref())?;
-    if original.header.reference != *reference {
-        return Err(super::invalid_request(
-            "bootstrap original reference mismatch",
-        ));
-    }
+    let context = super::handoff_core::continuation_context(namespace);
+    preflight_bootstrap_original(
+        journal,
+        reference,
+        actor,
+        &context,
+        "bootstrap original reference mismatch",
+    )?;
     super::topology_handoff::resume_to_writer(
         journal, reference, actor, namespace, client, native, launcher, clock, submission, output,
         writer,
@@ -158,18 +167,13 @@ pub fn run_automatic_bootstrap_retry_to_writer<
     output: &OutputSpec,
     writer: &mut W,
 ) -> Result<crate::protocol::handoff::AutomaticBootstrapResult, super::RunError> {
-    preflight_original_actor(
-        journal.root(),
-        &reference.recovery_ref(),
+    let original = preflight_bootstrap_original(
+        journal,
+        reference,
         actor,
         &output.context,
+        "automatic bootstrap original reference mismatch",
     )?;
-    let original = load_original_for_actor(journal, &reference.recovery_ref())?;
-    if original.header.reference != *reference {
-        return Err(super::invalid_request(
-            "automatic bootstrap original reference mismatch",
-        ));
-    }
     super::topology_handoff::automatic_bootstrap_identity(&original)?;
     super::topology_handoff::resume_automatic_to_writer(
         journal, reference, actor, namespace, client, native, launcher, clock, submission, output,
@@ -657,18 +661,7 @@ pub(crate) fn load_original_for_actor(
     journal: &Journal,
     recovery: &str,
 ) -> io::Result<super::journal::PendingIntent> {
-    crate::protocol::ids::LocalRecoveryRef::parse(recovery).map_err(io::Error::other)?;
-    let ordinal: u64 = recovery
-        .strip_prefix("local:")
-        .unwrap()
-        .parse()
-        .map_err(io::Error::other)?;
-    if ordinal == 0 || recovery != format!("local:{ordinal}") {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "noncanonical intent reference",
-        ));
-    }
+    let ordinal = super::journal::parse_local_ordinal(recovery)?;
     let prefix = format!("{ordinal:020}-");
     let terminal_prefix = format!("delivery-{ordinal:020}-");
     let bootstrap_prefix = format!("bootstrap-{ordinal:020}-");

@@ -118,35 +118,23 @@ fn require_capability<C: LocalClient + ?Sized>(
     client: &C,
     clock: &dyn Clock,
 ) -> Result<(), RunError> {
-    match client.call(Command::Capabilities, &super::cooperative_budget(clock))? {
-        CommandResult::Capabilities(c)
-            if c.capabilities
-                .iter()
-                .any(|v| v == crate::protocol::capabilities::BOOTSTRAP_GUARDED_RESOLUTION_V1) =>
-        {
-            Ok(())
-        }
-        _ => Err(super::unsupported(
-            "daemon lacks guarded handoff capability",
-        )),
-    }
+    super::handoff_core::require_capability(
+        client,
+        clock,
+        crate::protocol::capabilities::BOOTSTRAP_GUARDED_RESOLUTION_V1,
+        "daemon lacks guarded handoff capability",
+    )
 }
 pub(crate) fn require_automatic_capability<C: LocalClient + ?Sized>(
     client: &C,
     clock: &dyn Clock,
 ) -> Result<(), RunError> {
-    match client.call(Command::Capabilities, &super::cooperative_budget(clock))? {
-        CommandResult::Capabilities(c)
-            if c.capabilities
-                .iter()
-                .any(|v| v == crate::protocol::capabilities::AUTOMATIC_HANDOFF_V1) =>
-        {
-            Ok(())
-        }
-        _ => Err(super::unsupported(
-            "daemon lacks automatic handoff capability",
-        )),
-    }
+    super::handoff_core::require_capability(
+        client,
+        clock,
+        crate::protocol::capabilities::AUTOMATIC_HANDOFF_V1,
+        "daemon lacks automatic handoff capability",
+    )
 }
 pub(crate) fn automatic_before_topology<C: LocalClient + ?Sized, T>(
     client: &C,
@@ -656,6 +644,67 @@ pub(crate) fn run_target(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
+fn with_native_launcher<T>(
+    output: &OutputSpec,
+    site: Option<&super::caller_location::CallerLocator>,
+    cwd: std::path::PathBuf,
+    state_dir: std::path::PathBuf,
+    host_endpoint: std::path::PathBuf,
+    claim_host: crate::protocol::ids::HostLocator,
+    instance: crate::node::NodeUuid,
+    journal: &Journal,
+    paths: &NodePaths,
+    client: &crate::client::local::LocalSocketClient,
+    host: &dyn crate::ports::HostPort,
+    clock: &dyn Clock,
+    f: impl FnOnce(
+        &mut super::handoff::NativeLauncher<'_>,
+        super::launch::LaunchParts<'_>,
+    ) -> Result<T, RunError>,
+) -> Result<T, RunError> {
+    let mut env = super::setup::SetupEnv::from_process(output, site)?;
+    env.cwd = cwd;
+    env.state_dir = Some(state_dir);
+    env.host_endpoint = Some(host_endpoint);
+    let seats =
+        super::launch::DaemonSeatResolver::new(client, journal, instance, claim_host, clock);
+    let shell = super::launch::SystemShellProbe::from_process();
+    let parts = super::launch::LaunchParts {
+        env: &env,
+        host,
+        seats: &seats,
+        handoff: client,
+        clock,
+        record_dir: Some(&paths.node_dir),
+        shell_probe: &shell,
+    };
+    let mut launcher = super::handoff::NativeLauncher {
+        registry: crate::harness::registry::builtins(),
+        parts,
+    };
+    f(&mut launcher, parts)
+}
+
+fn verify_frozen_native_input(
+    launcher: &super::handoff::NativeLauncher<'_>,
+    effective: &super::launch::LaunchRequest,
+    harness: crate::harness::registry::OccupantHarness,
+    mismatch_detail: &str,
+) -> Result<(), RunError> {
+    let expected =
+        crate::harness::launch::compose_native_argv(harness, effective.argv.clone(), vec![])?;
+    let input = super::launch::prepare_native_input_with_registry(
+        launcher.registry,
+        effective,
+        &launcher.parts,
+    )?;
+    if input.argv != expected {
+        return Err(super::invalid_request(mismatch_detail));
+    }
+    Ok(())
+}
+
 pub(crate) fn run(
     parsed: ParsedCli,
     claim: CallerClaim,
@@ -714,84 +763,69 @@ pub(crate) fn run(
                 .ok_or_else(|| super::invalid_request("invalid bootstrap harness"))?;
             let options =
                 super::launch::native_options_env(registry, harness)?.and_then(std::env::var_os);
-            let mut env = super::setup::SetupEnv::from_process(&output, site.as_ref())?;
-            env.cwd = request.cwd.clone().unwrap_or_else(|| cwd.clone());
-            env.state_dir = Some(selected.state_dir.clone());
-            env.host_endpoint = Some(ns.host_endpoint.clone());
-            let seats = super::launch::DaemonSeatResolver::new(
-                &client,
-                journal,
-                instance,
-                selected.claim_host()?,
-                clock.as_ref(),
-            );
-            let shell = super::launch::SystemShellProbe::from_process();
-            let mut launcher = super::handoff::NativeLauncher {
-                registry,
-                parts: super::launch::LaunchParts {
-                    env: &env,
-                    host,
-                    seats: &seats,
-                    handoff: &client,
-                    clock: clock.as_ref(),
-                    record_dir: Some(&paths.node_dir),
-                    shell_probe: &shell,
-                },
-            };
-            let handled = try_run_automatic_new_with_ports(
-                &parsed,
-                &claim,
-                journal,
-                &ns,
-                &client,
-                handle.create_port(),
-                &mut launcher,
-                clock.as_ref(),
-                &cwd,
-                options,
-                &mut || Ok(host.topology(&super::cooperative_budget(clock.as_ref()))?),
-                &mut |identity| {
-                    let effective =
-                        super::topology_handoff::preflight_automatic_launch_request(identity)?;
-                    let expected = crate::harness::launch::compose_native_argv(
-                        identity.plan.payload.launch.harness,
-                        effective.argv.clone(),
-                        vec![],
-                    )?;
-                    let input = super::launch::prepare_native_input_with_registry(
-                        registry,
-                        &effective,
-                        &super::launch::LaunchParts {
-                            env: &env,
-                            host,
-                            seats: &seats,
-                            handoff: &client,
-                            clock: clock.as_ref(),
-                            record_dir: Some(&paths.node_dir),
-                            shell_probe: &shell,
-                        },
-                    )?;
-                    if input.argv != expected {
-                        return Err(super::invalid_request(
-                            "selected native input differs from frozen automatic startup contract",
-                        ));
-                    }
-                    let context = HostCallContext {
-                        budget: super::cooperative_budget(clock.as_ref()),
-                        expected_boot: None,
-                        expected_epoch: None,
-                    };
-                    Ok(crate::ports::HostWitness::HerdrSocket(
-                        host.observe_bootstrap_target(&claim.target, &context)?
-                            .witness()
-                            .clone(),
-                    ))
-                },
+            let env_cwd = request.cwd.clone().unwrap_or_else(|| cwd.clone());
+            return with_native_launcher(
                 &output,
-                writer,
-            )?;
-            debug_assert!(handled);
-            return Ok(());
+                site.as_ref(),
+                env_cwd,
+                selected.state_dir.clone(),
+                ns.host_endpoint.clone(),
+                selected.claim_host()?,
+                instance,
+                journal,
+                paths,
+                &client,
+                host,
+                clock.as_ref(),
+                |launcher, parts| {
+                    let handled = try_run_automatic_new_with_ports(
+                        &parsed,
+                        &claim,
+                        journal,
+                        &ns,
+                        &client,
+                        handle.create_port(),
+                        launcher,
+                        clock.as_ref(),
+                        &cwd,
+                        options,
+                        &mut || Ok(host.topology(&super::cooperative_budget(clock.as_ref()))?),
+                        &mut |identity| {
+                            let effective =
+                                super::topology_handoff::preflight_automatic_launch_request(
+                                    identity,
+                                )?;
+                            let expected = crate::harness::launch::compose_native_argv(
+                                identity.plan.payload.launch.harness,
+                                effective.argv.clone(),
+                                vec![],
+                            )?;
+                            let input = super::launch::prepare_native_input_with_registry(
+                                registry, &effective, &parts,
+                            )?;
+                            if input.argv != expected {
+                                return Err(super::invalid_request(
+                                    "selected native input differs from frozen automatic startup contract",
+                                ));
+                            }
+                            let context = HostCallContext {
+                                budget: super::cooperative_budget(clock.as_ref()),
+                                expected_boot: None,
+                                expected_epoch: None,
+                            };
+                            Ok(crate::ports::HostWitness::HerdrSocket(
+                                host.observe_bootstrap_target(&claim.target, &context)?
+                                    .witness()
+                                    .clone(),
+                            ))
+                        },
+                        &output,
+                        writer,
+                    )?;
+                    debug_assert!(handled);
+                    Ok(())
+                },
+            );
         }
         CliAction::TopologyHandoff(request) if request.existing => {
             let topology = host.topology(&super::cooperative_budget(clock.as_ref()))?;
@@ -830,11 +864,7 @@ pub(crate) fn run(
                 SemanticMutation::HandoffDelivery(Box::new(plan.clone())),
                 claim.clone(),
             )?;
-            use sha2::{Digest, Sha256};
-            let digest = format!(
-                "{:x}",
-                Sha256::digest(serde_json::to_vec(&semantic).map_err(std::io::Error::other)?)
-            );
+            let digest = super::handoff_core::retained_digest(&semantic)?;
             let guarded = FrozenDeliveryClient::from_plan(
                 &client,
                 scope,
@@ -887,42 +917,29 @@ pub(crate) fn run(
             // full frozen Root append input before allocating durable/native work.
             // The new target does not exist yet; input-only preparation never
             // resolves it. Canonical target admission remains after creation.
-            let mut env = super::setup::SetupEnv::from_process(&output, site.as_ref())?;
-            env.cwd = identity.payload.cwd.clone();
-            env.state_dir = Some(selected.state_dir.clone());
-            env.host_endpoint = Some(ns.host_endpoint.clone());
-            let seats = super::launch::DaemonSeatResolver::new(
-                &client,
-                journal,
-                instance,
+            with_native_launcher(
+                &output,
+                site.as_ref(),
+                identity.payload.cwd.clone(),
+                selected.state_dir.clone(),
+                ns.host_endpoint.clone(),
                 selected.claim_host()?,
+                instance,
+                journal,
+                paths,
+                &client,
+                host,
                 clock.as_ref(),
-            );
-            let shell = super::launch::SystemShellProbe::from_process();
-            let effective = super::topology_handoff::preflight_launch_request(&identity)?;
-            let expected = crate::harness::launch::compose_native_argv(
-                identity.payload.launch.harness,
-                effective.argv.clone(),
-                vec![],
-            )?;
-            let input = super::launch::prepare_native_input_with_registry(
-                registry,
-                &effective,
-                &super::launch::LaunchParts {
-                    env: &env,
-                    host,
-                    seats: &seats,
-                    handoff: &client,
-                    clock: clock.as_ref(),
-                    record_dir: Some(&paths.node_dir),
-                    shell_probe: &shell,
+                |launcher, _| {
+                    let effective = super::topology_handoff::preflight_launch_request(&identity)?;
+                    verify_frozen_native_input(
+                        launcher,
+                        &effective,
+                        identity.payload.launch.harness,
+                        "selected native input differs from frozen bootstrap append contract",
+                    )
                 },
             )?;
-            if input.argv != expected {
-                return Err(super::invalid_request(
-                    "selected native input differs from frozen bootstrap append contract",
-                ));
-            }
             // Namespace is checked by the actual selected daemon even before a new row exists.
             match client.call(
                 Command::BootstrapStatus(Box::new(BootstrapStatus {
@@ -1003,48 +1020,39 @@ pub(crate) fn run(
                             .clone(),
                     },
                 );
-                let mut env = super::setup::SetupEnv::from_process(&output, site.as_ref())?;
-                env.cwd = identity.plan.payload.cwd.clone();
-                env.state_dir = Some(selected.state_dir.clone());
-                env.host_endpoint = Some(ns.host_endpoint.clone());
-                let registry = crate::harness::registry::builtins();
-                let seats = super::launch::DaemonSeatResolver::new(
-                    &client,
-                    journal,
-                    instance,
-                    selected.claim_host()?,
-                    clock.as_ref(),
-                );
-                let shell = super::launch::SystemShellProbe::from_process();
-                let mut launcher = super::handoff::NativeLauncher {
-                    registry,
-                    parts: super::launch::LaunchParts {
-                        env: &env,
-                        host,
-                        seats: &seats,
-                        handoff: &client,
-                        clock: clock.as_ref(),
-                        record_dir: Some(&paths.node_dir),
-                        shell_probe: &shell,
-                    },
-                };
-                super::retry::run_automatic_bootstrap_retry_to_writer(
-                    journal,
-                    &original.header.reference,
-                    parsed.actor,
-                    &ns,
-                    &client,
-                    handle.create_port(),
-                    &mut launcher,
-                    clock.as_ref(),
-                    super::topology_handoff::BootstrapSubmissionInputs {
-                        witness: &witness,
-                        context: &context,
-                    },
+                return with_native_launcher(
                     &output,
-                    writer,
-                )?;
-                return Ok(());
+                    site.as_ref(),
+                    identity.plan.payload.cwd.clone(),
+                    selected.state_dir.clone(),
+                    ns.host_endpoint.clone(),
+                    selected.claim_host()?,
+                    instance,
+                    journal,
+                    paths,
+                    &client,
+                    host,
+                    clock.as_ref(),
+                    |launcher, _| {
+                        super::retry::run_automatic_bootstrap_retry_to_writer(
+                            journal,
+                            &original.header.reference,
+                            parsed.actor,
+                            &ns,
+                            &client,
+                            handle.create_port(),
+                            launcher,
+                            clock.as_ref(),
+                            super::topology_handoff::BootstrapSubmissionInputs {
+                                witness: &witness,
+                                context: &context,
+                            },
+                            &output,
+                            writer,
+                        )?;
+                        Ok(())
+                    },
+                );
             }
 
             if let SemanticMutation::HandoffDelivery(_) = original_kind(&original.semantic) {
@@ -1176,10 +1184,9 @@ pub(crate) fn run(
             expected_boot: None,
             expected_epoch: None,
         };
-        let env = super::setup::SetupEnv::from_process(&output, site.as_ref())?;
-        Ok(Ok((witness, submission_context, env)))
+        Ok(Ok((witness, submission_context)))
     })();
-    let (witness, submission_context, mut env) = match continuation {
+    let (witness, submission_context) = match continuation {
         Ok(Ok(prepared)) => prepared,
         // Refusals or routes that already presented their own report.
         Ok(Err(error)) => return Err(error),
@@ -1210,47 +1217,39 @@ pub(crate) fn run(
             return Err(error);
         }
     };
-    env.host_endpoint = Some(ns.host_endpoint.clone());
-    env.cwd = identity.payload.cwd.clone();
-    let claim_host = selected.claim_host()?;
-    env.state_dir = Some(selected.state_dir);
-    let seats = super::launch::DaemonSeatResolver::new(
-        &client,
-        journal,
-        instance,
-        claim_host,
-        clock.as_ref(),
-    );
-    let shell = super::launch::SystemShellProbe::from_process();
-    let mut launcher = super::handoff::NativeLauncher {
-        registry: crate::harness::registry::builtins(),
-        parts: super::launch::LaunchParts {
-            env: &env,
-            host,
-            seats: &seats,
-            handoff: &client,
-            clock: clock.as_ref(),
-            record_dir: Some(&paths.node_dir),
-            shell_probe: &shell,
-        },
-    };
-    super::retry::run_bootstrap_retry_to_writer(
-        journal,
-        &reference,
-        parsed.actor,
-        &ns,
-        &client,
-        handle.create_port(),
-        &mut launcher,
-        clock.as_ref(),
-        super::topology_handoff::BootstrapSubmissionInputs {
-            witness: &crate::ports::HostWitness::HerdrSocket(witness),
-            context: &submission_context,
-        },
+    with_native_launcher(
         &output,
-        writer,
-    )?;
-    Ok(())
+        site.as_ref(),
+        identity.payload.cwd.clone(),
+        selected.state_dir.clone(),
+        ns.host_endpoint.clone(),
+        selected.claim_host()?,
+        instance,
+        journal,
+        paths,
+        &client,
+        host,
+        clock.as_ref(),
+        |launcher, _| {
+            super::retry::run_bootstrap_retry_to_writer(
+                journal,
+                &reference,
+                parsed.actor,
+                &ns,
+                &client,
+                handle.create_port(),
+                launcher,
+                clock.as_ref(),
+                super::topology_handoff::BootstrapSubmissionInputs {
+                    witness: &crate::ports::HostWitness::HerdrSocket(witness),
+                    context: &submission_context,
+                },
+                &output,
+                writer,
+            )?;
+            Ok(())
+        },
+    )
 }
 
 pub(crate) fn run_operator(
@@ -1621,10 +1620,7 @@ pub(crate) fn run_automatic_operator_parsed<C: LocalClient + ?Sized, W: Write>(
     }
     let identity = super::topology_handoff::automatic_bootstrap_identity(&source)?;
     let original_ns = &identity.plan.payload.handoff.namespace;
-    if original_ns.instance != namespace.instance
-        || original_ns.state_dir.as_os_str() != namespace.state_dir.as_os_str()
-        || original_ns.host_endpoint.as_os_str() != namespace.host_endpoint.as_os_str()
-    {
+    if !super::handoff_core::same_namespace(original_ns, namespace) {
         return Err(super::invalid_request(
             "automatic recovery namespace differs from original",
         ));

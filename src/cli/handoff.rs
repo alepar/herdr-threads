@@ -20,7 +20,7 @@ use crate::{
 use serde::{Deserialize, Serialize};
 use std::{
     fs::{self, File, OpenOptions},
-    io::{self, Read, Write},
+    io::{self, Write},
     os::unix::fs::OpenOptionsExt,
 };
 
@@ -523,25 +523,23 @@ pub(crate) fn load_progress<T: serde::de::DeserializeOwned + Default>(
     journal: &Journal,
     reference: &IntentRef,
 ) -> io::Result<T> {
-    let file = match OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-        .open(progress_path(journal, reference))
-    {
-        Ok(file) => file,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(T::default()),
-        Err(error) => return Err(error),
+    const MAX_PROGRESS_BYTES: usize = 4 * 1024 * 1024;
+    let Some(bytes) = super::journal::read_bounded_file(
+        &progress_path(journal, reference),
+        MAX_PROGRESS_BYTES,
+        false,
+        "handoff progress",
+    )
+    .map_err(|e| {
+        if e.kind() == io::ErrorKind::InvalidData {
+            io::Error::other(e)
+        } else {
+            e
+        }
+    })?
+    else {
+        return Ok(T::default());
     };
-    let metadata = file.metadata()?;
-    const MAX_PROGRESS_BYTES: u64 = 4 * 1024 * 1024;
-    if !metadata.is_file() || metadata.len() > MAX_PROGRESS_BYTES {
-        return Err(io::Error::other("unsafe handoff progress"));
-    }
-    let mut bytes = Vec::new();
-    file.take(MAX_PROGRESS_BYTES + 1).read_to_end(&mut bytes)?;
-    if bytes.len() as u64 > MAX_PROGRESS_BYTES {
-        return Err(io::Error::other("oversized handoff progress"));
-    }
     serde_json::from_slice(&bytes).map_err(io::Error::other)
 }
 /// How long [`lock`] keeps retrying a contended handoff lock before it refuses.
@@ -984,14 +982,15 @@ fn write_report<W: Write>(
     output: &OutputSpec,
     writer: &mut W,
 ) -> Result<(), RunError> {
-    let bytes = if output.format == crate::protocol::output::OutputFormat::Json {
-        format!("{}\n", serde_json::json!({"handoff":report})).into_bytes()
-    } else {
-        super::setup::render_text(report).into_bytes()
-    };
-    writer.write_all(&bytes)?;
-    writer.flush()?;
-    Ok(())
+    super::handoff_core::write_report_value(
+        report,
+        Some("handoff"),
+        false,
+        None,
+        "handoff report",
+        output,
+        writer,
+    )
 }
 #[allow(clippy::too_many_arguments)]
 fn reconcile_terminal<C: LocalClient + ?Sized, W: Write>(
@@ -1615,13 +1614,7 @@ fn cleanup_completed<W: Write>(
         ));
     }
     let report = report(reference, plan, &progress, "launch", false, false, claim);
-    let bytes = if output.format == crate::protocol::output::OutputFormat::Json {
-        format!("{}\n", serde_json::json!({"handoff":report})).into_bytes()
-    } else {
-        super::setup::render_text(&report).into_bytes()
-    };
-    writer.write_all(&bytes)?;
-    writer.flush()?;
+    write_report(&report, output, writer)?;
     journal.complete(reference)?;
     Ok(())
 }
@@ -2264,13 +2257,12 @@ fn report_core(
     declaration: Result<Option<&'static str>, ApiError>,
 ) -> serde_json::Value {
     let prefix = super::hook::cli_prefix(&plan.context);
-    let mut retry = vec!["env".to_owned()];
-    retry.extend(super::caller_location::claim_recovery_env(
+    let retry = super::handoff_core::retry_recovery_argv(
         &claim.host,
-        claim.target.as_str(),
-    ));
-    retry.extend(prefix.clone());
-    retry.extend(["retry".into(), reference.recovery_ref()]);
+        &claim.target,
+        &plan.context,
+        reference,
+    );
     let mut inspect = prefix.clone();
     inspect.extend([
         "seat".into(),

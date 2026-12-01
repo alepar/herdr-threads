@@ -4,15 +4,11 @@
 //! recipient guards in addition to the legacy caller/membership fences.
 use super::journal::PendingIntent;
 use super::{
-    RunError, handoff,
+    RunError, handoff, handoff_core,
     journal::{DeliveryPlan, IntentRef, IntentScope, Journal, SemanticMutation},
     topology_handoff::Request,
 };
-use crate::protocol::{
-    handoff::HandoffResult,
-    output::{OutputFormat, OutputSpec},
-};
-use crate::store::connection::DurableSync;
+use crate::protocol::{handoff::HandoffResult, output::OutputSpec};
 use crate::{
     ports::LocalClient,
     protocol::{
@@ -29,11 +25,7 @@ use crate::{
     },
 };
 use serde::{Deserialize, Serialize};
-use std::{
-    fs::{self, File, OpenOptions},
-    io::{self, Read, Write},
-    os::unix::fs::OpenOptionsExt,
-};
+use std::io::{self, Write};
 pub struct Preparation<'a, C: LocalClient + ?Sized> {
     pub claim: &'a CallerClaim,
     pub namespace: &'a HandoffNamespace,
@@ -84,22 +76,12 @@ pub(crate) fn require_automatic_capability<C: LocalClient + ?Sized>(
     client: &C,
     clock: &dyn Clock,
 ) -> Result<(), RunError> {
-    match client.call(Command::Capabilities, &super::cooperative_budget(clock)) {
-        Ok(CommandResult::Capabilities(list))
-            if list.capabilities.iter().any(|capability| {
-                capability == crate::protocol::capabilities::AUTOMATIC_HANDOFF_V1
-            }) =>
-        {
-            Ok(())
-        }
-        Ok(_) => Err(super::unsupported(
-            "daemon lacks automatic handoff capability",
-        )),
-        Err(error) if error.code == ErrorCode::Unsupported => Err(super::unsupported(
-            "daemon lacks automatic handoff capability",
-        )),
-        Err(error) => Err(error.into()),
-    }
+    handoff_core::require_capability(
+        client,
+        clock,
+        crate::protocol::capabilities::AUTOMATIC_HANDOFF_V1,
+        "daemon lacks automatic handoff capability",
+    )
 }
 
 pub(crate) fn require_policy_capabilities<C: LocalClient + ?Sized>(
@@ -223,6 +205,53 @@ pub(crate) fn publish_automatic(
     Ok(journal.record(scope, original.semantic(claim), clock.utc_now().0)?)
 }
 
+fn resolve_existing_recipient<C: LocalClient + ?Sized>(
+    request: &Request,
+    inputs: &Preparation<'_, C>,
+    claim_error: &str,
+    pane_error: &str,
+    mapping_error: &str,
+) -> Result<(SeatId, SeatInspection), RunError> {
+    let fail = super::invalid_request;
+    inputs.namespace.validate().map_err(fail)?;
+    if inputs.claim.role != CallerRole::TopLevel
+        || inputs.claim.instance != inputs.namespace.instance
+        || !inputs
+            .claim
+            .host
+            .fronts_namespace(&inputs.namespace.host_endpoint)
+    {
+        return Err(fail(claim_error));
+    }
+    let (recipient, target) = if let Some(seat) = &request.seat {
+        (SeatId::new(seat.clone()), None)
+    } else {
+        let target = super::panes::resolve_selector(
+            &request.selector,
+            inputs.topology,
+            Some(inputs.claim.target.as_str()),
+        )?;
+        let found = super::collect_pane_seats(&target, |command| {
+            inputs
+                .client
+                .call(command, &super::cooperative_budget(inputs.clock))
+        })
+        .map_err(|error| match error {
+            super::PaneSeatsError::Api(error) => RunError::from(error),
+            super::PaneSeatsError::Unexpected => fail("unexpected canonical seats result"),
+        })?;
+        let [seat] = found.resolved.as_slice() else {
+            return Err(fail(pane_error));
+        };
+        (seat.seat.clone(), Some(target))
+    };
+    let found = inspect(inputs.client, inputs.clock, &recipient)?;
+    if target.is_some() && target != found.mapping.target {
+        return Err(fail(mapping_error));
+    }
+    Ok((recipient, found))
+}
+
 pub(crate) fn prepare_automatic<C: LocalClient + ?Sized>(
     request: &Request,
     inputs: Preparation<'_, C>,
@@ -249,48 +278,13 @@ pub(crate) fn prepare_automatic<C: LocalClient + ?Sized>(
     {
         return Err(fail("invalid automatic existing-peer request"));
     }
-    inputs.namespace.validate().map_err(fail)?;
-    if inputs.claim.role != CallerRole::TopLevel
-        || inputs.claim.instance != inputs.namespace.instance
-        || !inputs
-            .claim
-            .host
-            .fronts_namespace(&inputs.namespace.host_endpoint)
-    {
-        return Err(fail(
-            "automatic delivery requires original top-level instance claim",
-        ));
-    }
-    let (recipient, target) = if let Some(seat) = &request.seat {
-        (SeatId::new(seat.clone()), None)
-    } else {
-        let target = super::panes::resolve_selector(
-            &request.selector,
-            inputs.topology,
-            Some(inputs.claim.target.as_str()),
-        )?;
-        let found = super::collect_pane_seats(&target, |command| {
-            inputs
-                .client
-                .call(command, &super::cooperative_budget(inputs.clock))
-        })
-        .map_err(|error| match error {
-            super::PaneSeatsError::Api(error) => RunError::from(error),
-            super::PaneSeatsError::Unexpected => fail("unexpected canonical seats result"),
-        })?;
-        let [seat] = found.resolved.as_slice() else {
-            return Err(fail(
-                "automatic delivery pane needs exactly one resolved seat",
-            ));
-        };
-        (seat.seat.clone(), Some(target))
-    };
-    let found = inspect(inputs.client, inputs.clock, &recipient)?;
-    if target.is_some() && target != found.mapping.target {
-        return Err(fail(
-            "automatic delivery pane mapping changed during selection",
-        ));
-    }
+    let (recipient, _) = resolve_existing_recipient(
+        request,
+        &inputs,
+        "automatic delivery requires original top-level instance claim",
+        "automatic delivery pane needs exactly one resolved seat",
+        "automatic delivery pane mapping changed during selection",
+    )?;
     let payload = crate::protocol::handoff::AutomaticHandoffPayload::new(
         inputs.namespace.clone(),
         OperationId::new(uuid::Uuid::new_v4().to_string()),
@@ -489,46 +483,13 @@ pub fn prepare<C: LocalClient + ?Sized>(
     {
         return Err(fail("invalid existing-peer delivery request"));
     }
-    inputs.namespace.validate().map_err(fail)?;
-    if inputs.claim.role != CallerRole::TopLevel
-        || inputs.claim.instance != inputs.namespace.instance
-        || !inputs
-            .claim
-            .host
-            .fronts_namespace(&inputs.namespace.host_endpoint)
-    {
-        return Err(fail(
-            "delivery requires the original top-level instance claim",
-        ));
-    }
-    let (recipient, target) = if let Some(seat) = &request.seat {
-        (SeatId::new(seat.clone()), None)
-    } else {
-        let target = super::panes::resolve_selector(
-            &request.selector,
-            inputs.topology,
-            Some(inputs.claim.target.as_str()),
-        )?;
-        let found = super::collect_pane_seats(&target, |command| {
-            inputs
-                .client
-                .call(command, &super::cooperative_budget(inputs.clock))
-        })
-        .map_err(|error| match error {
-            super::PaneSeatsError::Api(error) => RunError::from(error),
-            super::PaneSeatsError::Unexpected => fail("unexpected canonical seats result"),
-        })?;
-        let [seat] = found.resolved.as_slice() else {
-            return Err(fail(
-                "delivery pane must select exactly one existing resolved seat",
-            ));
-        };
-        (seat.seat.clone(), Some(target))
-    };
-    let found = inspect(inputs.client, inputs.clock, &recipient)?;
-    if target.is_some() && target != found.mapping.target {
-        return Err(fail("delivery pane mapping changed during selection"));
-    }
+    let (recipient, _) = resolve_existing_recipient(
+        request,
+        &inputs,
+        "delivery requires the original top-level instance claim",
+        "delivery pane must select exactly one existing resolved seat",
+        "delivery pane mapping changed during selection",
+    )?;
     let channel = if let Some(selector) = &request.thread {
         let CommandResult::ThreadResolved(thread) = inputs.client.call(
             Command::ResolveThread(ResolveThreadQuery {
@@ -736,37 +697,32 @@ struct Progress {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     report_digest: Option<String>,
 }
+const MAX_DELIVERY_PROGRESS_BYTES: usize = 4 * 1024 * 1024;
 // Keep the legacy shared staged-work schema and reader unchanged. Delivery
 // checks the raw frame before unknown nested fields can be discarded by serde.
 fn load_delivery_progress(journal: &Journal, reference: &IntentRef) -> io::Result<Progress> {
-    let file = match OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-        .open(handoff::progress_path(journal, reference))
-    {
-        Ok(file) => file,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Progress::default()),
-        Err(error) => return Err(error),
+    let map_invalid = |e: io::Error| {
+        if e.kind() == io::ErrorKind::InvalidData {
+            io::Error::other(e)
+        } else {
+            e
+        }
     };
-    if !file.metadata()?.is_file() {
-        return Err(io::Error::other("unsafe delivery progress"));
-    }
-    let mut bytes = Vec::new();
-    file.take(4 * 1024 * 1024 + 1).read_to_end(&mut bytes)?;
-    if bytes.len() > 4 * 1024 * 1024 {
-        return Err(io::Error::other("oversized delivery progress"));
-    }
-    let progress: Progress = serde_json::from_slice(&bytes).map_err(io::Error::other)?;
-    if serde_json::from_slice::<serde_json::Value>(&bytes).map_err(io::Error::other)?
-        != serde_json::to_value(&progress).map_err(io::Error::other)?
-    {
-        return Err(io::Error::other("unexpected delivery progress fields"));
-    }
-    Ok(progress)
+    let Some(bytes) = super::journal::read_bounded_file(
+        &handoff::progress_path(journal, reference),
+        MAX_DELIVERY_PROGRESS_BYTES,
+        false,
+        "delivery progress",
+    )
+    .map_err(map_invalid)?
+    else {
+        return Ok(Progress::default());
+    };
+    super::journal::decode_exact_json(&bytes, MAX_DELIVERY_PROGRESS_BYTES, "delivery progress")
+        .map_err(map_invalid)
 }
 fn retained_digest(value: &impl Serialize) -> io::Result<String> {
-    use sha2::{Digest, Sha256};
-    Ok(format!("{:x}", Sha256::digest(serde_json::to_vec(value)?)))
+    handoff_core::retained_digest(value)
 }
 /// Validate the actual producer's retained report; never fill missing identifiers.
 fn retained_report(
@@ -1119,34 +1075,14 @@ fn delivery_plan(pending: &PendingIntent) -> Result<&DeliveryPlan, RunError> {
     Ok(plan)
 }
 fn read_terminal(journal: &Journal, reference: &IntentRef) -> Result<Option<Terminal>, RunError> {
-    let file = match OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-        .open(terminal_path(journal, reference))
-    {
-        Ok(file) => file,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
-        Err(error) => return Err(error.into()),
+    let Some(terminal) = handoff_core::read_exact_json_run::<Terminal>(
+        &terminal_path(journal, reference),
+        MAX_DELIVERY_TERMINAL_BYTES,
+        "delivery terminal record",
+    )?
+    else {
+        return Ok(None);
     };
-    if !file.metadata()?.is_file() || file.metadata()?.len() > MAX_DELIVERY_TERMINAL_BYTES as u64 {
-        return Err(super::invalid_request(
-            "unsafe or oversized delivery terminal record",
-        ));
-    }
-    let mut bytes = Vec::new();
-    file.take((MAX_DELIVERY_TERMINAL_BYTES + 1) as u64)
-        .read_to_end(&mut bytes)?;
-    if bytes.len() > MAX_DELIVERY_TERMINAL_BYTES {
-        return Err(super::invalid_request("oversized delivery terminal record"));
-    }
-    let terminal: Terminal = serde_json::from_slice(&bytes).map_err(io::Error::other)?;
-    if serde_json::from_slice::<serde_json::Value>(&bytes).map_err(io::Error::other)?
-        != serde_json::to_value(&terminal).map_err(io::Error::other)?
-    {
-        return Err(super::invalid_request(
-            "unexpected delivery terminal fields",
-        ));
-    }
     if terminal.progress_digest != retained_digest(&terminal.progress)? {
         return Err(super::invalid_request(
             "delivery terminal progress digest mismatch",
@@ -1161,26 +1097,20 @@ fn read_terminal(journal: &Journal, reference: &IntentRef) -> Result<Option<Term
     let plan = delivery_plan(&pending)?;
     retained_report(reference, plan, &terminal.completed, &terminal.progress)?;
     // Existing files must agree. An absent file is expected during interrupted cleanup.
-    match journal.snapshot_delivery_origin(reference) {
-        Ok(original) if original != terminal.original.as_bytes() => {
-            return Err(super::invalid_request(
-                "delivery terminal origin contradiction",
-            ));
-        }
-        Ok(_) => {}
-        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-        Err(error) => return Err(error.into()),
-    }
-    if handoff::progress_path(journal, reference).try_exists()? {
-        let progress: Progress = load_delivery_progress(journal, reference)?;
-        if serde_json::to_value(progress).map_err(io::Error::other)?
-            != serde_json::to_value(&terminal.progress).map_err(io::Error::other)?
-        {
-            return Err(super::invalid_request(
-                "delivery terminal progress contradiction",
-            ));
-        }
-    }
+    handoff_core::verify_retained_origin(
+        journal,
+        reference,
+        terminal.original.as_bytes(),
+        Journal::snapshot_delivery_origin,
+        "delivery terminal",
+    )?;
+    handoff_core::verify_retained_progress(
+        journal,
+        reference,
+        MAX_DELIVERY_PROGRESS_BYTES,
+        "delivery terminal",
+        &terminal.progress,
+    )?;
     Ok(Some(terminal))
 }
 fn terminal_bytes(terminal: &Terminal) -> Result<Vec<u8>, RunError> {
@@ -1195,29 +1125,14 @@ fn save_terminal(
     reference: &IntentRef,
     terminal: &Terminal,
 ) -> Result<(), RunError> {
-    let bytes = terminal_bytes(terminal)?;
-    let temp = journal
-        .root()
-        .join(format!(".delivery-terminal-{}", uuid::Uuid::new_v4()));
-    let save = || -> io::Result<()> {
-        let mut file = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .custom_flags(libc::O_NOFOLLOW)
-            .open(&temp)?;
-        file.write_all(&bytes)?;
-        file.durable_sync()?;
-        // Exclusive publication: never replace an existing historical terminal record.
-        fs::hard_link(&temp, terminal_path(journal, reference))?;
-        File::open(journal.root())?.durable_sync()
-    };
-    let result = save();
-    let cleanup = fs::remove_file(&temp);
-    result?;
-    cleanup?;
-    File::open(journal.root())?.durable_sync()?;
-    Ok(())
+    handoff_core::save_terminal_exclusive(
+        journal,
+        &terminal_path(journal, reference),
+        ".delivery-terminal-",
+        MAX_DELIVERY_TERMINAL_BYTES,
+        "delivery terminal record",
+        terminal,
+    )
 }
 /// Read-only original selection for the shared original-actor gate at activation.
 /// Caller must run that classifier BEFORE connecting or invoking retry/presentation.
@@ -1237,45 +1152,13 @@ pub fn load_original(journal: &Journal, reference: &IntentRef) -> Result<Pending
 /// and terminal names select the same exact reference or refuse ambiguity.
 /// All bytes are read through the hardened bounded delivery reader.
 pub fn resolve_recovery_ref(journal: &Journal, value: &str) -> Result<IntentRef, RunError> {
-    let ordinal: u64 = value
-        .strip_prefix("local:")
-        .and_then(|s| s.parse().ok())
-        .filter(|n| *n > 0)
-        .ok_or_else(|| super::invalid_request("invalid delivery reference"))?;
-    if value != format!("local:{ordinal}") {
-        return Err(super::invalid_request("noncanonical delivery reference"));
-    }
-    let prefix = format!("delivery-{ordinal:020}-");
-    let intent_prefix = format!("{ordinal:020}-");
-    let mut found = None;
-    for entry in fs::read_dir(journal.root())? {
-        let name = entry?.file_name().to_string_lossy().into_owned();
-        if let Some(operation) = name
-            .strip_prefix(&prefix)
-            .and_then(|s| s.strip_suffix(".terminal"))
-            .or_else(|| {
-                name.strip_prefix(&intent_prefix)
-                    .and_then(|s| s.strip_suffix(".intent"))
-            })
-        {
-            let reference = IntentRef {
-                ordinal,
-                operation: OperationId::parse(operation.to_owned())
-                    .map_err(super::invalid_request)?,
-            };
-            load_original(journal, &reference)?;
-            if found
-                .as_ref()
-                .is_some_and(|previous| previous != &reference)
-            {
-                return Err(super::invalid_request("ambiguous delivery reference"));
-            }
-            found = Some(reference);
-        }
-    }
-    found.ok_or_else(|| {
-        io::Error::new(io::ErrorKind::NotFound, "delivery reference not found").into()
-    })
+    handoff_core::resolve_terminal_or_intent_ref(
+        journal,
+        value,
+        "delivery",
+        "delivery",
+        load_original,
+    )
 }
 /// Internal guarded delivery retry. Activation must first classify the saved
 /// original actor and enforce daemon-selected namespace/current-recipient guards.
@@ -1298,10 +1181,7 @@ pub fn retry_to_writer<C: LocalClient + ?Sized, W: Write>(
     };
     let plan = delivery_plan(&pending)?;
     namespace.validate().map_err(super::invalid_request)?;
-    if namespace.instance != plan.payload.namespace.instance
-        || namespace.state_dir.as_os_str() != plan.payload.namespace.state_dir.as_os_str()
-        || namespace.host_endpoint.as_os_str() != plan.payload.namespace.host_endpoint.as_os_str()
-    {
+    if !handoff_core::same_namespace(namespace, &plan.payload.namespace) {
         return Err(super::invalid_request(
             "delivery current namespace mismatch",
         ));
@@ -1326,12 +1206,11 @@ pub fn retry_to_writer<C: LocalClient + ?Sized, W: Write>(
         // Publication may have left a visible hard link after directory sync
         // failed. Reestablish durability before presentation or any unlink;
         // the later cleanup sync cannot prove this earlier boundary.
-        OpenOptions::new()
-            .read(true)
-            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-            .open(terminal_path(journal, reference))?
-            .durable_sync()?;
-        File::open(journal.root())?.durable_sync()?;
+        handoff_core::sync_terminal(
+            journal,
+            &terminal_path(journal, reference),
+            "delivery terminal record",
+        )?;
         terminal
     } else {
         let original = journal.snapshot_delivery_origin(reference)?;
@@ -1387,13 +1266,15 @@ pub fn retry_to_writer<C: LocalClient + ?Sized, W: Write>(
         &terminal.completed,
         &terminal.progress,
     )?;
-    let bytes = if output.format == OutputFormat::Json {
-        format!("{}\n", serde_json::json!({"delivery":report})).into_bytes()
-    } else {
-        super::setup::render_text(&report).into_bytes()
-    };
-    writer.write_all(&bytes)?;
-    writer.flush()?;
+    handoff_core::write_report_value(
+        &report,
+        Some("delivery"),
+        false,
+        None,
+        "delivery report",
+        output,
+        writer,
+    )?;
     remove_completed_files(journal, reference)?;
     Ok(report)
 }
@@ -1408,19 +1289,14 @@ fn write_pending<W: Write>(
     let plan = &observed.plan;
     let staged = &observed.staged;
     let namespace = &plan.payload.namespace;
-    let context = crate::protocol::output::ContinuationContext {
-        state_dir: Some(namespace.state_dir.to_string_lossy().into_owned()),
-        host: Some(namespace.host_endpoint.to_string_lossy().into_owned()),
-    };
-    let prefix = super::hook::cli_prefix(&context);
-    let mut retry = vec!["env".to_owned()];
-    retry.extend(super::caller_location::claim_recovery_env(
+    let context = handoff_core::continuation_context(namespace);
+    let retry = handoff_core::retry_recovery_argv(
         &observed.caller_host,
-        observed.caller_target.as_str(),
-    ));
-    retry.extend(prefix.clone());
-    retry.extend(["retry".into(), reference.recovery_ref()]);
-    let mut inspect = prefix;
+        &observed.caller_target,
+        &context,
+        reference,
+    );
+    let mut inspect = super::hook::cli_prefix(&context);
     inspect.push("pending-ops".into());
     let completion = observed.phase == "complete";
     let terminal = observed.phase == "terminal";
@@ -1435,7 +1311,7 @@ fn write_pending<W: Write>(
         _ => None,
     };
     let last = observed.last_observed.as_ref();
-    let mut report = serde_json::json!({
+    let report = serde_json::json!({
         "phase":observed.phase,"failed":true,
         "outcome":if completion {"completion_uncertain"} else if terminal {"completed_terminal_unconfirmed"} else {"pending"},
         "namespace":namespace,"recovery_ref":reference.recovery_ref(),
@@ -1449,38 +1325,23 @@ fn write_pending<W: Write>(
         "manual_launch_after_confirming_no_start_argv":null,
         "guidance":"thread/invitation/message combine retained local progress (a client-local hint, not canonical authority) with results returned to this invocation; null means unknown, not proof that the child was not created. last_observed_state is the last canonical status this invocation observed, not current state. Retry the exact original reference; it replays the same keyed children and never duplicates them. completed_terminal_unconfirmed means canonical completion was observed but the local terminal record was not confirmed durable; retry presents the retained result without new effects. Delivery never launches a harness, accepts an invitation or ACKs."
     });
-    let bytes = if output.format == OutputFormat::Json {
-        format!("{}\n", serde_json::json!({"delivery_pending":report})).into_bytes()
-    } else {
-        let map = report.as_object_mut().unwrap();
-        for (key, value) in map.iter_mut() {
-            if key.ends_with("_argv")
-                && let Ok(argv) = serde_json::from_value::<Vec<String>>(value.clone())
-            {
-                *value = crate::protocol::output::format_command_argv(&argv).into();
-            }
-        }
-        super::setup::render_text(&report).into_bytes()
-    };
-    if bytes.len() > 1024 * 1024 {
-        return Err(super::invalid_request("oversized delivery pending report"));
-    }
-    writer.write_all(&bytes)?;
-    writer.flush()?;
-    Ok(())
+    handoff_core::write_report_value(
+        &report,
+        Some("delivery_pending"),
+        true,
+        Some(1024 * 1024),
+        "delivery pending report",
+        output,
+        writer,
+    )
 }
 fn remove_completed_files(journal: &Journal, reference: &IntentRef) -> io::Result<()> {
-    match fs::remove_file(handoff::progress_path(journal, reference)) {
-        Ok(()) => {}
-        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-        Err(error) => return Err(error),
-    }
-    match journal.complete(reference) {
-        Ok(()) => {}
-        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-        Err(error) => return Err(error),
-    }
-    File::open(journal.root())?.durable_sync()
+    handoff_core::cleanup_completed_files(
+        journal,
+        reference,
+        &[handoff::progress_path(journal, reference)],
+        true,
+    )
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -1537,36 +1398,22 @@ fn automatic_original(
     Ok(original)
 }
 
+const MAX_AUTOMATIC_TERMINAL_BYTES: usize =
+    2 * crate::cli::journal::MAX_AUTOMATIC_ORIGIN_BYTES + 4 * 1024 * 1024;
+
 fn load_automatic_terminal(
     journal: &Journal,
     reference: &IntentRef,
 ) -> Result<Option<AutomaticTerminal>, RunError> {
-    let file = match OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-        .open(automatic_terminal_path(journal, reference))
-    {
-        Ok(file) => file,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
-        Err(error) => return Err(error.into()),
+    let Some(terminal) = handoff_core::read_exact_json_run::<AutomaticTerminal>(
+        &automatic_terminal_path(journal, reference),
+        MAX_AUTOMATIC_TERMINAL_BYTES,
+        "automatic terminal",
+    )?
+    else {
+        return Ok(None);
     };
-    const MAX: usize = 2 * crate::cli::journal::MAX_AUTOMATIC_ORIGIN_BYTES + 4 * 1024 * 1024;
-    if !file.metadata()?.is_file() || file.metadata()?.len() > MAX as u64 {
-        return Err(super::invalid_request(
-            "unsafe or oversized automatic terminal",
-        ));
-    }
-    let mut bytes = Vec::new();
-    file.take((MAX + 1) as u64).read_to_end(&mut bytes)?;
-    if bytes.len() > MAX {
-        return Err(super::invalid_request("oversized automatic terminal"));
-    }
-    let terminal: AutomaticTerminal = serde_json::from_slice(&bytes).map_err(io::Error::other)?;
-    if serde_json::from_slice::<serde_json::Value>(&bytes).map_err(io::Error::other)?
-        != serde_json::to_value(&terminal).map_err(io::Error::other)?
-        || terminal.version != 2
-        || terminal.progress_digest != retained_digest(&terminal.progress)?
-    {
+    if terminal.version != 2 || terminal.progress_digest != retained_digest(&terminal.progress)? {
         return Err(super::invalid_request("invalid automatic terminal"));
     }
     let pending = Journal::decode_automatic_origin(reference, terminal.original.as_bytes())?;
@@ -1577,26 +1424,20 @@ fn load_automatic_terminal(
         &terminal.completed,
         &terminal.progress,
     )?;
-    match journal.snapshot_automatic_origin(reference) {
-        Ok(bytes) if bytes != terminal.original.as_bytes() => {
-            return Err(super::invalid_request(
-                "automatic terminal origin contradiction",
-            ));
-        }
-        Ok(_) => {}
-        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-        Err(error) => return Err(error.into()),
-    }
-    if handoff::progress_path(journal, reference).try_exists()? {
-        let saved: AutomaticProgress = handoff::load_progress(journal, reference)?;
-        if serde_json::to_value(saved).map_err(io::Error::other)?
-            != serde_json::to_value(&terminal.progress).map_err(io::Error::other)?
-        {
-            return Err(super::invalid_request(
-                "automatic terminal progress contradiction",
-            ));
-        }
-    }
+    handoff_core::verify_retained_origin(
+        journal,
+        reference,
+        terminal.original.as_bytes(),
+        Journal::snapshot_automatic_origin,
+        "automatic terminal",
+    )?;
+    handoff_core::verify_retained_progress(
+        journal,
+        reference,
+        4 * 1024 * 1024,
+        "automatic terminal",
+        &terminal.progress,
+    )?;
     Ok(Some(terminal))
 }
 
@@ -1605,32 +1446,14 @@ fn save_automatic_terminal(
     reference: &IntentRef,
     terminal: &AutomaticTerminal,
 ) -> Result<(), RunError> {
-    let bytes = serde_json::to_vec(terminal).map_err(io::Error::other)?;
-    const MAX: usize = 2 * crate::cli::journal::MAX_AUTOMATIC_ORIGIN_BYTES + 4 * 1024 * 1024;
-    if bytes.len() > MAX {
-        return Err(super::invalid_request("oversized automatic terminal"));
-    }
-    let temp = journal
-        .root()
-        .join(format!(".automatic-terminal-{}", uuid::Uuid::new_v4()));
-    let save = || -> io::Result<()> {
-        let mut file = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .custom_flags(libc::O_NOFOLLOW)
-            .open(&temp)?;
-        file.write_all(&bytes)?;
-        file.durable_sync()?;
-        fs::hard_link(&temp, automatic_terminal_path(journal, reference))?;
-        File::open(journal.root())?.durable_sync()
-    };
-    let result = save();
-    let cleanup = fs::remove_file(&temp);
-    result?;
-    cleanup?;
-    File::open(journal.root())?.durable_sync()?;
-    Ok(())
+    handoff_core::save_terminal_exclusive(
+        journal,
+        &automatic_terminal_path(journal, reference),
+        ".automatic-terminal-",
+        MAX_AUTOMATIC_TERMINAL_BYTES,
+        "automatic terminal",
+        terminal,
+    )
 }
 
 fn automatic_report_value(
@@ -1728,53 +1551,13 @@ pub(crate) fn resolve_automatic_recovery_ref(
     journal: &Journal,
     value: &str,
 ) -> Result<IntentRef, RunError> {
-    let ordinal: u64 = value
-        .strip_prefix("local:")
-        .and_then(|s| s.parse().ok())
-        .filter(|n| *n > 0)
-        .ok_or_else(|| super::invalid_request("invalid automatic recovery reference"))?;
-    if value != format!("local:{ordinal}") {
-        return Err(super::invalid_request(
-            "noncanonical automatic recovery reference",
-        ));
-    }
-    let terminal_prefix = format!("automatic-{ordinal:020}-");
-    let intent_prefix = format!("{ordinal:020}-");
-    let mut found = None;
-    for entry in fs::read_dir(journal.root())? {
-        let name = entry?.file_name().to_string_lossy().into_owned();
-        if let Some(operation) = name
-            .strip_prefix(&terminal_prefix)
-            .and_then(|s| s.strip_suffix(".terminal"))
-            .or_else(|| {
-                name.strip_prefix(&intent_prefix)
-                    .and_then(|s| s.strip_suffix(".intent"))
-            })
-        {
-            let reference = IntentRef {
-                ordinal,
-                operation: OperationId::parse(operation.to_owned())
-                    .map_err(super::invalid_request)?,
-            };
-            load_automatic_original(journal, &reference)?;
-            if found
-                .as_ref()
-                .is_some_and(|previous| previous != &reference)
-            {
-                return Err(super::invalid_request(
-                    "ambiguous automatic recovery reference",
-                ));
-            }
-            found = Some(reference);
-        }
-    }
-    found.ok_or_else(|| {
-        io::Error::new(
-            io::ErrorKind::NotFound,
-            "automatic recovery reference not found",
-        )
-        .into()
-    })
+    handoff_core::resolve_terminal_or_intent_ref(
+        journal,
+        value,
+        "automatic",
+        "automatic recovery",
+        load_automatic_original,
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1803,16 +1586,7 @@ pub(crate) fn retry_automatic_to_writer<C: LocalClient + ?Sized, W: Write>(
         .is_ok()
         && let Ok(pending) = load_automatic_original(journal, reference)
         && let Ok(original) = automatic_original(&pending)
-        && namespace.instance == original.delivery().payload.namespace.instance
-        && namespace.state_dir.as_os_str()
-            == original.delivery().payload.namespace.state_dir.as_os_str()
-        && namespace.host_endpoint.as_os_str()
-            == original
-                .delivery()
-                .payload
-                .namespace
-                .host_endpoint
-                .as_os_str()
+        && handoff_core::same_namespace(namespace, &original.delivery().payload.namespace)
         && let Ok(progress) = handoff::load_progress::<AutomaticProgress>(journal, reference)
     {
         write_automatic_pending(reference, &pending, &original, &progress, output, writer)?;
@@ -1829,18 +1603,9 @@ fn write_automatic_pending<W: Write>(
     writer: &mut W,
 ) -> Result<(), RunError> {
     let namespace = &original.delivery().payload.namespace;
-    let context = crate::protocol::output::ContinuationContext {
-        state_dir: Some(namespace.state_dir.to_string_lossy().into_owned()),
-        host: Some(namespace.host_endpoint.to_string_lossy().into_owned()),
-    };
-    let mut retry = vec!["env".to_owned()];
+    let context = handoff_core::continuation_context(namespace);
     let claim = pending.semantic.frozen_claim().unwrap();
-    retry.extend(super::caller_location::claim_recovery_env(
-        &claim.host,
-        claim.target.as_str(),
-    ));
-    retry.extend(super::hook::cli_prefix(&context));
-    retry.extend(["retry".into(), reference.recovery_ref()]);
+    let retry = handoff_core::retry_recovery_argv(&claim.host, &claim.target, &context, reference);
     let phase = if progress.thread.is_none() {
         "ensure"
     } else if progress.message.is_none() {
@@ -1868,24 +1633,23 @@ fn write_automatic_pending<W: Write>(
         "retry_argv":retry,
         "guidance":handoff::AUTOMATIC_PENDING_GUIDANCE
     });
-    let bytes = if output.format == OutputFormat::Json {
-        if matches!(
-            original,
-            crate::protocol::handoff::AutomaticOriginal::Handoff(_)
-        ) {
-            format!("{}\n", serde_json::json!({"handoff_pending":report})).into_bytes()
-        } else {
-            format!("{}\n", serde_json::json!({"delivery_pending":report})).into_bytes()
-        }
+    let wrapper = if matches!(
+        original,
+        crate::protocol::handoff::AutomaticOriginal::Handoff(_)
+    ) {
+        "handoff_pending"
     } else {
-        super::setup::render_text(&report).into_bytes()
+        "delivery_pending"
     };
-    if bytes.len() > 1024 * 1024 {
-        return Err(super::invalid_request("oversized automatic pending report"));
-    }
-    writer.write_all(&bytes)?;
-    writer.flush()?;
-    Ok(())
+    handoff_core::write_report_value(
+        &report,
+        Some(wrapper),
+        false,
+        Some(1024 * 1024),
+        "automatic pending report",
+        output,
+        writer,
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1922,10 +1686,7 @@ fn retry_automatic_inner<C: LocalClient + ?Sized, W: Write>(
     let claim = pending.semantic.frozen_claim().unwrap().clone();
     let frozen = &original.delivery().payload.namespace;
     namespace.validate().map_err(super::invalid_request)?;
-    if namespace.instance != frozen.instance
-        || namespace.state_dir.as_os_str() != frozen.state_dir.as_os_str()
-        || namespace.host_endpoint.as_os_str() != frozen.host_endpoint.as_os_str()
-    {
+    if !handoff_core::same_namespace(namespace, frozen) {
         return Err(super::invalid_request(
             "automatic current namespace mismatch",
         ));
@@ -1952,12 +1713,11 @@ fn retry_automatic_inner<C: LocalClient + ?Sized, W: Write>(
                 "automatic terminal differs from canonical completion",
             ));
         }
-        OpenOptions::new()
-            .read(true)
-            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-            .open(automatic_terminal_path(journal, reference))?
-            .durable_sync()?;
-        File::open(journal.root())?.durable_sync()?;
+        handoff_core::sync_terminal(
+            journal,
+            &automatic_terminal_path(journal, reference),
+            "automatic terminal",
+        )?;
         terminal
     } else {
         let mut query = envelope.clone();
@@ -2119,28 +1879,38 @@ fn retry_automatic_inner<C: LocalClient + ?Sized, W: Write>(
         &terminal.completed,
         &terminal.progress,
     )?;
-    if let Some(summary) = &terminal.progress.launch
-        && summary["format"] == "automatic_launch_summary_v1"
-    {
-        report["local_diagnostics"] =
-            handoff::automatic_diagnostics_marker(journal, reference, summary);
-        report["launch"] = handoff::automatic_launch_presentation(summary);
+    if let Some(summary) = &terminal.progress.launch {
+        let mut diagnostics = serde_json::Value::Null;
+        let mut launch = report["launch"].clone();
+        handoff_core::apply_automatic_launch_presentation(
+            journal,
+            reference,
+            summary,
+            &mut launch,
+            &mut diagnostics,
+        );
+        if !diagnostics.is_null() {
+            report["local_diagnostics"] = diagnostics;
+            report["launch"] = launch;
+        }
     }
-    let bytes = if output.format == OutputFormat::Json {
-        let presented = if matches!(
-            original,
-            crate::protocol::handoff::AutomaticOriginal::Handoff(_)
-        ) {
-            serde_json::json!({"handoff":report})
-        } else {
-            serde_json::json!({"delivery":report})
-        };
-        format!("{presented}\n").into_bytes()
+    let wrapper = if matches!(
+        original,
+        crate::protocol::handoff::AutomaticOriginal::Handoff(_)
+    ) {
+        "handoff"
     } else {
-        super::setup::render_text(&report).into_bytes()
+        "delivery"
     };
-    writer.write_all(&bytes)?;
-    writer.flush()?;
+    handoff_core::write_report_value(
+        &report,
+        Some(wrapper),
+        false,
+        None,
+        "automatic handoff report",
+        output,
+        writer,
+    )?;
     remove_completed_files(journal, reference)?;
     Ok(report)
 }

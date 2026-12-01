@@ -1003,30 +1003,14 @@ impl Journal {
         }
         let _lock = self.lock()?;
         let path = self.lazy_display_path(claim, message)?;
-        let mut options = OpenOptions::new();
-        options.read(true);
-        #[cfg(unix)]
-        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
-        let prior: Option<LazyDisplayedProgress> = match options.open(&path) {
-            Ok(file) => {
-                let meta = file.metadata()?;
-                if !meta.is_file() || meta.len() > 16384 {
-                    return Err(invalid("unsafe lazy display progress"));
-                }
-                #[cfg(unix)]
-                if meta.permissions().mode() & 0o077 != 0 {
-                    return Err(invalid("lazy display progress is not private"));
-                }
-                let mut bytes = Vec::new();
-                file.take(16385).read_to_end(&mut bytes)?;
-                Some(
+        let prior: Option<LazyDisplayedProgress> =
+            match read_bounded_file(&path, 16384, true, "lazy display progress")? {
+                Some(bytes) => Some(
                     serde_json::from_slice(&bytes)
                         .map_err(|_| invalid("lazy display progress corrupt"))?,
-                )
-            }
-            Err(e) if e.kind() == io::ErrorKind::NotFound => None,
-            Err(e) => return Err(e),
-        };
+                ),
+                None => None,
+            };
         if prior.as_ref().is_some_and(|p| {
             p.claim != *claim
                 || p.message != *message
@@ -1337,28 +1321,9 @@ impl Journal {
     }
 
     fn read_displayed_progress(&self, path: &Path) -> io::Result<Option<DisplayedProgress>> {
-        let mut options = OpenOptions::new();
-        options.read(true);
-        #[cfg(unix)]
-        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
-        let file = match options.open(path) {
-            Ok(file) => file,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
-            Err(error) => return Err(error),
+        let Some(bytes) = read_bounded_file(path, 4096, true, "inbox display progress")? else {
+            return Ok(None);
         };
-        let metadata = file.metadata()?;
-        if !metadata.is_file() || metadata.len() > 4096 {
-            return Err(invalid("unsafe inbox display progress"));
-        }
-        #[cfg(unix)]
-        if metadata.permissions().mode() & 0o077 != 0 {
-            return Err(invalid("inbox display progress is not private"));
-        }
-        let mut bytes = Vec::new();
-        file.take(4097).read_to_end(&mut bytes)?;
-        if bytes.len() > 4096 {
-            return Err(invalid("inbox display progress too large"));
-        }
         serde_json::from_slice(&bytes)
             .map(Some)
             .map_err(|_| invalid("inbox display progress corrupt"))
@@ -1436,18 +1401,7 @@ impl Journal {
         }
     }
     pub fn resolve_recovery_ref(&self, reference: &str) -> io::Result<IntentRef> {
-        LocalRecoveryRef::parse(reference).map_err(invalid)?;
-        let ordinal: u64 = reference
-            .strip_prefix("local:")
-            .unwrap()
-            .parse()
-            .map_err(invalid)?;
-        if ordinal == 0 {
-            return Err(invalid("invalid intent reference"));
-        }
-        if reference != format!("local:{ordinal}") {
-            return Err(invalid("noncanonical intent reference"));
-        }
+        let ordinal = parse_local_ordinal(reference)?;
         let prefix = format!("{ordinal:020}-");
         for entry in fs::read_dir(&self.root)? {
             let name = entry?.file_name().to_string_lossy().to_string();
@@ -1659,15 +1613,9 @@ impl Journal {
     /// Read-only early gate probe. Legacy refs retain their existing daemon-first
     /// error order; only validated additive kinds enter the inert boundary here.
     pub(crate) fn new_handoff_retry(&self, recovery: &str) -> io::Result<Option<PendingIntent>> {
-        let Some(ordinal) = recovery
-            .strip_prefix("local:")
-            .and_then(|s| s.parse::<u64>().ok())
-        else {
+        let Ok(ordinal) = parse_local_ordinal(recovery) else {
             return Ok(None);
         };
-        if ordinal == 0 || recovery != format!("local:{ordinal}") {
-            return Ok(None);
-        }
         for entry in fs::read_dir(&self.root)? {
             let path = entry?.path();
             if path.extension().and_then(|s| s.to_str()) != Some("intent") {
@@ -1694,7 +1642,7 @@ impl Journal {
     pub(crate) fn snapshot_delivery_origin(&self, reference: &IntentRef) -> io::Result<Vec<u8>> {
         self.snapshot_origin(
             reference,
-            IntentKind::HandoffDelivery,
+            OriginKind::Kind(IntentKind::HandoffDelivery),
             MAX_DELIVERY_ORIGIN_BYTES,
             "delivery",
         )
@@ -1706,68 +1654,36 @@ impl Journal {
         Self::decode_origin(
             reference,
             bytes,
-            IntentKind::HandoffDelivery,
+            OriginKind::Kind(IntentKind::HandoffDelivery),
             MAX_DELIVERY_ORIGIN_BYTES,
             "delivery",
         )
     }
     pub(crate) fn snapshot_automatic_origin(&self, reference: &IntentRef) -> io::Result<Vec<u8>> {
-        let file = OpenOptions::new()
-            .read(true)
-            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-            .open(self.path(reference))?;
-        if !file.metadata()?.is_file() || file.metadata()?.len() > MAX_AUTOMATIC_ORIGIN_BYTES as u64
-        {
-            return Err(invalid("unsafe or oversized automatic handoff origin"));
-        }
-        let mut bytes = Vec::new();
-        file.take((MAX_AUTOMATIC_ORIGIN_BYTES + 1) as u64)
-            .read_to_end(&mut bytes)?;
-        Self::decode_automatic_origin(reference, &bytes)?;
-        Ok(bytes)
+        self.snapshot_origin(
+            reference,
+            OriginKind::Automatic,
+            MAX_AUTOMATIC_ORIGIN_BYTES,
+            "automatic handoff",
+        )
     }
     pub(crate) fn decode_automatic_origin(
         reference: &IntentRef,
         bytes: &[u8],
     ) -> io::Result<PendingIntent> {
-        if bytes.len() > MAX_AUTOMATIC_ORIGIN_BYTES
-            || reference.ordinal == 0
-            || Uuid::parse_str(reference.operation.as_str()).is_err()
-        {
-            return Err(invalid("oversized automatic handoff origin"));
-        }
-        let pending = Self::decode_reader(reference, BufReader::new(bytes))?;
-        if !matches!(
-            (&pending.header.kind, &pending.semantic),
-            (IntentKind::HandoffDelivery, SemanticMutation::Frozen { mutation, .. })
-                if matches!(mutation.as_ref(), SemanticMutation::AutomaticDelivery(_))
-        ) && !matches!(
-            (&pending.header.kind, &pending.semantic),
-            (IntentKind::Handoff, SemanticMutation::Frozen { mutation, .. })
-                if matches!(mutation.as_ref(), SemanticMutation::AutomaticHandoff(_))
-        ) {
-            return Err(invalid("retained origin is not automatic handoff"));
-        }
-        let original = std::str::from_utf8(bytes).map_err(invalid)?;
-        let (header, body) = original
-            .split_once('\n')
-            .ok_or_else(|| invalid("missing automatic handoff origin header"))?;
-        if serde_json::from_str::<serde_json::Value>(header)?
-            != serde_json::to_value(&pending.header)?
-            || serde_json::from_str::<serde_json::Value>(body)?
-                != serde_json::to_value(&pending.semantic)?
-        {
-            return Err(invalid(
-                "unexpected retained automatic handoff origin fields",
-            ));
-        }
-        Ok(pending)
+        Self::decode_origin(
+            reference,
+            bytes,
+            OriginKind::Automatic,
+            MAX_AUTOMATIC_ORIGIN_BYTES,
+            "automatic handoff",
+        )
     }
     /// Typed bounded bootstrap original; exact historical bytes are retained.
     pub(crate) fn snapshot_bootstrap_origin(&self, reference: &IntentRef) -> io::Result<Vec<u8>> {
         self.snapshot_origin(
             reference,
-            IntentKind::HandoffBootstrap,
+            OriginKind::Kind(IntentKind::HandoffBootstrap),
             MAX_BOOTSTRAP_ORIGIN_BYTES,
             "bootstrap",
         )
@@ -1779,7 +1695,7 @@ impl Journal {
         Self::decode_origin(
             reference,
             bytes,
-            IntentKind::HandoffBootstrap,
+            OriginKind::Kind(IntentKind::HandoffBootstrap),
             MAX_BOOTSTRAP_ORIGIN_BYTES,
             "bootstrap",
         )
@@ -1787,26 +1703,29 @@ impl Journal {
     fn snapshot_origin(
         &self,
         reference: &IntentRef,
-        kind: IntentKind,
+        kind: OriginKind,
         limit: usize,
         label: &str,
     ) -> io::Result<Vec<u8>> {
-        let file = OpenOptions::new()
-            .read(true)
-            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-            .open(self.path(reference))?;
-        if !file.metadata()?.is_file() || file.metadata()?.len() > limit as u64 {
-            return Err(invalid(format!("unsafe or oversized {label} origin")));
-        }
-        let mut bytes = Vec::new();
-        file.take((limit + 1) as u64).read_to_end(&mut bytes)?;
+        let Some(bytes) = read_bounded_file(
+            &self.path(reference),
+            limit,
+            false,
+            &format!("{label} origin"),
+        )?
+        else {
+            return Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                format!("{label} origin not found"),
+            ));
+        };
         Self::decode_origin(reference, &bytes, kind, limit, label)?;
         Ok(bytes)
     }
     fn decode_origin(
         reference: &IntentRef,
         bytes: &[u8],
-        kind: IntentKind,
+        kind: OriginKind,
         limit: usize,
         label: &str,
     ) -> io::Result<PendingIntent> {
@@ -1817,7 +1736,21 @@ impl Journal {
             return Err(invalid(format!("invalid retained {label} origin")));
         }
         let pending = Self::decode_reader(reference, BufReader::new(bytes))?;
-        if pending.header.kind != kind {
+        let matches = match kind {
+            OriginKind::Kind(expected) => pending.header.kind == expected,
+            OriginKind::Automatic => {
+                matches!(
+                    (&pending.header.kind, &pending.semantic),
+                    (IntentKind::HandoffDelivery, SemanticMutation::Frozen { mutation, .. })
+                        if matches!(mutation.as_ref(), SemanticMutation::AutomaticDelivery(_))
+                ) || matches!(
+                    (&pending.header.kind, &pending.semantic),
+                    (IntentKind::Handoff, SemanticMutation::Frozen { mutation, .. })
+                        if matches!(mutation.as_ref(), SemanticMutation::AutomaticHandoff(_))
+                )
+            }
+        };
+        if !matches {
             return Err(invalid(format!("retained origin is not {label}")));
         }
         let original = std::str::from_utf8(bytes).map_err(invalid)?;
@@ -2269,6 +2202,120 @@ fn validate_prefix(prefix: &[String], output: &OutputSpec) -> Result<(), ApiErro
     }
     Ok(())
 }
+#[derive(Clone, Copy)]
+enum OriginKind {
+    Kind(IntentKind),
+    Automatic,
+}
+
+/// Parse a canonical `local:<ordinal>` recovery reference (non-zero ordinal, no leading zeros).
+pub(crate) fn parse_local_ordinal(reference: &str) -> io::Result<u64> {
+    LocalRecoveryRef::parse(reference).map_err(invalid)?;
+    let ordinal: u64 = reference
+        .strip_prefix("local:")
+        .unwrap()
+        .parse()
+        .map_err(invalid)?;
+    if ordinal == 0 || reference != format!("local:{ordinal}") {
+        return Err(invalid("noncanonical intent reference"));
+    }
+    Ok(ordinal)
+}
+
+/// Read a private regular file without following symlinks or blocking, up to `limit` bytes.
+pub(crate) fn read_bounded_file(
+    path: &Path,
+    limit: usize,
+    check_private: bool,
+    label: &str,
+) -> io::Result<Option<Vec<u8>>> {
+    let mut options = OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    let file = match options.open(path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error),
+    };
+    let metadata = file.metadata()?;
+    if !metadata.is_file() || metadata.len() > limit as u64 {
+        return Err(invalid(format!("unsafe or oversized {label}")));
+    }
+    #[cfg(unix)]
+    if check_private && metadata.permissions().mode() & 0o077 != 0 {
+        return Err(invalid(format!("{label} is not private")));
+    }
+    #[cfg(not(unix))]
+    let _ = check_private;
+    let mut bytes = Vec::new();
+    file.take((limit + 1) as u64).read_to_end(&mut bytes)?;
+    if bytes.len() > limit {
+        return Err(invalid(format!("oversized {label}")));
+    }
+    Ok(Some(bytes))
+}
+
+/// Decode `T` and reject any unknown or dropped nested fields via JSON round-trip equality.
+pub(crate) fn decode_exact_json<T: serde::de::DeserializeOwned + Serialize>(
+    bytes: &[u8],
+    limit: usize,
+    label: &str,
+) -> io::Result<T> {
+    if bytes.len() > limit {
+        return Err(invalid(format!("oversized {label}")));
+    }
+    let value: T = serde_json::from_slice(bytes).map_err(io::Error::other)?;
+    if serde_json::from_slice::<serde_json::Value>(bytes).map_err(io::Error::other)?
+        != serde_json::to_value(&value).map_err(io::Error::other)?
+    {
+        return Err(invalid(format!("unexpected {label} fields")));
+    }
+    Ok(value)
+}
+
+/// Write `bytes` to a fresh private temp file and publish it exclusively at `path` via hard link.
+pub(crate) fn write_exclusive_bytes(
+    journal: &Journal,
+    path: &Path,
+    temp_prefix: &str,
+    bytes: &[u8],
+) -> io::Result<()> {
+    let temp = journal
+        .root
+        .join(format!("{temp_prefix}{}", Uuid::new_v4()));
+    let save = || -> io::Result<()> {
+        let mut options = OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        options.mode(0o600).custom_flags(libc::O_NOFOLLOW);
+        let mut file = options.open(&temp)?;
+        file.write_all(bytes)?;
+        durable_sync(&file)?;
+        fs::hard_link(&temp, path)?;
+        durable_sync(&File::open(&journal.root)?)
+    };
+    let result = save();
+    let cleanup = fs::remove_file(&temp);
+    result?;
+    cleanup?;
+    durable_sync(&File::open(&journal.root)?)
+}
+
+/// Reestablish durability of a retained private file and its containing journal directory.
+pub(crate) fn sync_private_file(journal: &Journal, path: &Path, label: &str) -> io::Result<()> {
+    let mut options = OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    let file = options.open(path)?;
+    if !file.metadata()?.is_file() {
+        return Err(invalid(format!("unsafe {label}")));
+    }
+    durable_sync(&file)?;
+    durable_sync(&File::open(&journal.root)?)
+}
+
 fn invalid(e: impl std::fmt::Display) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, e.to_string())
 }

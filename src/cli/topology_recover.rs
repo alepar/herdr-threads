@@ -87,18 +87,84 @@ impl RecoveryPlan {
     }
 }
 
-fn original(
+fn check_operator_uid(operator_uid: u32, detail: &str) -> Result<(), RunError> {
+    if operator_uid != unsafe { libc::geteuid() } {
+        return Err(super::invalid_request(detail));
+    }
+    Ok(())
+}
+
+pub(super) fn load_agent_original(
     journal: &Journal,
     reference: &str,
-) -> Result<(IntentRef, BootstrapIdentity), RunError> {
+    detail: &str,
+) -> Result<super::journal::PendingIntent, RunError> {
     let pending = super::retry::load_original_for_actor(journal, reference)?;
     if super::journal::classify_original_actor(&pending.header.scope, &pending.semantic)?
         != OriginalActor::Agent
     {
-        return Err(super::invalid_request(
-            "recovery requires an original agent bootstrap",
-        ));
+        return Err(super::invalid_request(detail));
     }
+    Ok(pending)
+}
+
+pub(super) fn publish_operator_decision(
+    journal: &Journal,
+    namespace: &HandoffNamespace,
+    operator_uid: u32,
+    semantic: SemanticMutation,
+    created_at_millis: i64,
+) -> Result<IntentRef, RunError> {
+    Ok(journal.record(
+        IntentScope::Operator {
+            instance: namespace.instance.clone(),
+            local_user_uid: operator_uid,
+        },
+        semantic,
+        created_at_millis,
+    )?)
+}
+
+pub(super) fn preflight_operator_retry(
+    journal: &Journal,
+    reference: &IntentRef,
+    output: &OutputSpec,
+    detail: &str,
+) -> Result<super::journal::PendingIntent, RunError> {
+    if super::retry::preflight_original_actor(
+        journal.root(),
+        &reference.recovery_ref(),
+        super::actor_route::InvocationActor::Human,
+        &output.context,
+    )? != OriginalActor::HumanOrOperator
+    {
+        return Err(super::invalid_request(detail));
+    }
+    Ok(journal.load(reference)?)
+}
+
+pub(super) fn finish_operator_recovery<W: Write>(
+    journal: &Journal,
+    reference: &IntentRef,
+    result: &CommandResult,
+    output: &OutputSpec,
+    max_bytes: u32,
+    writer: &mut W,
+) -> Result<(), RunError> {
+    super::output::write_selected(result, output, max_bytes, writer)?;
+    journal.complete(reference)?;
+    Ok(())
+}
+
+fn original(
+    journal: &Journal,
+    reference: &str,
+) -> Result<(IntentRef, BootstrapIdentity), RunError> {
+    let pending = load_agent_original(
+        journal,
+        reference,
+        "recovery requires an original agent bootstrap",
+    )?;
     let SemanticMutation::Frozen { claim, mutation } = pending.semantic else {
         return Err(super::invalid_request(
             "bootstrap needs frozen original caller",
@@ -197,11 +263,10 @@ fn validate_original(
             "recovery original identity or namespace mismatch",
         ));
     }
-    if plan.operator_uid != unsafe { libc::geteuid() } {
-        return Err(super::invalid_request(
-            "recovery belongs to a different local account",
-        ));
-    }
+    check_operator_uid(
+        plan.operator_uid,
+        "recovery belongs to a different local account",
+    )?;
     Ok(())
 }
 
@@ -227,14 +292,13 @@ pub(crate) fn publish_under_guard(
     _guard: &std::fs::File,
 ) -> Result<IntentRef, RunError> {
     validate_original(journal, plan, namespace)?;
-    Ok(journal.record(
-        IntentScope::Operator {
-            instance: namespace.instance.clone(),
-            local_user_uid: plan.operator_uid,
-        },
+    publish_operator_decision(
+        journal,
+        namespace,
+        plan.operator_uid,
         SemanticMutation::OperatorRecoverBootstrap(Box::new(plan.clone())),
         created_at_millis,
-    )?)
+    )
 }
 
 /// Guarded canonical consumer used by the equipped public runtime.
@@ -282,18 +346,12 @@ pub(crate) fn retry_under_guard<C: crate::ports::LocalClient + ?Sized, W: Write>
     writer: &mut W,
     _guard: &std::fs::File,
 ) -> Result<CommandResult, RunError> {
-    if super::retry::preflight_original_actor(
-        journal.root(),
-        &reference.recovery_ref(),
-        super::actor_route::InvocationActor::Human,
-        &output.context,
-    )? != OriginalActor::HumanOrOperator
-    {
-        return Err(super::invalid_request(
-            "recovery retry needs an operator decision",
-        ));
-    }
-    let pending = journal.load(reference)?;
+    let pending = preflight_operator_retry(
+        journal,
+        reference,
+        output,
+        "recovery retry needs an operator decision",
+    )?;
     let SemanticMutation::OperatorRecoverBootstrap(plan) = pending.semantic else {
         return Err(super::invalid_request("not an operator bootstrap recovery"));
     };
@@ -318,13 +376,14 @@ pub(crate) fn retry_under_guard<C: crate::ports::LocalClient + ?Sized, W: Write>
             "recovery result differs from frozen operator decision",
         ));
     }
-    super::output::write_selected(
+    finish_operator_recovery(
+        journal,
+        reference,
         &result,
         output,
         crate::store::topology_handoff::MAX_RECOVERY_BYTES as u32 + 1024,
         writer,
     )?;
-    journal.complete(reference)?;
     Ok(result)
 }
 
@@ -334,18 +393,12 @@ pub(crate) fn require_capability<C: crate::ports::LocalClient + ?Sized>(
     client: &C,
     clock: &dyn Clock,
 ) -> Result<(), RunError> {
-    match client.call(Command::Capabilities, &super::cooperative_budget(clock))? {
-        CommandResult::Capabilities(c)
-            if c.capabilities
-                .iter()
-                .any(|v| v == crate::protocol::capabilities::BOOTSTRAP_INSPECTED_RECOVERY_V1) =>
-        {
-            Ok(())
-        }
-        _ => Err(super::unsupported(
-            "daemon lacks inspected recovery capability",
-        )),
-    }
+    super::handoff_core::require_capability(
+        client,
+        clock,
+        crate::protocol::capabilities::BOOTSTRAP_INSPECTED_RECOVERY_V1,
+        "daemon lacks inspected recovery capability",
+    )
 }
 
 /// Ready argv pins the original ref and inspected attempt, never latest attempt.

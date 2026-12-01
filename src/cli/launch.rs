@@ -638,6 +638,7 @@ impl<C: LocalClient + ?Sized> HandoffReader for C {
 }
 
 /// Everything one launch composes; the host and daemon ports are injected.
+#[derive(Clone, Copy)]
 pub struct LaunchParts<'a> {
     pub env: &'a SetupEnv,
     pub host: &'a dyn HostPort,
