@@ -17,7 +17,7 @@ use crate::{
         ids::{InvitationId, MessageId, OperationId},
         output::{ContinuationContext, OutputFormat, OutputSpec, encode_selected},
         pagination::{Page, PageRequest, StopReason},
-        results::{ApiError, CommandResult, InboxBatchV2Item},
+        results::{ApiError, CommandResult, ErrorCode, InboxBatchV2Item},
         time::{CallBudget, Clock},
     },
 };
@@ -29,6 +29,9 @@ const PAGE_ROWS: u16 = 8;
 const PAGE_READ_BYTES: u32 = 16_384;
 /// Own cap of the post-delivery lazy completion.
 const COMMIT_BUDGET: std::time::Duration = std::time::Duration::from_millis(300);
+/// Bounded number of empty `StopReason::Work` pages `read_page` will follow before stopping.
+const EMPTY_WORK_PAGE_LIMIT: usize = 8;
+
 /// Escaped context bound: Hermes refuses result JSON over 8192 bytes, and
 /// its envelope (event and session IDs) stays well inside the margin.
 const MAX_ESCAPED_CONTEXT: usize = 7_168;
@@ -106,27 +109,51 @@ pub fn read_page<C: LocalClient + ?Sized>(
     let cursors = client.supports_capability(BINDING_CURSORS, budget);
     // This page is a push: the catch-up hold applies to it as to the digest (spec section 7).
     let pushed = client.supports_capability(INBOX_PUSHED_HOLD, budget);
-    let CommandResult::InboxBatchV2(page) = client
-        .call_with_output(
-            Command::InboxBatchV2(InboxQuery {
-                thread: None,
-                claim: cursors.then(|| claim.clone()),
-                seat: Some(claim.seat.clone()),
-                page: PageRequest {
-                    cursor: None,
-                    limit: PAGE_ROWS,
-                    max_bytes: PAGE_READ_BYTES,
-                },
-                pushed,
-                seat_alerts: false,
-            }),
-            &output,
-            budget,
-        )
-        .map_err(|error| format!("{:?}: {}", error.code, error.detail))?
-    else {
-        return Err("the daemon returned no inbox page".to_owned());
+    let mut query = InboxQuery {
+        thread: None,
+        claim: cursors.then(|| claim.clone()),
+        seat: Some(claim.seat.clone()),
+        page: PageRequest {
+            cursor: None,
+            limit: PAGE_ROWS,
+            max_bytes: PAGE_READ_BYTES,
+        },
+        pushed,
+        seat_alerts: false,
     };
+    let fmt_err = |error: ApiError| format!("{:?}: {}", error.code, error.detail);
+    let mut page = call_inbox_v2(client, &query, &output, budget).map_err(fmt_err)?;
+    for _ in 1..EMPTY_WORK_PAGE_LIMIT {
+        if !page.items.is_empty()
+            || page.stop_reason != StopReason::Work
+            || !page.has_more
+            || budget.cancellation.is_cancelled()
+        {
+            break;
+        }
+        let Some(next) = page.next_cursor.as_ref() else {
+            return Err("inbox work page has no continuation".to_owned());
+        };
+        if query.page.cursor.as_ref() == Some(next) {
+            return Err("inbox work continuation did not advance".to_owned());
+        }
+        query.page.cursor = Some(next.clone());
+        match call_inbox_v2(client, &query, &output, budget) {
+            Ok(next_page) => page = next_page,
+            Err(error)
+                if matches!(
+                    error.code,
+                    ErrorCode::ReadBudgetExhausted
+                        | ErrorCode::DeadlineExceeded
+                        | ErrorCode::Cancelled
+                ) =>
+            {
+                // Preserve the already-fetched empty Work page so `render` prints the `inbox` recovery pointer.
+                break;
+            }
+            Err(error) => return Err(fmt_err(error)),
+        }
+    }
     let in_turn_offer = cursors && client.supports_capability(IN_TURN_OFFER, budget);
     Ok(Some(InboxOffer {
         receipt_completion: client.supports_capability(HOOK_CONTEXT_RECEIPTS_V1, budget),
@@ -135,6 +162,18 @@ pub fn read_page<C: LocalClient + ?Sized>(
         cursors,
         in_turn_offer,
     }))
+}
+
+fn call_inbox_v2<C: LocalClient + ?Sized>(
+    client: &C,
+    query: &InboxQuery,
+    output: &OutputSpec,
+    budget: &CallBudget,
+) -> Result<Page<InboxBatchV2Item>, ApiError> {
+    match client.call_with_output(Command::InboxBatchV2(query.clone()), output, budget)? {
+        CommandResult::InboxBatchV2(page) => Ok(page),
+        _ => Err(ApiError::store_corrupt("the daemon returned no inbox page")),
+    }
 }
 
 /// Whether `item` is shown complete (bodies from offset zero to their end).

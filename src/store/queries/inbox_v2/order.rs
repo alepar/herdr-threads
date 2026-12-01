@@ -24,9 +24,12 @@ use crate::store::{
     catch_up::HoldCache,
     lazy_delivery::{Recipient, RowFilter, seek_pending},
 };
+use std::collections::VecDeque;
 
 /// Visits one window collection may overshoot `WINDOW_VISITS` by (one walk step).
 const WINDOW_SLACK: usize = 8;
+/// Bounded SQL batch size for k-way seat-scoped warning refill.
+const WARNING_BATCH: usize = 32;
 
 /// What the merge compares heads across.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -134,6 +137,8 @@ pub(super) struct Merge<'a> {
     row: Option<(DeliveryRowsPosition, Recipient)>,
     window: Option<DeadlineWindow>,
     warning: Option<WarningHead>,
+    warning_buf: VecDeque<SeatWarningCandidate>,
+    warning_buf_exhausted: bool,
 }
 
 pub(super) fn row_filter<'a>(
@@ -201,6 +206,8 @@ impl<'a> Merge<'a> {
             row: None,
             window: None,
             warning: None,
+            warning_buf: VecDeque::new(),
+            warning_buf_exhausted: false,
         }
     }
 
@@ -300,29 +307,37 @@ impl<'a> Merge<'a> {
             if state.warnings.done || self.warning.is_some() {
                 return Ok(true);
             }
-            if CANDIDATE_LIMIT.saturating_sub(self.visited) < 2 {
+            if self.visited >= CANDIDATE_LIMIT {
                 return Ok(false);
             }
-            let slice = scan_global_logical_candidates(
-                self.db,
-                self.instance,
-                GlobalLogicalKinds::Warnings,
-                Some(GlobalLogicalPosition {
-                    after_decision_seq: state.warnings.physical_after,
-                    after_event_offset: state.warnings.manifest_after,
-                    high_water_decision_seq: state.publication_decision_high_water as i64,
-                }),
-                2,
-            )?;
-            self.visited += slice.visited as usize;
-            let after = (
-                slice.position.after_decision_seq,
-                slice.position.after_event_offset,
-            );
-            let Some(candidate) = slice.candidates.into_iter().next() else {
-                state.warnings.done = true;
-                return Ok(true);
-            };
+            if self.warning_buf.is_empty() {
+                if self.warning_buf_exhausted {
+                    state.warnings.done = true;
+                    return Ok(true);
+                }
+                let batch = next_seat_warning_batch(
+                    self.db,
+                    self.instance,
+                    self.seat,
+                    self.reading,
+                    state.warnings.physical_after,
+                    state.warnings.manifest_after,
+                    state.publication_decision_high_water as i64,
+                    WARNING_BATCH,
+                )?;
+                self.warning_buf.extend(batch.candidates);
+                self.warning_buf_exhausted = batch.exhausted;
+                if self.warning_buf.is_empty() {
+                    state.warnings.done = true;
+                    return Ok(true);
+                }
+            }
+            let candidate = self
+                .warning_buf
+                .pop_front()
+                .expect("non-empty seat warning buffer");
+            self.visited += 1;
+            let after = (candidate.decision_seq, candidate.event_offset);
             match warning_item(
                 self.db,
                 self.seat,
@@ -346,6 +361,10 @@ impl<'a> Merge<'a> {
                 None => {
                     // A rejected candidate is passed for good.
                     (state.warnings.physical_after, state.warnings.manifest_after) = after;
+                    if self.warning_buf.is_empty() && self.warning_buf_exhausted {
+                        state.warnings.done = true;
+                        return Ok(true);
+                    }
                 }
             }
         }

@@ -918,3 +918,140 @@ fn a_withheld_continuation_never_claims_completed_delivery() {
     assert!(rendered.displayed.is_empty());
     assert!(!rendered.context.contains("/s inbox"));
 }
+
+#[test]
+fn read_page_follows_bounded_empty_work_pages() {
+    struct Scripted {
+        replies:
+            std::sync::Mutex<std::collections::VecDeque<Result<Page<InboxBatchV2Item>, ApiError>>>,
+        cursors: std::sync::Mutex<Vec<Option<String>>>,
+    }
+    impl LocalClient for Scripted {
+        fn supports_capability(&self, name: &str, _: &CallBudget) -> bool {
+            CAPS.contains(&name)
+        }
+        fn call(&self, _: Command, _: &CallBudget) -> Result<CommandResult, ApiError> {
+            unreachable!()
+        }
+        fn call_with_output(
+            &self,
+            command: Command,
+            _: &OutputSpec,
+            _: &CallBudget,
+        ) -> Result<CommandResult, ApiError> {
+            let Command::InboxBatchV2(query) = command else {
+                unreachable!()
+            };
+            self.cursors.lock().unwrap().push(query.page.cursor);
+            self.replies
+                .lock()
+                .unwrap()
+                .pop_front()
+                .expect("scripted reply")
+                .map(CommandResult::InboxBatchV2)
+        }
+    }
+
+    let work_page = |cursor: Option<&str>| {
+        let mut page = page_offer(vec![], true).page;
+        page.stop_reason = StopReason::Work;
+        page.next_cursor = cursor.map(str::to_owned);
+        page
+    };
+
+    // Follows empty Work pages up to the first non-empty page.
+    let daemon = Scripted {
+        replies: std::sync::Mutex::new(
+            [
+                Ok(work_page(Some("c1"))),
+                Ok(work_page(Some("c2"))),
+                Ok(work_page(Some("c3"))),
+                Ok(page_offer(vec![lazy("m1", "arrived")], false).page),
+            ]
+            .into(),
+        ),
+        cursors: Default::default(),
+    };
+    let offer = read_page(&daemon, claim(), &far_budget()).unwrap().unwrap();
+    assert_eq!(offer.page.items.len(), 1);
+    assert_eq!(
+        *daemon.cursors.lock().unwrap(),
+        vec![
+            None,
+            Some("c1".into()),
+            Some("c2".into()),
+            Some("c3".into())
+        ]
+    );
+
+    // Caps empty Work continuations at EMPTY_WORK_PAGE_LIMIT (8 calls total).
+    let replies = (1..=10)
+        .map(|n| Ok(work_page(Some(&format!("c{n}")))))
+        .collect();
+    let bounded = Scripted {
+        replies: std::sync::Mutex::new(replies),
+        cursors: Default::default(),
+    };
+    let offer = read_page(&bounded, claim(), &far_budget())
+        .unwrap()
+        .unwrap();
+    assert!(offer.page.items.is_empty());
+    assert_eq!(offer.page.stop_reason, StopReason::Work);
+    assert_eq!(bounded.cursors.lock().unwrap().len(), 8);
+
+    // Budget exhaustion on a follow-up page preserves the earlier empty Work page.
+    let exhausted = Scripted {
+        replies: std::sync::Mutex::new(
+            [
+                Ok(work_page(Some("c1"))),
+                Err(ApiError::new(
+                    ErrorCode::ReadBudgetExhausted,
+                    "budget spent",
+                )),
+            ]
+            .into(),
+        ),
+        cursors: Default::default(),
+    };
+    let offer = read_page(&exhausted, claim(), &far_budget())
+        .unwrap()
+        .unwrap();
+    assert!(offer.page.items.is_empty());
+    assert_eq!(offer.page.stop_reason, StopReason::Work);
+    assert_eq!(offer.page.next_cursor.as_deref(), Some("c1"));
+
+    // Page 1 errors propagate; Work pages with missing or non-advancing cursors fail cleanly.
+    let page1_fail = Scripted {
+        replies: std::sync::Mutex::new(
+            [Err(ApiError::new(
+                ErrorCode::ReadBudgetExhausted,
+                "timeout",
+            ))]
+            .into(),
+        ),
+        cursors: Default::default(),
+    };
+    assert!(read_page(&page1_fail, claim(), &far_budget()).is_err());
+
+    let missing_cursor = Scripted {
+        replies: std::sync::Mutex::new([Ok(work_page(None))].into()),
+        cursors: Default::default(),
+    };
+    assert!(
+        read_page(&missing_cursor, claim(), &far_budget())
+            .unwrap_err()
+            .contains("no continuation")
+    );
+
+    let stalled = Scripted {
+        replies: std::sync::Mutex::new(
+            [Ok(work_page(Some("c1"))), Ok(work_page(Some("c1")))].into(),
+        ),
+        cursors: Default::default(),
+    };
+    assert!(
+        read_page(&stalled, claim(), &far_budget())
+            .unwrap_err()
+            .contains("did not advance")
+    );
+}

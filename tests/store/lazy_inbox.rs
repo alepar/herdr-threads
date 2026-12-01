@@ -2207,3 +2207,592 @@ fn v1_cursor_is_invalid_cursor_with_the_older_daemon_detail() {
     assert_eq!(error.code, ErrorCode::InvalidCursor);
     assert_eq!(error.detail, "cursor from an older daemon; run inbox again");
 }
+
+#[test]
+fn unrelated_global_warnings_do_not_black_out_inbox_v2_or_hook_inbox() {
+    use herdr_threads::cli::hook_inbox::{DeliveryCoverage, read_page, render};
+    use herdr_threads::ports::LocalClient;
+    use herdr_threads::protocol::{capabilities, pagination::StopReason};
+    use rusqlite::params;
+
+    let (iso, context, mut conn) = fixture("xe2x-unrelated-warnings");
+    conn.execute(
+        "INSERT INTO seats(id,instance_id,state,role,target_id,generation,target_generation,created_at,unavailability_open,unavailability_episode,home_node,is_local,host_id) VALUES ('other','34750f98bd59fcfc946da45aaabe933b','resolved','native','p-other',1,1,0,1,1,(SELECT id FROM local_node),1,(SELECT min(host_id) FROM herdr_hosts))",
+        [],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO threads(id,instance_id,topic,goal,created_at,updated_at,journaled) VALUES ('t-other','34750f98bd59fcfc946da45aaabe933b','other-topic','goal',0,0,0)",
+        [],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO membership_intervals(thread_id,seat_id,episode,joined_seq) VALUES ('t-other','other',1,1)",
+        [],
+    )
+    .unwrap();
+    // Seed 65 unrelated historical warnings on (t-other, other), plus one manifest warning so
+    // global logical warning scans probe both sources (2 visits per candidate -> >= 100 visits).
+    conn.execute_batch("BEGIN").unwrap();
+    let mut seq = 10i64;
+    for i in 1..=65i64 {
+        seq += 1;
+        let warn_id = format!("warn-other-{i:03}");
+        let inv_id = format!("inv-other-{i:03}");
+        conn.execute(
+            "INSERT INTO invitations(id,thread_id,seat_id,episode,state,created_at,created_decision_seq,frozen_duration_ms,deadline_at,origin_node) VALUES (?1,'t-other','other',?2,'pending',0,?3,300,300,(SELECT id FROM local_node))",
+            params![inv_id, i, seq],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO messages(instance_id,id,thread_id,sequence,kind,event_json,decision_seq,decision_at) VALUES ('34750f98bd59fcfc946da45aaabe933b',?1,'t-other',?2,'warn','{}',?3,0)",
+            params![warn_id, i, seq],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO warning_jobs(warning_id,event_seq,thread_id,interval_high_water,affected_seat_id,condition_kind,condition_id,status,phase) VALUES (?1,?2,'t-other',1,'other','invitation',?3,'complete','complete')",
+            params![warn_id, seq, inv_id],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO warning_recipients(warning_id,seat_id,generation) VALUES (?1,'other',?2)",
+            params![warn_id, seq],
+        )
+        .unwrap();
+    }
+    seq += 1;
+    conn.execute(
+        "INSERT INTO send_preparations(id,instance_id,operation_scope,operation_key,digest,thread_id,captured_membership_revision,captured_lifecycle_revision,captured_eligibility_revision,captured_timeline_revision,captured_config_revision,interval_high_water,recipient_high_water,status) VALUES ('prep-other-warn','34750f98bd59fcfc946da45aaabe933b','actor','op-other-warn',zeroblob(32),'t-other',0,0,0,0,0,0,0,'sealed')",
+        [],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO prepared_unavailable_warnings(preparation_id,warning_key,warning_id,affected_seat_id,unavailability_episode,warning_offset,event_json) VALUES ('prep-other-warn','k-other','warn-other-manifest','other',1,1,'{}')",
+        [],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO messages(instance_id,id,thread_id,sequence,kind,actor_seat_id,body,decision_at,decision_seq) VALUES ('34750f98bd59fcfc946da45aaabe933b','m-other-src','t-other',1000,'ordinary','other','b',0,?1)",
+        [seq],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO send_manifests(preparation_id,message_id,instance_id,thread_id,decision_seq,decision_at,base_sequence,interval_high_water,recipient_count,warning_count) VALUES ('prep-other-warn','m-other-src','34750f98bd59fcfc946da45aaabe933b','t-other',?1,0,1000,0,0,1)",
+        [seq],
+    )
+    .unwrap();
+    conn.execute(
+        "UPDATE local_node SET decision_seq=max(decision_seq,?1)",
+        [seq],
+    )
+    .unwrap();
+    conn.execute(
+        "UPDATE threads SET next_sequence=1002 WHERE id='t-other'",
+        [],
+    )
+    .unwrap();
+    conn.execute_batch("COMMIT").unwrap();
+
+    // Seat b has 1 pending p0 urgent message, 1 p0 ACK-required receipt, and 1 pending invitation.
+    let urgent_p0 = send_priority(&iso, &context, &mut conn, "urgent-p0", Some(0), None);
+    let receipt_p0 = send(
+        &iso,
+        &context,
+        &mut conn,
+        "receipt-p0",
+        "needs ack",
+        DeliveryMode::Ordinary,
+    );
+    let inv_decision: i64 = conn
+        .query_row("SELECT decision_seq+1 FROM local_node", [], |r| r.get(0))
+        .unwrap();
+    conn.execute(
+        "INSERT INTO invitations(id,thread_id,seat_id,episode,state,created_at,created_decision_seq,frozen_duration_ms,deadline_at,origin_node) VALUES ('inv-b','t','b',2,'pending',0,?1,300,300,(SELECT id FROM local_node))",
+        [inv_decision],
+    )
+    .unwrap();
+    conn.execute("UPDATE local_node SET decision_seq=?1", [inv_decision])
+        .unwrap();
+
+    let page = query(
+        &context,
+        PageRequest {
+            limit: 8,
+            max_bytes: 16_384,
+            ..Default::default()
+        },
+        &OutputSpec::default(),
+    );
+    assert_eq!(
+        page.stop_reason,
+        StopReason::Complete,
+        "page 1 must not starve with StopReason::Work due to unrelated warnings: {page:?}"
+    );
+    assert!(!page.has_more);
+    let ids: Vec<_> = page.items.iter().map(item_id).collect();
+    assert_eq!(
+        ids,
+        [receipt_p0.as_str(), urgent_p0.as_str(), "inv-b"],
+        "seat b must immediately receive its p0 receipt, p0 message, and invitation on page 1"
+    );
+
+    struct StoreClient<'a>(&'a StoreContext);
+    impl LocalClient for StoreClient<'_> {
+        fn supports_capability(&self, name: &str, _: &CallBudget) -> bool {
+            matches!(
+                name,
+                capabilities::INBOX_BATCH_V2
+                    | capabilities::LAZY_HOOK_DELIVERY
+                    | capabilities::BINDING_CURSORS
+                    | capabilities::INBOX_PUSHED_HOLD
+                    | capabilities::HOOK_CONTEXT_RECEIPTS_V1
+            )
+        }
+        fn call(
+            &self,
+            _: Command,
+            _: &CallBudget,
+        ) -> Result<CommandResult, herdr_threads::protocol::results::ApiError> {
+            unreachable!()
+        }
+        fn call_with_output(
+            &self,
+            command: Command,
+            output: &OutputSpec,
+            budget: &CallBudget,
+        ) -> Result<CommandResult, herdr_threads::protocol::results::ApiError> {
+            herdr_threads::store::queries::query_with_output(
+                self.0,
+                "34750f98bd59fcfc946da45aaabe933b",
+                &command,
+                output,
+                budget,
+            )
+        }
+    }
+
+    let offer = read_page(&StoreClient(&context), claim(), &budget())
+        .unwrap()
+        .expect("hook inbox offer");
+    let rendered = render(String::new(), &offer, &["herdr-threads".to_owned()], 8192);
+    assert_eq!(rendered.coverage, DeliveryCoverage::Complete);
+    assert!(
+        rendered.displayed.contains(&urgent_p0)
+            && rendered.displayed.contains(&receipt_p0)
+            && rendered.invitations.iter().any(|i| i.as_str() == "inv-b"),
+        "hook_inbox must deliver urgent mail in context: {}",
+        rendered.context
+    );
+}
+
+#[test]
+fn seat_scoped_warnings_cover_all_sources_in_order_despite_global_backlog() {
+    use rusqlite::params;
+
+    let (_iso, context, conn) = fixture("xe2x-all-warning-sources");
+    // Unrelated seat/thread with 120 warnings: mix of completed + pending warning_jobs,
+    // programmatic notices, and pending send_attention work_jobs.
+    conn.execute_batch(
+        "INSERT INTO seats(id,instance_id,state,role,target_id,generation,target_generation,created_at,unavailability_open,unavailability_episode,home_node,is_local,host_id)
+         VALUES ('other','34750f98bd59fcfc946da45aaabe933b','resolved','native','p-other',1,1,0,1,1,(SELECT id FROM local_node),1,(SELECT min(host_id) FROM herdr_hosts)),
+                ('member-unavail','34750f98bd59fcfc946da45aaabe933b','resolved','native','p-mu',1,1,0,1,1,(SELECT id FROM local_node),1,(SELECT min(host_id) FROM herdr_hosts));
+         INSERT INTO threads(id,instance_id,topic,goal,created_at,updated_at,journaled)
+         VALUES ('t-other','34750f98bd59fcfc946da45aaabe933b','other','goal',0,0,0);
+         INSERT INTO membership_intervals(thread_id,seat_id,episode,joined_seq)
+         VALUES ('t-other','other',1,1),('t','member-unavail',1,1);
+         INSERT INTO memberships(thread_id,seat_id,state)
+         VALUES ('t','member-unavail','joined');",
+    )
+    .unwrap();
+    conn.execute_batch("BEGIN").unwrap();
+    let mut seq = 10i64;
+    for i in 1..=120i64 {
+        seq += 1;
+        let warn_id = format!("warn-other-{i:03}");
+        let inv_id = format!("inv-other-{i:03}");
+        let status = if i % 2 == 0 { "complete" } else { "pending" };
+        let phase = if i % 2 == 0 { "complete" } else { "intervals" };
+        conn.execute(
+            "INSERT INTO invitations(id,thread_id,seat_id,episode,state,created_at,created_decision_seq,frozen_duration_ms,deadline_at,origin_node) VALUES (?1,'t-other','other',?2,'pending',0,?3,300,300,(SELECT id FROM local_node))",
+            params![inv_id, i, seq],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO messages(instance_id,id,thread_id,sequence,kind,event_json,decision_seq,decision_at) VALUES ('34750f98bd59fcfc946da45aaabe933b',?1,'t-other',?2,'warn','{}',?3,0)",
+            params![warn_id, i, seq],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO warning_jobs(warning_id,event_seq,thread_id,interval_high_water,affected_seat_id,condition_kind,condition_id,status,phase) VALUES (?1,?2,'t-other',1,'other','invitation',?3,?4,?5)",
+            params![warn_id, seq, inv_id, status, phase],
+        )
+        .unwrap();
+        if i % 3 == 0 {
+            conn.execute(
+                "INSERT INTO digest_programmatic_warnings(seat_id,warning_id,thread_id,event_seq,event_offset) VALUES ('other',?1,'t-other',?2,0)",
+                params![warn_id, seq],
+            )
+            .unwrap();
+        }
+    }
+    conn.execute(
+        "UPDATE threads SET next_sequence=200 WHERE id='t-other'",
+        [],
+    )
+    .unwrap();
+    conn.execute_batch("COMMIT").unwrap();
+
+    // Now seed ALL 5 distinct warning kinds for seat `b` at strictly increasing (decision_seq, event_offset):
+    // 1. Legacy invitation warning (affected = b, attributed via complete warning_job -> digest_open_warning_recipients)
+    let mut seq = 300i64;
+    conn.execute(
+        "INSERT INTO invitations(id,thread_id,seat_id,episode,state,created_at,created_decision_seq,frozen_duration_ms,deadline_at,origin_node) VALUES ('inv-b-1','t','b',10,'pending',0,?1,300,300,(SELECT id FROM local_node))",
+        [seq],
+    )
+    .unwrap();
+    seq += 1;
+    conn.execute(
+        "INSERT INTO messages(instance_id,id,thread_id,sequence,kind,event_json,decision_seq,event_offset,decision_at) VALUES ('34750f98bd59fcfc946da45aaabe933b','w1-legacy-attr','t',10,'warn','{}',?1,0,0)",
+        [seq],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO warning_jobs(warning_id,event_seq,thread_id,interval_high_water,affected_seat_id,condition_kind,condition_id,status,phase) VALUES ('w1-legacy-attr',?1,'t',100,'b','invitation','inv-b-1','complete','complete')",
+        [seq],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO warning_recipients(warning_id,seat_id,generation) VALUES ('w1-legacy-attr','b',?1)",
+        [seq],
+    )
+    .unwrap();
+
+    // 2. Non-transition prepared_unavailable_warnings + send_manifests (affected = member-unavail,
+    // b is thread member, work_job 'send_attention' still pending before warning_jobs exists!)
+    seq += 1;
+    let ihw: i64 = conn
+        .query_row(
+            "SELECT max(ordinal) FROM membership_intervals WHERE thread_id='t'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    conn.execute(
+        "INSERT INTO send_preparations(id,instance_id,operation_scope,operation_key,digest,thread_id,captured_membership_revision,captured_lifecycle_revision,captured_eligibility_revision,captured_timeline_revision,captured_config_revision,interval_high_water,recipient_high_water,status) VALUES ('prep-w2','34750f98bd59fcfc946da45aaabe933b','actor','op-w2',zeroblob(32),'t',0,0,0,0,0,?1,0,'sealed')",
+        [ihw],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO prepared_unavailable_warnings(preparation_id,warning_key,warning_id,affected_seat_id,unavailability_episode,warning_offset,event_json) VALUES ('prep-w2','k-w2','w2-unstarted-send','member-unavail',1,1,'{}')",
+        [],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO messages(instance_id,id,thread_id,sequence,kind,actor_seat_id,body,decision_at,decision_seq) VALUES ('34750f98bd59fcfc946da45aaabe933b','m-w2-src','t',20,'ordinary','a','b',0,?1)",
+        [seq],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO send_manifests(preparation_id,message_id,instance_id,thread_id,decision_seq,decision_at,base_sequence,interval_high_water,recipient_count,warning_count) VALUES ('prep-w2','m-w2-src','34750f98bd59fcfc946da45aaabe933b','t',?1,0,20,?2,0,1)",
+        params![seq, ihw],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO work_jobs(id,kind,subject_id,high_water,status) VALUES ('work-w2','send_attention','prep-w2',1,'pending')",
+        [],
+    )
+    .unwrap();
+
+    // 3. Transition warning_condition: origin ('a') already attributed in digest_programmatic_warnings,
+    // while seat 'b' still awaits attribution in warning_jobs (status='pending', digest_open_warnings deleted!).
+    seq += 1;
+    conn.execute(
+        "INSERT INTO messages(instance_id,id,thread_id,sequence,kind,event_json,decision_seq,event_offset,decision_at) VALUES ('34750f98bd59fcfc946da45aaabe933b','w3-trans-backlog','t',30,'warn','{}',?1,0,0)",
+        [seq],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO warning_conditions(condition_kind,thread_id,condition_id,affected_seat_id,open_warning_id,opened_seq,invitation_originator_instance_id,invitation_originator_seat_id) VALUES ('invitation','t','inv-b-1','b','w3-trans-backlog',?1,'34750f98bd59fcfc946da45aaabe933b','a')",
+        [seq],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO warning_jobs(warning_id,event_seq,thread_id,interval_high_water,affected_seat_id,condition_kind,condition_id,status) VALUES ('w3-trans-backlog',?1,'t',?2,'b','invitation','transition:w3-trans-backlog','pending')",
+        params![seq, ihw],
+    )
+    .unwrap();
+    // Triggers digest_transition_warning_projected and deletes digest_open_warnings (if any), leaving 'b' only in pending warning_jobs!
+    conn.execute(
+        "INSERT INTO warning_recipients(warning_id,seat_id,generation) VALUES ('w3-trans-backlog','a',?1)",
+        [seq],
+    )
+    .unwrap();
+
+    // 4. Programmatic service notification: one still pending in work_jobs('send_attention'),
+    // and one already projected into digest_programmatic_warnings.
+    conn.execute(
+        "INSERT INTO service_authors(id,instance_id,created_at) VALUES ('svc-1','34750f98bd59fcfc946da45aaabe933b',0)",
+        [],
+    )
+    .unwrap();
+    seq += 1;
+    conn.execute(
+        "INSERT INTO service_notification_preparations(id,instance_id,author_id,operation_key,digest,thread_id,membership_revision,lifecycle_revision,interval_high_water,requirement_high_water,recipient_count,status) VALUES ('snp-pend','34750f98bd59fcfc946da45aaabe933b','svc-1','op-snp1',zeroblob(32),'t',0,0,0,0,1,'published')",
+        [],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO service_notification_recipients(preparation_id,seat_id) VALUES ('snp-pend','b')",
+        [],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO messages(instance_id,id,thread_id,sequence,kind,event_json,decision_seq,event_offset,decision_at,author_kind,author_service_id) VALUES ('34750f98bd59fcfc946da45aaabe933b','w4-svc-pending','t',40,'warn','{}',?1,0,0,'programmatic','svc-1')",
+        [seq],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO service_notification_publications(preparation_id,message_id,decision_seq,recipient_count) VALUES ('snp-pend','w4-svc-pending',?1,1)",
+        [seq],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO work_jobs(id,kind,subject_id,high_water,status) VALUES ('work-snp1','send_attention','service-notify:snp-pend',1,'pending')",
+        [],
+    )
+    .unwrap();
+
+    seq += 1;
+    conn.execute(
+        "INSERT INTO service_notification_preparations(id,instance_id,author_id,operation_key,digest,thread_id,membership_revision,lifecycle_revision,interval_high_water,requirement_high_water,recipient_count,status) VALUES ('snp-proj','34750f98bd59fcfc946da45aaabe933b','svc-1','op-snp2',zeroblob(32),'t',0,0,0,0,1,'published')",
+        [],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO service_notification_recipients(preparation_id,seat_id) VALUES ('snp-proj','b')",
+        [],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO messages(instance_id,id,thread_id,sequence,kind,event_json,decision_seq,event_offset,decision_at,author_kind,author_service_id) VALUES ('34750f98bd59fcfc946da45aaabe933b','w5-svc-projected','t',50,'warn','{}',?1,0,0,'programmatic','svc-1')",
+        [seq],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO service_notification_publications(preparation_id,message_id,decision_seq,recipient_count) VALUES ('snp-proj','w5-svc-projected',?1,1)",
+        [seq],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO warning_recipients(warning_id,seat_id,generation) VALUES ('w5-svc-projected','b',?1)",
+        [seq],
+    )
+    .unwrap();
+
+    // 5. Invitation rejection native notice (projected into digest_programmatic_warnings).
+    seq += 1;
+    let reject_json = r#"{"action":"reject","seat":"a","invitation":"inv-rej","reason":"busy"}"#;
+    conn.execute(
+        "INSERT INTO invitations(id,thread_id,seat_id,episode,state,created_at,created_decision_seq,frozen_duration_ms,deadline_at,origin_node) VALUES ('inv-rej','t','a',99,'pending',0,2,300,300,(SELECT id FROM local_node))",
+        [],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO invitation_rejections(invitation_id,reason,rejected_at,actor_seat_id,generation,observation) VALUES ('inv-rej','busy',10,'a',1,'obs')",
+        [],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO messages(instance_id,id,thread_id,sequence,kind,event_key,actor_seat_id,event_json,decision_seq,event_offset,decision_at,source_invitation_id,author_kind) VALUES ('34750f98bd59fcfc946da45aaabe933b','w6-reject','t',60,'warn','reject:inv-rej','a',?1,?2,0,10,'inv-rej','native')",
+        params![reject_json, seq],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO warning_recipients(warning_id,seat_id,generation) VALUES ('w6-reject','b',?1)",
+        [seq],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO digest_programmatic_warnings(seat_id,warning_id,thread_id,event_seq,event_offset) VALUES ('b','w6-reject','t',?1,0)",
+        [seq],
+    )
+    .unwrap();
+
+    // 6. Add 40 extra projected programmatic notices for seat b (> WARNING_BATCH = 32) so k-way batch
+    // refilling and cursor advancement across multiple batches are exercised directly.
+    let mut expected_extra = Vec::new();
+    for i in 1..=40i64 {
+        seq += 1;
+        let prep_id = format!("snp-extra-{i:02}");
+        let msg_id = format!("w7-extra-{i:02}");
+        expected_extra.push(msg_id.clone());
+        conn.execute(
+            "INSERT INTO service_notification_preparations(id,instance_id,author_id,operation_key,digest,thread_id,membership_revision,lifecycle_revision,interval_high_water,requirement_high_water,recipient_count,status) VALUES (?1,'34750f98bd59fcfc946da45aaabe933b','svc-1',?1,zeroblob(32),'t',0,0,0,0,1,'published')",
+            [&prep_id],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO service_notification_recipients(preparation_id,seat_id) VALUES (?1,'b')",
+            [&prep_id],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO messages(instance_id,id,thread_id,sequence,kind,event_json,decision_seq,event_offset,decision_at,author_kind,author_service_id) VALUES ('34750f98bd59fcfc946da45aaabe933b',?1,'t',?2,'warn','{}',?3,0,0,'programmatic','svc-1')",
+            params![msg_id, 100 + i, seq],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO service_notification_publications(preparation_id,message_id,decision_seq,recipient_count) VALUES (?1,?2,?3,1)",
+            params![prep_id, msg_id, seq],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO warning_recipients(warning_id,seat_id,generation) VALUES (?1,'b',?2)",
+            params![msg_id, seq],
+        )
+        .unwrap();
+    }
+
+    conn.execute(
+        "UPDATE local_node SET decision_seq=?1 WHERE id='34750f98bd59fcfc946da45aaabe933b'",
+        [seq],
+    )
+    .unwrap();
+    conn.execute("UPDATE threads SET next_sequence=200 WHERE id='t'", [])
+        .unwrap();
+
+    // Expected order for seat `b`: inv-b-1 (deadline 300 -> key deadline Some(300)), then all
+    // deadline-less warnings in publication (decision_seq, event_offset) ascending order!
+    let mut expected_ids = vec![
+        "inv-b-1".to_owned(),
+        "w1-legacy-attr".to_owned(),
+        "w2-unstarted-send".to_owned(),
+        "w3-trans-backlog".to_owned(),
+        "w4-svc-pending".to_owned(),
+        "w5-svc-projected".to_owned(),
+        "w6-reject".to_owned(),
+    ];
+    expected_ids.extend(expected_extra);
+
+    let (paged_by_2, _) = traverse(&context, 2, 65_536, &OutputSpec::default());
+    assert_eq!(
+        paged_by_2, expected_ids,
+        "limit=2 traversal must return every seat warning in order without skips or duplicates"
+    );
+
+    let (paged_by_1, _) = traverse(&context, 1, 65_536, &OutputSpec::default());
+    assert_eq!(
+        paged_by_1, expected_ids,
+        "limit=1 traversal must match limit=2"
+    );
+
+    // Thread-scoped page must exclude warnings (`state.warnings.done = true`).
+    let CommandResult::InboxBatchV2(scoped) = herdr_threads::store::queries::query_with_output(
+        &context,
+        "34750f98bd59fcfc946da45aaabe933b",
+        &Command::InboxBatchV2(InboxQuery {
+            pushed: false,
+            thread: Some(ThreadId::new("t")),
+            claim: Some(claim()),
+            seat: Some(SeatId::new("b")),
+            page: PageRequest::default(),
+            seat_alerts: false,
+        }),
+        &OutputSpec::default(),
+        &budget(),
+    )
+    .unwrap() else {
+        panic!("v2");
+    };
+    assert!(
+        !scoped
+            .items
+            .iter()
+            .any(|i| matches!(i, InboxBatchV2Item::Warning { .. })),
+        "thread-scoped page must not list warnings: {scoped:?}"
+    );
+
+    // Offering binding's digest_notice_offer frontier covers programmatic/transition/rejection notices
+    // while keeping non-informational legacy/unstarted warnings visible.
+    let offer_ord: i64 = conn
+        .query_row(
+            "SELECT MAX(ordinal) FROM digest_programmatic_warnings WHERE seat_id='b'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    conn.execute(
+        "INSERT INTO digest_notice_offer(binding_id,seat_id,offered_ordinal) SELECT binding_id,'b',?1 FROM occupant_bindings WHERE seat_id='b' AND ended_at IS NULL",
+        [offer_ord],
+    )
+    .unwrap();
+    let bound_after_notice = herdr_threads::store::queries::query_with_output(
+        &context,
+        "34750f98bd59fcfc946da45aaabe933b",
+        &Command::InboxBatchV2(InboxQuery {
+            pushed: false,
+            thread: None,
+            claim: Some(claim()),
+            seat: Some(SeatId::new("b")),
+            page: PageRequest {
+                limit: 50,
+                max_bytes: 65_536,
+                cursor: None,
+            },
+            seat_alerts: false,
+        }),
+        &OutputSpec::default(),
+        &budget(),
+    )
+    .unwrap();
+    let CommandResult::InboxBatchV2(bound_after_notice) = bound_after_notice else {
+        panic!("v2");
+    };
+    let bound_ids: Vec<_> = bound_after_notice.items.iter().map(item_id).collect();
+    assert_eq!(
+        bound_ids,
+        [
+            "inv-b-1",
+            "w1-legacy-attr",
+            "w2-unstarted-send",
+            "w3-trans-backlog",
+            "w4-svc-pending"
+        ]
+    );
+
+    // Raising warning_offer covers non-informational legacy/unstarted warnings while keeping
+    // informational w3-trans-backlog / w4-svc-pending visible until attributed and offered.
+    conn.execute(
+        "INSERT INTO warning_offer(binding_id,seat_id,offered_through_seq) SELECT binding_id,'b',?1 FROM occupant_bindings WHERE seat_id='b' AND ended_at IS NULL",
+        [seq],
+    )
+    .unwrap();
+    let CommandResult::InboxBatchV2(after_warn_offer) =
+        herdr_threads::store::queries::query_with_output(
+            &context,
+            "34750f98bd59fcfc946da45aaabe933b",
+            &Command::InboxBatchV2(InboxQuery {
+                pushed: false,
+                thread: None,
+                claim: Some(claim()),
+                seat: Some(SeatId::new("b")),
+                page: PageRequest {
+                    limit: 50,
+                    max_bytes: 65_536,
+                    cursor: None,
+                },
+                seat_alerts: false,
+            }),
+            &OutputSpec::default(),
+            &budget(),
+        )
+        .unwrap()
+    else {
+        panic!("v2");
+    };
+    let after_warn_ids: Vec<_> = after_warn_offer.items.iter().map(item_id).collect();
+    assert_eq!(
+        after_warn_ids,
+        ["inv-b-1", "w3-trans-backlog", "w4-svc-pending"]
+    );
+}
