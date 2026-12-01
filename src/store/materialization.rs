@@ -339,10 +339,16 @@ fn warning_close_unit(
             "warning close high water changed",
         ));
     }
-    let next: Option<i64> = tx.query_row(
-        "SELECT c.ordinal FROM warning_conditions c INDEXED BY warning_conditions_close_scope WHERE c.affected_seat_id=?1 AND c.condition_kind=?2 AND c.episode IS ?3 AND c.ordinal>?4 AND c.ordinal<=?5 AND c.clear_warning_id IS NULL ORDER BY c.ordinal LIMIT 1",
-        params![seat,kind,episode,sql(position)?.max(after),bound], |r| r.get(0),
-    ).optional().map_err(store_error)?;
+    let kind = super::attention::WarningConditionKind::parse(&kind)
+        .ok_or_else(|| api_error(ErrorCode::StoreCorrupt, "unknown warning condition"))?;
+    let next = super::attention::WarningCondition::next_open_for_sweep(
+        tx,
+        &seat,
+        kind,
+        episode,
+        sql(position)?.max(after),
+        bound,
+    )?;
     let Some(next) = next else {
         return Ok((high_water, true));
     };
@@ -526,23 +532,19 @@ fn actionable(tx: &Connection, warning: &str, seat: &str) -> Result<bool, ApiErr
     if state == "retired" {
         return Ok(false);
     }
-    let transition: bool = tx.query_row(
-        "SELECT EXISTS(SELECT 1 FROM warning_conditions WHERE open_warning_id=?1 OR clear_warning_id=?1)",
-        [warning], |r| r.get(0),
-    ).map_err(store_error)?;
-    if transition {
+    if super::attention::WarningCondition::has_open_or_clear(tx, warning)? {
         return super::attention::warning_wakes_seat(tx, seat, warning);
     }
     let (kind,condition,affected):(String,String,Option<String>)=tx.query_row("SELECT condition_kind,condition_id,affected_seat_id FROM warning_jobs WHERE warning_id=?1",[warning],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?))).map_err(store_error)?;
-    match kind.as_str() {
-        "invitation" => tx
+    match super::attention::WarningConditionKind::parse(&kind) {
+        Some(super::attention::WarningConditionKind::Invitation) => tx
             .query_row(
                 "SELECT EXISTS(SELECT 1 FROM invitations i WHERE i.id=?1 AND i.state='pending' AND NOT EXISTS (SELECT 1 FROM invitation_cancellations c WHERE c.invitation_id=i.id) AND NOT EXISTS(SELECT 1 FROM invitation_rejections rejection WHERE rejection.invitation_id=i.id))",
                 [condition],
                 |r| r.get(0),
             )
             .map_err(store_error),
-        "receipt" => {
+        Some(super::attention::WarningConditionKind::Receipt) => {
             let source: Option<String> = tx
                 .query_row(
                     "SELECT source_message_id FROM messages WHERE id=?1",
@@ -558,7 +560,7 @@ fn actionable(tx: &Connection, warning: &str, seat: &str) -> Result<bool, ApiErr
                 _ => Ok(false),
             }
         }
-        "unavailable" => {
+        Some(super::attention::WarningConditionKind::Unavailable) => {
             let Some(owner) = affected else {
                 return Ok(false);
             };
@@ -575,7 +577,7 @@ fn actionable(tx: &Connection, warning: &str, seat: &str) -> Result<bool, ApiErr
             let (current,open,available):(i64,i64,bool)=tx.query_row("SELECT s.unavailability_episode,s.unavailability_open,EXISTS(SELECT 1 FROM occupant_bindings b JOIN herdr_hosts h ON h.host_id=s.host_id WHERE b.seat_id=s.id AND b.ended_at IS NULL AND b.registered_at IS NOT NULL AND b.host_boot=h.host_boot AND b.host_epoch=h.host_epoch) FROM seats s WHERE s.id=?1",[owner.as_str()],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?))).map_err(store_error)?;
             Ok(episode == Some(current) && open == 1 && !available && !condition.is_empty())
         }
-        _ => Err(api_error(
+        None => Err(api_error(
             ErrorCode::StoreCorrupt,
             "unknown warning condition",
         )),
@@ -623,13 +625,7 @@ fn send_unit(
     if next <= recipients + warnings {
         let offset = next - recipients;
         let (warning,affected,key):(String,String,String)=tx.query_row("SELECT warning_id,affected_seat_id,warning_key FROM prepared_unavailable_warnings WHERE preparation_id=?1 AND warning_offset=?2",params![preparation,offset],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?))).map_err(store_error)?;
-        let transitioned: bool = tx
-            .query_row(
-                "SELECT EXISTS(SELECT 1 FROM warning_conditions WHERE open_warning_id=?1)",
-                [&warning],
-                |r| r.get(0),
-            )
-            .map_err(store_error)?;
+        let transitioned = super::attention::WarningCondition::has_open_warning(tx, &warning)?;
         let condition_id = if transitioned {
             format!("transition:{warning}")
         } else {

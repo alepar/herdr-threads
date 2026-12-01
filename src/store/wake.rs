@@ -23,6 +23,280 @@ use crate::{
 };
 use rusqlite::{Connection, OptionalExtension, params};
 
+/// Canonical reason a wake or soft-deadline poke was reserved.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WakeReason {
+    PendingInvitation,
+    PendingReceipt,
+    ActionableWarning,
+    SoftDeadline,
+    Lazy,
+}
+
+impl WakeReason {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::PendingInvitation => "pending_invitation",
+            Self::PendingReceipt => "pending_receipt",
+            Self::ActionableWarning => "actionable_warning",
+            Self::SoftDeadline => "soft_deadline",
+            Self::Lazy => "lazy",
+        }
+    }
+
+    pub fn parse(value: &str) -> Option<Self> {
+        match value {
+            "pending_invitation" => Some(Self::PendingInvitation),
+            "pending_receipt" => Some(Self::PendingReceipt),
+            "actionable_warning" => Some(Self::ActionableWarning),
+            "soft_deadline" => Some(Self::SoftDeadline),
+            "lazy" => Some(Self::Lazy),
+            _ => None,
+        }
+    }
+}
+
+/// Stored `wake_work.last_outcome` status vocabulary.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WakeLastOutcome {
+    Submitted,
+    OutcomeUnknown,
+    Unreceived,
+    Unsafe,
+    Unavailable,
+    TimedOut,
+    Cancelled,
+}
+
+impl WakeLastOutcome {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Submitted => "submitted",
+            Self::OutcomeUnknown => "outcome_unknown",
+            Self::Unreceived => "unreceived",
+            Self::Unsafe => "unsafe",
+            Self::Unavailable => "unavailable",
+            Self::TimedOut => "timed_out",
+            Self::Cancelled => "cancelled",
+        }
+    }
+
+    pub fn parse(value: &str) -> Option<Self> {
+        match value {
+            "submitted" => Some(Self::Submitted),
+            "outcome_unknown" => Some(Self::OutcomeUnknown),
+            "unreceived" => Some(Self::Unreceived),
+            "unsafe" => Some(Self::Unsafe),
+            "unavailable" => Some(Self::Unavailable),
+            "timed_out" => Some(Self::TimedOut),
+            "cancelled" => Some(Self::Cancelled),
+            _ => None,
+        }
+    }
+
+    pub fn from_wake_outcome(outcome: WakeOutcome) -> Self {
+        match outcome {
+            WakeOutcome::Submitted => Self::Submitted,
+            WakeOutcome::OutcomeUnknown => Self::OutcomeUnknown,
+            WakeOutcome::Unsafe | WakeOutcome::Refused(RefusalCause::Unsafe) => Self::Unsafe,
+            WakeOutcome::Unavailable | WakeOutcome::Refused(RefusalCause::Unavailable) => {
+                Self::Unavailable
+            }
+            WakeOutcome::TimedOut | WakeOutcome::Refused(RefusalCause::TimedOut) => Self::TimedOut,
+            WakeOutcome::Cancelled => Self::Cancelled,
+        }
+    }
+}
+
+/// Stored `wake_work` outcome summary for one seat.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SeatLastOutcome {
+    pub outcome: Option<WakeLastOutcome>,
+    pub completed_at_utc: Option<i64>,
+}
+
+/// Store aggregate encapsulating `wake_work` transitions and queries.
+pub struct WakeWork;
+
+impl WakeWork {
+    /// Upsert new-attention bits for a local seat (optionally skipping retired seats) and advance
+    /// `attention_version`.
+    pub fn upsert_attention(
+        tx: &Connection,
+        seat: &str,
+        reason_bits: i64,
+        skip_retired: bool,
+    ) -> Result<(), ApiError> {
+        let sql = if skip_retired {
+            "INSERT INTO wake_work(seat_id,reason_bits,attention_version) SELECT id,?2,1 FROM seats WHERE id=?1 AND is_local=1 AND state!='retired' ON CONFLICT(seat_id) DO UPDATE SET reason_bits=reason_bits|?2,attention_version=attention_version+1"
+        } else {
+            "INSERT INTO wake_work(seat_id,reason_bits,attention_version) SELECT id,?2,1 FROM seats WHERE id=?1 AND is_local=1 ON CONFLICT(seat_id) DO UPDATE SET reason_bits=reason_bits|?2,attention_version=attention_version+1"
+        };
+        tx.execute(sql, params![seat, reason_bits])
+            .map_err(store_error)?;
+        Ok(())
+    }
+
+    /// Upsert attention for every local recipient of `preparation` whose current nudge threshold
+    /// admits its delivery row's priority.
+    pub fn upsert_lazy_attention_for_preparation(
+        tx: &Connection,
+        preparation: &str,
+    ) -> Result<(), ApiError> {
+        tx.execute(
+            &format!(
+                "INSERT INTO wake_work(seat_id,reason_bits,attention_version) SELECT DISTINCT r.seat_id,1,1 FROM lazy_recipients r INDEXED BY lazy_recipients_preparation_ordinal JOIN seats s ON s.id=r.seat_id JOIN messages m ON m.id=r.message_id WHERE r.preparation_id=?1 AND s.is_local=1 AND {} AND (r.seat_id IS NOT m.actor_seat_id OR EXISTS(SELECT 1 FROM occupant_bindings b CROSS JOIN binding_pending p ON p.binding_id=b.binding_id AND p.ordinal=r.ordinal WHERE b.seat_id=r.seat_id AND b.binding_id IS NOT m.sender_binding_id AND b.ended_at IS NULL AND b.role='top_level' AND b.liveness='connected')) ON CONFLICT(seat_id) DO UPDATE SET reason_bits=reason_bits|1,attention_version=attention_version+1",
+                crate::store::seats::THRESHOLD_ADMITS_SQL
+            ),
+            [preparation],
+        )
+        .map_err(store_error)?;
+        Ok(())
+    }
+
+    /// Reset `wake_work` when retiring a local seat.
+    pub fn clear_for_retirement(tx: &Connection, seat: &SeatId) -> Result<(), ApiError> {
+        tx.execute(
+            "UPDATE wake_work SET reason_bits=0,reservation_id=NULL,reservation_boot=NULL,binding_generation=NULL WHERE seat_id=?1",
+            [seat.as_str()],
+        )
+        .map_err(store_error)?;
+        Ok(())
+    }
+
+    /// Clear any active reservation and binding generation when unresolving a seat.
+    pub fn clear_reservation(tx: &Connection, seat: &SeatId) -> Result<(), ApiError> {
+        tx.execute(
+            "UPDATE wake_work SET reservation_id=NULL,reservation_boot=NULL,binding_generation=NULL WHERE seat_id=?1",
+            [seat.as_str()],
+        )
+        .map_err(store_error)?;
+        Ok(())
+    }
+
+    /// Re-point `binding_generation` on an unreserved row.
+    pub fn set_binding_generation_if_unreserved(
+        tx: &Connection,
+        seat: &SeatId,
+        binding_generation: i64,
+    ) -> Result<(), ApiError> {
+        tx.execute(
+            "UPDATE wake_work SET binding_generation=?1 WHERE seat_id=?2 AND reservation_id IS NULL",
+            params![binding_generation, seat.as_str()],
+        )
+        .map_err(store_error)?;
+        Ok(())
+    }
+
+    /// Read the seat's stored `(last_outcome, completed_at_utc)` if a `wake_work` row exists.
+    pub fn last_outcome_for_seat(
+        db: &Connection,
+        seat: &str,
+    ) -> Result<Option<SeatLastOutcome>, ApiError> {
+        let row: Option<(Option<String>, Option<i64>)> = db
+            .query_row(
+                "SELECT last_outcome, completed_at_utc FROM wake_work WHERE seat_id=?1",
+                [seat],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()
+            .map_err(store_error)?;
+        row.map(|(outcome, completed_at_utc)| {
+            let outcome = outcome
+                .as_deref()
+                .map(|s| {
+                    WakeLastOutcome::parse(s).ok_or_else(|| {
+                        api_error(ErrorCode::StoreCorrupt, "unknown wake last_outcome")
+                    })
+                })
+                .transpose()?;
+            Ok(SeatLastOutcome {
+                outcome,
+                completed_at_utc,
+            })
+        })
+        .transpose()
+    }
+
+    /// Latest warning frontier `(seq, offset)` settled by a `submitted` or `unreceived` native wake.
+    pub fn settled_warning_frontier(
+        db: &Connection,
+        seat: &str,
+    ) -> Result<Option<(i64, i64)>, ApiError> {
+        db.prepare_cached(
+            "SELECT last_warning_seq,last_warning_offset FROM wake_work WHERE seat_id=?1 AND reservation_id IS NULL AND last_outcome IN (?2,?3) AND last_warning_seq IS NOT NULL AND last_warning_offset IS NOT NULL",
+        )
+        .map_err(store_error)?
+        .query_row(
+            params![
+                seat,
+                WakeLastOutcome::Submitted.as_str(),
+                WakeLastOutcome::Unreceived.as_str()
+            ],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()
+        .map_err(store_error)
+    }
+
+    /// Seat's `attention_version`, or 0 when no `wake_work` row exists.
+    pub fn attention_version_or_zero(db: &Connection, seat: &str) -> Result<i64, ApiError> {
+        Ok(db
+            .query_row(
+                "SELECT attention_version FROM wake_work WHERE seat_id=?1",
+                [seat],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(store_error)?
+            .unwrap_or(0))
+    }
+
+    /// Mark an already-settled `submitted` or `outcome_unknown` reservation `unreceived`.
+    fn mark_unreceived_settled(
+        tx: &Connection,
+        seat: &SeatId,
+        attempt: &WakeAttemptId,
+    ) -> Result<bool, ApiError> {
+        Ok(tx
+            .execute(
+                "UPDATE wake_work SET last_outcome=?3 WHERE seat_id=?1 AND reservation_id IS NULL AND last_reservation_id=?2 AND last_outcome IN (?4,?5)",
+                params![
+                    seat.as_str(),
+                    attempt.as_str(),
+                    WakeLastOutcome::Unreceived.as_str(),
+                    WakeLastOutcome::Submitted.as_str(),
+                    WakeLastOutcome::OutcomeUnknown.as_str(),
+                ],
+            )
+            .map_err(store_error)?
+            == 1)
+    }
+
+    /// Recover an active reservation left by an earlier daemon boot as `outcome_unknown`.
+    fn recover_abandoned_attempt(
+        tx: &Connection,
+        at: UtcMillis,
+        seat: &SeatId,
+        attempt: &WakeAttemptId,
+        prior_boot: &str,
+    ) -> Result<bool, ApiError> {
+        let changed = tx
+            .execute(
+                "UPDATE wake_work SET reservation_id=NULL,reservation_boot=NULL,completed_at_utc=?1,last_outcome=?5 WHERE seat_id=?2 AND reservation_id=?3 AND reservation_boot=?4",
+                params![
+                    at.0,
+                    seat.as_str(),
+                    attempt.as_str(),
+                    prior_boot,
+                    WakeLastOutcome::OutcomeUnknown.as_str()
+                ],
+            )
+            .map_err(store_error)?;
+        Ok(changed == 1)
+    }
+}
+
 /// A per-seat wake write whose seat is not on the worker's host (rebound
 /// mid-pass, or never this worker's): the scheduler skips the seat.
 pub(crate) fn wrong_host() -> ApiError {
@@ -47,15 +321,7 @@ pub(crate) fn require_seat_on_host(
     scope: HostId,
     seat: &SeatId,
 ) -> Result<(), ApiError> {
-    let host: Option<Option<i64>> = db
-        .query_row(
-            "SELECT host_id FROM seats WHERE id=?1",
-            [seat.as_str()],
-            |r| r.get(0),
-        )
-        .optional()
-        .map_err(store_error)?;
-    match host {
+    match super::seats::Seat::host_id_opt(db, seat)? {
         None => Ok(()),
         Some(host) => require_host(scope, HostId::from_row(host.ok_or_else(wrong_host)?)),
     }
@@ -193,6 +459,14 @@ pub fn load_candidate(
         0, 0, 0, 0, None, None, None, None, 0, 0, None, None, None, None, None, None, None, None,
         None,
     ));
+    let last_outcome = last_outcome
+        .as_deref()
+        .map(|value| {
+            WakeLastOutcome::parse(value)
+                .ok_or_else(|| api_error(ErrorCode::StoreCorrupt, "unknown wake last_outcome"))
+                .map(|o| o.as_str().to_owned())
+        })
+        .transpose()?;
     let last_key = |seq: Option<i64>,
                     offset: Option<i64>|
      -> Result<Option<LogicalPublicationKey>, ApiError> {
@@ -427,13 +701,22 @@ impl TargetScope {
         seat: &SeatId,
         reasons: &[String],
     ) -> Result<Self, ApiError> {
-        let has = |names: &[&str]| reasons.iter().any(|r| names.contains(&r.as_str()));
+        let has = |targets: &[WakeReason]| {
+            reasons
+                .iter()
+                .filter_map(|r| WakeReason::parse(r))
+                .any(|r| targets.contains(&r))
+        };
         Self::for_seat(
             db,
             seat,
-            has(&["pending_invitation", "pending_receipt", "soft_deadline"]),
-            has(&["actionable_warning"]),
-            has(&["lazy"]),
+            has(&[
+                WakeReason::PendingInvitation,
+                WakeReason::PendingReceipt,
+                WakeReason::SoftDeadline,
+            ]),
+            has(&[WakeReason::ActionableWarning]),
+            has(&[WakeReason::Lazy]),
         )
     }
 }
@@ -886,14 +1169,13 @@ pub fn wake_owed_to_reached(
     reservation: &WakeReservation,
     reached: &[Option<&crate::protocol::ids::BindingId>],
 ) -> Result<bool, ApiError> {
-    const RECEIPT: &str = "pending_receipt";
-    const INVITATION: &str = "pending_invitation";
-    const LAZY: &str = "lazy";
     if reservation.reasons.is_empty()
-        || reservation
-            .reasons
-            .iter()
-            .any(|reason| reason != RECEIPT && reason != INVITATION && reason != LAZY)
+        || reservation.reasons.iter().any(|raw| {
+            !matches!(
+                WakeReason::parse(raw),
+                Some(WakeReason::PendingReceipt | WakeReason::PendingInvitation | WakeReason::Lazy)
+            )
+        })
     {
         return Ok(true);
     }
@@ -911,14 +1193,20 @@ pub fn wake_owed_to_reached(
     if bindings.is_empty() {
         return Ok(true);
     }
-    let has = |reason: &str| reservation.reasons.iter().any(|r| r == reason);
-    if has(RECEIPT) {
+    let has = |reason: WakeReason| {
+        reservation
+            .reasons
+            .iter()
+            .filter_map(|r| WakeReason::parse(r))
+            .any(|r| r == reason)
+    };
+    if has(WakeReason::PendingReceipt) {
         let pending = super::attention::pending_receipts(db, seat, None)?;
         if none_offered(db, &bindings, &pending)? {
             return Ok(true);
         }
     }
-    if has(INVITATION) {
+    if has(WakeReason::PendingInvitation) {
         let decision_seq: i64 = db
             .query_row(
                 "SELECT h.decision_seq FROM seats s JOIN local_node h ON h.id=s.instance_id WHERE s.id=?1",
@@ -932,7 +1220,7 @@ pub fn wake_owed_to_reached(
             return Ok(true);
         }
     }
-    if has(LAZY) {
+    if has(WakeReason::Lazy) {
         // A threshold-admitted delivery row (D9: a bare `--nudge` makes no receipt) is owed while some
         // reached binding has not displayed the frontier row the wake was reserved for and the seat's
         // current threshold still admits it.
@@ -974,22 +1262,22 @@ fn none_offered(
 }
 
 fn reason_labels(candidate: &WakeCandidate) -> Vec<String> {
-    let mut reasons = Vec::with_capacity(3);
+    let mut reasons = Vec::with_capacity(4);
     if candidate.has_unoffered_invitation() {
-        reasons.push("pending_invitation".into());
+        reasons.push(WakeReason::PendingInvitation);
     }
     if candidate.has_unoffered_receipt() {
-        reasons.push("pending_receipt".into());
+        reasons.push(WakeReason::PendingReceipt);
     }
     if candidate.actionable_warning_seq.is_some()
         && !candidate.warning_offered_for_current_occupant()
     {
-        reasons.push("actionable_warning".into());
+        reasons.push(WakeReason::ActionableWarning);
     }
     if candidate.has_unreserved_lazy() || candidate.programmatic_fallback_due {
-        reasons.push("lazy".into());
+        reasons.push(WakeReason::Lazy);
     }
-    reasons
+    reasons.into_iter().map(|r| r.as_str().to_owned()).collect()
 }
 
 /// The wake reservation stays per seat on purpose (ht-54r.13): `wake_work` is the seat's
@@ -1234,29 +1522,8 @@ pub fn mark_unreceived(
     context.execute_budgeted_decision(
         db,
         budget,
-        |tx| {
-            let host: Option<Option<i64>> = tx
-                .query_row(
-                    "SELECT host_id FROM seats WHERE id=?1",
-                    [seat.as_str()],
-                    |r| r.get(0),
-                )
-                .optional()
-                .map_err(store_error)?;
-            match host {
-                Some(host) => require_host(scope, HostId::from_row(host.ok_or_else(wrong_host)?)),
-                None => Ok(()),
-            }
-        },
-        |tx, _, ()| {
-            Ok(tx
-                .execute(
-                    "UPDATE wake_work SET last_outcome='unreceived' WHERE seat_id=?1 AND reservation_id IS NULL AND last_reservation_id=?2 AND last_outcome IN ('submitted','outcome_unknown')",
-                    params![seat.as_str(), attempt.as_str()],
-                )
-                .map_err(store_error)?
-                == 1)
-        },
+        |tx| require_seat_on_host(tx, scope, seat),
+        |tx, _, ()| WakeWork::mark_unreceived_settled(tx, seat, attempt),
     )
 }
 
@@ -1294,39 +1561,71 @@ pub fn complete_with_pokes(
         let Some((seat,reservation_boot,binding_generation,current_generation,state,_))=row else {return Ok(false)};
         let daemon_boot=daemon_boot.to_string();
         if reservation_boot.as_deref()!=Some(daemon_boot.as_str()) {return Ok(false)}
-        let disposition=if state!="resolved" || binding_generation.is_some_and(|generation|generation!=current_generation) {
-            "unsafe"
-        } else {match outcome {WakeOutcome::Submitted=>"submitted",WakeOutcome::OutcomeUnknown=>"outcome_unknown",
-            WakeOutcome::Unsafe|WakeOutcome::Refused(RefusalCause::Unsafe)=>"unsafe",
-            WakeOutcome::Unavailable|WakeOutcome::Refused(RefusalCause::Unavailable)=>"unavailable",
-            WakeOutcome::TimedOut|WakeOutcome::Refused(RefusalCause::TimedOut)=>"timed_out",
-            WakeOutcome::Cancelled=>"cancelled"}};
-        let restore=match (outcome,refused_restore) {(WakeOutcome::Refused(_),Some(prior))=>Some(prior),_=>None};
-        let changed=match restore {
-            None=>tx.execute("UPDATE wake_work SET reservation_id=NULL,reservation_boot=NULL,completed_at_utc=?1,last_outcome=?2 WHERE seat_id=?3 AND reservation_id=?4 AND reservation_boot=?5",
-                params![at.utc.0,disposition,seat,attempt.as_str(),daemon_boot]).map_err(store_error)?,
-            Some(prior)=>{
-                let key=|key:Option<LogicalPublicationKey>| -> Result<(Option<i64>,Option<i64>),ApiError> {
-                    key.map(|key|Ok((Some(i64::try_from(key.decision_seq).map_err(|_|api_error(ErrorCode::StoreCorrupt,"wake frontier sequence overflow"))?),
-                        Some(i64::try_from(key.event_offset).map_err(|_|api_error(ErrorCode::StoreCorrupt,"wake frontier offset overflow"))?))))
-                        .unwrap_or(Ok((None,None)))
+        let disposition = if state != "resolved"
+            || binding_generation.is_some_and(|generation| generation != current_generation)
+        {
+            WakeLastOutcome::Unsafe
+        } else {
+            WakeLastOutcome::from_wake_outcome(outcome)
+        };
+        let restore = match (outcome, refused_restore) {
+            (WakeOutcome::Refused(_), Some(prior)) => Some(prior),
+            _ => None,
+        };
+        let changed = match restore {
+            None => tx
+                .execute(
+                    "UPDATE wake_work SET reservation_id=NULL,reservation_boot=NULL,completed_at_utc=?1,last_outcome=?2 WHERE seat_id=?3 AND reservation_id=?4 AND reservation_boot=?5",
+                    params![at.utc.0, disposition.as_str(), seat, attempt.as_str(), daemon_boot],
+                )
+                .map_err(store_error)?,
+            Some(prior) => {
+                let key = |key: Option<LogicalPublicationKey>| -> Result<(Option<i64>, Option<i64>), ApiError> {
+                    key.map(|key| {
+                        Ok((
+                            Some(i64::try_from(key.decision_seq).map_err(|_| {
+                                api_error(ErrorCode::StoreCorrupt, "wake frontier sequence overflow")
+                            })?),
+                            Some(i64::try_from(key.event_offset).map_err(|_| {
+                                api_error(ErrorCode::StoreCorrupt, "wake frontier offset overflow")
+                            })?),
+                        ))
+                    })
+                    .unwrap_or(Ok((None, None)))
                 };
-                let (invitation_seq,invitation_offset)=key(prior.last_reserved_frontier.invitation)?;
-                let (receipt_seq,receipt_offset)=key(prior.last_reserved_frontier.addressed_receipt)?;
-                let (warning_seq,warning_offset)=key(prior.last_reserved_frontier.actionable_warning)?;
-                tx.execute("UPDATE wake_work SET reservation_id=NULL,reservation_boot=NULL,completed_at_utc=?1,last_outcome=?2,retry_step=?6,minimum_delay_ms=?7,effective_delay_ms=?8,last_reservation_id=?9,last_reservation_boot=?10,last_reserved_at_utc=?11,last_invitation_seq=?12,last_invitation_offset=?13,last_receipt_seq=?14,last_receipt_offset=?15,last_warning_seq=?16,last_warning_offset=?17,last_lazy_ordinal=?18 WHERE seat_id=?3 AND reservation_id=?4 AND reservation_boot=?5",
-                    params![at.utc.0,disposition,seat,attempt.as_str(),daemon_boot,
+                let (invitation_seq, invitation_offset) = key(prior.last_reserved_frontier.invitation)?;
+                let (receipt_seq, receipt_offset) = key(prior.last_reserved_frontier.addressed_receipt)?;
+                let (warning_seq, warning_offset) = key(prior.last_reserved_frontier.actionable_warning)?;
+                tx.execute(
+                    "UPDATE wake_work SET reservation_id=NULL,reservation_boot=NULL,completed_at_utc=?1,last_outcome=?2,retry_step=?6,minimum_delay_ms=?7,effective_delay_ms=?8,last_reservation_id=?9,last_reservation_boot=?10,last_reserved_at_utc=?11,last_invitation_seq=?12,last_invitation_offset=?13,last_receipt_seq=?14,last_receipt_offset=?15,last_warning_seq=?16,last_warning_offset=?17,last_lazy_ordinal=?18 WHERE seat_id=?3 AND reservation_id=?4 AND reservation_boot=?5",
+                    params![
+                        at.utc.0,
+                        disposition.as_str(),
+                        seat,
+                        attempt.as_str(),
+                        daemon_boot,
                         i64::from(prior.retry_step),
-                        i64::try_from(prior.minimum_delay_ms).map_err(|_|api_error(ErrorCode::InvalidRequest,"wake minimum overflow"))?,
-                        i64::try_from(prior.effective_delay_ms).map_err(|_|api_error(ErrorCode::InvalidRequest,"wake delay overflow"))?,
-                        prior.last_reservation_id.as_ref().map(|id|id.as_str().to_owned()),
-                        prior.last_reservation_boot.as_ref().map(|boot|boot.as_str().to_owned()),
-                        prior.last_reserved_at_utc.map(|at|at.0),
-                        invitation_seq,invitation_offset,receipt_seq,receipt_offset,warning_seq,warning_offset,prior.last_reserved_frontier.lazy]).map_err(store_error)?
+                        i64::try_from(prior.minimum_delay_ms)
+                            .map_err(|_| api_error(ErrorCode::InvalidRequest, "wake minimum overflow"))?,
+                        i64::try_from(prior.effective_delay_ms)
+                            .map_err(|_| api_error(ErrorCode::InvalidRequest, "wake delay overflow"))?,
+                        prior.last_reservation_id.as_ref().map(|id| id.as_str().to_owned()),
+                        prior.last_reservation_boot.as_ref().map(|boot| boot.as_str().to_owned()),
+                        prior.last_reserved_at_utc.map(|at| at.0),
+                        invitation_seq,
+                        invitation_offset,
+                        receipt_seq,
+                        receipt_offset,
+                        warning_seq,
+                        warning_offset,
+                        prior.last_reserved_frontier.lazy
+                    ],
+                )
+                .map_err(store_error)?
             }
         };
-        if changed==1 && disposition=="submitted" {
-            poke::mark_soft_poked(tx,receipts,at.utc)?;
+        if changed == 1 && disposition == WakeLastOutcome::Submitted {
+            poke::mark_soft_poked(tx, receipts, at.utc)?;
         }
         Ok(restore.is_some() && changed==1)
     })
@@ -1385,9 +1684,25 @@ pub fn reserve_poke(
         let binding_generation=match &authority {ReservedWakeAuthority::Registered {binding_generation,..}|ReservedWakeAuthority::Cooperative {binding_generation:Some(binding_generation),..}=>Some(i64::try_from(*binding_generation).map_err(|_|api_error(ErrorCode::StoreCorrupt,"binding generation overflow"))?),_=>None};
         tx.execute("INSERT INTO wake_work(seat_id,binding_generation,reservation_id,reservation_boot,reserved_at_utc) VALUES (?1,?2,?3,?4,?5) ON CONFLICT(seat_id) DO UPDATE SET binding_generation=excluded.binding_generation,reservation_id=excluded.reservation_id,reservation_boot=excluded.reservation_boot,reserved_at_utc=excluded.reserved_at_utc",
             params![seat.as_str(),binding_generation,attempt.as_str(),daemon_boot.to_string(),at.utc.0]).map_err(store_error)?;
-        Ok(Some(PokeReservation {reservation:WakeReservation {attempt,daemon_boot,seat:seat.clone(),reasons:vec!["soft_deadline".into()],
-            retained_effective_delay_ms:current.effective_delay_ms,lease_until:at.monotonic,retained_minimum_delay_ms:current.minimum_delay_ms,reserved_at_utc:at.utc,
-            host_boot,host_epoch,target,target_generation,attention_witness:witness,authority},receipts}))
+        Ok(Some(PokeReservation {
+            reservation: WakeReservation {
+                attempt,
+                daemon_boot,
+                seat: seat.clone(),
+                reasons: vec![WakeReason::SoftDeadline.as_str().to_owned()],
+                retained_effective_delay_ms: current.effective_delay_ms,
+                lease_until: at.monotonic,
+                retained_minimum_delay_ms: current.minimum_delay_ms,
+                reserved_at_utc: at.utc,
+                host_boot,
+                host_epoch,
+                target,
+                target_generation,
+                attention_witness: witness,
+                authority,
+            },
+            receipts,
+        }))
     })?;
     // A slow COMMIT must not consume the dispatcher lease before it starts.
     Ok(committed.map(|mut reserved| {
@@ -1437,12 +1752,22 @@ pub fn recover_abandoned(
     }, |tx, at, row| {
         let Some((active, boot, last, last_boot, _)) = row else { return Ok(WakeRecoveryOutcome::Stale) };
         let prior = request.prior_daemon_boot.to_string();
-        if active.as_deref() == Some(request.attempt.as_str()) && boot.as_deref() == Some(prior.as_str()) {
-            let changed = tx.execute(
-                "UPDATE wake_work SET reservation_id=NULL,reservation_boot=NULL,completed_at_utc=?1,last_outcome='outcome_unknown' WHERE seat_id=?2 AND reservation_id=?3 AND reservation_boot=?4",
-                params![at.utc.0,request.seat.as_str(),request.attempt.as_str(),prior],
-            ).map_err(store_error)?;
-            return Ok(if changed == 1 { WakeRecoveryOutcome::Recovered } else { WakeRecoveryOutcome::Stale });
+        if active.as_deref() == Some(request.attempt.as_str())
+            && boot.as_deref() == Some(prior.as_str())
+        {
+            return Ok(
+                if WakeWork::recover_abandoned_attempt(
+                    tx,
+                    at.utc,
+                    &request.seat,
+                    &request.attempt,
+                    &prior,
+                )? {
+                    WakeRecoveryOutcome::Recovered
+                } else {
+                    WakeRecoveryOutcome::Stale
+                },
+            );
         }
         if active.is_none() && last.as_deref() == Some(request.attempt.as_str()) && last_boot.as_deref() == Some(prior.as_str()) {
             return Ok(WakeRecoveryOutcome::AlreadySettled);

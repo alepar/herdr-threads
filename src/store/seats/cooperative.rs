@@ -1172,9 +1172,17 @@ pub fn register_available(
                 // The placement write can make the binding count (or re-rank the staged
                 // provenance) whatever `previously_available` said: fence it on its own effect.
                 schema::fence_seat_availability(tx, seat.as_str(), || {
-                    tx.execute("UPDATE occupant_bindings SET registered_at=?1,host_boot=?2,host_epoch=?3,target_generation=?4,terminal_id=?6,incarnation=?7 WHERE binding_id=?5",
-                        params![at.utc.0,mapping.boot,mapping.epoch as i64,mapping.revision as i64,binding_id.as_str(),terminal,incarnation]).map_err(store_error)
-                        .map(|rows| ((), rows != 0))
+                    let changed = bindings::Binding::register_availability(
+                        tx,
+                        &binding_id,
+                        at.utc,
+                        &mapping.boot,
+                        mapping.epoch as i64,
+                        mapping.revision as i64,
+                        terminal,
+                        incarnation,
+                    )?;
+                    Ok(((), changed))
                 })?;
             }
             let seq = schema::next_decision_seq(tx, &claim.instance)?;
@@ -1205,11 +1213,7 @@ pub fn register_available(
                 tx.execute("INSERT INTO work_jobs(id,kind,subject_id,high_water) VALUES (?1,'receipt_timer_materialization',?2,?3)",params![format!("receipt-timer:{anchor}"),anchor.to_string(),high_water]).map_err(store_error)?;
             }
             schema::clear_open_unavailability_for_seat(tx, seat.as_str(), at.utc)?;
-            tx.execute(
-                "UPDATE seats SET unavailability_open=0 WHERE id=?1",
-                [seat.as_str()],
-            )
-            .map_err(store_error)?;
+            Seat::close_unavailability(tx, seat)?;
             schema::apply_eligibility_transition(tx, &claim.instance, |_| {
                 Ok(lifecycle || !previously_available)
             })?;
@@ -1566,15 +1570,8 @@ fn mod_seat_view_mode(
         disconnect_reason: row.disconnect_reason,
         binding_id: row.binding_id,
     });
-    let attention_version: i64 = db
-        .query_row(
-            "SELECT attention_version FROM wake_work WHERE seat_id=?1",
-            [seat.as_str()],
-            |r| r.get(0),
-        )
-        .optional()
-        .map_err(store_error)?
-        .unwrap_or(0);
+    let attention_version =
+        crate::store::wake::WakeWork::attention_version_or_zero(db, seat.as_str())?;
     let attention_version = u64::try_from(attention_version)
         .map_err(|_| api_error(ErrorCode::StoreCorrupt, "negative attention version"))?;
     if !legacy_digest {

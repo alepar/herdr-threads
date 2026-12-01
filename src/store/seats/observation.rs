@@ -846,16 +846,7 @@ fn stamp_named_structure(
     epoch: i64,
     incarnation: &str,
 ) -> Result<(), ApiError> {
-    tx.execute(
-        "UPDATE seats SET structural_terminal_id=t.terminal_id,structural_incarnation=?3,structural_incarnation_kind=t.incarnation_source_kind,structural_host_boot=?4,structural_host_epoch=?5,structural_connection_epoch=t.connection_epoch,structural_observation_sequence=t.observation_sequence \
-         FROM snapshot_targets t \
-         WHERE t.generation_id=?1 AND t.target_id=seats.target_id AND seats.host_id=?2 AND seats.is_local=1 AND seats.state='resolved' \
-           AND seats.structural_terminal_id IS NULL AND t.terminal_id IS NOT NULL AND t.connection_epoch IS NOT NULL \
-           AND t.incarnation_source_kind IS NOT NULL AND t.generation=seats.target_generation",
-        params![stage.as_str(), host.get(), incarnation, boot, epoch],
-    )
-    .map_err(store_error)?;
-    Ok(())
+    Seat::stamp_named_structure(tx, host, stage, boot, epoch, incarnation)
 }
 
 pub(crate) fn has_nonretired_seat(conn: &Connection, host: HostId) -> Result<bool, ApiError> {
@@ -1047,20 +1038,7 @@ pub(super) fn update_structural_proof(
     seat: &SeatId,
     proof: &DurableStructuralProof,
 ) -> Result<(), ApiError> {
-    let changed = tx.execute(
-        "UPDATE seats SET structural_terminal_id=?1,structural_incarnation=?2,structural_incarnation_kind=?3,structural_host_boot=?4,structural_host_epoch=?5,structural_connection_epoch=?6,structural_observation_sequence=?7 WHERE id=?8 AND target_id=?9 AND target_generation=?10",
-        params![proof.terminal().as_str(),proof.incarnation(),proof.source_spelling(),proof.host_boot().as_str(),
-            checked_host_number(proof.host_epoch())?,checked_host_number(proof.connection_epoch())?,
-            checked_host_number(proof.observation_sequence())?,seat.as_str(),proof.target().as_str(),
-            checked_host_number(proof.target_generation())?],
-    ).map_err(store_error)?;
-    if changed != 1 {
-        return Err(api_error(
-            ErrorCode::StoreCorrupt,
-            "structural proof target changed within decision",
-        ));
-    }
-    Ok(())
+    Seat::update_structural_proof(tx, seat, proof)
 }
 
 pub(super) fn seat_structural_proof(
@@ -1299,9 +1277,9 @@ fn saved_seat_scalar(
         ordinal: u64::try_from(ordinal)
             .map_err(|_| api_error(ErrorCode::StoreCorrupt, "negative seat ordinal"))?,
         seat: SeatId::new(id),
-        state: match state.as_str() {
-            "resolved" => SeatState::Resolved,
-            "unresolved" => SeatState::Unresolved,
+        state: match StoredSeatState::parse(&state) {
+            Some(StoredSeatState::Resolved) => SeatState::Resolved,
+            Some(StoredSeatState::Unresolved) => SeatState::Unresolved,
             _ => {
                 return Err(api_error(
                     ErrorCode::StoreCorrupt,
@@ -1309,17 +1287,13 @@ fn saved_seat_scalar(
                 ));
             }
         },
-        unresolved_reason: match unresolved_reason.as_deref() {
-            None => None,
-            Some("host_invalidation") => Some(UnresolvedReason::HostInvalidation),
-            Some("other") => Some(UnresolvedReason::Other),
-            Some(_) => {
-                return Err(api_error(
-                    ErrorCode::StoreCorrupt,
-                    "unknown unresolved reason",
-                ));
-            }
-        },
+        unresolved_reason: unresolved_reason
+            .as_deref()
+            .map(|value| {
+                Seat::parse_unresolved_reason(value)
+                    .ok_or_else(|| api_error(ErrorCode::StoreCorrupt, "unknown unresolved reason"))
+            })
+            .transpose()?,
         prior_published_observation: prior_published_observation.clone(),
         structural_proof: structural_proof.clone(),
         target: target.map(HostTargetId::new),
@@ -2194,17 +2168,15 @@ fn mark_seat_unresolved(
     } else {
         None
     };
-    let reason_sql = match reason {
-        UnresolvedReason::HostInvalidation => "host_invalidation",
-        UnresolvedReason::Other => "other",
-    };
-    let changed = tx
-        .execute(
-            "UPDATE seats SET state='unresolved',unresolved_reason=?4,unresolved_from_generation_id=?5,unresolved_prior_binding_generation=CASE WHEN ?5 IS NULL THEN NULL ELSE generation END,generation=generation+1 WHERE id=?1 AND instance_id=?2 AND host_id=?6 AND is_local=1 AND generation=?3 AND state='resolved'",
-            params![seat.as_str(),instance,generation,reason_sql,prior_generation,host.get()],
-        )
-        .map_err(store_error)?;
-    if changed != 1 {
+    if !Seat::mark_unresolved(
+        tx,
+        seat,
+        instance,
+        host,
+        generation,
+        reason,
+        prior_generation.as_deref(),
+    )? {
         return Ok(ReconciliationOutcome::Stale(StaleReason::new(
             "unresolve_seat_changed",
         )));
@@ -2224,11 +2196,7 @@ fn mark_seat_unresolved(
         [seat.as_str()],
     )
     .map_err(store_error)?;
-    tx.execute(
-        "UPDATE wake_work SET reservation_id=NULL,reservation_boot=NULL,binding_generation=NULL WHERE seat_id=?1",
-        [seat.as_str()],
-    )
-    .map_err(store_error)?;
+    crate::store::wake::WakeWork::clear_reservation(tx, seat)?;
     schema::ensure_unavailability_episode(tx, seat)?;
     // SA17 (b): the named host never holds, so one unresolved named row does
     // not silence the liveness of the host's other bindings.
@@ -2331,70 +2299,38 @@ pub(crate) fn carry_binding_forward(
     target: &str,
     target_generation: i64,
 ) -> Result<bool, ApiError> {
-    let changed = tx.execute(
-        "UPDATE occupant_bindings SET host_epoch=?1,target_generation=?2 WHERE seat_id=?3 AND ended_at IS NULL AND registered_at IS NOT NULL AND host_boot=?4 AND target_id=?5 AND incarnation=?6 AND observation_provenance IN (?7,?8,?9,?10) AND (host_epoch!=?1 OR target_generation!=?2)",
-        params![
-            checked_host_number(publication.epoch)?,
-            target_generation,
-            seat.as_str(),
-            publication.boot.as_str(),
-            target,
-            publication.incarnation,
-            CARRIED_BINDING_PROVENANCES[0],
-            CARRIED_BINDING_PROVENANCES[1],
-            CARRIED_BINDING_PROVENANCES[2],
-            CARRIED_BINDING_PROVENANCES[3]
-        ],
-    ).map_err(store_error)?;
-    // A seat holds many bindings (ht-54r.3): every open registered carried binding moves, and
-    // the seat's availability anchor is written once (when available), from the most recent. The seat
-    // generation is the fence (the caller's compare-and-set); a binding's own is informational.
-    if changed == 0 {
+    let Some(provenance) = bindings::Binding::carry_forward_registered(
+        tx,
+        seat,
+        publication.boot.as_str(),
+        checked_host_number(publication.epoch)?,
+        target_generation,
+        target,
+        &publication.incarnation,
+        CARRIED_BINDING_PROVENANCES,
+    )?
+    else {
         return Ok(false);
-    }
+    };
     let binding_generation = checked_host_number(generation)?;
-    let provenance: String = tx
-        .query_row(
-            "SELECT observation_provenance FROM occupant_bindings WHERE seat_id=?1 AND ended_at IS NULL AND registered_at IS NOT NULL AND host_boot=?2 AND host_epoch=?3 AND target_id=?4 AND observation_provenance IN (?5,?6,?7,?8) ORDER BY ordinal DESC LIMIT 1",
-            params![
-                seat.as_str(),
-                publication.boot.as_str(),
-                checked_host_number(publication.epoch)?,
-                target,
-                CARRIED_BINDING_PROVENANCES[0],
-                CARRIED_BINDING_PROVENANCES[1],
-                CARRIED_BINDING_PROVENANCES[2],
-                CARRIED_BINDING_PROVENANCES[3]
-            ],
-            |r| r.get(0),
-        )
-        .map_err(store_error)?;
-    tx.execute(
-        "UPDATE wake_work SET binding_generation=?1 WHERE seat_id=?2 AND reservation_id IS NULL",
-        params![binding_generation, seat.as_str()],
-    )
-    .map_err(store_error)?;
+    crate::store::wake::WakeWork::set_binding_generation_if_unreserved(
+        tx,
+        seat,
+        binding_generation,
+    )?;
     // C4: the carry moves rows regardless of liveness (a disconnected row resumes on its next
     // reconnect), but availability follows liveness: only a carry that leaves the seat
     // effectively available (a connected carried row) anchors availability, starting receipt
     // timers, and closes the unavailability episode. The seat's target generation moves with
     // the rows first (the caller's later write of the same value is idempotent).
-    tx.execute(
-        "UPDATE seats SET target_generation=?1 WHERE id=?2 AND generation=?3 AND state='resolved'",
-        params![target_generation, seat.as_str(), binding_generation],
-    )
-    .map_err(store_error)?;
+    Seat::set_target_generation(tx, seat, binding_generation, target_generation)?;
     if schema::effective_registered_availability(tx, seat.as_str(), Some(instance))?.is_none() {
         return Ok(true);
     }
     let seq = schema::next_decision_seq(tx, instance)?;
     anchor_seat_availability(tx, seat, seq, at, binding_generation, &provenance)?;
     schema::clear_open_unavailability_for_seat(tx, seat.as_str(), at)?;
-    tx.execute(
-        "UPDATE seats SET unavailability_open=0 WHERE id=?1",
-        [seat.as_str()],
-    )
-    .map_err(store_error)?;
+    Seat::close_unavailability(tx, seat)?;
     Ok(true)
 }
 
@@ -2846,11 +2782,17 @@ pub fn apply_reconciliation_transition(
                     UnresolvedReason::HostInvalidation,
                 )?,
                 ReconciliationAction::ReconfirmStructure { target, .. } => {
-                    let changed = tx.execute(
-                        "UPDATE seats SET state='resolved',unresolved_reason=NULL,unresolved_from_generation_id=NULL,unresolved_prior_binding_generation=NULL,target_id=?1,target_generation=?2 WHERE id=?3 AND instance_id=?4 AND host_id=?6 AND is_local=1 AND generation=?5 AND state='unresolved' AND unresolved_reason='host_invalidation'",
-                        params![target.as_str(),target_generation,seat.as_str(),instance,checked_host_number(transition.expected_binding_generation)?,host.get()],
-                    ).map_err(store_error)?;
-                    if changed != 1 { return Ok(ReconciliationOutcome::Stale(StaleReason::new("reconfirm_seat_changed"))); }
+                    if !Seat::reconfirm_host_invalidation(
+                        tx,
+                        seat,
+                        instance,
+                        host,
+                        checked_host_number(transition.expected_binding_generation)?,
+                        target.as_str(),
+                        target_generation,
+                    )? {
+                        return Ok(ReconciliationOutcome::Stale(StaleReason::new("reconfirm_seat_changed")));
+                    }
                     // Nothing to carry: the invalidation that unresolved the
                     // seat ended its bindings and bumped its generation, and no
                     // check-in registers while it is unresolved (ht-0b8).
@@ -2862,37 +2804,37 @@ pub fn apply_reconciliation_transition(
                 }
                 ReconciliationAction::CarryForward { target, .. } => {
                     let generation = checked_host_number(transition.expected_binding_generation)?;
-                    let resolved: bool = tx.query_row(
-                        "SELECT EXISTS(SELECT 1 FROM seats WHERE id=?1 AND generation=?2 AND state='resolved')",
-                        params![seat.as_str(),generation], |r| r.get(0),
-                    ).map_err(store_error)?;
-                    if !resolved { return Ok(ReconciliationOutcome::Stale(StaleReason::new("carry_seat_changed"))); }
+                    if !Seat::is_resolved_at_generation(tx, seat, generation)? {
+                        return Ok(ReconciliationOutcome::Stale(StaleReason::new("carry_seat_changed")));
+                    }
                     // C4: a carry that moves no binding changes nothing.
                     if !carry_binding_forward(tx, instance, at.utc, seat, transition.expected_binding_generation, &transition.publication, target.as_str(), target_generation)? {
                         return Ok(ReconciliationOutcome::Unchanged);
                     }
-                    tx.execute(
-                        "UPDATE seats SET target_generation=?1 WHERE id=?2 AND generation=?3 AND state='resolved'",
-                        params![target_generation,seat.as_str(),generation],
-                    ).map_err(store_error)?;
+                    Seat::set_target_generation(tx, seat, generation, target_generation)?;
                     update_structural_proof(tx, seat, proof.as_ref().expect("validated structural proof"))?;
                     schema::bump_host_lifecycle_revision(tx, host)?;
                     schema::apply_eligibility_transition(tx, instance, |_| Ok(true))?;
                     ReconciliationOutcome::Applied
                 }
                 ReconciliationAction::Move { target, terminal } => {
-                    let changed = tx.execute(
-                        "UPDATE seats SET target_id=?1,target_generation=?2 WHERE id=?3 AND generation=?4 AND state='resolved'",
-                        params![target.as_str(),target_generation,seat.as_str(),checked_host_number(transition.expected_binding_generation)?],
-                    ).map_err(store_error)?;
-                    if changed != 1 {
+                    if !Seat::move_target(
+                        tx,
+                        seat,
+                        checked_host_number(transition.expected_binding_generation)?,
+                        target.as_str(),
+                        target_generation,
+                    )? {
                         return Ok(ReconciliationOutcome::Stale(StaleReason::new("move_seat_changed")));
                     }
                     crate::store::continuity_keys::clear_alert_only_of_departed_owner(tx, seat)?;
-                    tx.execute(
-                        "UPDATE occupant_bindings SET target_id=?1,terminal_id=?2,target_generation=?3 WHERE seat_id=?4 AND ended_at IS NULL",
-                        params![target.as_str(),terminal.as_str(),target_generation,seat.as_str()],
-                    ).map_err(store_error)?;
+                    bindings::Binding::move_open_to_target(
+                        tx,
+                        seat,
+                        target.as_str(),
+                        terminal.as_str(),
+                        target_generation,
+                    )?;
                     update_structural_proof(tx, seat, proof.as_ref().expect("validated structural proof"))?;
                     schema::bump_host_lifecycle_revision(tx, host)?;
                     schema::apply_eligibility_transition(tx, instance, |_| Ok(true))?;
@@ -3140,8 +3082,12 @@ pub fn record_snapshot(
                     params![host.get(),target.target.as_str(),snapshot.boot.as_str(),snapshot.epoch as i64,target.generation as i64,
                         target.observation_sequence as i64,target.observed_at_utc.0,provenance_name(target.provenance)]).map_err(store_error)?;
                 if prior_generation.is_some_and(|prior|prior!=target.generation as i64) {
-                    tx.execute(&format!("UPDATE seats SET target_generation=?1 WHERE host_id=?2 AND {LOCAL_SEAT} AND target_id=?3 AND state='resolved'"),
-                        params![target.generation as i64,host.get(),target.target.as_str()]).map_err(store_error)?;
+                    Seat::set_target_generation_for_host_target(
+                        tx,
+                        host,
+                        target.target.as_str(),
+                        target.generation as i64,
+                    )?;
                 }
                 let host_changed=old.as_ref().is_some_and(|(boot,epoch,_,_,_)|
                     boot.as_deref()!=Some(snapshot.boot.as_str()) || *epoch!=snapshot.epoch as i64);

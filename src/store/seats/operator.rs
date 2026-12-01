@@ -403,8 +403,15 @@ pub fn mutate_operator_guarded(
                     prefix::SEAT,
                     &[("seats", "id", prefix::SEAT)],
                 )?);
-                tx.execute("INSERT INTO seats(id,instance_id,state,role,target_id,generation,target_generation,created_at,unavailability_episode,home_node,is_local,host_id) VALUES (?1,?2,'resolved','operator_fresh',?3,1,?4,?5,1,?2,1,?6)",
-                    params![seat.as_str(),instance,target.as_str(),expected_generation_sql,at.utc.0,host.get()]).map_err(store_error)?;
+                Seat::insert_operator_fresh(
+                    tx,
+                    &seat,
+                    &instance,
+                    host,
+                    target.as_str(),
+                    expected_generation_sql,
+                    at.utc,
+                )?;
                 crate::store::continuity_keys::clear_conflict_on_target(tx, host, target.as_str())?;
                 CommandResult::OperatorFreshSeat(seat)
             };
@@ -416,7 +423,7 @@ pub fn mutate_operator_guarded(
                 update_structural_proof(tx, result_seat, proof)?;
             } else {
                 // Operator mapping without structural evidence cannot carry a prior proof.
-                tx.execute("UPDATE seats SET structural_terminal_id=NULL,structural_incarnation=NULL,structural_incarnation_kind=NULL,structural_host_boot=NULL,structural_host_epoch=NULL,structural_connection_epoch=NULL,structural_observation_sequence=NULL WHERE id=?1", [result_seat.as_str()]).map_err(store_error)?;
+                Seat::clear_structural_proof(tx, result_seat)?;
             }
             let kind = if actor.service_author().is_some() {
                 "service_rebind"
@@ -587,9 +594,7 @@ pub(super) fn rebind_unresolved_seat(
     at: UtcMillis,
 ) -> Result<(), ApiError> {
     refuse_cross_kind_rebind(tx, seat, host)?;
-    let changed = tx.execute("UPDATE seats SET state='resolved',unresolved_reason=NULL,unresolved_from_generation_id=NULL,unresolved_prior_binding_generation=NULL,target_id=?1,host_id=?5,generation=generation+1,target_generation=?2 WHERE id=?3 AND instance_id=?4 AND is_local=1 AND state='unresolved'",
-        params![target,target_generation,seat.as_str(),instance,host.get()]).map_err(store_error)?;
-    if changed != 1 {
+    if !Seat::rebind_unresolved(tx, seat, instance, host, target, target_generation)? {
         return Err(api_error(ErrorCode::TargetUnresolved, "source changed"));
     }
     crate::store::continuity_keys::clear_conflict_on_target(tx, host, target)?;

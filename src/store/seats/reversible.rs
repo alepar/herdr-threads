@@ -24,6 +24,7 @@
 //!   `seat.unretired` that arrived before its retire is kept ([`kept_unretire`]) and reverses that
 //!   retire when it lands.
 
+use super::Seat;
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 
 use crate::{
@@ -1110,17 +1111,7 @@ fn unretire_local(
     schema::apply_eligibility_transition(tx, instance, |tx| {
         #[cfg(feature = "test-support")]
         let _scope = crate::test_support::write_guard::enter_replicated_write_scope();
-        generation = tx
-            .query_row(
-                "UPDATE seats SET state='unresolved',unresolved_reason='other',target_id=NULL,\
-                 structural_terminal_id=NULL,structural_incarnation=NULL,structural_incarnation_kind=NULL,\
-                 structural_host_boot=NULL,structural_host_epoch=NULL,structural_connection_epoch=NULL,\
-                 structural_observation_sequence=NULL,retired_at=NULL,retired_seq=NULL,generation=generation+1 \
-                 WHERE id=?1 AND state='retired' RETURNING generation",
-                [seat.as_str()],
-                |r| r.get(0),
-            )
-            .map_err(store_error)?;
+        generation = Seat::unretire_local(tx, seat)?;
         Ok(true)
     })?;
     tx.execute(
@@ -1132,11 +1123,7 @@ fn unretire_local(
     super::delete_shell_fingerprint(tx, seat)?;
     resume_obligations(tx, seat, retired_at, unretired_at.0)?;
     // The fence swept the warnings of the episode it found open: this absence is a new one.
-    tx.execute(
-        "UPDATE seats SET unavailability_open=0 WHERE id=?1",
-        [seat.as_str()],
-    )
-    .map_err(store_error)?;
+    Seat::close_unavailability(tx, seat)?;
     schema::ensure_unavailability_episode(tx, seat)?;
     control::settle_local_seat(tx, seat)?;
     schema::bump_filter_revision(tx, instance, "directory", "all")?;
@@ -1165,14 +1152,7 @@ pub(crate) fn unretire_by_fact(
         return Ok(true);
     }
     // The seat first: the terminal trigger is relaxed only while the row reads `reversible`.
-    schema::apply_eligibility_transition(tx, instance, |tx| {
-        tx.execute(
-            "UPDATE seats SET state='remote',retired_at=NULL,retired_seq=NULL WHERE id=?1 AND state='retired'",
-            [seat.as_str()],
-        )
-        .map(|changed| changed == 1)
-        .map_err(store_error)
-    })?;
+    schema::apply_eligibility_transition(tx, instance, |tx| Seat::unretire_remote(tx, seat))?;
     delete_row(tx, seat)?;
     resume_obligations(tx, seat, payload.retired_at, payload.unretired_at)?;
     schema::bump_filter_revision(tx, instance, "directory", "all")?;
@@ -1199,11 +1179,7 @@ pub(crate) fn finalize_by_fact(
     let row = read_row(tx, seat)?.ok_or_else(no_retirement)?;
     delete_row(tx, seat)?;
     schema::apply_eligibility_transition(tx, instance, |tx| {
-        tx.execute(
-            "UPDATE seats SET retired_seq=?2 WHERE id=?1 AND state='retired'",
-            params![seat.as_str(), retired_seq],
-        )
-        .map_err(store_error)?;
+        Seat::set_retired_seq(tx, seat, retired_seq)?;
         Ok(true)
     })?;
     let cutover = UtcMillis(retired_at);
@@ -1242,11 +1218,7 @@ pub(crate) fn finalize(
             schema::apply_eligibility_transition(tx, instance, |tx| {
                 #[cfg(feature = "test-support")]
                 let _scope = crate::test_support::write_guard::enter_replicated_write_scope();
-                tx.execute(
-                    "UPDATE seats SET retired_seq=?2 WHERE id=?1 AND state='retired'",
-                    params![seat.as_str(), retired_seq],
-                )
-                .map_err(store_error)?;
+                Seat::set_retired_seq(tx, seat, retired_seq)?;
                 Ok(true)
             })?;
             let cutover = UtcMillis(row.cutover_at);

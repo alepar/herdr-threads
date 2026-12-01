@@ -64,6 +64,284 @@ use crate::{
 use rusqlite::{Connection, OptionalExtension, params};
 use std::collections::BTreeMap;
 
+/// Stored `warning_conditions.condition_kind` / `warning_jobs.condition_kind` vocabulary.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WarningConditionKind {
+    Unavailable,
+    Receipt,
+    Invitation,
+}
+
+impl WarningConditionKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Unavailable => "unavailable",
+            Self::Receipt => "receipt",
+            Self::Invitation => "invitation",
+        }
+    }
+
+    pub fn parse(value: &str) -> Option<Self> {
+        match value {
+            "unavailable" => Some(Self::Unavailable),
+            "receipt" => Some(Self::Receipt),
+            "invitation" => Some(Self::Invitation),
+            _ => None,
+        }
+    }
+}
+
+/// An open `warning_conditions` row fetched for clear-event materialization.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OpenWarningCondition {
+    pub kind: WarningConditionKind,
+    pub thread_id: String,
+    pub affected_seat_id: String,
+    pub open_warning_id: String,
+    pub condition_id: String,
+}
+
+/// Store aggregate encapsulating `warning_conditions` transitions and queries.
+pub struct WarningCondition;
+
+impl WarningCondition {
+    /// Insert an open `unavailable` warning condition for a published unavailable-recipient
+    /// warning.
+    pub fn open_unavailable(
+        tx: &Connection,
+        thread: &str,
+        condition_id: &str,
+        affected_seat: &str,
+        episode: i64,
+        open_warning_id: &str,
+        opened_seq: i64,
+    ) -> Result<(), ApiError> {
+        tx.execute(
+            "INSERT INTO warning_conditions(condition_kind,thread_id,condition_id,affected_seat_id,episode,open_warning_id,opened_seq) VALUES (?1,?2,?3,?4,?5,?6,?7)",
+            params![
+                WarningConditionKind::Unavailable.as_str(),
+                thread,
+                condition_id,
+                affected_seat,
+                episode,
+                open_warning_id,
+                opened_seq
+            ],
+        )
+        .map_err(store_error)?;
+        Ok(())
+    }
+
+    /// Insert an open overdue warning condition (receipt or invitation).
+    #[allow(clippy::too_many_arguments)]
+    pub fn open_overdue(
+        tx: &Connection,
+        kind: WarningConditionKind,
+        thread: &str,
+        condition_id: &str,
+        affected_seat: &str,
+        open_warning_id: &str,
+        opened_seq: i64,
+        invitation_originator: Option<&str>,
+    ) -> Result<(), ApiError> {
+        tx.execute(
+            "INSERT INTO warning_conditions(condition_kind,thread_id,condition_id,affected_seat_id,open_warning_id,opened_seq,invitation_originator_instance_id,invitation_originator_seat_id) VALUES (?1,?2,?3,?4,?5,?6,CASE WHEN ?7 IS NOT NULL THEN (SELECT instance_id FROM threads WHERE id=?2) END,?7)",
+            params![
+                kind.as_str(),
+                thread,
+                condition_id,
+                affected_seat,
+                open_warning_id,
+                opened_seq,
+                invitation_originator
+            ],
+        )
+        .map_err(store_error)?;
+        Ok(())
+    }
+
+    /// Read one still-open condition row by `ordinal`.
+    pub fn read_open(tx: &Connection, ordinal: i64) -> Result<OpenWarningCondition, ApiError> {
+        let (kind, thread_id, affected_seat_id, open_warning_id, condition_id): (
+            String,
+            String,
+            String,
+            String,
+            String,
+        ) = tx
+            .query_row(
+                "SELECT condition_kind,thread_id,affected_seat_id,open_warning_id,condition_id FROM warning_conditions WHERE ordinal=?1 AND clear_warning_id IS NULL",
+                [ordinal],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+            )
+            .map_err(store_error)?;
+        let kind = WarningConditionKind::parse(&kind)
+            .ok_or_else(|| api_error(ErrorCode::StoreCorrupt, "unknown warning condition kind"))?;
+        Ok(OpenWarningCondition {
+            kind,
+            thread_id,
+            affected_seat_id,
+            open_warning_id,
+            condition_id,
+        })
+    }
+
+    /// Mark an open condition cleared by `clear_warning_id` at `cleared_seq`.
+    pub fn mark_cleared(
+        tx: &Connection,
+        ordinal: i64,
+        clear_warning_id: &str,
+        cleared_seq: i64,
+    ) -> Result<(), ApiError> {
+        tx.execute(
+            "UPDATE warning_conditions SET clear_warning_id=?1,cleared_seq=?2 WHERE ordinal=?3 AND clear_warning_id IS NULL",
+            params![clear_warning_id, cleared_seq, ordinal],
+        )
+        .map_err(store_error)?;
+        Ok(())
+    }
+
+    /// Latest open receipt condition for `(thread, seat)` not already covered by a close sweep.
+    pub fn open_receipt_for_clear(
+        tx: &Connection,
+        thread: &str,
+        seat: &str,
+    ) -> Result<Option<(i64, String)>, ApiError> {
+        tx.query_row(
+            "SELECT c.ordinal,c.open_warning_id FROM warning_conditions c WHERE c.condition_kind=?3 AND c.thread_id=?1 AND c.condition_id=?2 AND c.clear_warning_id IS NULL AND NOT EXISTS(SELECT 1 FROM warning_close_sweeps s WHERE s.condition_kind=?3 AND s.affected_seat_id=c.affected_seat_id AND c.ordinal<=s.through_ordinal) ORDER BY c.ordinal DESC LIMIT 1",
+            params![thread, seat, WarningConditionKind::Receipt.as_str()],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()
+        .map_err(store_error)
+    }
+
+    /// Ordinal of the open condition for `invitation`, if any.
+    pub fn open_invitation_ordinal(
+        tx: &Connection,
+        invitation: &str,
+    ) -> Result<Option<i64>, ApiError> {
+        tx.query_row(
+            "SELECT ordinal FROM warning_conditions WHERE condition_kind=?2 AND condition_id=?1 AND clear_warning_id IS NULL",
+            params![invitation, WarningConditionKind::Invitation.as_str()],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(store_error)
+    }
+
+    /// Highest open condition ordinal for `(kind, affected_seat, episode)`, or 0 when none exist.
+    pub fn max_open_ordinal(
+        tx: &Connection,
+        kind: WarningConditionKind,
+        seat: &str,
+        episode: Option<i64>,
+    ) -> Result<i64, ApiError> {
+        tx.query_row(
+            "SELECT COALESCE(MAX(ordinal),0) FROM warning_conditions INDEXED BY warning_conditions_close_scope WHERE condition_kind=?1 AND affected_seat_id=?2 AND episode IS ?3 AND clear_warning_id IS NULL",
+            params![kind.as_str(), seat, episode],
+            |r| r.get(0),
+        )
+        .map_err(store_error)
+    }
+
+    /// Open receipt conditions on `(thread, condition_id)` already covered by an active receipt
+    /// close sweep (at most 2 rows read).
+    pub fn find_reopen_sweep_matches(
+        tx: &Connection,
+        thread: &str,
+        condition_id: &str,
+    ) -> Result<Vec<(i64, i64, i64, i64)>, ApiError> {
+        let mut stmt = tx
+            .prepare(
+                "SELECT c.ordinal,s.decision_at,s.close_decision_seq,s.interval_high_water FROM warning_conditions c JOIN warning_close_sweeps s INDEXED BY warning_close_sweeps_cover ON s.condition_kind=?3 AND s.affected_seat_id=c.affected_seat_id AND s.episode IS NULL AND s.after_ordinal<c.ordinal AND c.ordinal<=s.through_ordinal WHERE c.condition_kind=?3 AND c.thread_id=?1 AND c.condition_id=?2 AND c.clear_warning_id IS NULL ORDER BY c.ordinal LIMIT 2",
+            )
+            .map_err(store_error)?;
+        stmt.query_map(
+            params![thread, condition_id, WarningConditionKind::Receipt.as_str()],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+        )
+        .map_err(store_error)?
+        .collect::<Result<_, _>>()
+        .map_err(store_error)
+    }
+
+    /// Latest still-open warning id for `(kind, thread, condition_id)` not covered by a close sweep.
+    pub fn active_open_warning(
+        tx: &Connection,
+        kind: WarningConditionKind,
+        thread: &str,
+        condition_id: &str,
+    ) -> Result<Option<String>, ApiError> {
+        tx.query_row(
+            "SELECT c.open_warning_id FROM warning_conditions c WHERE c.condition_kind=?1 AND c.thread_id=?2 AND c.condition_id=?3 AND c.clear_warning_id IS NULL AND NOT EXISTS(SELECT 1 FROM warning_close_sweeps s WHERE s.condition_kind=c.condition_kind AND s.affected_seat_id=c.affected_seat_id AND c.ordinal<=s.through_ordinal AND (c.condition_kind=?4 OR s.episode=c.episode)) ORDER BY c.ordinal DESC LIMIT 1",
+            params![
+                kind.as_str(),
+                thread,
+                condition_id,
+                WarningConditionKind::Receipt.as_str()
+            ],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(store_error)
+    }
+
+    /// Next open condition ordinal in `(after, through]` for one close-sweep unit.
+    pub fn next_open_for_sweep(
+        tx: &Connection,
+        seat: &str,
+        kind: WarningConditionKind,
+        episode: Option<i64>,
+        after: i64,
+        through: i64,
+    ) -> Result<Option<i64>, ApiError> {
+        tx.query_row(
+            "SELECT c.ordinal FROM warning_conditions c INDEXED BY warning_conditions_close_scope WHERE c.affected_seat_id=?1 AND c.condition_kind=?2 AND c.episode IS ?3 AND c.ordinal>?4 AND c.ordinal<=?5 AND c.clear_warning_id IS NULL ORDER BY c.ordinal LIMIT 1",
+            params![seat, kind.as_str(), episode, after, through],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(store_error)
+    }
+
+    /// Whether `warning_id` is either the open or clear event of any `warning_conditions` row.
+    pub fn has_open_or_clear(db: &Connection, warning_id: &str) -> Result<bool, ApiError> {
+        db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM warning_conditions WHERE open_warning_id=?1 OR clear_warning_id=?1)",
+            [warning_id],
+            |r| r.get(0),
+        )
+        .map_err(store_error)
+    }
+
+    /// Whether `warning_id` opened any `warning_conditions` row.
+    pub fn has_open_warning(db: &Connection, warning_id: &str) -> Result<bool, ApiError> {
+        db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM warning_conditions WHERE open_warning_id=?1)",
+            [warning_id],
+            |r| r.get(0),
+        )
+        .map_err(store_error)
+    }
+
+    /// Open handoff overdue warning matching `event_key`, if still open.
+    pub fn find_open_handoff_warning(
+        tx: &Connection,
+        event_key: &str,
+    ) -> Result<Option<String>, ApiError> {
+        tx.query_row(
+            "SELECT m.id FROM messages m \
+             JOIN warning_conditions c ON c.open_warning_id = m.id AND c.clear_warning_id IS NULL \
+             WHERE m.event_key = ?1",
+            [event_key],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(store_error)
+    }
+}
+
 /// Every pending count (digest classes, check-in, inbox) saturates here.
 pub const ATTENTION_COUNT_CAP: u64 = MAX_PENDING_WARNING_COUNT;
 /// Rows one source walk may visit: the cap plus one, so that a full window
@@ -1114,10 +1392,14 @@ pub fn informational_notice_pending_for(
     warning_id: &str,
     binding: Option<&str>,
 ) -> Result<Option<bool>, ApiError> {
-    let informational: bool = db.query_row(
-        "SELECT EXISTS(SELECT 1 FROM warning_conditions c WHERE c.open_warning_id=?1 OR c.clear_warning_id=?1) OR EXISTS(SELECT 1 FROM messages m JOIN service_notification_publications p ON p.message_id=m.id WHERE m.id=?1 AND m.kind='warn' AND m.author_kind='programmatic')",
-        [warning_id], |r| r.get(0),
-    ).map_err(store_error)?;
+    let informational: bool = WarningCondition::has_open_or_clear(db, warning_id)?
+        || db
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM messages m JOIN service_notification_publications p ON p.message_id=m.id WHERE m.id=?1 AND m.kind='warn' AND m.author_kind='programmatic')",
+                [warning_id],
+                |r| r.get(0),
+            )
+            .map_err(store_error)?;
     if !informational && !effective::is_invitation_rejection_notice(db, warning_id)? {
         return Ok(None);
     }
@@ -1963,14 +2245,7 @@ pub fn unoffered_open_origin_warnings(
         return Ok(origins);
     }
     let frontier = notice_frontier(db, seat_id)?;
-    let settled_wake: Option<(i64, i64)> = db
-        .prepare_cached(
-            "SELECT last_warning_seq,last_warning_offset FROM wake_work WHERE seat_id=?1 AND reservation_id IS NULL AND last_outcome IN ('submitted','unreceived') AND last_warning_seq IS NOT NULL AND last_warning_offset IS NOT NULL",
-        )
-        .map_err(store_error)?
-        .query_row([seat_id], |r| Ok((r.get(0)?, r.get(1)?)))
-        .optional()
-        .map_err(store_error)?;
+    let settled_wake = super::wake::WakeWork::settled_warning_frontier(db, seat_id)?;
     let mut kept = Vec::with_capacity(origins.items.len());
     for item in origins.items {
         let projected_ordinal: Option<i64> = db

@@ -34,7 +34,8 @@ use crate::{
         pacer::{Pacer, Wake},
     },
     store::bindings::{
-        BindingRole, BindingRow, DisconnectReason, LivenessCandidate, LivenessDecision,
+        BindingRow, DisconnectReason, LivenessCandidate, LivenessDecision, SameProcessKey,
+        same_process_winner,
     },
 };
 use std::{
@@ -122,30 +123,16 @@ pub fn classify(
     processes: &dyn ProcessInfo,
 ) -> Vec<LivenessDecision> {
     let mut decisions = Vec::new();
-    // (instance, harness, pid, start, seat when the process spans seats) -> alive top-level
-    // claimants.
-    type Group = (String, String, u32, u64, Option<String>);
-    let mut sharing: BTreeMap<Group, Vec<&LivenessCandidate>> = BTreeMap::new();
+    let mut sharing: BTreeMap<SameProcessKey, Vec<&LivenessCandidate>> = BTreeMap::new();
     for candidate in candidates {
         let binding = &candidate.binding;
         match binding.fingerprint {
             Some(fingerprint) if fingerprint.is_alive(processes) => {
                 // Every alive top-level binding shares its process, plain-call-only ones and
                 // `managed_launch` placeholders included: they rank below lifecycle-claimed
-                // sessions and so can lose, never win (ht-54r.87). Keep in step with `store::bindings::is_superseded_now` and
-                // its `supersede_rank`.
-                if binding.role == BindingRole::TopLevel && !binding.concurrent_session {
-                    sharing
-                        .entry((
-                            candidate.instance.clone(),
-                            binding.harness.clone(),
-                            fingerprint.pid,
-                            fingerprint.start,
-                            crate::store::bindings::process_spans_seats(&binding.harness)
-                                .then(|| binding.seat.as_str().to_owned()),
-                        ))
-                        .or_default()
-                        .push(candidate);
+                // sessions and so can lose, never win (ht-54r.87).
+                if let Some(key) = candidate.same_process_key() {
+                    sharing.entry(key).or_default().push(candidate);
                 }
             }
             // Exited, or the pid now belongs to a process with another start.
@@ -156,21 +143,9 @@ pub fn classify(
         }
     }
     for group in sharing.values().filter(|group| group.len() > 1) {
-        let rank = |c: &&&LivenessCandidate| {
-            (
-                c.binding.may_win_same_process(),
-                c.claimed_at,
-                c.binding.ordinal,
-            )
-        };
-        let Some(winner) = group.iter().max_by_key(rank) else {
+        let Some(winner) = same_process_winner(group.iter().copied()) else {
             continue;
         };
-        // No lifecycle-claimed session in the group: a plain-call-only binding or a
-        // `managed_launch` placeholder never wins.
-        if !winner.binding.may_win_same_process() {
-            continue;
-        }
         decisions.extend(
             group
                 .iter()

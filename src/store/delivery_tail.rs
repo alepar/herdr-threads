@@ -105,14 +105,7 @@ impl DeliveryTail {
         reason_bits: i64,
         skip_retired: bool,
     ) -> Result<(), ApiError> {
-        let sql = if skip_retired {
-            "INSERT INTO wake_work(seat_id,reason_bits,attention_version) SELECT id,?2,1 FROM seats WHERE id=?1 AND is_local=1 AND state!='retired' ON CONFLICT(seat_id) DO UPDATE SET reason_bits=reason_bits|?2,attention_version=attention_version+1"
-        } else {
-            "INSERT INTO wake_work(seat_id,reason_bits,attention_version) SELECT id,?2,1 FROM seats WHERE id=?1 AND is_local=1 ON CONFLICT(seat_id) DO UPDATE SET reason_bits=reason_bits|?2,attention_version=attention_version+1"
-        };
-        tx.execute(sql, params![seat, reason_bits])
-            .map_err(store_error)?;
-        Ok(())
+        crate::store::wake::WakeWork::upsert_attention(tx, seat, reason_bits, skip_retired)
     }
 }
 

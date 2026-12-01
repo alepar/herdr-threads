@@ -1817,11 +1817,7 @@ pub fn warning_condition_actionable(
     if is_invitation_rejection_notice(db, &warning.id)? {
         return Ok(true);
     }
-    let transition: bool = db.query_row(
-        "SELECT EXISTS(SELECT 1 FROM warning_conditions WHERE open_warning_id=?1 OR clear_warning_id=?1)",
-        [&warning.id], |r| r.get(0),
-    ).map_err(store_error)?;
-    if transition {
+    if super::attention::WarningCondition::has_open_or_clear(db, &warning.id)? {
         return Ok(true);
     }
     let programmatic: bool = db.query_row(
@@ -1847,17 +1843,17 @@ pub fn warning_condition_actionable(
     let Some((kind, id, affected)) = source else {
         return Ok(false);
     };
-    match kind.as_str() {
-        "invitation" => db.query_row(
+    match super::attention::WarningConditionKind::parse(&kind) {
+        Some(super::attention::WarningConditionKind::Invitation) => db.query_row(
             "SELECT EXISTS(SELECT 1 FROM invitations i JOIN seats s ON s.id=i.seat_id WHERE i.id=?1 AND i.state='pending' AND s.state!='retired' AND NOT EXISTS (SELECT 1 FROM invitation_cancellations c WHERE c.invitation_id=i.id) AND NOT EXISTS(SELECT 1 FROM invitation_rejections rejection WHERE rejection.invitation_id=i.id))",
             [id],|r|r.get(0),
         ).map_err(store_error),
-        "receipt" => {
+        Some(super::attention::WarningConditionKind::Receipt) => {
             let Some(message)=warning.source_message_id.as_deref() else { return Err(api_error(ErrorCode::StoreCorrupt,"receipt warning lacks source message")) };
             let Some(seat)=affected.as_deref() else { return Err(api_error(ErrorCode::StoreCorrupt,"receipt warning lacks affected seat")) };
             Ok(effective_receipt(db,message,seat)?.is_some_and(|receipt|receipt.state==EffectiveReceiptState::Pending))
         }
-        "unavailable" => Err(api_error(ErrorCode::StoreCorrupt,"unavailable warning lacks published episode")),
+        Some(super::attention::WarningConditionKind::Unavailable) => Err(api_error(ErrorCode::StoreCorrupt,"unavailable warning lacks published episode")),
         _ => Err(api_error(ErrorCode::StoreCorrupt,format!("unknown warning condition {kind}"))),
     }
 }

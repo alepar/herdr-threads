@@ -184,11 +184,7 @@ fn connect_restored(
         crate::protocol::authority::COOPERATIVE_TOP_LEVEL_PROVENANCE,
     )?;
     schema::clear_open_unavailability_for_seat(tx, seat.as_str(), at.utc)?;
-    tx.execute(
-        "UPDATE seats SET unavailability_open=0 WHERE id=?1",
-        [seat.as_str()],
-    )
-    .map_err(store_error)?;
+    Seat::close_unavailability(tx, seat)?;
     Ok(CommandResult::ContinuityReattached(
         crate::protocol::results::ContinuityReattachment {
             seat: seat.clone(),
@@ -1357,15 +1353,9 @@ pub fn decide_continuity(
             if let Some(proof) = &structural_proof {
                 update_structural_proof(tx, seat, proof)?;
             } else {
-                tx.execute("UPDATE seats SET structural_terminal_id=NULL,structural_incarnation=NULL,structural_incarnation_kind=NULL,structural_host_boot=NULL,structural_host_epoch=NULL,structural_connection_epoch=NULL,structural_observation_sequence=NULL WHERE id=?1", [seat.as_str()]).map_err(store_error)?;
+                Seat::clear_structural_proof(tx, seat)?;
             }
-            let new_generation: i64 = tx
-                .query_row(
-                    "SELECT generation FROM seats WHERE id=?1",
-                    [seat.as_str()],
-                    |r| r.get(0),
-                )
-                .map_err(store_error)?;
+            let new_generation = Seat::generation(tx, seat)?;
             // The successor binding opens here, so the reply is a complete
             // check-in: the seat is resolved, bound and available when this
             // transaction commits. Evidence is the structural proof when the
@@ -1445,8 +1435,11 @@ pub fn decide_continuity(
                 _ => None,
             };
             catch_up::supersede_ended_bindings(tx, seat, at.utc)?;
-            tx.execute("UPDATE wake_work SET binding_generation=?1 WHERE seat_id=?2 AND reservation_id IS NULL",
-                params![new_generation,seat.as_str()]).map_err(store_error)?;
+            crate::store::wake::WakeWork::set_binding_generation_if_unreserved(
+                tx,
+                seat,
+                new_generation,
+            )?;
             let seq = schema::next_decision_seq(tx, &instance)?;
             anchor_seat_availability(
                 tx,
@@ -1457,11 +1450,7 @@ pub fn decide_continuity(
                 crate::protocol::authority::COOPERATIVE_TOP_LEVEL_PROVENANCE,
             )?;
             schema::clear_open_unavailability_for_seat(tx, seat.as_str(), at.utc)?;
-            tx.execute(
-                "UPDATE seats SET unavailability_open=0 WHERE id=?1",
-                [seat.as_str()],
-            )
-            .map_err(store_error)?;
+            Seat::close_unavailability(tx, seat)?;
             tx.execute("INSERT INTO allocation_decisions(host_id,target_id,seat_id,kind,decided_at,host_boot,epoch,generation,operator_label,continuity_diagnostic) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,NULL,?9)",
                 params![host.get(),target.as_str(),seat.as_str(),decision_kind,at.utc.0,expected_boot.as_str(),expected_epoch_sql,expected_generation_sql,diagnostic]).map_err(store_error)?;
             if bind_free_key

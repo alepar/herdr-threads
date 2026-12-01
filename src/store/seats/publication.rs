@@ -1,7 +1,7 @@
 //! Seat publication: the per-transaction queue and the materialization of the seat kinds
 //! (`seat.created`, `seat.retired`, `seat.retired_reversible`, `seat.unretired`).
 
-use crate::store::seats::LOCAL_SEAT;
+use crate::store::seats::{LOCAL_SEAT, RemoteSeatKind, Seat};
 use crate::{
     protocol::{
         ids::{SeatId, SeatName},
@@ -195,34 +195,23 @@ pub fn materialize_seat_created(
         .map_err(store_error)?;
     match existing {
         Some(true) => {
-            tx.execute(
-                "UPDATE seats SET published=1 WHERE id=?1 AND published=0",
-                [id],
-            )
-            .map_err(store_error)?;
+            Seat::mark_published(tx, id)?;
         }
         Some(false) => {}
         None if !m.local_origin => {
-            let kind = match payload.kind {
-                SeatKind::Agent => "agent",
-                SeatKind::Human => "human",
-            };
+            let kind = RemoteSeatKind::from_seat_kind(payload.kind);
             let name = payload
                 .display_name
                 .as_deref()
                 .and_then(|n| SeatName::parse(n).ok());
-            tx.execute(
-                "INSERT INTO seats(id,instance_id,state,role,generation,created_at,home_node,is_local,remote_kind,published,name) \
-                 VALUES(?1,(SELECT id FROM local_node),'remote','native',0,?2,?3,0,?4,1,?5)",
-                params![
-                    id,
-                    m.origin_ms,
-                    m.origin_node.to_string(),
-                    kind,
-                    name.as_ref().map(SeatName::as_str)
-                ],
-            )
-            .map_err(store_error)?;
+            Seat::insert_remote(
+                tx,
+                id,
+                m.origin_ms,
+                &m.origin_node.to_string(),
+                kind,
+                name.as_ref().map(SeatName::as_str),
+            )?;
         }
         None => restore_own_seat(tx, m, payload)?,
     }
@@ -278,18 +267,14 @@ fn restore_own_seat(
                 |r| r.get(0),
             )
             .map_err(store_error)?;
-        tx.execute(
-            "INSERT INTO seats(id,instance_id,state,unresolved_reason,role,target_id,generation,target_generation,created_at,home_node,is_local,host_id,published,name) \
-             VALUES(?1,(SELECT id FROM local_node),'unresolved','other','native',?2,1,1,?3,(SELECT id FROM local_node),1,?4,1,?5)",
-            params![
-                id,
-                name.as_str(),
-                m.origin_ms,
-                named,
-                (!taken).then(|| name.as_str())
-            ],
-        )
-        .map_err(store_error)?;
+        Seat::insert_restored_named(
+            tx,
+            id,
+            name.as_str(),
+            m.origin_ms,
+            named,
+            (!taken).then(|| name.as_str()),
+        )?;
         return Ok(());
     }
     let single_kind: bool = tx
@@ -320,12 +305,7 @@ fn restore_own_seat(
             },
         ));
     };
-    tx.execute(
-        "INSERT INTO seats(id,instance_id,state,unresolved_reason,role,generation,created_at,home_node,is_local,host_id,published) \
-         VALUES(?1,(SELECT id FROM local_node),'unresolved','other','native',1,?2,(SELECT id FROM local_node),1,?3,1)",
-        params![id, m.origin_ms, host],
-    )
-    .map_err(store_error)?;
+    Seat::insert_restored_unnamed(tx, id, m.origin_ms, host)?;
     Ok(())
 }
 
@@ -425,8 +405,7 @@ pub(crate) fn hand_back_name(
     let Some(heir) = heir else {
         return Ok(());
     };
-    tx.execute("UPDATE seats SET name=?1 WHERE id=?2", params![name, heir])
-        .map_err(store_error)?;
+    Seat::set_name(tx, &heir, &name)?;
     schema::bump_filter_revision(tx, instance, "directory", "all")?;
     Ok(())
 }
@@ -666,22 +645,12 @@ fn retire_row(
         if local_row {
             schema::clear_open_unavailability_for_seat(tx, id, cutover)?;
         }
-        let generation_bump = if local_row {
-            ",generation=generation+1"
-        } else {
-            ""
-        };
-        let changed = tx
-            .execute(
-                &format!("UPDATE seats SET state='retired',unresolved_reason=NULL,unresolved_from_generation_id=NULL,unresolved_prior_binding_generation=NULL{generation_bump},retired_at=?1,retired_seq=?2 WHERE id=?3 AND state!='retired'"),
-                params![retired_at, retired_seq, id],
-            )
-            .map_err(store_error)?;
-        if local_row && changed == 1 {
+        let changed = Seat::mark_retired(tx, seat, retired_at, retired_seq, local_row)?;
+        if local_row && changed {
             reversible::delete_unretired_row(tx, seat)?;
             crate::store::control::end_local_seat(tx, seat, cutover)?;
         }
-        Ok(changed == 1)
+        Ok(changed)
     })?;
     if !changed {
         return Ok(false);

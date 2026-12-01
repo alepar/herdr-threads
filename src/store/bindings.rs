@@ -89,7 +89,29 @@ impl DisconnectReason {
             Self::HostSessionRestore => "host_session_restore",
         }
     }
+
+    pub fn parse(value: &str) -> Option<Self> {
+        match value {
+            "migrated" => Some(Self::Migrated),
+            v if v == crate::protocol::authority::LIVENESS_PROCESS_EXIT_PROVENANCE => {
+                Some(Self::ProcessExit)
+            }
+            v if v == crate::protocol::authority::LIVENESS_END_EVENT_PROVENANCE => {
+                Some(Self::EndEvent)
+            }
+            "superseded" => Some(Self::Superseded),
+            "seat_retired" => Some(Self::SeatRetired),
+            "seat_unresolved" => Some(Self::SeatUnresolved),
+            "seat_rebound" => Some(Self::SeatRebound),
+            "replaced" => Some(Self::Replaced),
+            "host_session_restore" => Some(Self::HostSessionRestore),
+            _ => None,
+        }
+    }
 }
+
+/// Store aggregate encapsulating `occupant_bindings` mutations and scoped queries.
+pub struct Binding;
 
 /// The binding key (decision 3). `agent_id` None = top-level ('' in the DB).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -683,6 +705,18 @@ fn mod_channel_release(db: &Connection, event: &DisconnectEvent<'_>) -> Result<(
     super::wake::note_new_attention(db, &event.binding.seat)
 }
 
+/// Grouping key for the same-process supersession rule: alive top-level non-concurrent bindings
+/// sharing `(instance, harness, pid, start)` (plus `seat` when the harness's process spans seats
+/// per `BindingPolicy::process_spans_seats`).
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub struct SameProcessKey {
+    pub instance: String,
+    pub harness: String,
+    pub pid: u32,
+    pub start: u64,
+    pub seat: Option<SeatId>,
+}
+
 /// A connected, open, non-human binding the liveness worker may judge, with what the same-process
 /// sweep needs.
 #[derive(Debug, Clone)]
@@ -694,6 +728,24 @@ pub struct LivenessCandidate {
     /// The Herdr server (`seats.host_id`) the binding's seat lives on: the liveness worker
     /// applies a process-exit verdict only once that server has answered since (ht-hrbx).
     pub host: crate::ports::HostId,
+}
+
+impl LivenessCandidate {
+    /// Key of the same-process group this candidate belongs to, or `None` when exempt (subagent,
+    /// `concurrent_session`, or missing fingerprint).
+    pub fn same_process_key(&self) -> Option<SameProcessKey> {
+        if self.binding.role != BindingRole::TopLevel || self.binding.concurrent_session {
+            return None;
+        }
+        let fingerprint = self.binding.fingerprint?;
+        Some(SameProcessKey {
+            instance: self.instance.clone(),
+            harness: self.binding.harness.clone(),
+            pid: fingerprint.pid,
+            start: fingerprint.start,
+            seat: process_spans_seats(&self.binding.harness).then(|| self.binding.seat.clone()),
+        })
+    }
 }
 
 /// One liveness verdict: disconnect `binding` for `reason` provided it is still connected with
@@ -797,9 +849,7 @@ pub fn process_spans_seats(harness: &str) -> bool {
 
 /// The winner key of a same-process group: a binding that may win (lifecycle-claimed, not a
 /// `managed_launch` placeholder) beats plain-call-only bindings and placeholders
-/// (`false < true`), then the latest lifecycle claim, ties by ordinal. The liveness worker's
-/// `service::liveness::classify` must use the same ordering and the same membership filter (every
-/// alive top-level candidate, plain-only ones included); it carries its own copy.
+/// (`false < true`), then the latest lifecycle claim, ties by ordinal.
 fn supersede_rank(candidate: &LivenessCandidate) -> (bool, i64, i64) {
     (
         candidate.binding.may_win_same_process(),
@@ -808,6 +858,24 @@ fn supersede_rank(candidate: &LivenessCandidate) -> (bool, i64, i64) {
     )
 }
 
+/// Canonical winner of a same-process group (`SameProcessKey`), shared by `service::liveness::classify`
+/// and write-transaction `is_superseded_now`: a plain-call-only binding or a `managed_launch`
+/// placeholder never wins, so `None` is returned when no member may win.
+pub fn same_process_winner<'a>(
+    candidates: impl IntoIterator<Item = &'a LivenessCandidate>,
+) -> Option<&'a LivenessCandidate> {
+    let winner = candidates.into_iter().max_by_key(|c| supersede_rank(c))?;
+    winner.binding.may_win_same_process().then_some(winner)
+}
+
+/// SQL filter matching open connected non-concurrent top-level peers on the same process (same
+/// instance, harness, pid, start, and seat when `process_spans_seats`). Shared by
+/// `same_pid_supersede` and `plain_reconnect_allowed`.
+const SAME_PROCESS_PEERS_WHERE_SQL: &str = "ended_at IS NULL AND liveness='connected' AND role='top_level' \
+     AND concurrent_session=0 AND binding_id<>?1 AND harness=?2 AND liveness_pid=?3 AND liveness_start=?4 \
+     AND (?6=0 OR seat_id=?5) \
+     AND seat_id IN (SELECT id FROM seats WHERE instance_id=(SELECT instance_id FROM seats WHERE id=?5))";
+
 /// Re-runs the winner selection against the candidates read inside the write transaction: a
 /// `Superseded` verdict was judged on an unlocked read, and the judged loser may have checked in
 /// since (spec §3: "the most recent lifecycle claimer wins"). True only while `candidate` shares
@@ -815,29 +883,17 @@ fn supersede_rank(candidate: &LivenessCandidate) -> (bool, i64, i64) {
 /// member may win: a plain-call-only binding or a `managed_launch` placeholder never wins, and a
 /// group with no lifecycle-claimed session is left as it is.
 fn is_superseded_now(current: &[LivenessCandidate], candidate: &LivenessCandidate) -> bool {
-    if candidate.binding.concurrent_session
-        || candidate.binding.role != BindingRole::TopLevel
-        || candidate.binding.fingerprint.is_none()
-    {
-        return false;
-    }
-    let Some(winner) = current
-        .iter()
-        .filter(|c| {
-            c.binding.role == BindingRole::TopLevel
-                && !c.binding.concurrent_session
-                && c.instance == candidate.instance
-                && c.binding.harness == candidate.binding.harness
-                && c.binding.fingerprint == candidate.binding.fingerprint
-                && (c.binding.seat == candidate.binding.seat
-                    || !process_spans_seats(&c.binding.harness))
-        })
-        .max_by_key(|c| supersede_rank(c))
-    else {
+    let Some(key) = candidate.same_process_key() else {
         return false;
     };
-    winner.binding.may_win_same_process()
-        && winner.binding.binding_id != candidate.binding.binding_id
+    let Some(winner) = same_process_winner(
+        current
+            .iter()
+            .filter(|c| c.same_process_key().as_ref() == Some(&key)),
+    ) else {
+        return false;
+    };
+    winner.binding.binding_id != candidate.binding.binding_id
 }
 
 /// Enroll hook: an enrollment *by a lifecycle check-in*, or a lifecycle check-in, of a top-level binding disconnects
@@ -869,16 +925,13 @@ pub fn same_pid_supersede(
     let others = query_rows(
         tx,
         &format!(
-            "SELECT {COLUMNS} FROM occupant_bindings WHERE ended_at IS NULL AND liveness='connected' AND role='top_level' \
-             AND concurrent_session=0 AND harness=?1 AND liveness_pid=?2 AND liveness_start=?3 AND binding_id<>?4 \
-             AND (?6=0 OR seat_id=?5) \
-             AND seat_id IN (SELECT id FROM seats WHERE instance_id=(SELECT instance_id FROM seats WHERE id=?5)) ORDER BY ordinal"
+            "SELECT {COLUMNS} FROM occupant_bindings WHERE {SAME_PROCESS_PEERS_WHERE_SQL} ORDER BY ordinal"
         ),
         &[
+            &binding.binding_id.as_str(),
             &binding.harness,
             &i64::from(fp.pid),
             &to_i64(fp.start, "liveness start")?,
-            &binding.binding_id.as_str(),
             &binding.seat.as_str(),
             &process_spans_seats(&binding.harness),
         ],
@@ -1535,19 +1588,19 @@ fn plain_reconnect_allowed(
     }
     let held: bool = tx
         .query_row(
-            "SELECT EXISTS(SELECT 1 FROM occupant_bindings WHERE ended_at IS NULL AND liveness='connected' \
-             AND role='top_level' AND concurrent_session=0 AND binding_id<>?1 AND harness=?2 AND liveness_pid=?3 AND liveness_start=?4 \
-             AND observation_provenance NOT IN (?5,?7) AND (?8=0 OR seat_id=?6) \
-             AND seat_id IN (SELECT id FROM seats WHERE instance_id=(SELECT instance_id FROM seats WHERE id=?6)))",
+            &format!(
+                "SELECT EXISTS(SELECT 1 FROM occupant_bindings WHERE {SAME_PROCESS_PEERS_WHERE_SQL} \
+                 AND observation_provenance NOT IN (?7,?8))"
+            ),
             params![
                 row.binding_id.as_str(),
                 row.harness,
                 i64::from(fingerprint.pid),
                 to_i64(fingerprint.start, "liveness start")?,
-                crate::protocol::authority::COOPERATIVE_ENV_SESSION_PROVENANCE,
                 row.seat.as_str(),
-                crate::protocol::authority::MANAGED_LAUNCH_PROVENANCE,
                 process_spans_seats(&row.harness),
+                crate::protocol::authority::COOPERATIVE_ENV_SESSION_PROVENANCE,
+                crate::protocol::authority::MANAGED_LAUNCH_PROVENANCE,
             ],
             |r| r.get(0),
         )
@@ -1910,11 +1963,161 @@ fn is_migrated_disconnected(binding: &BindingRow) -> bool {
 
 fn seat_is_resolved(db: &Connection, seat: &SeatId) -> Result<bool, ApiError> {
     db.query_row(
-        "SELECT EXISTS(SELECT 1 FROM seats WHERE id=?1 AND state='resolved')",
-        [seat.as_str()],
+        "SELECT EXISTS(SELECT 1 FROM seats WHERE id=?1 AND state=?2)",
+        params![
+            seat.as_str(),
+            super::seats::StoredSeatState::Resolved.as_str()
+        ],
         |r| r.get(0),
     )
     .map_err(store_error)
+}
+
+impl Binding {
+    /// C4: carry open registered bindings matching `(boot, target, incarnation, provenances)`
+    /// forward to `(host_epoch, target_generation)` in place, returning the newest carried
+    /// provenance when any binding changed.
+    #[allow(clippy::too_many_arguments)]
+    pub fn carry_forward_registered(
+        tx: &Connection,
+        seat: &SeatId,
+        boot: &str,
+        host_epoch: i64,
+        target_generation: i64,
+        target: &str,
+        incarnation: &str,
+        provenances: [&str; 4],
+    ) -> Result<Option<String>, ApiError> {
+        let changed = tx
+            .execute(
+                "UPDATE occupant_bindings SET host_epoch=?1,target_generation=?2 WHERE seat_id=?3 AND ended_at IS NULL AND registered_at IS NOT NULL AND host_boot=?4 AND target_id=?5 AND incarnation=?6 AND observation_provenance IN (?7,?8,?9,?10) AND (host_epoch!=?1 OR target_generation!=?2)",
+                params![
+                    host_epoch,
+                    target_generation,
+                    seat.as_str(),
+                    boot,
+                    target,
+                    incarnation,
+                    provenances[0],
+                    provenances[1],
+                    provenances[2],
+                    provenances[3]
+                ],
+            )
+            .map_err(store_error)?;
+        if changed == 0 {
+            return Ok(None);
+        }
+        let provenance: String = tx
+            .query_row(
+                "SELECT observation_provenance FROM occupant_bindings WHERE seat_id=?1 AND ended_at IS NULL AND registered_at IS NOT NULL AND host_boot=?2 AND host_epoch=?3 AND target_id=?4 AND observation_provenance IN (?5,?6,?7,?8) ORDER BY ordinal DESC LIMIT 1",
+                params![
+                    seat.as_str(),
+                    boot,
+                    host_epoch,
+                    target,
+                    provenances[0],
+                    provenances[1],
+                    provenances[2],
+                    provenances[3]
+                ],
+                |r| r.get(0),
+            )
+            .map_err(store_error)?;
+        Ok(Some(provenance))
+    }
+
+    /// Move every open binding of `seat` onto `(target, terminal, target_generation)`.
+    pub fn move_open_to_target(
+        tx: &Connection,
+        seat: &SeatId,
+        target: &str,
+        terminal: &str,
+        target_generation: i64,
+    ) -> Result<(), ApiError> {
+        tx.execute(
+            "UPDATE occupant_bindings SET target_id=?1,terminal_id=?2,target_generation=?3 WHERE seat_id=?4 AND ended_at IS NULL",
+            params![target, terminal, target_generation, seat.as_str()],
+        )
+        .map_err(store_error)?;
+        Ok(())
+    }
+
+    /// Record cooperative availability placement on `binding` without changing its provenance.
+    #[allow(clippy::too_many_arguments)]
+    pub fn register_availability(
+        tx: &Connection,
+        binding: &BindingId,
+        registered_at: UtcMillis,
+        host_boot: &str,
+        host_epoch: i64,
+        target_generation: i64,
+        terminal: &str,
+        incarnation: &str,
+    ) -> Result<bool, ApiError> {
+        let rows = tx
+            .execute(
+                "UPDATE occupant_bindings SET registered_at=?1,host_boot=?2,host_epoch=?3,target_generation=?4,terminal_id=?6,incarnation=?7 WHERE binding_id=?5",
+                params![
+                    registered_at.0,
+                    host_boot,
+                    host_epoch,
+                    target_generation,
+                    binding.as_str(),
+                    terminal,
+                    incarnation
+                ],
+            )
+            .map_err(store_error)?;
+        Ok(rows != 0)
+    }
+
+    /// Record `hint` (and optional `pane_host`) on the seat's newest open top-level binding with no
+    /// locator hint yet; returns `Some((earlier, hint))` when `hint` introduces a distinct second
+    /// locator for the seat.
+    pub fn record_locator_hint(
+        tx: &Connection,
+        seat: &SeatId,
+        hint: &str,
+        pane_host: Option<&str>,
+    ) -> Result<Option<(String, String)>, ApiError> {
+        let known: bool = tx
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM occupant_bindings WHERE seat_id=?1 AND locator_hint=?2)",
+                params![seat.as_str(), hint],
+                |r| r.get(0),
+            )
+            .map_err(store_error)?;
+        let unmarked: Option<i64> = tx
+            .query_row(
+                "SELECT ordinal FROM occupant_bindings WHERE seat_id=?1 AND ended_at IS NULL \
+                 AND role='top_level' AND locator_hint IS NULL ORDER BY ordinal DESC LIMIT 1",
+                [seat.as_str()],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(store_error)?;
+        let Some(ordinal) = unmarked else {
+            return Ok(None);
+        };
+        let earlier: Option<String> = tx
+            .query_row(
+                "SELECT locator_hint FROM occupant_bindings WHERE seat_id=?1 \
+                 AND locator_hint IS NOT NULL ORDER BY ordinal LIMIT 1",
+                [seat.as_str()],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(store_error)?;
+        tx.execute(
+            "UPDATE occupant_bindings SET locator_hint=?1, locator_host=?3 WHERE ordinal=?2",
+            params![hint, ordinal, pane_host],
+        )
+        .map_err(store_error)?;
+        Ok(earlier
+            .filter(|_| !known)
+            .map(|earlier| (earlier, hint.to_owned())))
+    }
 }
 
 #[cfg(test)]

@@ -93,11 +93,7 @@ fn insert_ordinary_allocation(
         prefix::SEAT,
         &[("seats", "id", prefix::SEAT)],
     )?);
-    tx.execute("INSERT INTO seats(id,instance_id,state,role,target_id,generation,target_generation,structural_terminal_id,structural_incarnation,structural_incarnation_kind,structural_host_boot,structural_host_epoch,structural_connection_epoch,structural_observation_sequence,created_at,unavailability_episode,home_node,is_local,host_id) VALUES (?1,?2,'resolved','native',?3,1,?4,?5,?6,?7,?8,?9,?10,?11,?12,1,?2,1,?13)",
-                params![seat.as_str(),instance,proof.target().as_str(),checked_host_number(proof.target_generation())?,
-                    proof.terminal().as_str(),proof.incarnation(),proof.source_spelling(),proof.host_boot().as_str(),
-                    checked_host_number(proof.host_epoch())?,checked_host_number(proof.connection_epoch())?,
-                    checked_host_number(proof.observation_sequence())?,at.utc.0,host.get()]).map_err(store_error)?;
+    Seat::insert_ordinary_native(tx, &seat, instance, host, proof, at.utc)?;
     tx.execute("INSERT INTO allocation_decisions(host_id,target_id,seat_id,kind,decided_at,host_boot,epoch,generation) VALUES (?1,?2,?3,'ordinary',?4,?5,?6,?7)",
                 params![host.get(),proof.target().as_str(),seat.as_str(),at.utc.0,proof.host_boot().as_str(),checked_host_number(proof.host_epoch())?,checked_host_number(proof.target_generation())?]).map_err(store_error)?;
     schema::apply_eligibility_transition(tx, instance, |_| Ok(true))?;
@@ -850,11 +846,7 @@ pub(crate) fn named_seat_apply(
         prefix::SEAT,
         &[("seats", "id", prefix::SEAT)],
     )?);
-    tx.execute(
-        "INSERT INTO seats(id,instance_id,state,role,target_id,generation,target_generation,created_at,unavailability_episode,home_node,is_local,host_id,name) VALUES (?1,?2,'resolved','native',?3,1,1,?4,1,?2,1,?5,?3)",
-        params![seat.as_str(), instance, name.as_str(), at.utc.0, host.get()],
-    )
-    .map_err(store_error)?;
+    Seat::insert_named_native(tx, &seat, instance, host, name.as_str(), at.utc)?;
     schema::apply_eligibility_transition(tx, instance, |_| Ok(true))?;
     schema::bump_host_lifecycle_revision(tx, host)?;
     schema::bump_filter_revision(tx, instance, "directory", "all")?;
@@ -876,10 +868,7 @@ fn reattach_named_seat(
     rebind_unresolved_seat(tx, instance, host, seat, name.as_str(), 1, at.utc)?;
     // Target generation is always one on the named host. The prior seat generation's proof
     // therefore cannot establish that this reattachment has been observed.
-    tx.execute(
-        "UPDATE seats SET structural_terminal_id=NULL,structural_incarnation=NULL,structural_incarnation_kind=NULL,structural_host_boot=NULL,structural_host_epoch=NULL,structural_connection_epoch=NULL,structural_observation_sequence=NULL WHERE id=?1",
-        [seat.as_str()],
-    ).map_err(store_error)?;
+    Seat::clear_structural_proof(tx, seat)?;
     let (boot, epoch): (Option<String>, i64) = tx
         .query_row(
             "SELECT host_boot,host_epoch FROM herdr_hosts WHERE host_id=?1",
@@ -953,44 +942,7 @@ fn record_locator_hint(
     {
         return Ok(None);
     }
-    let known: bool = tx
-        .query_row(
-            "SELECT EXISTS(SELECT 1 FROM occupant_bindings WHERE seat_id=?1 AND locator_hint=?2)",
-            params![seat.as_str(), hint],
-            |r| r.get(0),
-        )
-        .map_err(store_error)?;
-    let unmarked: Option<i64> = tx
-        .query_row(
-            "SELECT ordinal FROM occupant_bindings WHERE seat_id=?1 AND ended_at IS NULL \
-             AND role='top_level' AND locator_hint IS NULL ORDER BY ordinal DESC LIMIT 1",
-            [seat.as_str()],
-            |r| r.get(0),
-        )
-        .optional()
-        .map_err(store_error)?;
-    let Some(ordinal) = unmarked else {
-        return Ok(None);
-    };
-    // A known locator is no second locator (no M9), but a session restarted from it still
-    // records it on its own binding, so `seat inspect` labels it and the next hint skips it.
-    let earlier: Option<String> = tx
-        .query_row(
-            "SELECT locator_hint FROM occupant_bindings WHERE seat_id=?1 \
-             AND locator_hint IS NOT NULL ORDER BY ordinal LIMIT 1",
-            [seat.as_str()],
-            |r| r.get(0),
-        )
-        .optional()
-        .map_err(store_error)?;
-    tx.execute(
-        "UPDATE occupant_bindings SET locator_hint=?1, locator_host=?3 WHERE ordinal=?2",
-        params![hint, ordinal, pane_host],
-    )
-    .map_err(store_error)?;
-    Ok(earlier
-        .filter(|_| !known)
-        .map(|earlier| (earlier, hint.to_owned())))
+    bindings::Binding::record_locator_hint(tx, seat, hint, pane_host)
 }
 
 /// A seat-acting resolve under a name on the named host: [`named_seat_apply`] in one idempotent

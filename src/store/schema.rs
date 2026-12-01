@@ -1165,8 +1165,7 @@ pub fn ensure_unavailability_episode(tx: &Connection, seat: &SeatId) -> Result<u
                 "unavailability episode exhausted",
             )
         })?;
-    tx.execute("UPDATE seats SET unavailability_episode=?1, unavailability_open=1 WHERE id=?2 AND unavailability_open=0",
-        params![next, seat.as_str()]).map_err(store_error)?;
+    super::seats::Seat::open_unavailability_episode(tx, seat, next)?;
     Ok(next as u64)
 }
 
@@ -1536,16 +1535,15 @@ fn overdue_wake(
         // Preserve wake_work's independent native outcome and contact semantics.
         return Ok("queue_unreceived".to_owned());
     }
-    let last: Option<(Option<String>, Option<i64>)> = tx
-        .query_row(
-            "SELECT last_outcome, completed_at_utc FROM wake_work WHERE seat_id=?1",
-            [seat],
-            |r| Ok((r.get(0)?, r.get(1)?)),
-        )
-        .optional()
-        .map_err(store_error)?;
+    let last = super::wake::WakeWork::last_outcome_for_seat(tx, seat)?;
     Ok(match (last, created_at) {
-        (Some((Some(outcome), Some(completed))), Some(created)) if completed > created => outcome,
+        (
+            Some(super::wake::SeatLastOutcome {
+                outcome: Some(outcome),
+                completed_at_utc: Some(completed),
+            }),
+            Some(created),
+        ) if completed > created => outcome.as_str().to_owned(),
         _ => "none".to_owned(),
     })
 }
@@ -1663,8 +1661,9 @@ pub fn record_published_unavailable_conditions(
     };
     for (warning, seat, episode) in rows {
         let identity = format!("{}:{}:{episode}", seat.len(), seat);
-        tx.execute("INSERT INTO warning_conditions(condition_kind,thread_id,condition_id,affected_seat_id,episode,open_warning_id,opened_seq) VALUES ('unavailable',?1,?2,?3,?4,?5,?6)",
-            params![thread,identity,seat,episode,warning,event_seq]).map_err(store_error)?;
+        super::attention::WarningCondition::open_unavailable(
+            tx, thread, &identity, &seat, episode, &warning, event_seq,
+        )?;
         enqueue_transition_warning(
             tx,
             &warning,
@@ -1672,7 +1671,7 @@ pub fn record_published_unavailable_conditions(
             thread,
             interval_high_water,
             &seat,
-            "unavailable",
+            super::attention::WarningConditionKind::Unavailable.as_str(),
             None,
         )?;
         // A manifest published after this episode's canonical close is both
@@ -1683,7 +1682,13 @@ pub fn record_published_unavailable_conditions(
             params![seat,episode], |r| r.get(0),
         ).map_err(store_error)?;
         if !still_open {
-            enqueue_warning_close_sweep(tx, "unavailable", &seat, Some(episode), decision_at)?;
+            enqueue_warning_close_sweep(
+                tx,
+                super::attention::WarningConditionKind::Unavailable,
+                &seat,
+                Some(episode),
+                decision_at,
+            )?;
         }
         // The v8 prepared projection is source-gated and will be removed on
         // episode close. The transition job is the durable notification source.
@@ -1702,7 +1707,13 @@ pub fn clear_warning_conditions_for_unavailable(
     episode: i64,
     decision_at: UtcMillis,
 ) -> Result<u32, ApiError> {
-    enqueue_warning_close_sweep(tx, "unavailable", seat, Some(episode), decision_at)
+    enqueue_warning_close_sweep(
+        tx,
+        super::attention::WarningConditionKind::Unavailable,
+        seat,
+        Some(episode),
+        decision_at,
+    )
 }
 
 pub fn clear_open_unavailability_for_seat(
@@ -1739,13 +1750,15 @@ pub(crate) fn clear_warning_condition_at_snapshot(
     decision_at: UtcMillis,
     snapshot: Option<(i64, i64)>,
 ) -> Result<(), ApiError> {
-    let (kind,thread,affected,open,condition_id): (String,String,String,String,String) = tx.query_row(
-        "SELECT condition_kind,thread_id,affected_seat_id,open_warning_id,condition_id FROM warning_conditions WHERE ordinal=?1 AND clear_warning_id IS NULL",
-        [ordinal], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?)),
-    ).map_err(store_error)?;
+    let condition = super::attention::WarningCondition::read_open(tx, ordinal)?;
+    let kind = condition.kind;
+    let thread = condition.thread_id;
+    let affected = condition.affected_seat_id;
+    let open = condition.open_warning_id;
+    let condition_id = condition.condition_id;
     let thread_id = ThreadId::new(&thread);
     let key = format!("warning-clear:{open}");
-    let payload = serde_json::json!({"event":"warning_cleared","condition":kind,"open_warning":open,"affected_seat":affected}).to_string();
+    let payload = serde_json::json!({"event":"warning_cleared","condition":kind.as_str(),"open_warning":open,"affected_seat":affected}).to_string();
     let (clear, inserted) = append_event_once(
         tx,
         EventInput {
@@ -1781,8 +1794,7 @@ pub(crate) fn clear_warning_condition_at_snapshot(
         )
         .map_err(store_error)?
     };
-    tx.execute("UPDATE warning_conditions SET clear_warning_id=?1,cleared_seq=?2 WHERE ordinal=?3 AND clear_warning_id IS NULL",
-        params![clear.as_str(),seq,ordinal]).map_err(store_error)?;
+    super::attention::WarningCondition::mark_cleared(tx, ordinal, clear.as_str(), seq)?;
     enqueue_transition_warning(
         tx,
         clear.as_str(),
@@ -1790,12 +1802,12 @@ pub(crate) fn clear_warning_condition_at_snapshot(
         &thread,
         high_water,
         &affected,
-        &kind,
+        kind.as_str(),
         snapshot.map(|(cutoff, _)| cutoff),
     )?;
     // The original inviter retains the informational clear even after leaving.
     // Unlike an open condition this projection does not enqueue wake work.
-    if kind == "invitation"
+    if kind == super::attention::WarningConditionKind::Invitation
         && let Some(origin) = super::effective::invitation_originator(tx, &condition_id)?
     {
         tx.execute(
@@ -1815,11 +1827,9 @@ pub fn clear_warning_conditions_for_receipts(
     seat: &str,
     decision_at: UtcMillis,
 ) -> Result<u32, ApiError> {
-    let open: Option<(i64,String)> = tx.query_row(
-        "SELECT c.ordinal,c.open_warning_id FROM warning_conditions c WHERE c.condition_kind='receipt' AND c.thread_id=?1 AND c.condition_id=?2 AND c.clear_warning_id IS NULL AND NOT EXISTS(SELECT 1 FROM warning_close_sweeps s WHERE s.condition_kind='receipt' AND s.affected_seat_id=c.affected_seat_id AND c.ordinal<=s.through_ordinal) ORDER BY c.ordinal DESC LIMIT 1",
-        params![thread,seat], |r| Ok((r.get(0)?,r.get(1)?)),
-    ).optional().map_err(store_error)?;
-    let Some((ordinal, warning)) = open else {
+    let Some((ordinal, warning)) =
+        super::attention::WarningCondition::open_receipt_for_clear(tx, thread, seat)?
+    else {
         return Ok(0);
     };
     let pending: bool = tx.query_row(
@@ -1838,26 +1848,30 @@ pub fn clear_waived_receipt_conditions_for_seat(
     seat: &str,
     decision_at: UtcMillis,
 ) -> Result<u32, ApiError> {
-    enqueue_warning_close_sweep(tx, "receipt", seat, None, decision_at)
+    enqueue_warning_close_sweep(
+        tx,
+        super::attention::WarningConditionKind::Receipt,
+        seat,
+        None,
+        decision_at,
+    )
 }
 
 fn enqueue_warning_close_sweep(
     tx: &Transaction<'_>,
-    kind: &str,
+    kind: super::attention::WarningConditionKind,
     seat: &str,
     episode: Option<i64>,
     decision_at: UtcMillis,
 ) -> Result<u32, ApiError> {
-    let high_water: i64 = tx.query_row(
-        "SELECT COALESCE(MAX(ordinal),0) FROM warning_conditions INDEXED BY warning_conditions_close_scope WHERE condition_kind=?1 AND affected_seat_id=?2 AND episode IS ?3 AND clear_warning_id IS NULL",
-        params![kind, seat, episode], |r| r.get(0),
-    ).map_err(store_error)?;
+    let high_water = super::attention::WarningCondition::max_open_ordinal(tx, kind, seat, episode)?;
     if high_water == 0 {
         return Ok(0);
     }
+    let kind_str = kind.as_str();
     let after_ordinal: i64 = tx.query_row(
         "SELECT COALESCE(MAX(through_ordinal),0) FROM warning_close_sweeps INDEXED BY warning_close_sweeps_cover WHERE condition_kind=?1 AND affected_seat_id=?2 AND episode IS ?3",
-        params![kind,seat,episode], |r| r.get(0),
+        params![kind_str,seat,episode], |r| r.get(0),
     ).map_err(store_error)?;
     if high_water <= after_ordinal {
         return Ok(0);
@@ -1874,12 +1888,12 @@ fn enqueue_warning_close_sweep(
         )
         .map_err(store_error)?;
     let id = format!(
-        "warning-close:{kind}:{seat}:{}:{high_water}",
+        "warning-close:{kind_str}:{seat}:{}:{high_water}",
         episode.unwrap_or(0)
     );
     let inserted = tx.execute(
         "INSERT INTO warning_close_sweeps(id,condition_kind,affected_seat_id,episode,after_ordinal,through_ordinal,close_decision_seq,interval_high_water,decision_at) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9) ON CONFLICT(id) DO NOTHING",
-        params![id,kind,seat,episode,after_ordinal,high_water,close_decision_seq,interval_high_water,decision_at.0],
+        params![id,kind_str,seat,episode,after_ordinal,high_water,close_decision_seq,interval_high_water,decision_at.0],
     ).map_err(store_error)?;
     if inserted != 0 {
         tx.execute("INSERT INTO work_jobs(id,kind,subject_id,high_water) VALUES (?1,'warning_condition_close',?2,?3)",
@@ -1893,11 +1907,9 @@ pub fn clear_warning_condition_for_invitation(
     invitation: &str,
     decision_at: UtcMillis,
 ) -> Result<bool, ApiError> {
-    let open: Option<i64> = tx.query_row(
-        "SELECT ordinal FROM warning_conditions WHERE condition_kind='invitation' AND condition_id=?1 AND clear_warning_id IS NULL",
-        [invitation], |r| r.get(0),
-    ).optional().map_err(store_error)?;
-    let Some(ordinal) = open else {
+    let Some(ordinal) =
+        super::attention::WarningCondition::open_invitation_ordinal(tx, invitation)?
+    else {
         return Ok(false);
     };
     let pending: bool = tx.query_row(
@@ -1978,15 +1990,10 @@ fn handoff_warning_of(tx: &Connection, message: &MessageId) -> Result<Option<Str
     else {
         return Ok(None);
     };
-    tx.query_row(
-        "SELECT m.id FROM messages m \
-         JOIN warning_conditions c ON c.open_warning_id = m.id AND c.clear_warning_id IS NULL \
-         WHERE m.event_key = ?1",
-        [format!("overdue:handoff:{}", row.request)],
-        |r| r.get::<_, String>(0),
+    super::attention::WarningCondition::find_open_handoff_warning(
+        tx,
+        &format!("overdue:handoff:{}", row.request),
     )
-    .optional()
-    .map_err(store_error)
 }
 
 fn record_overdue_inner(
@@ -2208,26 +2215,31 @@ fn record_overdue_inner(
         source_invitation: source_invitation.as_ref(),
     };
     let condition = match obligation {
-        ObligationRef::Invitation(id) => ("invitation", id.as_str()),
-        ObligationRef::Receipt { seat, .. } => ("receipt", seat.as_str()),
-        ObligationRef::Handoff(_) => ("receipt", seat.as_str()),
+        ObligationRef::Invitation(id) => (
+            super::attention::WarningConditionKind::Invitation,
+            id.as_str(),
+        ),
+        ObligationRef::Receipt { seat, .. } => (
+            super::attention::WarningConditionKind::Receipt,
+            seat.as_str(),
+        ),
+        ObligationRef::Handoff(_) => (
+            super::attention::WarningConditionKind::Receipt,
+            seat.as_str(),
+        ),
         _ => unreachable!(),
     };
-    if matches!(basis, TimeBasis::Decision) && condition.0 == "receipt" {
+    if matches!(basis, TimeBasis::Decision)
+        && condition.0 == super::attention::WarningConditionKind::Receipt
+    {
         // A human waiver may have marked the prior backlog closed while its
         // worker is still draining other threads. Close this one old row now
         // so a reopened warning follows its clear on this thread's timeline.
-        let old: Vec<(i64, i64, i64, i64)> = {
-            let mut stmt = tx.prepare(
-                "SELECT c.ordinal,s.decision_at,s.close_decision_seq,s.interval_high_water FROM warning_conditions c JOIN warning_close_sweeps s INDEXED BY warning_close_sweeps_cover ON s.condition_kind='receipt' AND s.affected_seat_id=c.affected_seat_id AND s.episode IS NULL AND s.after_ordinal<c.ordinal AND c.ordinal<=s.through_ordinal WHERE c.condition_kind='receipt' AND c.thread_id=?1 AND c.condition_id=?2 AND c.clear_warning_id IS NULL ORDER BY c.ordinal LIMIT 2",
-            ).map_err(store_error)?;
-            stmt.query_map(params![thread.as_str(), condition.1], |r| {
-                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
-            })
-            .map_err(store_error)?
-            .collect::<Result<_, _>>()
-            .map_err(store_error)?
-        };
+        let old = super::attention::WarningCondition::find_reopen_sweep_matches(
+            tx,
+            thread.as_str(),
+            condition.1,
+        )?;
         if old.len() > 1 {
             return Err(api_error(
                 ErrorCode::StoreBusy,
@@ -2244,11 +2256,12 @@ fn record_overdue_inner(
         }
     }
     let active: Option<String> = if matches!(basis, TimeBasis::Decision) {
-        tx.query_row(
-            "SELECT c.open_warning_id FROM warning_conditions c WHERE c.condition_kind=?1 AND c.thread_id=?2 AND c.condition_id=?3 AND c.clear_warning_id IS NULL AND NOT EXISTS(SELECT 1 FROM warning_close_sweeps s WHERE s.condition_kind=c.condition_kind AND s.affected_seat_id=c.affected_seat_id AND c.ordinal<=s.through_ordinal AND (c.condition_kind='receipt' OR s.episode=c.episode)) ORDER BY c.ordinal DESC LIMIT 1",
-            params![condition.0, thread.as_str(), condition.1],
-            |r| r.get(0),
-        ).optional().map_err(store_error)?
+        super::attention::WarningCondition::active_open_warning(
+            tx,
+            condition.0,
+            thread.as_str(),
+            condition.1,
+        )?
     } else {
         None
     };
@@ -2322,8 +2335,16 @@ fn record_overdue_inner(
             .map(|id| super::effective::invitation_originator(tx, id.as_str()))
             .transpose()?
             .flatten();
-        tx.execute("INSERT INTO warning_conditions(condition_kind,thread_id,condition_id,affected_seat_id,open_warning_id,opened_seq,invitation_originator_instance_id,invitation_originator_seat_id) VALUES (?1,?2,?3,?4,?5,?6,CASE WHEN ?7 IS NOT NULL THEN (SELECT instance_id FROM threads WHERE id=?2) END,?7)",
-            params![condition.0,thread.as_str(),condition.1,seat.as_str(),warning.as_str(),event_seq,origin]).map_err(store_error)?;
+        super::attention::WarningCondition::open_overdue(
+            tx,
+            condition.0,
+            thread.as_str(),
+            condition.1,
+            seat.as_str(),
+            warning.as_str(),
+            event_seq,
+            origin.as_deref(),
+        )?;
         enqueue_transition_warning(
             tx,
             warning.as_str(),
@@ -2331,7 +2352,7 @@ fn record_overdue_inner(
             thread.as_str(),
             interval_high_water,
             seat.as_str(),
-            condition.0,
+            condition.0.as_str(),
             None,
         )?;
         if let Some(origin) = origin {

@@ -421,13 +421,7 @@ fn snapshot(
         binding_id: binding.clone(),
         fence: fence(db)?,
         frontier,
-        native_version: db
-            .query_row(
-                "SELECT COALESCE((SELECT attention_version FROM wake_work WHERE seat_id=?1),0)",
-                [claim.seat.as_str()],
-                |r| r.get(0),
-            )
-            .map_err(store_error)?,
+        native_version: super::wake::WakeWork::attention_version_or_zero(db, claim.seat.as_str())?,
         prepared_high,
         slots: std::array::from_fn(|_| Slot::default()),
         source_rotation: 0,
@@ -689,11 +683,13 @@ fn eligible(
     let open: Option<Condition> = points.row(1,
         "SELECT ordinal,condition_kind,affected_seat_id,episode,clear_warning_id,invitation_originator_seat_id FROM warning_conditions WHERE open_warning_id=?1",
         [warning.id.as_str()], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?,r.get(5)?)))?;
-    if let Some((ordinal, kind, affected, episode, clear, origin)) = open {
+    if let Some((ordinal, kind_raw, affected, episode, clear, origin)) = open {
+        let Some(kind) = super::attention::WarningConditionKind::parse(&kind_raw) else {
+            return Err(corrupt("invalid relevance condition scope"));
+        };
         if ordinal <= 0
             || !id(&affected)
-            || !matches!(kind.as_str(), "invitation" | "receipt" | "unavailable")
-            || ((kind == "unavailable") != episode.is_some())
+            || ((kind == super::attention::WarningConditionKind::Unavailable) != episode.is_some())
             || episode.is_some_and(|n| n < 0)
         {
             return Err(corrupt("invalid relevance condition scope"));
@@ -701,7 +697,7 @@ fn eligible(
         if clear.is_some() {
             return Ok(Some(false));
         }
-        if kind != "invitation" {
+        if kind != super::attention::WarningConditionKind::Invitation {
             // The sole canonical producer appends retained adjacent scope ranges
             // after=prior MAX through. One indexed successor is complete for
             // that chain. LIMIT precedes the after check; no filtered EXISTS.
@@ -711,7 +707,7 @@ fn eligible(
             work.highwater_seeks += 1;
             let sweep: Option<(i64,i64)> = points.db.query_row(
                 "SELECT after_ordinal,through_ordinal FROM warning_close_sweeps INDEXED BY warning_close_sweeps_cover WHERE condition_kind=?1 AND affected_seat_id=?2 AND episode IS ?3 AND through_ordinal>=?4 ORDER BY through_ordinal,after_ordinal LIMIT 1",
-                params![kind,affected,episode,ordinal], |r| Ok((r.get(0)?,r.get(1)?)))
+                params![kind.as_str(),affected,episode,ordinal], |r| Ok((r.get(0)?,r.get(1)?)))
                 .optional().map_err(store_error)?;
             if let Some((after, through)) = sweep {
                 work.fallback += 1;

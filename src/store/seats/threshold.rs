@@ -12,7 +12,7 @@ use crate::{
         control, schema,
     },
 };
-use rusqlite::{Connection, OptionalExtension, params};
+use rusqlite::{Connection, OptionalExtension};
 
 use super::*;
 
@@ -204,15 +204,7 @@ pub(crate) fn write_column(
     let previous = nudge_threshold(tx, seat)?;
     let changed = previous != value;
     if changed {
-        tx.execute(
-            "UPDATE seats SET nudge_threshold=?1,wake_on=?2 WHERE id=?3",
-            params![
-                i64::from(value),
-                value.legacy_wake_on().as_str(),
-                seat.as_str()
-            ],
-        )
-        .map_err(store_error)?;
+        Seat::set_nudge_threshold(tx, seat, value)?;
         super::super::wake::note_new_attention(tx, seat)?;
     }
     crate::store::seat_config::record_audit(

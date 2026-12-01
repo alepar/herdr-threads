@@ -282,10 +282,10 @@ pub(crate) fn retirement_transition(
         // applies as a no-op on it), so it is a legal replicated write.
         #[cfg(feature = "test-support")]
         let _scope = crate::test_support::write_guard::enter_replicated_write_scope();
-        let changed = tx.execute("UPDATE seats SET state='retired',unresolved_reason=NULL,unresolved_from_generation_id=NULL,unresolved_prior_binding_generation=NULL,generation=generation+1,retired_at=?1,retired_seq=?2 WHERE id=?3 AND state!='retired'",
-            params![cutover.0,cutover_seq as i64,seat.as_str()]).map_err(store_error)?;
+        let changed =
+            crate::store::seats::Seat::mark_retired(tx, seat, cutover.0, cutover_seq as i64, true)?;
         end_local_seat(tx, seat, cutover)?;
-        Ok(changed == 1)
+        Ok(changed)
     })?;
     continuity_keys::clear_alert_only_of_departed_owner(tx, seat)?;
     settle_local_seat(tx, seat)?;
@@ -380,18 +380,71 @@ pub(crate) fn end_local_seat(
 /// After the retirement transition: the seat's wake work resets and its own server's lifecycle
 /// revision advances. A seat with no server (remote) leaves every local host's lifecycle alone.
 pub(crate) fn settle_local_seat(tx: &Transaction<'_>, seat: &SeatId) -> Result<(), ApiError> {
-    tx.execute("UPDATE wake_work SET reason_bits=0,reservation_id=NULL,reservation_boot=NULL,binding_generation=NULL WHERE seat_id=?1",[seat.as_str()]).map_err(store_error)?;
-    if let Some(host) = tx
-        .query_row(
-            "SELECT host_id FROM seats WHERE id=?1",
-            [seat.as_str()],
-            |r| r.get::<_, Option<i64>>(0),
-        )
-        .map_err(store_error)?
-    {
+    crate::store::wake::WakeWork::clear_for_retirement(tx, seat)?;
+    if let Some(Some(host)) = crate::store::seats::Seat::host_id_opt(tx, seat)? {
         schema::bump_host_lifecycle_revision(tx, crate::ports::HostId::from_row(host))?;
     }
     Ok(())
+}
+
+/// Stored `retirements.phase` vocabulary.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RetirementJobPhase {
+    SelectThread,
+    Invitations,
+    Receipts,
+    LogicalReceipts,
+    Audit,
+    Complete,
+}
+
+impl RetirementJobPhase {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::SelectThread => "select_thread",
+            Self::Invitations => "invitations",
+            Self::Receipts => "receipts",
+            Self::LogicalReceipts => "logical_receipts",
+            Self::Audit => "audit",
+            Self::Complete => "complete",
+        }
+    }
+
+    fn parse(value: &str) -> Option<Self> {
+        match value {
+            "select_thread" => Some(Self::SelectThread),
+            "invitations" => Some(Self::Invitations),
+            "receipts" => Some(Self::Receipts),
+            "logical_receipts" => Some(Self::LogicalReceipts),
+            "audit" => Some(Self::Audit),
+            "complete" => Some(Self::Complete),
+            _ => None,
+        }
+    }
+}
+
+/// Stored `retirements.status` vocabulary.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RetirementJobStatus {
+    Pending,
+    Complete,
+}
+
+impl RetirementJobStatus {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Pending => "pending",
+            Self::Complete => "complete",
+        }
+    }
+
+    fn parse(value: &str) -> Option<Self> {
+        match value {
+            "pending" => Some(Self::Pending),
+            "complete" => Some(Self::Complete),
+            _ => None,
+        }
+    }
 }
 
 pub fn advance_retirement(
@@ -416,9 +469,21 @@ pub fn advance_retirement(
             ).optional().map_err(store_error)?;
             row.ok_or_else(|| api_error(ErrorCode::NotFound,"retirement job missing"))
         },
-        |tx, at, (seat,cutover,mut thread_ordinal,mut phase,mut obligation_ordinal,mut high_water,prior_total,status,prior_error)| {
-            if status == "complete" { return Ok(Ok(RetirementProgress { job:job.clone(),processed_this_turn:0,processed_total:prior_total as u64,
-                complete:true,warning_history_complete:true,last_error:None })); }
+        |tx, at, (seat,cutover,mut thread_ordinal,phase_raw,mut obligation_ordinal,mut high_water,prior_total,status_raw,prior_error)| {
+            let status = RetirementJobStatus::parse(&status_raw)
+                .ok_or_else(|| api_error(ErrorCode::StoreCorrupt, "invalid retirement status"))?;
+            if status == RetirementJobStatus::Complete {
+                return Ok(Ok(RetirementProgress {
+                    job: job.clone(),
+                    processed_this_turn: 0,
+                    processed_total: prior_total as u64,
+                    complete: true,
+                    warning_history_complete: true,
+                    last_error: None,
+                }));
+            }
+            let mut phase = RetirementJobPhase::parse(&phase_raw)
+                .ok_or_else(|| api_error(ErrorCode::StoreCorrupt, "invalid retirement phase"))?;
             if high_water == 0 {
                 high_water = tx.query_row("SELECT coalesce(max(ordinal),0) FROM memberships WHERE seat_id=?1",[seat.as_str()],|r|r.get(0)).map_err(store_error)?;
             }
@@ -435,23 +500,23 @@ pub fn advance_retirement(
             while (units as usize) < RETIREMENT_MAX_UNITS {
                 if budget.is_exhausted(context.clock()) || context.clock().monotonic_now().0.saturating_sub(start.0) >= RETIREMENT_WORK_MILLIS { break; }
                 let step = (|| -> Result<(), ApiError> {
-                match phase.as_str() {
-                    "select_thread" => {
+                match phase {
+                    RetirementJobPhase::SelectThread => {
                         let next: Option<i64> = tx.query_row("SELECT ordinal FROM memberships WHERE seat_id=?1 AND ordinal>?2 AND ordinal<=?3 ORDER BY ordinal LIMIT 1",
                             params![seat,thread_ordinal,high_water],|r|r.get(0)).optional().map_err(store_error)?;
                         if let Some(next) = next {
                             thread_ordinal = next;
-                            phase = "invitations".into();
+                            phase = RetirementJobPhase::Invitations;
                             obligation_ordinal = 0;
                         } else if has_non_membership_obligations(tx, &seat, high_water)? {
                             thread_ordinal = 0;
-                            phase = "invitations".into();
+                            phase = RetirementJobPhase::Invitations;
                             obligation_ordinal = 0;
                         } else {
-                            phase = "complete".into();
+                            phase = RetirementJobPhase::Complete;
                         }
                     }
-                    "invitations" => {
+                    RetirementJobPhase::Invitations => {
                         let scope = SettlementScope {
                             seat: &seat,
                             thread: active_membership_thread(
@@ -472,11 +537,11 @@ pub fn advance_retirement(
                             &mut warnings,
                             &mut retired,
                         )? {
-                            phase = "receipts".into();
+                            phase = RetirementJobPhase::Receipts;
                             obligation_ordinal = 0;
                         }
                     }
-                    "receipts" => {
+                    RetirementJobPhase::Receipts => {
                         let scope = SettlementScope {
                             seat: &seat,
                             thread: active_membership_thread(
@@ -497,11 +562,11 @@ pub fn advance_retirement(
                             &mut warnings,
                             &mut retired,
                         )? {
-                            phase = "logical_receipts".into();
+                            phase = RetirementJobPhase::LogicalReceipts;
                             obligation_ordinal = 0;
                         }
                     }
-                    "logical_receipts" => {
+                    RetirementJobPhase::LogicalReceipts => {
                         let scope = SettlementScope {
                             seat: &seat,
                             thread: active_membership_thread(
@@ -523,18 +588,17 @@ pub fn advance_retirement(
                             &mut retired,
                         )? {
                             phase = if thread_ordinal == 0 {
-                                "complete"
+                                RetirementJobPhase::Complete
                             } else {
-                                "audit"
-                            }
-                            .into();
+                                RetirementJobPhase::Audit
+                            };
                             obligation_ordinal = 0;
                         }
                     }
-                    "audit" => {
+                    RetirementJobPhase::Audit => {
                         let thread: String = tx.query_row("SELECT thread_id FROM memberships WHERE ordinal=?1 AND seat_id=?2",
                             params![thread_ordinal,seat],|r|r.get(0)).map_err(store_error)?;
-                        let cutover_seq:i64=tx.query_row("SELECT retired_seq FROM seats WHERE id=?1",[&seat],|r|r.get(0)).map_err(store_error)?;
+                        let cutover_seq = crate::store::seats::Seat::retired_seq(tx, &seat)?;
                         tx.execute("UPDATE requirement_episodes SET state='retired',revision=revision+1,retired_at=?1 WHERE thread_id=?2 AND seat_id=?3 AND state IN ('pending','accepted')",
                             params![cutover,thread,seat]).map_err(store_error)?;
                         tx.execute("UPDATE membership_intervals SET left_seq=?1 WHERE thread_id=?2 AND seat_id=?3 AND left_seq IS NULL",
@@ -549,9 +613,9 @@ pub fn advance_retirement(
                             decision_at:at.utc,source_message:None,source_invitation:None })?;
                         tx.execute("INSERT OR IGNORE INTO retirement_audits(job_id,thread_id,message_id) VALUES (?1,?2,?3)",
                             params![job.as_str(),thread.as_str(),message.as_str()]).map_err(store_error)?;
-                        audits += i64::from(inserted); phase="select_thread".into(); obligation_ordinal=0;
+                        audits += i64::from(inserted); phase=RetirementJobPhase::SelectThread; obligation_ordinal=0;
                     }
-                    _ => return Err(api_error(ErrorCode::StoreCorrupt,"invalid retirement phase")),
+                    RetirementJobPhase::Complete => {}
                 }
                 Ok(())
                 })();
@@ -560,26 +624,31 @@ pub fn advance_retirement(
                     break;
                 }
                 units+=1;
-                if phase == "complete" { break; }
+                if phase == RetirementJobPhase::Complete { break; }
             }
             if let Some(error) = failure {
                 tx.execute_batch("ROLLBACK TO retirement_quantum; RELEASE retirement_quantum").map_err(store_error)?;
                 let diagnostic = bounded_retirement_diagnostic(&error.detail);
                 // If even the diagnostic cannot be written, nothing commits and
                 // the caller still receives the original failure.
-                if tx.execute("UPDATE retirements SET last_error=?1 WHERE id=?2 AND status='pending'",
-                    params![diagnostic,job.as_str()]).is_err() {
+                if tx.execute("UPDATE retirements SET last_error=?1 WHERE id=?2 AND status=?3",
+                    params![diagnostic,job.as_str(),RetirementJobStatus::Pending.as_str()]).is_err() {
                     return Err(error);
                 }
                 return Ok(Err(error));
             }
             tx.execute_batch("RELEASE retirement_quantum").map_err(store_error)?;
-            let complete = phase == "complete";
+            let complete = phase == RetirementJobPhase::Complete;
+            let next_status = if complete {
+                RetirementJobStatus::Complete
+            } else {
+                RetirementJobStatus::Pending
+            };
             // Committed progress clears a retained diagnostic; an idle quantum
             // leaves it unchanged.
             let progressed = units > 0;
             tx.execute("UPDATE retirements SET thread_ordinal=?1,phase=?2,obligation_ordinal=?3,high_water_ordinal=?4,processed_units=processed_units+?5,warnings_added=warnings_added+?6,obligations_retired=obligations_retired+?7,audits_added=audits_added+?8,status=?9,last_error=CASE WHEN ?11 THEN NULL ELSE last_error END WHERE id=?10",
-                params![thread_ordinal,phase,obligation_ordinal,high_water,i64::from(units),warnings,retired,audits,if complete {"complete"} else {"pending"},job.as_str(),progressed]).map_err(store_error)?;
+                params![thread_ordinal,phase.as_str(),obligation_ordinal,high_water,i64::from(units),warnings,retired,audits,next_status.as_str(),job.as_str(),progressed]).map_err(store_error)?;
             let last_error = if progressed { None } else { prior_error }
                 .map(BoundedError::parse).transpose()
                 .map_err(|e| api_error(ErrorCode::StoreCorrupt, e))?;
