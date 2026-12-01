@@ -136,6 +136,11 @@ impl RequestTable {
             .is_some_and(|until| now < *until)
     }
 
+    /// Whether any source in `sources` is currently unpenalized for `log`.
+    pub fn has_usable_source(&self, log: &LogKey, sources: &[NodeUuid], now: MonoInstant) -> bool {
+        sources.iter().any(|s| !self.is_penalized(*s, *log, now))
+    }
+
     /// Forget the outstanding request of `key`; whether there was one.
     pub fn clear(&mut self, key: &BranchKey) -> bool {
         self.outstanding.remove(key).is_some()

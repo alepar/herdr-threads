@@ -3214,3 +3214,32 @@ fn record_fork_with_opaque_sides_freezes_and_keeps_evidence() {
     );
     assert_eq!(freeze_of(&conn, &log), ("frozen".into(), Some(2)));
 }
+
+#[test]
+fn branch_progress_completes_unavailable_sibling_the_reply_covers() {
+    let mut o = owner(3, 4);
+    let chain = branch(&o, 3, 5, o.entries[1].hash, "u"); // 3', 4', 5'
+    let (ancestor, tip) = (chain[1].clone(), chain[2].clone());
+    let ancestor_ix = tip_row(&mut o, &ancestor);
+    let tip_ix = tip_row(&mut o, &tip);
+    o.conn
+        .execute(
+            "UPDATE sync_branches SET state='unavailable', last_error='peer does not hold branch' WHERE branch_ix=?1",
+            [ancestor_ix],
+        )
+        .unwrap();
+    o.conn
+        .execute(
+            "UPDATE sync_branches SET next_from=3 WHERE branch_ix=?1",
+            [tip_ix],
+        )
+        .unwrap();
+
+    let verdict = progress(&mut o, tip_ix, &chain, false);
+    assert!(matches!(
+        verdict,
+        BranchVerdict::Progress { complete: true, .. }
+    ));
+    let (state, next_from, _, _, error) = branch_row(&o.conn, ancestor_ix);
+    assert_eq!((state.as_str(), next_from, error), ("complete", 5, None));
+}

@@ -544,3 +544,323 @@ fn a_remote_recipient_awaiting_its_auto_join_reports_already_joined() {
     drop(db);
     let _ = std::fs::remove_file(path);
 }
+
+fn run_unjoined_pair_retirement_scenario(with_other_membership: bool) -> (i64, i64, String, i64) {
+    use crate::node::{NodeIdentity, tag_for};
+    use crate::ports::WorkAdmission;
+    use crate::protocol::ids::{RetirementJobId, generate_public_id, prefix};
+    use crate::store::control::direct::pending_auto_join;
+    use crate::store::control::retirement::advance_retirement;
+    use crate::store::receipts::{ReceiptDueCursor, scan_due};
+    use crate::sync::BatchLimits;
+    use crate::sync::facts::FactRegistry;
+    use crate::sync::facts::payload::SeatKind;
+    use crate::sync::facts::seat::{
+        RetireReason, SeatCreated, SeatCreatedPayload, SeatRetired, SeatRetiredPayload,
+    };
+    use crate::sync::journal_port::{IngestOutcome, JournalPort};
+
+    let (context, mut db, path, clock) = bound_fixture(100);
+    let remote_path = crate::test_support::scratch::temp_path(format!(
+        "herdr-pair-remote-{}.db",
+        uuid::Uuid::new_v4()
+    ));
+    let remote_ctx = StoreContext::new(remote_path.clone(), clock.clone())
+        .with_journal_seed([0xab; 32])
+        .with_test_host();
+    let remote_id = Arc::new(NodeIdentity::from_seed([0xab; 32]));
+    let mut remote_conn = remote_ctx.open_writer().unwrap();
+    crate::store::journal::open(
+        &remote_ctx,
+        &mut remote_conn,
+        remote_id.clone(),
+        "remote",
+        FactRegistry::builtins(),
+    )
+    .unwrap();
+    let remote_seat = SeatId::new(generate_public_id(
+        prefix::SEAT,
+        &tag_for(remote_id.uuid(), 0),
+    ));
+    let remote_log: crate::sync::LogKey = {
+        let (inc,): (u32,) = remote_conn
+            .query_row(
+                "SELECT l.incarnation FROM local_node n JOIN sync_logs l ON l.log_ix=n.active_log_ix",
+                [],
+                |r| Ok((r.get(0)?,)),
+            )
+            .unwrap();
+        crate::sync::LogKey {
+            node: remote_id.uuid(),
+            incarnation: inc,
+        }
+    };
+    remote_conn
+        .execute(
+            "INSERT INTO seats(id,instance_id,state,role,target_id,generation,target_generation,created_at,home_node,is_local,host_id) \
+             VALUES (?1,(SELECT id FROM local_node),'resolved','native',?1,1,1,0,(SELECT id FROM local_node),1,(SELECT min(host_id) FROM herdr_hosts))",
+            [remote_seat.as_str()],
+        )
+        .unwrap();
+    remote_ctx
+        .execute_decision(
+            &mut remote_conn,
+            |_| Ok(()),
+            |tx, d, ()| {
+                #[cfg(feature = "test-support")]
+                let _guard = crate::test_support::write_guard::enter_replicated_write_scope();
+                crate::store::journal::author::<SeatCreated>(
+                    tx,
+                    &remote_ctx,
+                    d,
+                    &SeatCreatedPayload {
+                        seat: remote_seat.clone(),
+                        kind: SeatKind::Agent,
+                        display_name: None,
+                    },
+                )
+            },
+        )
+        .unwrap();
+    let remote_store = SqliteStore::new(
+        remote_ctx,
+        remote_id.uuid().to_string(),
+        StoreSettings::default(),
+    )
+    .unwrap();
+
+    let store = SqliteStore::new(
+        context,
+        "34750f98bd59fcfc946da45aaabe933b",
+        StoreSettings::default(),
+    )
+    .unwrap();
+
+    // Sync genesis + seat.created from remote node so remote_seat is published locally.
+    let initial = remote_store
+        .serve(&remote_log, 1, BatchLimits::default(), &budget())
+        .unwrap();
+    assert!(matches!(
+        store.ingest(&remote_log, initial, &budget()).unwrap(),
+        IngestOutcome::Stored { .. }
+    ));
+    store.apply_pending(&budget()).unwrap();
+
+    if with_other_membership {
+        db.execute_batch(&format!(
+            "INSERT INTO threads(id,instance_id,topic,goal,created_at,updated_at,journaled) VALUES ('other-member','34750f98bd59fcfc946da45aaabe933b','t','g',0,0,1); \
+             INSERT INTO memberships(thread_id,seat_id,episode,state,voluntary_state,joined_at) VALUES ('other-member','{0}',1,'joined','joined',0); \
+             INSERT INTO membership_intervals(thread_id,seat_id,episode,joined_seq) VALUES ('other-member','{0}',1,1);",
+            remote_seat.as_str()
+        ))
+        .unwrap();
+    }
+
+    // Open direct pair before remote auto-join arrives.
+    let pair = ensure_with(&store, "s1", remote_seat.as_str(), "open-pair", None).thread;
+    assert!(pending_auto_join(&db, &pair, &remote_seat).unwrap());
+
+    // Send --require-ack message to the unjoined remote seat.
+    let send = SendMessage {
+        priority: None,
+        delivery_mode: DeliveryMode::Ordinary,
+        thread: pair.clone(),
+        body: "ack me".into(),
+        direct_recipient: Some(remote_seat.clone()),
+        invited_recipients: vec![remote_seat.clone()],
+        deadline_millis: Some(500),
+        operation: OperationId::new("pair-ack-before-auto-join"),
+        claim: claim("s1"),
+        relays_user: false,
+        user_intent: None,
+    };
+    while let crate::ports::SendPreparationProgress::More { .. } = store
+        .prepare_send_step(
+            &send,
+            crate::ports::DurableWorkAdmission::new(16).unwrap(),
+            &budget(),
+        )
+        .unwrap()
+    {}
+    let hash = schema::canonical_digest(&crate::store::messages::send_payload(&send)).unwrap();
+    let msg_id = match store
+        .mutate(
+            PermitMutation::SendMessage(send),
+            permit(
+                "s1",
+                "pair-ack-before-auto-join",
+                ObligationRef::Control(pair.clone()),
+                hash,
+                100,
+            ),
+            &budget(),
+        )
+        .unwrap()
+    {
+        CommandResult::MessageSent(msg_id) => msg_id,
+        other => panic!("unexpected send result: {other:?}"),
+    };
+
+    // Background work lane materializes the send's logical receipt row so deadline due-scan sees it.
+    let work_job = format!("work:send:{}", msg_id.as_str());
+    loop {
+        let status: String = db
+            .query_row(
+                "SELECT status FROM work_jobs WHERE id=?1",
+                [&work_job],
+                |r| r.get(0),
+            )
+            .unwrap();
+        if status == "complete" {
+            break;
+        }
+        crate::store::materialization::advance_work(
+            &mut db,
+            &work_job,
+            crate::ports::DurableWorkAdmission::new(16).unwrap(),
+            &budget(),
+            store.context().clock(),
+        )
+        .unwrap();
+    }
+
+    // Deadline expires: scan_due creates receipt_state='pending' and open warning_conditions.
+    clock.0.store(1_000, std::sync::atomic::Ordering::SeqCst);
+    let mut cursor = ReceiptDueCursor::default();
+    let due = scan_due(store.context(), &mut db, 100, &mut cursor).unwrap();
+    assert_eq!(due.warnings, 1);
+    assert_eq!(
+        db.query_row(
+            "SELECT state FROM receipt_state WHERE seat_id=?1",
+            [remote_seat.as_str()],
+            |r| r.get::<_, String>(0)
+        )
+        .unwrap(),
+        "pending"
+    );
+    assert_eq!(
+        db.query_row(
+            "SELECT count(*) FROM warning_conditions WHERE thread_id=?1 AND condition_id=?2 AND clear_warning_id IS NULL",
+            params![pair.as_str(), remote_seat.as_str()],
+            |r| r.get::<_, i64>(0)
+        )
+        .unwrap(),
+        1
+    );
+
+    // Remote seat.retired arrives before remote_seat ever auto-joined pair.
+    clock.0.store(1_500, std::sync::atomic::Ordering::SeqCst);
+    remote_store
+        .context()
+        .execute_decision(
+            &mut remote_conn,
+            |_| Ok(()),
+            |tx, d, ()| {
+                crate::store::journal::author::<SeatRetired>(
+                    tx,
+                    remote_store.context(),
+                    d,
+                    &SeatRetiredPayload {
+                        seat: remote_seat.clone(),
+                        reason: RetireReason::Closed,
+                        retired_at: 1_500,
+                    },
+                )
+            },
+        )
+        .unwrap();
+    let retired_entry = remote_store
+        .serve(&remote_log, 3, BatchLimits::default(), &budget())
+        .unwrap();
+    assert!(matches!(
+        store.ingest(&remote_log, retired_entry, &budget()).unwrap(),
+        IngestOutcome::Stored { .. }
+    ));
+    store.apply_pending(&budget()).unwrap();
+
+    let job_id: String = db
+        .query_row(
+            "SELECT id FROM retirements WHERE seat_id=?1",
+            [remote_seat.as_str()],
+            |r| r.get(0),
+        )
+        .unwrap();
+    let job_id = RetirementJobId::new(job_id);
+    for _ in 0..16 {
+        let progress = advance_retirement(
+            store.context(),
+            &mut db,
+            job_id.clone(),
+            WorkAdmission::Background,
+            &budget(),
+        )
+        .unwrap();
+        if progress.complete {
+            break;
+        }
+    }
+
+    let pending_count: i64 = db
+        .query_row(
+            "SELECT count(*) FROM receipt_state WHERE seat_id=?1 AND state='pending'",
+            [remote_seat.as_str()],
+            |r| r.get(0),
+        )
+        .unwrap();
+    let receipt_state: String = db
+        .query_row(
+            "SELECT state FROM receipt_state WHERE seat_id=?1",
+            [remote_seat.as_str()],
+            |r| r.get(0),
+        )
+        .unwrap();
+    let open_warnings: i64 = db
+        .query_row(
+            "SELECT count(*) FROM warning_conditions WHERE thread_id=?1 AND condition_id=?2 AND clear_warning_id IS NULL",
+            params![pair.as_str(), remote_seat.as_str()],
+            |r| r.get(0),
+        )
+        .unwrap();
+    let audits: i64 = db
+        .query_row(
+            "SELECT count(*) FROM retirement_audits WHERE job_id=?1",
+            [job_id.as_str()],
+            |r| r.get(0),
+        )
+        .unwrap();
+    drop(remote_conn);
+    drop(remote_store);
+    drop(store);
+    drop(db);
+    let _ = std::fs::remove_file(remote_path);
+    let _ = std::fs::remove_file(path);
+    (pending_count, open_warnings, receipt_state, audits)
+}
+
+#[test]
+fn remote_pair_seat_retired_before_auto_join_settles_receipt_and_clears_warning() {
+    let (pending, open_warnings, state, audits) = run_unjoined_pair_retirement_scenario(false);
+    assert_eq!(
+        state, "recipient_retired",
+        "pending logical receipt on unjoined direct pair must settle to recipient_retired (pending={pending})"
+    );
+    assert_eq!(
+        open_warnings, 0,
+        "overdue receipt warning_conditions on unjoined direct pair must clear on retirement"
+    );
+    assert_eq!(
+        audits, 0,
+        "non-membership pair must not fabricate membership audit events"
+    );
+}
+
+#[test]
+fn remote_seat_with_other_membership_and_unjoined_pair_settles_both() {
+    let (_pending, open_warnings, state, audits) = run_unjoined_pair_retirement_scenario(true);
+    assert_eq!(state, "recipient_retired");
+    assert_eq!(open_warnings, 0);
+    assert_eq!(
+        audits, 1,
+        "only the membership thread receives an audit event"
+    );
+}

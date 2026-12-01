@@ -357,6 +357,29 @@ impl IncarnationsSink {
         self.state().requests.is_penalized(source, log, now)
     }
 
+    /// Whether any source known to advertise `key` is currently unpenalized.
+    pub fn has_usable_source(&self, key: &BranchKey) -> bool {
+        let now = self.now();
+        let st = self.state();
+        let Some(sources) = st.sources.get(key) else {
+            return false;
+        };
+        st.requests.has_usable_source(&key.log, sources, now)
+    }
+
+    /// Whether `key` currently has an outstanding request slot held.
+    pub fn has_outstanding(&self, key: &BranchKey) -> bool {
+        self.state().requests.outstanding(key).is_some()
+    }
+
+    /// Forget cached `Have` memos pointing to `(log, tip_counter, tip_hash)` so
+    /// an advertisement after recovery or penalty expiry can reopen it.
+    pub fn clear_tip_have_memo(&self, log: LogKey, tip_counter: u64, tip_hash: &str) {
+        self.state().have_memo.retain(|(_, l), (counter, head)| {
+            !(*l == log && *counter == tip_counter && head == tip_hash)
+        });
+    }
+
     /// The worker's 1 s timer: fail over requests unanswered for 30 s,
     /// queueing the new sends. Returns the branches left with no source.
     pub fn sweep(&self) -> Vec<BranchKey> {

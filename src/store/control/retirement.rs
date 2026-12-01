@@ -439,74 +439,97 @@ pub fn advance_retirement(
                     "select_thread" => {
                         let next: Option<i64> = tx.query_row("SELECT ordinal FROM memberships WHERE seat_id=?1 AND ordinal>?2 AND ordinal<=?3 ORDER BY ordinal LIMIT 1",
                             params![seat,thread_ordinal,high_water],|r|r.get(0)).optional().map_err(store_error)?;
-                        if let Some(next) = next { thread_ordinal=next; phase="invitations".into(); obligation_ordinal=0; }
-                        else { phase="complete".into(); }
-                    }
-                    "invitations" | "receipts" => {
-                        let thread: String = tx.query_row("SELECT thread_id FROM memberships WHERE ordinal=?1 AND seat_id=?2",
-                            params![thread_ordinal,seat],|r|r.get(0)).map_err(store_error)?;
-                        if phase == "invitations" {
-                            let next: Option<(i64,String)> = tx.query_row("SELECT i.ordinal,i.id FROM invitations i WHERE i.seat_id=?1 AND i.thread_id=?2 AND i.state='pending' AND i.ordinal>?3 AND NOT EXISTS (SELECT 1 FROM invitation_cancellations c WHERE c.invitation_id=i.id) AND NOT EXISTS(SELECT 1 FROM invitation_rejections rejection WHERE rejection.invitation_id=i.id) ORDER BY i.ordinal LIMIT 1",
-                                params![seat,thread,obligation_ordinal],|r|Ok((r.get(0)?,r.get(1)?))).optional().map_err(store_error)?;
-                            if let Some((ordinal,id)) = next {
-                                let invitation = InvitationId::new(id);
-                                let outcome = schema::record_overdue_if_pending(tx,&ObligationRef::Invitation(invitation.clone()),&TimeBasis::Retirement(job.clone()),at.utc)?;
-                                warnings += i64::from(outcome.inserted);
-                                tx.execute("UPDATE invitations SET state='recipient_retired',retired_at=?1 WHERE id=?2 AND state='pending'",
-                                    params![cutover,invitation.as_str()]).map_err(store_error)?;
-                                schema::clear_warning_condition_for_invitation(tx, invitation.as_str(), at.utc)?;
-                                obligation_ordinal=ordinal; retired+=1;
-                            } else { phase="receipts".into(); obligation_ordinal=0; }
+                        if let Some(next) = next {
+                            thread_ordinal = next;
+                            phase = "invitations".into();
+                            obligation_ordinal = 0;
+                        } else if has_non_membership_obligations(tx, &seat, high_water)? {
+                            thread_ordinal = 0;
+                            phase = "invitations".into();
+                            obligation_ordinal = 0;
                         } else {
-                            let next: Option<(i64,String)> = tx.query_row("SELECT ordinal,message_id FROM receipts WHERE seat_id=?1 AND thread_id=?2 AND state='pending' AND ack_required=1 AND ordinal>?3 ORDER BY ordinal LIMIT 1",
-                                params![seat,thread,obligation_ordinal],|r|Ok((r.get(0)?,r.get(1)?))).optional().map_err(store_error)?;
-                            if let Some((ordinal,id)) = next {
-                                let message = MessageId::new(id);
-                                let receipt = crate::store::effective::effective_receipt(tx,message.as_str(),&seat)?
-                                    .ok_or_else(||api_error(ErrorCode::StoreCorrupt,"physical receipt missing"))?;
-                                if receipt.state != crate::store::effective::EffectiveReceiptState::NotRequired {
-                                    let outcome = schema::record_overdue_if_pending(tx,&ObligationRef::Receipt { message:message.clone(),seat:SeatId::new(&seat) },&TimeBasis::Retirement(job.clone()),at.utc)?;
-                                    warnings += i64::from(outcome.inserted);
-                                    tx.execute("UPDATE receipts SET state='recipient_retired',retired_at=?1 WHERE message_id=?2 AND seat_id=?3 AND state='pending'",
-                                        params![cutover,message.as_str(),seat]).map_err(store_error)?;
-                                    schema::clear_warning_conditions_for_receipts(tx, &thread, &seat, at.utc)?;
-                                    retired+=1;
-                                }
-                                obligation_ordinal=ordinal;
-                            } else { phase="logical_receipts".into(); obligation_ordinal=0; }
+                            phase = "complete".into();
+                        }
+                    }
+                    "invitations" => {
+                        let scope = SettlementScope {
+                            seat: &seat,
+                            thread: active_membership_thread(
+                                tx,
+                                &seat,
+                                thread_ordinal,
+                                prior_total > 0 || units > 0,
+                            )?,
+                            high_water,
+                            job: &job,
+                            cutover,
+                            decided: at.utc,
+                        };
+                        if !settle_next_invitation(
+                            tx,
+                            &scope,
+                            &mut obligation_ordinal,
+                            &mut warnings,
+                            &mut retired,
+                        )? {
+                            phase = "receipts".into();
+                            obligation_ordinal = 0;
+                        }
+                    }
+                    "receipts" => {
+                        let scope = SettlementScope {
+                            seat: &seat,
+                            thread: active_membership_thread(
+                                tx,
+                                &seat,
+                                thread_ordinal,
+                                prior_total > 0 || units > 0,
+                            )?,
+                            high_water,
+                            job: &job,
+                            cutover,
+                            decided: at.utc,
+                        };
+                        if !settle_next_physical_receipt(
+                            tx,
+                            &scope,
+                            &mut obligation_ordinal,
+                            &mut warnings,
+                            &mut retired,
+                        )? {
+                            phase = "logical_receipts".into();
+                            obligation_ordinal = 0;
                         }
                     }
                     "logical_receipts" => {
-                        let thread:String=tx.query_row("SELECT thread_id FROM memberships WHERE ordinal=?1 AND seat_id=?2",
-                            params![thread_ordinal,seat],|r|r.get(0)).map_err(store_error)?;
-                        type NextColumns = Option<(i64,Option<String>,Option<i64>,Option<String>)>;
-                        let next:NextColumns=tx.query_row(
-                            "SELECT pr.ordinal,sm.message_id,sm.decision_seq,rs.state FROM prepared_recipients pr \
-                             LEFT JOIN send_manifests sm ON sm.preparation_id=pr.preparation_id \
-                             LEFT JOIN receipt_state rs ON rs.message_id=sm.message_id AND rs.seat_id=pr.seat_id \
-                             WHERE pr.seat_id=?1 AND pr.thread_id=?2 AND pr.ack_required=1 AND pr.ordinal>?3 ORDER BY pr.ordinal LIMIT 1",
-                            params![seat,thread,obligation_ordinal],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?)))
-                            .optional().map_err(store_error)?;
-                        if let Some((ordinal,message,send_seq,state))=next {
-                            obligation_ordinal=ordinal;
-                            let cutover_seq:i64=tx.query_row("SELECT retired_seq FROM seats WHERE id=?1",[&seat],|r|r.get(0)).map_err(store_error)?;
-                            if let (Some(message),Some(send_seq))=(message,send_seq)
-                                && send_seq<cutover_seq && state.as_deref().is_none_or(|status|status=="pending") {
-                                    let message=MessageId::new(message);
-                                    let receipt=crate::store::effective::effective_receipt(tx,message.as_str(),&seat)?
-                                        .ok_or_else(||api_error(ErrorCode::StoreCorrupt,"published recipient lacks logical receipt"))?;
-                                    if receipt.state != crate::store::effective::EffectiveReceiptState::NotRequired {
-                                        let outcome=schema::record_overdue_if_pending(tx,&ObligationRef::Receipt {message:message.clone(),seat:SeatId::new(&seat)},
-                                            &TimeBasis::Retirement(job.clone()),at.utc)?;
-                                        warnings+=i64::from(outcome.inserted);
-                                        tx.execute("INSERT INTO receipt_state(message_id,seat_id,state,available_at,deadline_at,retired_at) VALUES (?1,?2,'recipient_retired',?3,?4,?5) \
-                                            ON CONFLICT(message_id,seat_id) DO UPDATE SET state='recipient_retired',available_at=COALESCE(receipt_state.available_at,excluded.available_at),deadline_at=COALESCE(receipt_state.deadline_at,excluded.deadline_at),retired_at=excluded.retired_at WHERE receipt_state.state='pending'",
-                                            params![message.as_str(),seat,receipt.available_at,receipt.deadline_at,cutover]).map_err(store_error)?;
-                                        schema::clear_warning_conditions_for_receipts(tx, &thread, &seat, at.utc)?;
-                                        retired+=1;
-                                    }
-                                }
-                        } else {phase="audit".into();obligation_ordinal=0;}
+                        let scope = SettlementScope {
+                            seat: &seat,
+                            thread: active_membership_thread(
+                                tx,
+                                &seat,
+                                thread_ordinal,
+                                prior_total > 0 || units > 0,
+                            )?,
+                            high_water,
+                            job: &job,
+                            cutover,
+                            decided: at.utc,
+                        };
+                        if !settle_next_logical_receipt(
+                            tx,
+                            &scope,
+                            &mut obligation_ordinal,
+                            &mut warnings,
+                            &mut retired,
+                        )? {
+                            phase = if thread_ordinal == 0 {
+                                "complete"
+                            } else {
+                                "audit"
+                            }
+                            .into();
+                            obligation_ordinal = 0;
+                        }
                     }
                     "audit" => {
                         let thread: String = tx.query_row("SELECT thread_id FROM memberships WHERE ordinal=?1 AND seat_id=?2",
@@ -573,4 +596,271 @@ fn bounded_retirement_diagnostic(detail: &str) -> String {
         text.truncate(text.floor_char_boundary(MAX_LAST_ERROR_BYTES));
     }
     text
+}
+
+struct SettlementScope<'a> {
+    seat: &'a str,
+    thread: Option<String>,
+    high_water: i64,
+    job: &'a RetirementJobId,
+    cutover: i64,
+    decided: UtcMillis,
+}
+
+fn active_membership_thread(
+    tx: &Transaction<'_>,
+    seat: &str,
+    thread_ordinal: i64,
+    non_membership_entered: bool,
+) -> Result<Option<String>, ApiError> {
+    // Only jobs that already advanced past `select_thread` (`processed_units > 0`)
+    // enter the trailing non-membership sweep; a forged row starting directly in
+    // a later phase with `thread_ordinal == 0` must still fail with `StoreCorrupt`.
+    if thread_ordinal == 0 && non_membership_entered {
+        return Ok(None);
+    }
+    tx.query_row(
+        "SELECT thread_id FROM memberships WHERE ordinal=?1 AND seat_id=?2",
+        params![thread_ordinal, seat],
+        |r| r.get(0),
+    )
+    .map(Some)
+    .map_err(store_error)
+}
+
+/// Whether `seat` holds any unsettled invitations or ACK receipts on threads
+/// without a membership row in `1..=high_water` (e.g. a direct-pair remote seat
+/// whose auto-join never replicated before retirement arrived).
+fn has_non_membership_obligations(
+    tx: &Transaction<'_>,
+    seat: &str,
+    high_water: i64,
+) -> Result<bool, ApiError> {
+    tx.query_row(
+        "SELECT EXISTS(\
+            SELECT 1 FROM invitations i \
+            WHERE i.seat_id=?1 AND i.state='pending' \
+              AND NOT EXISTS(SELECT 1 FROM invitation_cancellations c WHERE c.invitation_id=i.id) \
+              AND NOT EXISTS(SELECT 1 FROM invitation_rejections r WHERE r.invitation_id=i.id) \
+              AND NOT EXISTS(SELECT 1 FROM memberships m WHERE m.seat_id=?1 AND m.thread_id=i.thread_id AND m.ordinal<=?2)\
+        ) OR EXISTS(\
+            SELECT 1 FROM receipts r \
+            WHERE r.seat_id=?1 AND r.state='pending' AND r.ack_required=1 \
+              AND NOT EXISTS(SELECT 1 FROM memberships m WHERE m.seat_id=?1 AND m.thread_id=r.thread_id AND m.ordinal<=?2)\
+        ) OR EXISTS(\
+            SELECT 1 FROM prepared_recipients pr \
+            JOIN send_manifests sm ON sm.preparation_id=pr.preparation_id \
+            LEFT JOIN receipt_state rs ON rs.message_id=sm.message_id AND rs.seat_id=pr.seat_id \
+            WHERE pr.seat_id=?1 AND pr.ack_required=1 \
+              AND sm.decision_seq<(SELECT retired_seq FROM seats WHERE id=?1) \
+              AND (rs.state IS NULL OR rs.state='pending') \
+              AND NOT EXISTS(SELECT 1 FROM memberships m WHERE m.seat_id=?1 AND m.thread_id=pr.thread_id AND m.ordinal<=?2)\
+        )",
+        params![seat, high_water],
+        |r| r.get(0),
+    )
+    .map_err(store_error)
+}
+
+fn settle_next_invitation(
+    tx: &Transaction<'_>,
+    scope: &SettlementScope<'_>,
+    obligation_ordinal: &mut i64,
+    warnings: &mut i64,
+    retired: &mut i64,
+) -> Result<bool, ApiError> {
+    let next: Option<(i64, String)> = match scope.thread.as_deref() {
+        Some(thread) => tx
+            .query_row(
+                "SELECT i.ordinal,i.id FROM invitations i WHERE i.seat_id=?1 AND i.thread_id=?2 AND i.state='pending' AND i.ordinal>?3 \
+                 AND NOT EXISTS(SELECT 1 FROM invitation_cancellations c WHERE c.invitation_id=i.id) \
+                 AND NOT EXISTS(SELECT 1 FROM invitation_rejections rejection WHERE rejection.invitation_id=i.id) \
+                 ORDER BY i.ordinal LIMIT 1",
+                params![scope.seat, thread, *obligation_ordinal],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()
+            .map_err(store_error)?,
+        None => tx
+            .query_row(
+                "SELECT i.ordinal,i.id FROM invitations i WHERE i.seat_id=?1 \
+                 AND NOT EXISTS(SELECT 1 FROM memberships m WHERE m.seat_id=?1 AND m.thread_id=i.thread_id AND m.ordinal<=?2) \
+                 AND i.state='pending' AND i.ordinal>?3 \
+                 AND NOT EXISTS(SELECT 1 FROM invitation_cancellations c WHERE c.invitation_id=i.id) \
+                 AND NOT EXISTS(SELECT 1 FROM invitation_rejections rejection WHERE rejection.invitation_id=i.id) \
+                 ORDER BY i.ordinal LIMIT 1",
+                params![scope.seat, scope.high_water, *obligation_ordinal],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()
+            .map_err(store_error)?,
+    };
+    let Some((ordinal, id)) = next else {
+        return Ok(false);
+    };
+    let invitation = InvitationId::new(id);
+    let outcome = schema::record_overdue_if_pending(
+        tx,
+        &ObligationRef::Invitation(invitation.clone()),
+        &TimeBasis::Retirement(scope.job.clone()),
+        scope.decided,
+    )?;
+    *warnings += i64::from(outcome.inserted);
+    tx.execute(
+        "UPDATE invitations SET state='recipient_retired',retired_at=?1 WHERE id=?2 AND state='pending'",
+        params![scope.cutover, invitation.as_str()],
+    )
+    .map_err(store_error)?;
+    schema::clear_warning_condition_for_invitation(tx, invitation.as_str(), scope.decided)?;
+    *obligation_ordinal = ordinal;
+    *retired += 1;
+    Ok(true)
+}
+
+fn settle_next_physical_receipt(
+    tx: &Transaction<'_>,
+    scope: &SettlementScope<'_>,
+    obligation_ordinal: &mut i64,
+    warnings: &mut i64,
+    retired: &mut i64,
+) -> Result<bool, ApiError> {
+    let next: Option<(i64, String, String)> = match scope.thread.as_deref() {
+        Some(thread) => tx
+            .query_row(
+                "SELECT ordinal,message_id,thread_id FROM receipts WHERE seat_id=?1 AND thread_id=?2 AND state='pending' AND ack_required=1 AND ordinal>?3 ORDER BY ordinal LIMIT 1",
+                params![scope.seat, thread, *obligation_ordinal],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .optional()
+            .map_err(store_error)?,
+        None => tx
+            .query_row(
+                "SELECT r.ordinal,r.message_id,r.thread_id FROM receipts r WHERE r.seat_id=?1 \
+                 AND NOT EXISTS(SELECT 1 FROM memberships m WHERE m.seat_id=?1 AND m.thread_id=r.thread_id AND m.ordinal<=?2) \
+                 AND r.state='pending' AND r.ack_required=1 AND r.ordinal>?3 ORDER BY r.ordinal LIMIT 1",
+                params![scope.seat, scope.high_water, *obligation_ordinal],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .optional()
+            .map_err(store_error)?,
+    };
+    let Some((ordinal, id, row_thread)) = next else {
+        return Ok(false);
+    };
+    let message = MessageId::new(id);
+    let receipt = crate::store::effective::effective_receipt(tx, message.as_str(), scope.seat)?
+        .ok_or_else(|| api_error(ErrorCode::StoreCorrupt, "physical receipt missing"))?;
+    if receipt.state != crate::store::effective::EffectiveReceiptState::NotRequired {
+        let outcome = schema::record_overdue_if_pending(
+            tx,
+            &ObligationRef::Receipt {
+                message: message.clone(),
+                seat: SeatId::new(scope.seat),
+            },
+            &TimeBasis::Retirement(scope.job.clone()),
+            scope.decided,
+        )?;
+        *warnings += i64::from(outcome.inserted);
+        tx.execute(
+            "UPDATE receipts SET state='recipient_retired',retired_at=?1 WHERE message_id=?2 AND seat_id=?3 AND state='pending'",
+            params![scope.cutover, message.as_str(), scope.seat],
+        )
+        .map_err(store_error)?;
+        schema::clear_warning_conditions_for_receipts(tx, &row_thread, scope.seat, scope.decided)?;
+        *retired += 1;
+    }
+    *obligation_ordinal = ordinal;
+    Ok(true)
+}
+
+fn settle_next_logical_receipt(
+    tx: &Transaction<'_>,
+    scope: &SettlementScope<'_>,
+    obligation_ordinal: &mut i64,
+    warnings: &mut i64,
+    retired: &mut i64,
+) -> Result<bool, ApiError> {
+    type NextColumns = Option<(i64, Option<String>, Option<i64>, Option<String>, String)>;
+    let next: NextColumns = match scope.thread.as_deref() {
+        Some(thread) => tx
+            .query_row(
+                "SELECT pr.ordinal,sm.message_id,sm.decision_seq,rs.state,pr.thread_id FROM prepared_recipients pr \
+                 LEFT JOIN send_manifests sm ON sm.preparation_id=pr.preparation_id \
+                 LEFT JOIN receipt_state rs ON rs.message_id=sm.message_id AND rs.seat_id=pr.seat_id \
+                 WHERE pr.seat_id=?1 AND pr.thread_id=?2 AND pr.ack_required=1 AND pr.ordinal>?3 ORDER BY pr.ordinal LIMIT 1",
+                params![scope.seat, thread, *obligation_ordinal],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+            )
+            .optional()
+            .map_err(store_error)?,
+        None => tx
+            .query_row(
+                "SELECT pr.ordinal,sm.message_id,sm.decision_seq,rs.state,pr.thread_id FROM prepared_recipients pr \
+                 LEFT JOIN send_manifests sm ON sm.preparation_id=pr.preparation_id \
+                 LEFT JOIN receipt_state rs ON rs.message_id=sm.message_id AND rs.seat_id=pr.seat_id \
+                 WHERE pr.seat_id=?1 \
+                   AND NOT EXISTS(SELECT 1 FROM memberships m WHERE m.seat_id=?1 AND m.thread_id=pr.thread_id AND m.ordinal<=?2) \
+                   AND pr.ack_required=1 AND pr.ordinal>?3 ORDER BY pr.ordinal LIMIT 1",
+                params![scope.seat, scope.high_water, *obligation_ordinal],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+            )
+            .optional()
+            .map_err(store_error)?,
+    };
+    let Some((ordinal, message, send_seq, state, row_thread)) = next else {
+        return Ok(false);
+    };
+    *obligation_ordinal = ordinal;
+    let cutover_seq: i64 = tx
+        .query_row(
+            "SELECT retired_seq FROM seats WHERE id=?1",
+            [scope.seat],
+            |r| r.get(0),
+        )
+        .map_err(store_error)?;
+    if let (Some(message), Some(send_seq)) = (message, send_seq)
+        && send_seq < cutover_seq
+        && state.as_deref().is_none_or(|status| status == "pending")
+    {
+        let message = MessageId::new(message);
+        let receipt = crate::store::effective::effective_receipt(tx, message.as_str(), scope.seat)?
+            .ok_or_else(|| {
+                api_error(
+                    ErrorCode::StoreCorrupt,
+                    "published recipient lacks logical receipt",
+                )
+            })?;
+        if receipt.state != crate::store::effective::EffectiveReceiptState::NotRequired {
+            let outcome = schema::record_overdue_if_pending(
+                tx,
+                &ObligationRef::Receipt {
+                    message: message.clone(),
+                    seat: SeatId::new(scope.seat),
+                },
+                &TimeBasis::Retirement(scope.job.clone()),
+                scope.decided,
+            )?;
+            *warnings += i64::from(outcome.inserted);
+            tx.execute(
+                "INSERT INTO receipt_state(message_id,seat_id,state,available_at,deadline_at,retired_at) VALUES (?1,?2,'recipient_retired',?3,?4,?5) \
+                 ON CONFLICT(message_id,seat_id) DO UPDATE SET state='recipient_retired',available_at=COALESCE(receipt_state.available_at,excluded.available_at),deadline_at=COALESCE(receipt_state.deadline_at,excluded.deadline_at),retired_at=excluded.retired_at WHERE receipt_state.state='pending'",
+                params![
+                    message.as_str(),
+                    scope.seat,
+                    receipt.available_at,
+                    receipt.deadline_at,
+                    scope.cutover
+                ],
+            )
+            .map_err(store_error)?;
+            schema::clear_warning_conditions_for_receipts(
+                tx,
+                &row_thread,
+                scope.seat,
+                scope.decided,
+            )?;
+            *retired += 1;
+        }
+    }
+    Ok(true)
 }

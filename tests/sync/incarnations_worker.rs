@@ -2021,3 +2021,196 @@ fn reissue_pass_reports_opaque_entries_once() {
     );
     assert_eq!(w.a.reissues(), 2, "the opaque entry is never re-issued");
 }
+
+// ---- ht-7ikn: unavailable branches clear OwnHistoryHold --------------------
+
+#[test]
+fn branch_none_from_last_source_marks_unavailable_clears_hold_and_revives_on_new_source() {
+    let mut w = world();
+    let mut core = w.a.core();
+    let (s1, s2) = (peer(11), peer(12));
+    w.a.sink.enqueue(w.owner_fork(s1));
+    core.work();
+    w.a.sink.on_branch(s1, w.b3_reply());
+    core.work();
+    assert!(!w.a.hold.active(w.a.now()));
+    w.a.sink.outbox();
+
+    w.a.sink.on_have(s1, true, &w.have(4, &w.b4.hash), &[]);
+    core.work();
+    w.a.sink.outbox();
+    prove_b4_tip(&w, &mut core, s1);
+    assert!(w.a.hold.active(w.a.now()));
+    let sends = w.a.sink.outbox().sends;
+    assert_eq!(sends.len(), 1, "b4 pull requested from s1: {sends:?}");
+    assert_eq!(sends[0].0, s1);
+
+    // Last usable source replies branch_none: branch goes unavailable and releases hold.
+    w.a.sink.on_branch(s1, none_reply(&w.log, &w.b4.hash));
+    core.work();
+    assert_eq!(
+        w.a.count("SELECT COUNT(*) FROM sync_branches WHERE tip_counter=4 AND state='unavailable'"),
+        1,
+        "branch must become unavailable when its only source has none"
+    );
+    assert!(
+        !w.a.hold.active(w.a.now()),
+        "OwnHistoryHold must clear once no pulling branches remain"
+    );
+    assert!(w.a.sink.is_penalized(s1, w.log));
+    w.a.sink.outbox();
+
+    // Penalized source re-sending Have must not reopen unavailable branch or re-arm hold.
+    w.a.sink.on_have(s1, true, &w.have(4, &w.b4.hash), &[]);
+    core.work();
+    assert!(w.a.sink.outbox().sends.is_empty());
+    assert_eq!(
+        w.a.count("SELECT COUNT(*) FROM sync_branches WHERE tip_counter=4 AND state='unavailable'"),
+        1
+    );
+    assert!(!w.a.hold.active(w.a.now()));
+
+    // Across restart, unavailable branch must not re-arm OwnHistoryHold.
+    w.a.restart_sink();
+    let mut core2 = w.a.core();
+    core2.start();
+    assert!(
+        !w.a.hold.active(w.a.now()),
+        "unavailable branch must not re-arm hold on restart"
+    );
+    assert_eq!(
+        w.a.count("SELECT COUNT(*) FROM sync_branches WHERE tip_counter=4 AND state='unavailable'"),
+        1
+    );
+
+    // Later advertisement from a fresh peer reopens the branch via upsert_branch_tip.
+    w.a.sink.on_have(s2, true, &w.have(4, &w.b4.hash), &[]);
+    core2.work();
+    w.a.sink.outbox();
+    prove_b4_tip(&w, &mut core2, s2);
+    assert_eq!(
+        w.a.count("SELECT COUNT(*) FROM sync_branches WHERE tip_counter=4 AND state='pulling'"),
+        1,
+        "advertising peer should reopen unavailable branch to pulling"
+    );
+    assert!(w.a.hold.active(w.a.now()));
+    let sends = w.a.sink.outbox().sends;
+    assert_eq!(sends.len(), 1);
+    assert_eq!(sends[0].0, s2);
+
+    w.a.sink.on_branch(
+        s2,
+        BranchReply::Entries {
+            node: w.log.node,
+            inc: w.log.incarnation,
+            tip_hash: hex(&w.b4.hash),
+            entries: vec![WireItem::from(&w.b3), WireItem::from(&w.b4)],
+            more: false,
+        },
+    );
+    core2.work();
+    assert_eq!(
+        w.a.count("SELECT COUNT(*) FROM sync_branches WHERE tip_counter=4 AND state='complete'"),
+        1
+    );
+    assert!(!w.a.hold.active(w.a.now()));
+}
+
+#[test]
+fn timeouts_exhausted_marks_branch_unavailable_and_clears_hold() {
+    let mut w = world();
+    let mut core = w.a.core();
+    let s1 = peer(11);
+    w.a.sink.enqueue(w.owner_fork(s1));
+    core.work();
+    assert!(w.a.hold.active(w.a.now()));
+    assert_eq!(w.a.sink.outbox().sends, vec![(s1, w.b3_want())]);
+
+    // First two 30 s timeouts retry, keeping the branch pulling.
+    for round in 1..=2 {
+        w.a.advance(30_000);
+        core.tick();
+        assert_eq!(
+            w.a.count("SELECT COUNT(*) FROM sync_branches WHERE state='pulling'"),
+            1,
+            "still pulling after timeout round {round}"
+        );
+        assert!(w.a.hold.active(w.a.now()));
+        assert_eq!(w.a.sink.outbox().sends, vec![(s1, w.b3_want())]);
+    }
+
+    // Third timeout exhausts retries -> unavailable + hold cleared.
+    w.a.advance(30_000);
+    core.tick();
+    assert_eq!(
+        w.a.count("SELECT COUNT(*) FROM sync_branches WHERE state='unavailable'"),
+        1,
+        "branch should become unavailable after bounded timeout retries"
+    );
+    assert!(
+        !w.a.hold.active(w.a.now()),
+        "hold must clear when pulling branch exhausts retries"
+    );
+    assert!(w.a.sink.outbox().sends.is_empty());
+
+    // Restart stays quiet with no hold.
+    w.a.restart_sink();
+    let mut core2 = w.a.core();
+    core2.start();
+    assert!(!w.a.hold.active(w.a.now()));
+}
+
+#[test]
+fn orphaned_pulling_branch_without_source_becomes_unavailable_after_5m_and_on_late_restart() {
+    // Live worker without any advertising source gives up after 5 minutes.
+    let mut w = world();
+    let s = peer(11);
+    let proof = w.proof();
+    w.a.quantum(|tx, ctx, d| store::owner_rotate(tx, ctx, d, &proof, Some(s)));
+    w.a.restart_sink();
+    let mut core = w.a.core();
+    core.start();
+    assert!(w.a.hold.active(w.a.now()));
+    assert_eq!(
+        w.a.count("SELECT COUNT(*) FROM sync_branches WHERE state='pulling'"),
+        1
+    );
+
+    w.a.advance(299_000);
+    core.tick();
+    assert!(
+        w.a.hold.active(w.a.now()),
+        "still pulling just before 5 min"
+    );
+    assert_eq!(
+        w.a.count("SELECT COUNT(*) FROM sync_branches WHERE state='pulling'"),
+        1
+    );
+
+    w.a.advance(1_000);
+    core.tick();
+    assert_eq!(
+        w.a.count("SELECT COUNT(*) FROM sync_branches WHERE state='unavailable'"),
+        1,
+        "orphaned pulling branch without sources must transition to unavailable at 5 min"
+    );
+    assert!(!w.a.hold.active(w.a.now()));
+
+    // Restart 5+ minutes after branch creation transitions stale pulling row before arming hold.
+    let mut w2 = world();
+    let proof2 = w2.proof();
+    w2.a.quantum(|tx, ctx, d| store::owner_rotate(tx, ctx, d, &proof2, Some(s)));
+    w2.a.advance(300_000);
+    w2.a.restart_sink();
+    let mut core2 = w2.a.core();
+    core2.start();
+    assert_eq!(
+        w2.a.count("SELECT COUNT(*) FROM sync_branches WHERE state='unavailable'"),
+        1,
+        "stale pulling branch must become unavailable on restart"
+    );
+    assert!(
+        !w2.a.hold.active(w2.a.now()),
+        "stale pulling branch must not arm hold on restart"
+    );
+}

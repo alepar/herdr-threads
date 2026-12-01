@@ -38,7 +38,7 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
-use super::requests::BranchKey;
+use super::requests::{BranchKey, PENALTY_MS};
 use super::sink::{IncarnationsSink, Job};
 use super::{Classified, Proof, classify_pair};
 use crate::node::NodeUuid;
@@ -81,6 +81,13 @@ const MAX_ADVERTISED_SOURCES: usize = 256;
 /// Most peer heads of the active self log remembered, and per source.
 const MAX_ACTIVE_HEADS: usize = 64;
 const MAX_ACTIVE_HEADS_PER_SOURCE: usize = 8;
+/// Consecutive full timeout rounds (`sweep` exhausting every source) before a
+/// `pulling` branch is marked `unavailable`.
+const MAX_BRANCH_TIMEOUT_ATTEMPTS: u32 = 3;
+/// How long a `pulling` branch with no known advertising source stays
+/// `pulling` before transitioning to `unavailable` (matches the 5-minute
+/// own-history hold cap).
+const NO_SOURCE_UNAVAILABLE_MS: u64 = 300_000;
 /// How long (ms) an own log a peer advertises may hold a `Restore` back while
 /// its genesis (which no peer can forge) has not arrived. A `Have` is unsigned.
 const OWN_CLAIM_PROOF_MS: u64 = 10_000;
@@ -198,6 +205,10 @@ struct Core {
     watch_own: BTreeSet<LogKey>,
     /// Peers' heads of the active self log beyond this node's head.
     active_heads: BTreeMap<(NodeUuid, LogKey), (u64, [u8; 32])>,
+    /// Consecutive full timeout cycles (`sweep` exhausted) per branch key.
+    branch_timeouts: BTreeMap<BranchKey, u32>,
+    /// First monotonic instant at which a `pulling` branch had no known source.
+    no_source_since: BTreeMap<BranchKey, MonoInstant>,
     reissue_due: bool,
     reissue_waiting: usize,
     /// Opaque-entry counts per own log the re-issue line already reported.
@@ -240,6 +251,8 @@ impl Core {
             advertised_own: BTreeMap::new(),
             watch_own: BTreeSet::new(),
             active_heads: BTreeMap::new(),
+            branch_timeouts: BTreeMap::new(),
+            no_source_since: BTreeMap::new(),
             reissue_due: false,
             reissue_waiting: 0,
             cannot_reissue_logged: BTreeMap::new(),
@@ -319,26 +332,36 @@ impl Core {
     // ---- Start, timer and the work loop ------------------------------------
 
     /// The worker's first pass: re-run the re-issue, re-derive the evidence
-    /// and the pulls from the store.
+    /// and the pulls from the store (expiring stale source-less pulls before
+    /// arming the own-history `Branches` hold).
     fn start(&mut self) {
         self.reissue_due = true;
         self.evidence_due = true;
         self.restore_derive_due = true;
         let r = self
-            .refresh_branches_flag()
-            .and_then(|()| self.schedule_pulls());
+            .schedule_pulls()
+            .and_then(|()| self.refresh_branches_flag());
         self.soft(r);
         self.work();
     }
 
-    /// The 1 s timer: fail over unanswered requests, send due pulls, notice
-    /// own geneses that arrived, re-arm the re-issue while candidates wait.
+    /// The 1 s timer: fail over unanswered requests, expire exhausted
+    /// branches, send due pulls, notice own geneses that arrived, and re-arm
+    /// the re-issue while candidates wait.
     fn tick(&mut self) {
-        for key in self.d.sink.sweep() {
-            self.probes.remove(&key);
+        let exhausted = self.d.sink.sweep();
+        let mut r = Ok(());
+        for key in exhausted {
+            let probe = self.probes.remove(&key);
+            if matches!(probe, None | Some(Probe::TipProof))
+                && let Err(e) = self.on_branch_timeout(&key)
+            {
+                r = Err(e);
+                break;
+            }
         }
-        let r = self
-            .poll_own_genesis()
+        let r = r
+            .and_then(|()| self.poll_own_genesis())
             .and_then(|()| self.schedule_pulls())
             .and_then(|()| self.retry_remembered_heads());
         self.soft(r);
@@ -884,6 +907,12 @@ impl Core {
     ) -> Result<(), ApiError> {
         match rotation {
             Rotation::Forked { fork, .. } => {
+                let key = BranchKey {
+                    log,
+                    tip_hash: hex_encode(&conflicting.hash()),
+                };
+                self.branch_timeouts.remove(&key);
+                self.no_source_since.remove(&key);
                 if let Some(source) = source {
                     self.d
                         .sink
@@ -1027,6 +1056,9 @@ impl Core {
         counter: u64,
         head: [u8; 32],
     ) -> Result<bool, ApiError> {
+        if self.d.sink.is_penalized(source, log) {
+            return Ok(false);
+        }
         let hash = hex_encode(&head);
         self.d.sink.note_tip_source(log, &hash, source);
         if self.local_entry(&log, counter, head)?.is_some() {
@@ -1128,8 +1160,18 @@ impl Core {
     /// Records a signed branch tip of a frozen own log, starts its pull and
     /// turns the own-history `Branches` hold on while it pulls.
     fn record_tip(&mut self, log: LogKey, counter: u64, hash: [u8; 32]) -> Result<(), ApiError> {
-        quantum!(self, |tx, _ctx, _decision| store::upsert_branch_tip(
-            tx, &log, counter, hash
+        let key = BranchKey {
+            log,
+            tip_hash: hex_encode(&hash),
+        };
+        self.branch_timeouts.remove(&key);
+        self.no_source_since.remove(&key);
+        quantum!(self, |tx, _ctx, decision| store::upsert_branch_tip_at(
+            tx,
+            &log,
+            counter,
+            hash,
+            decision.utc
         ));
         self.refresh_branches_flag()?;
         self.schedule_pulls()
@@ -1253,10 +1295,13 @@ impl Core {
         let (entries, more) = match reply {
             BranchReply::None { .. } => {
                 // The source no longer holds the branch: avoid it for the log;
-                // the next pull goes to another source.
+                // move to another source or mark unavailable if none remains.
+                let probe = self.probes.remove(&key);
                 self.d.sink.penalize(source, key.log);
-                self.probes.remove(&key);
                 self.d.sink.clear_request(&key);
+                if matches!(probe, None | Some(Probe::TipProof)) {
+                    self.fail_branch_by_key(&key, "peer does not hold branch")?;
+                }
                 return self.schedule_pulls();
             }
             BranchReply::Entries { entries, more, .. } => (entries, *more),
@@ -1266,8 +1311,8 @@ impl Core {
             .map(|item| item.clone().into_stored())
             .collect();
         let Ok(entries) = decoded else {
+            let probe = self.probes.remove(&key);
             self.d.sink.penalize(source, key.log);
-            self.probes.remove(&key);
             self.log(&format!(
                 "sync: branch reply for {}/{} from {} is malformed",
                 uuid8(&key.log.node),
@@ -1275,16 +1320,21 @@ impl Core {
                 uuid8(&source)
             ));
             self.d.sink.clear_request(&key);
+            if matches!(probe, None | Some(Probe::TipProof)) {
+                self.fail_branch_by_key(&key, "malformed branch reply")?;
+            }
             return self.schedule_pulls();
         };
         match self.probes.get(&key).cloned() {
             Some(probe) => {
                 let is_tip_proof = matches!(probe, Probe::TipProof);
-                self.on_probe(probe, source, want, &key, &entries)?;
+                let unproven_tip = self.on_probe(probe, source, want, &key, &entries)?;
                 self.probes.remove(&key);
                 // The reply is handled: the branch may be requested again.
                 self.d.sink.clear_request(&key);
-                if is_tip_proof {
+                if unproven_tip {
+                    self.fail_branch_by_key(&key, "peer failed to prove branch tip")?;
+                } else if is_tip_proof {
                     // The probe held the tip's request slot while the proven
                     // tip's pull was scheduled: schedule it again.
                     self.schedule_pulls()?;
@@ -1302,10 +1352,10 @@ impl Core {
         want: &BranchWant,
         key: &BranchKey,
         entries: &[StoredEntry],
-    ) -> Result<(), ApiError> {
+    ) -> Result<bool, ApiError> {
         let log = key.log;
         let Some(tip_hash) = hex_decode::<32>(&key.tip_hash) else {
-            return Ok(());
+            return Ok(false);
         };
         match probe {
             Probe::RestoreEntry => {
@@ -1317,11 +1367,11 @@ impl Core {
                     };
                     self.admit(job);
                 }
-                Ok(())
+                Ok(false)
             }
             Probe::TipProof => {
                 let Some(meta) = self.meta(&log)? else {
-                    return Ok(());
+                    return Ok(false);
                 };
                 let proven = entries.iter().any(|e| {
                     e.log() == log
@@ -1334,12 +1384,12 @@ impl Core {
                     // is recorded, and the memo keeps the claim from being
                     // probed again.
                     self.d.sink.penalize(source, log);
-                    return Ok(());
+                    return Ok(true);
                 }
                 if meta.own && meta.state == LogState::Frozen {
                     self.record_tip(log, want.tip.counter, tip_hash)?;
                 }
-                Ok(())
+                Ok(false)
             }
             Probe::Mismatch | Probe::ForkSide { .. } => {
                 let Some(theirs) = entries
@@ -1347,21 +1397,23 @@ impl Core {
                     .find(|e| e.counter() == want.tip.counter && e.hash() == tip_hash)
                 else {
                     self.d.sink.penalize(source, log);
-                    return Ok(());
+                    return Ok(false);
                 };
                 match probe {
                     Probe::ForkSide { fork, mut got } => {
                         got.push(theirs.clone());
-                        self.resolve_fork(source, &fork, got)
+                        self.resolve_fork(source, &fork, got)?;
+                        Ok(false)
                     }
                     _ => {
                         let Some(meta) = self.meta(&log)? else {
-                            return Ok(());
+                            return Ok(false);
                         };
                         let Some(mine) = self.local_main_entry(&log, want.tip.counter)? else {
-                            return Ok(());
+                            return Ok(false);
                         };
-                        self.act_on_pair(log, &meta, &mine, theirs, source)
+                        self.act_on_pair(log, &meta, &mine, theirs, source)?;
+                        Ok(false)
                     }
                 }
             }
@@ -1394,7 +1446,7 @@ impl Core {
         entries: &[StoredEntry],
         more: bool,
     ) -> Result<(), ApiError> {
-        let Some((branch_ix, next_from)) = self.find_branch(key)? else {
+        let Some((branch_ix, next_from, tip_counter)) = self.find_branch(key)? else {
             self.d.sink.clear_request(key);
             return Ok(());
         };
@@ -1409,18 +1461,41 @@ impl Core {
             return self.schedule_pulls();
         }
         let stored: Vec<StoredEntry> = entries.to_vec();
-        let verdict = quantum!(self, |tx, _ctx, _decision| store::branch_progress(
-            tx, branch_ix, source, &stored, more
+        let verdict = quantum!(self, |tx, _ctx, decision| store::branch_progress_at(
+            tx,
+            branch_ix,
+            source,
+            &stored,
+            more,
+            decision.utc
         ));
         match verdict {
-            BranchVerdict::Progress { short, .. } => {
+            BranchVerdict::Progress {
+                short, complete, ..
+            } => {
+                self.branch_timeouts.remove(key);
+                self.no_source_since.remove(key);
                 self.reissue_due = true;
                 if short {
-                    // The source held less than the tip: ask another one.
+                    // The source held less than the tip: ask another one, or
+                    // transition to unavailable when no source remains.
                     self.d.sink.penalize(source, key.log);
+                    if !complete && !self.d.sink.has_usable_source(key) {
+                        self.persist_branch_failure(
+                            branch_ix,
+                            key,
+                            tip_counter,
+                            "source held partial branch; no usable source left",
+                            false,
+                            true,
+                        )?;
+                    }
                 }
             }
-            BranchVerdict::NeedsEarlier { .. } => {}
+            BranchVerdict::NeedsEarlier { .. } => {
+                self.branch_timeouts.remove(key);
+                self.no_source_since.remove(key);
+            }
             BranchVerdict::Corrupt { reason } => {
                 self.d.sink.penalize(source, key.log);
                 self.log(&format!(
@@ -1429,6 +1504,9 @@ impl Core {
                     key.log.incarnation,
                     uuid8(&source)
                 ));
+                if !self.d.sink.has_usable_source(key) {
+                    self.persist_branch_failure(branch_ix, key, tip_counter, &reason, false, true)?;
+                }
             }
         }
         self.refresh_branches_flag()?;
@@ -1438,38 +1516,159 @@ impl Core {
         self.schedule_pulls()
     }
 
-    /// The `pulling` branch row of `key`, if any.
-    fn find_branch(&self, key: &BranchKey) -> Result<Option<(i64, u64)>, ApiError> {
+    /// The `pulling` branch row `(branch_ix, next_from, tip_counter)` of `key`, if any.
+    fn find_branch(&self, key: &BranchKey) -> Result<Option<(i64, u64, u64)>, ApiError> {
         let db = self.d.store.context().open_query(self.read_budget())?;
         Ok(store::due_branches(&db, UtcMillis(i64::MAX))?
             .into_iter()
             .find(|b| b.log == key.log && hex_encode(&b.tip.1) == key.tip_hash)
-            .map(|b| (b.branch_ix, b.next_from)))
+            .map(|b| (b.branch_ix, b.next_from, b.tip.0)))
+    }
+
+    fn on_branch_timeout(&mut self, key: &BranchKey) -> Result<(), ApiError> {
+        let Some((branch_ix, _next_from, tip_counter)) = self.find_branch(key)? else {
+            self.branch_timeouts.remove(key);
+            self.no_source_since.remove(key);
+            return Ok(());
+        };
+        let count = {
+            let entry = self.branch_timeouts.entry(key.clone()).or_insert(0);
+            *entry = entry.saturating_add(1);
+            *entry
+        };
+        let exhaust = count >= MAX_BRANCH_TIMEOUT_ATTEMPTS;
+        self.persist_branch_failure(
+            branch_ix,
+            key,
+            tip_counter,
+            "branch request timed out",
+            true,
+            exhaust,
+        )
+    }
+
+    fn fail_branch_by_key(&mut self, key: &BranchKey, reason: &str) -> Result<(), ApiError> {
+        let Some((branch_ix, _next_from, tip_counter)) = self.find_branch(key)? else {
+            return Ok(());
+        };
+        let unavailable = !self.d.sink.has_usable_source(key);
+        self.persist_branch_failure(branch_ix, key, tip_counter, reason, true, unavailable)
+    }
+
+    fn persist_branch_failure(
+        &mut self,
+        branch_ix: i64,
+        key: &BranchKey,
+        tip_counter: u64,
+        error: &str,
+        count_attempt: bool,
+        unavailable: bool,
+    ) -> Result<(), ApiError> {
+        if unavailable {
+            let penalty_ms = i64::try_from(PENALTY_MS).unwrap_or(600_000);
+            quantum!(self, |tx, _ctx, decision| store::mark_branch_unavailable(
+                tx,
+                branch_ix,
+                error,
+                count_attempt,
+                Some(UtcMillis(decision.utc.0.saturating_add(penalty_ms))),
+                decision.utc
+            ));
+            self.on_branch_unavailable(key, tip_counter);
+            self.refresh_branches_flag()?;
+        } else if count_attempt {
+            quantum!(self, |tx, _ctx, decision| store::record_branch_failure(
+                tx,
+                branch_ix,
+                error,
+                decision.utc
+            ));
+        }
+        Ok(())
+    }
+
+    fn on_branch_unavailable(&mut self, key: &BranchKey, tip_counter: u64) {
+        self.branch_timeouts.remove(key);
+        self.no_source_since.remove(key);
+        self.d
+            .sink
+            .clear_tip_have_memo(key.log, tip_counter, &key.tip_hash);
     }
 
     // ---- Pulls and the Branches flag ---------------------------------------
 
     /// Sends a `branch_want` for every due `pulling` branch that has no
-    /// request outstanding and a usable source.
+    /// request outstanding and a usable source, and retires branches that have
+    /// no usable source (immediately when all known sources are penalized, or
+    /// after [`NO_SOURCE_UNAVAILABLE_MS`] when no peer has advertised them).
     fn schedule_pulls(&mut self) -> Result<(), ApiError> {
+        let utc_now = self.utc();
+        let mono_now = self.now();
         let db = self.d.store.context().open_query(self.read_budget())?;
-        let due = store::due_branches(&db, self.utc())?;
+        let due = store::due_branches_with_updated(&db, utc_now)?;
         drop(db);
-        for branch in due {
+        let mut unavailable = Vec::new();
+        for (branch, updated_at) in due {
             debug_assert!(
                 (1..=branch.tip.0).contains(&branch.next_from),
                 "a pulling branch has 1 <= next_from <= tip"
             );
+            let tip_hash = hex_encode(&branch.tip.1);
             let want = BranchWant {
                 node: branch.log.node,
                 inc: branch.log.incarnation,
                 tip: TipRef {
                     counter: branch.tip.0,
-                    hash: hex_encode(&branch.tip.1),
+                    hash: tip_hash,
                 },
                 from: branch.next_from,
             };
-            self.d.sink.request_branch(want);
+            let key = BranchKey::of(&want);
+            if self.d.sink.has_outstanding(&key) || self.d.sink.request_branch(want).is_some() {
+                self.no_source_since.remove(&key);
+                continue;
+            }
+            if !self.d.sink.tip_sources(&key).is_empty() {
+                unavailable.push((
+                    branch.branch_ix,
+                    key,
+                    branch.tip.0,
+                    "no usable source for branch",
+                ));
+                continue;
+            }
+            let since = *self.no_source_since.entry(key.clone()).or_insert(mono_now);
+            let mono_age = mono_now.0.saturating_sub(since.0);
+            let utc_age = u64::try_from(utc_now.0.saturating_sub(updated_at.0)).unwrap_or(0);
+            if mono_age >= NO_SOURCE_UNAVAILABLE_MS || utc_age >= NO_SOURCE_UNAVAILABLE_MS {
+                unavailable.push((
+                    branch.branch_ix,
+                    key,
+                    branch.tip.0,
+                    "no source advertised branch",
+                ));
+            }
+        }
+        if !unavailable.is_empty() {
+            let penalty_ms = i64::try_from(PENALTY_MS).unwrap_or(600_000);
+            quantum!(self, |tx, _ctx, decision| {
+                let until = UtcMillis(decision.utc.0.saturating_add(penalty_ms));
+                for (branch_ix, _, _, reason) in &unavailable {
+                    store::mark_branch_unavailable(
+                        tx,
+                        *branch_ix,
+                        reason,
+                        false,
+                        Some(until),
+                        decision.utc,
+                    )?;
+                }
+                Ok(())
+            });
+            for (_, key, tip_counter, _) in unavailable {
+                self.on_branch_unavailable(&key, tip_counter);
+            }
+            self.refresh_branches_flag()?;
         }
         Ok(())
     }

@@ -821,11 +821,12 @@ fn rotate_for_fork(
         None
     };
     let fork = record_fork(tx, proof, source)?;
-    let branch_ix = upsert_branch_tip(
+    let branch_ix = upsert_branch_tip_at(
         tx,
         &proof.log,
         proof.conflicting.counter(),
         proof.conflicting.hash(),
+        decision.utc,
     )?;
     Ok(Rotation::Forked {
         rotated,
@@ -1041,6 +1042,16 @@ fn restore_chain(
 /// First `search_span` once a back-search starts (the span doubles from here).
 const MIN_SEARCH_SPAN: u64 = 256;
 
+fn sql_utc_now(tx: &Transaction<'_>) -> Result<UtcMillis, ApiError> {
+    tx.query_row(
+        "SELECT CAST(strftime('%s','now') AS INTEGER)*1000",
+        [],
+        |r| r.get(0),
+    )
+    .map(UtcMillis)
+    .map_err(store_error)
+}
+
 /// The `sync_branches` row for a branch tip of a frozen own log, created
 /// `pulling` with `next_from = min(frozen_at + 1, counter)` (a tip at or below
 /// the freeze is pulled from the tip itself); a tip at or below the freeze that
@@ -1054,6 +1065,18 @@ pub fn upsert_branch_tip(
     log: &LogKey,
     counter: u64,
     hash: [u8; 32],
+) -> Result<i64, ApiError> {
+    let now = sql_utc_now(tx)?;
+    upsert_branch_tip_at(tx, log, counter, hash, now)
+}
+
+/// [`upsert_branch_tip`] with an explicit timestamp (worker quanta pass `decision.utc`).
+pub fn upsert_branch_tip_at(
+    tx: &Transaction<'_>,
+    log: &LogKey,
+    counter: u64,
+    hash: [u8; 32],
+    now: UtcMillis,
 ) -> Result<i64, ApiError> {
     let (log_ix, frozen_at): (i64, Option<i64>) = tx
         .query_row(
@@ -1083,12 +1106,14 @@ pub fn upsert_branch_tip(
     };
     tx.execute(
         "INSERT INTO sync_branches(log_ix,tip_counter,tip_hash,next_from,state,first_seen_at,updated_at) \
-         VALUES (?1,?2,?3,?4,?5,CAST(strftime('%s','now') AS INTEGER)*1000,CAST(strftime('%s','now') AS INTEGER)*1000) \
+         VALUES (?1,?2,?3,?4,?5,?6,?6) \
          ON CONFLICT(log_ix,tip_hash) DO UPDATE SET \
             state=CASE WHEN state='unavailable' OR (state='complete' AND next_from<=tip_counter) THEN 'pulling' ELSE state END, \
             next_attempt_at=CASE WHEN state='unavailable' OR (state='complete' AND next_from<=tip_counter) THEN NULL ELSE next_attempt_at END, \
-            updated_at=CAST(strftime('%s','now') AS INTEGER)*1000",
-        params![log_ix, counter, hash.as_slice(), next_from, state],
+            attempts=CASE WHEN state='unavailable' THEN 0 ELSE attempts END, \
+            last_error=CASE WHEN state='unavailable' THEN NULL ELSE last_error END, \
+            updated_at=CASE WHEN state='unavailable' OR (state='complete' AND next_from<=tip_counter) THEN ?6 ELSE updated_at END",
+        params![log_ix, counter, hash.as_slice(), next_from, state, now.0],
     )
     .map_err(store_error)?;
     tx.query_row(
@@ -1112,9 +1137,18 @@ pub struct DueBranch {
 /// at or before `now`), oldest first; a read on a query connection, the one
 /// the worker's 1 s timer uses.
 pub fn due_branches(conn: &Connection, now: UtcMillis) -> Result<Vec<DueBranch>, ApiError> {
+    due_branches_with_updated(conn, now).map(|rows| rows.into_iter().map(|(b, _)| b).collect())
+}
+
+/// Like [`due_branches`], paired with each row's `updated_at` timestamp so
+/// the worker can expire source-less branches after the hold window.
+pub fn due_branches_with_updated(
+    conn: &Connection,
+    now: UtcMillis,
+) -> Result<Vec<(DueBranch, UtcMillis)>, ApiError> {
     let mut statement = conn
         .prepare(
-            "SELECT b.branch_ix,l.node_uuid,l.incarnation,b.tip_counter,b.tip_hash,b.next_from \
+            "SELECT b.branch_ix,l.node_uuid,l.incarnation,b.tip_counter,b.tip_hash,b.next_from,b.updated_at \
              FROM sync_branches b JOIN sync_logs l ON l.log_ix=b.log_ix \
              WHERE b.state='pulling' AND (b.next_attempt_at IS NULL OR b.next_attempt_at<=?1) \
              ORDER BY b.first_seen_at,b.branch_ix",
@@ -1129,27 +1163,31 @@ pub fn due_branches(conn: &Connection, now: UtcMillis) -> Result<Vec<DueBranch>,
                 r.get::<_, i64>(3)?,
                 r.get::<_, Vec<u8>>(4)?,
                 r.get::<_, i64>(5)?,
+                r.get::<_, i64>(6)?,
             ))
         })
         .map_err(store_error)?;
     let mut out = Vec::new();
     for row in rows {
-        let (branch_ix, node, incarnation, tip_counter, tip_hash, next_from) =
+        let (branch_ix, node, incarnation, tip_counter, tip_hash, next_from, updated_at) =
             row.map_err(store_error)?;
-        out.push(DueBranch {
-            branch_ix,
-            log: LogKey {
-                node: node
-                    .parse()
-                    .map_err(|_| api_error(ErrorCode::StoreCorrupt, "malformed node uuid"))?,
-                incarnation,
+        out.push((
+            DueBranch {
+                branch_ix,
+                log: LogKey {
+                    node: node
+                        .parse()
+                        .map_err(|_| api_error(ErrorCode::StoreCorrupt, "malformed node uuid"))?,
+                    incarnation,
+                },
+                tip: (
+                    u64::try_from(tip_counter).unwrap_or(0),
+                    blob32(tip_hash, "tip hash")?,
+                ),
+                next_from: u64::try_from(next_from).unwrap_or(1),
             },
-            tip: (
-                u64::try_from(tip_counter).unwrap_or(0),
-                blob32(tip_hash, "tip hash")?,
-            ),
-            next_from: u64::try_from(next_from).unwrap_or(1),
-        });
+            UtcMillis(updated_at),
+        ));
     }
     Ok(out)
 }
@@ -1241,14 +1279,74 @@ fn load_branch(tx: &Transaction<'_>, branch_ix: i64) -> Result<BranchRow, ApiErr
 }
 
 /// Records a failed reply on the branch row (attempt counted, error kept).
-fn note_failure(tx: &Transaction<'_>, branch_ix: i64, error: &str) -> Result<(), ApiError> {
-    let error: String = error.chars().take(512).collect();
-    tx.execute(
-        "UPDATE sync_branches SET attempts=attempts+1, last_error=?2, \
-         updated_at=CAST(strftime('%s','now') AS INTEGER)*1000 WHERE branch_ix=?1",
-        params![branch_ix, error],
+fn note_failure(
+    tx: &Transaction<'_>,
+    branch_ix: i64,
+    error: &str,
+    now: UtcMillis,
+) -> Result<(), ApiError> {
+    update_branch_failure(tx, branch_ix, error, true, None, now)
+}
+
+/// Records one failed attempt on a `pulling` branch without changing its state.
+pub fn record_branch_failure(
+    tx: &Transaction<'_>,
+    branch_ix: i64,
+    error: &str,
+    now: UtcMillis,
+) -> Result<(), ApiError> {
+    update_branch_failure(tx, branch_ix, error, true, None, now)
+}
+
+/// Transitions a `pulling` branch to `unavailable` with `last_error` and optional
+/// `next_attempt_at` timestamp, optionally counting the attempt.
+pub fn mark_branch_unavailable(
+    tx: &Transaction<'_>,
+    branch_ix: i64,
+    error: &str,
+    count_attempt: bool,
+    next_attempt_at: Option<UtcMillis>,
+    now: UtcMillis,
+) -> Result<(), ApiError> {
+    update_branch_failure(
+        tx,
+        branch_ix,
+        error,
+        count_attempt,
+        Some(next_attempt_at),
+        now,
     )
-    .map_err(store_error)?;
+}
+
+fn update_branch_failure(
+    tx: &Transaction<'_>,
+    branch_ix: i64,
+    error: &str,
+    count_attempt: bool,
+    unavailable_next: Option<Option<UtcMillis>>,
+    now: UtcMillis,
+) -> Result<(), ApiError> {
+    let error: String = error.chars().take(512).collect();
+    let inc = i64::from(count_attempt);
+    match unavailable_next {
+        Some(next_attempt_at) => {
+            tx.execute(
+                "UPDATE sync_branches SET state='unavailable', attempts=attempts+?3, \
+                 next_attempt_at=?4, last_error=?2, updated_at=?5 \
+                 WHERE branch_ix=?1 AND state='pulling'",
+                params![branch_ix, error, inc, next_attempt_at.map(|t| t.0), now.0],
+            )
+            .map_err(store_error)?;
+        }
+        None => {
+            tx.execute(
+                "UPDATE sync_branches SET attempts=attempts+?3, last_error=?2, updated_at=?4 \
+                 WHERE branch_ix=?1 AND state='pulling'",
+                params![branch_ix, error, inc, now.0],
+            )
+            .map_err(store_error)?;
+        }
+    }
     Ok(())
 }
 
@@ -1327,12 +1425,24 @@ pub fn branch_progress(
     entries: &[StoredEntry],
     more: bool,
 ) -> Result<BranchVerdict, ApiError> {
+    let now = sql_utc_now(tx)?;
+    branch_progress_at(tx, branch_ix, source, entries, more, now)
+}
+
+/// [`branch_progress`] with an explicit timestamp (worker quanta pass `decision.utc`).
+pub fn branch_progress_at(
+    tx: &Transaction<'_>,
+    branch_ix: i64,
+    source: NodeUuid,
+    entries: &[StoredEntry],
+    more: bool,
+    now: UtcMillis,
+) -> Result<BranchVerdict, ApiError> {
     let branch = load_branch(tx, branch_ix)?;
     if branch.next_from > branch.tip_counter {
         tx.execute(
-            "UPDATE sync_branches SET state='complete', \
-             updated_at=CAST(strftime('%s','now') AS INTEGER)*1000 WHERE branch_ix=?1",
-            params![branch_ix],
+            "UPDATE sync_branches SET state='complete', updated_at=?2 WHERE branch_ix=?1",
+            params![branch_ix, now.0],
         )
         .map_err(store_error)?;
         return Ok(BranchVerdict::Progress {
@@ -1345,15 +1455,15 @@ pub fn branch_progress(
         });
     }
     if let Err(reason) = verify_reply(&branch, entries) {
-        note_failure(tx, branch_ix, &reason)?;
+        note_failure(tx, branch_ix, &reason, now)?;
         return Ok(BranchVerdict::Corrupt { reason });
     }
     let Some(first) = entries.first() else {
         // An empty reply never completes a row whose pull is short of the tip.
         tx.execute(
             "UPDATE sync_branches SET attempts=attempts+1, last_error=NULL, \
-             updated_at=CAST(strftime('%s','now') AS INTEGER)*1000 WHERE branch_ix=?1",
-            params![branch_ix],
+             updated_at=?2 WHERE branch_ix=?1",
+            params![branch_ix, now.0],
         )
         .map_err(store_error)?;
         return Ok(BranchVerdict::Progress {
@@ -1368,7 +1478,7 @@ pub fn branch_progress(
     if !chains_on_known(tx, &branch, first)? {
         if branch.next_from <= 1 {
             let reason = "first entry does not chain at counter 1".to_owned();
-            note_failure(tx, branch_ix, &reason)?;
+            note_failure(tx, branch_ix, &reason, now)?;
             return Ok(BranchVerdict::Corrupt { reason });
         }
         let search_span = branch.search_span.saturating_mul(2).max(MIN_SEARCH_SPAN);
@@ -1376,11 +1486,12 @@ pub fn branch_progress(
         tx.execute(
             "UPDATE sync_branches SET search_span=?2, next_from=?3, attempts=attempts+1, \
              last_error='first entry does not chain; searching earlier', \
-             updated_at=CAST(strftime('%s','now') AS INTEGER)*1000 WHERE branch_ix=?1",
+             updated_at=?4 WHERE branch_ix=?1",
             params![
                 branch_ix,
                 i64::try_from(search_span).unwrap_or(i64::MAX),
-                i64::try_from(next_from).unwrap_or(i64::MAX)
+                i64::try_from(next_from).unwrap_or(i64::MAX),
+                now.0
             ],
         )
         .map_err(store_error)?;
@@ -1418,15 +1529,16 @@ pub fn branch_progress(
     tx.execute(
         "UPDATE sync_branches SET next_from=?2, search_span=0, attempts=attempts+1, last_error=NULL, \
          state=CASE WHEN ?3 THEN 'complete' ELSE state END, \
-         updated_at=CAST(strftime('%s','now') AS INTEGER)*1000 WHERE branch_ix=?1",
+         updated_at=?4 WHERE branch_ix=?1",
         params![
             branch_ix,
             i64::try_from(last + 1).unwrap_or(i64::MAX),
-            complete
+            complete,
+            now.0
         ],
     )
     .map_err(store_error)?;
-    complete_covered_siblings(tx, &branch, branch_ix, entries)?;
+    complete_covered_siblings(tx, &branch, branch_ix, entries, now)?;
     Ok(BranchVerdict::Progress {
         stored,
         skipped: common,
@@ -1437,26 +1549,27 @@ pub fn branch_progress(
     })
 }
 
-/// Marks `complete` every other `pulling` row of the same log whose tip is an
-/// entry this reply just carried (verified, contiguous) and whose remaining
-/// range lies inside the reply: the proof's own conflicting entry is such a
-/// tip when a later head of the same branch is pulled, and nothing would ever
-/// request it again (no source advertises an ancestor), which would keep the
-/// own-history `Branches` flag set for good.
+/// Marks `complete` every other `pulling` or `unavailable` row of the same log
+/// whose tip is an entry this reply just carried (verified, contiguous) and whose
+/// remaining range lies inside the reply: the proof's own conflicting entry is
+/// such a tip when a later head of the same branch is pulled, and nothing would
+/// ever request it again (no source advertises an ancestor), which would keep
+/// the own-history `Branches` flag set for good.
 fn complete_covered_siblings(
     tx: &Transaction<'_>,
     branch: &BranchRow,
     branch_ix: i64,
     entries: &[StoredEntry],
+    now: UtcMillis,
 ) -> Result<(), ApiError> {
     let Some(first) = entries.first() else {
         return Ok(());
     };
     for entry in entries {
         tx.execute(
-            "UPDATE sync_branches SET state='complete', next_from=tip_counter+1, \
-             updated_at=CAST(strftime('%s','now') AS INTEGER)*1000 \
-             WHERE log_ix=?1 AND branch_ix<>?2 AND state='pulling' \
+            "UPDATE sync_branches SET state='complete', next_from=tip_counter+1, last_error=NULL, \
+             updated_at=?6 \
+             WHERE log_ix=?1 AND branch_ix<>?2 AND state IN ('pulling','unavailable') \
                AND tip_counter=?3 AND tip_hash=?4 AND next_from>=?5",
             params![
                 branch.log_ix,
@@ -1464,6 +1577,7 @@ fn complete_covered_siblings(
                 i64::try_from(entry.counter()).unwrap_or(i64::MAX),
                 entry.hash().as_slice(),
                 i64::try_from(first.counter()).unwrap_or(i64::MAX),
+                now.0,
             ],
         )
         .map_err(store_error)?;
