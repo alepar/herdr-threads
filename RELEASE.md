@@ -6,7 +6,7 @@ How a release is cut, from the fixes to the installed, announced version. The re
 
 - **Version:** breaking change = major, new feature = minor, fixes only = patch. The release takes the highest level among its changes. A change to the node store schema is called out in the changelog (it is a one-way upgrade for older binaries).
 - **Push policy:** push only `main` and the explicit release tag. Never `--tags` or `--mirror`, never other branches, never `git stash`. The tagger email is the GitHub no-reply address of the maintainer.
-- **Commit trailers:** `Outside-adapter: <paths|none>` and the `Co-Authored-By` line the maintainer named (Claude Opus 5.5) on every commit.
+- **Commit trailers:** an accurate `Co-Authored-By` trailer crediting the agent/model that authored the commit (when agent-authored). `Outside-adapter:` is retired (it was R13 accounting for the completed agy adapter epic).
 - **Real user config is never written:** `~/.claude`, `~/.codex`, `~/.aisw`, `~/.gemini` (tests use isolated homes).
 - **Shared Herdr server:** never restart, stop or kill it. Stopping or ensuring the herdr-threads daemon is fine.
 - **No duplicate testing:** reuse the owners' evidence for the exact SHA; the merged candidate gets one full suite. A later commit that changes only tests or fixtures reuses the earlier suite, matrix and wake evidence if the production code is identical (say so in the record).
@@ -17,7 +17,7 @@ How a release is cut, from the fixes to the installed, announced version. The re
 
 ## 1. Collect the fixes
 
-Each fix is done by a fixer in its own worktree and branch, with a bead (`bd`), a regression test that failed before the fix, and a reported commit SHA and test evidence. Requests to fixers go out with `--nudge` (priority 0). Fixers never push, tag or release.
+Each fix is done by a fixer in its own worktree and branch, reporting its commit SHA and test evidence; bug fixes and behavior changes include a bead (`bd`) and a regression test that failed before the fix. Requests to fixers go out with `--nudge` (priority 0). Fixers never push, tag or release.
 
 ## 2. Release branch
 
@@ -54,13 +54,13 @@ The driver checks formatting, harness neutrality, peer wire compatibility (`scri
 
 `--self-test` replaces only the authenticated wake run. All other commands, including the real full suite, upstream inventory check, matrix, package lifecycle and installers, still run; this mode does not qualify live wake delivery. Scratch roots are removed after leak checks; the environment records retain their paths and run IDs for diagnosis.
 
-When the candidate qualifies, freeze its peer wire: `scripts/freeze-peer-wire X.Y.Z --at <candidate SHA>` and commit the new `tests/fixtures/peer_wire/X.Y.Z/` directory to the release branch (fixtures are append-only: an existing directory is never rewritten, and the decode test fails if a committed file's hash changes). This commit adds fixtures only, so the qualification evidence is reused. If the release changes a wire struct, also add a frozen shadow sibling `tests/support/legacy_wire_vX.Y.Z.rs` per its header edit rule (never edit an older copy in place); the shadow decoder test must decode every frame the release emits toward a peer that did not advertise a new capability. `scripts/check-wire-compat` passes and its baseline delta (new types only) is reviewed.
+When the release changes the peer wire or its encoding (e.g. `src/sync/frame.rs`, `src/sync/facts/`, `scripts/wire-compat-baseline.txt`, or any serializer/type change affecting wire bytes), freeze its peer wire after qualification using an absolute workspace-backed `TMPDIR` (so `scripts/freeze-peer-wire`'s detached checkout stays on disk and resolves reliably): `scratch=$(mktemp -d "$PWD/pw-freeze-XXXXXX") && TMPDIR="$scratch" scripts/freeze-peer-wire X.Y.Z --at <candidate SHA> && rm -rf "$scratch"`, and commit the new `tests/fixtures/peer_wire/X.Y.Z/` directory to the release branch (fixtures are append-only: an existing directory is never rewritten, and the decode test fails if a committed file's hash changes). This commit adds fixtures only, so the qualification evidence is reused. If the release changes a wire struct, also add a frozen shadow sibling `tests/support/legacy_wire_vX.Y.Z.rs` per its header edit rule (never edit an older copy in place); the shadow decoder test must decode every frame the release emits toward a peer that did not advertise a new capability. `scripts/check-wire-compat` passes and its baseline delta (new types only) is reviewed. Releases with no peer wire change skip freezing.
 
 A real failure goes back to the fixer who owns the change (merge the release branch into their branch, fix, report a SHA), is cherry-picked, and the affected checks re-run. Keep the commands and results for the record.
 
 ## 4. Merge and CI
 
-`git merge --ff-only release/X.Y.Z` into `main`, `git push origin main`. The push starts ordinary CI; if the identical SHA already has a green ordinary run, reuse it. Watch each job as it finishes and act on a failure at once; do not wait for the whole run. Failed job logs: `gh api --allow-escape-sequences repos/alepar/herdr-threads/actions/jobs/JOB_ID/logs`, with ANSI codes stripped. CI runs on Linux; the local run is macOS, so CI can find what the local run cannot (it found a stale installer fixture in v2.2.0).
+`git merge --ff-only release/X.Y.Z` into `main`, `git push origin main`. The push starts ordinary CI; if the identical SHA already has a green ordinary run, reuse it. Watch each job as it finishes and act on a failure at once; do not wait for the whole run (CI can catch OS/environment differences that local qualification misses). Failed job logs: `gh api repos/alepar/herdr-threads/actions/jobs/JOB_ID/logs`, with ANSI codes stripped.
 
 ## 5. Tag and publish
 
@@ -68,20 +68,18 @@ When CI is green on the release SHA: annotated tag `vX.Y.Z` (`git -c user.email=
 
 ## 6. Verify the archives
 
-For each of the four archives: `SHA256SUMS` equals the digests GitHub reports, `VERSION` and `TARGET` are right, it holds 14 files (from 2.7.0 including `scripts/install.sh`, which `herdr-threads update` runs) with modes 755/644, the licenses are present, and a credential scan of the extracted tree is clean. Extract each archive into its own empty directory; never run anything from inside it.
+For each of the four archives: `SHA256SUMS` equals the digests GitHub reports, `VERSION` and `TARGET` are right, it holds 14 files (including `scripts/install.sh`, which `herdr-threads update` runs) with modes 755/644, the licenses are present, and a credential scan of the extracted tree is clean. Extract each archive into its own empty directory; never run anything from inside it.
 
-After the tag, `scripts/freeze-peer-wire X.Y.Z --at vX.Y.Z --check` confirms the committed fixtures match what the tagged codec emits.
+If this release froze new peer-wire fixtures at the candidate SHA, verify after tagging that the tagged codec emits identical payload bytes (ignoring only `MANIFEST.md`'s `at`, `commit`, and `generator` provenance lines), keeping the temporary checkout on disk inside the release worktree rather than `/tmp`: `scratch=$(mktemp -d "$PWD/pw-check-XXXXXX") && TMPDIR="$scratch" scripts/freeze-peer-wire X.Y.Z --at vX.Y.Z --out "$scratch/out" && diff -ru -I '^- \(at\|commit\|generator\): ' "$scratch/out" tests/fixtures/peer_wire/X.Y.Z && rm -rf "$scratch"`.
 
 ## 7. Install and verify
 
-1. **Backup:** from 2.5.0 the installer backs up the store, `node.key` and `node.json` into `~/.local/state/herdr/plugins/herdr-threads-backups/` and prunes older backups ([docs/install.md](docs/install.md#updating), "Pre-upgrade backup"); check its `backed up ... (schema N, integrity ok)` line on each host. Back up by hand (a `sqlite3 .backup` or python `sqlite3` copy of the three files, directory 700, files 600) only when installing a release older than 2.5.0 over a store, where neither executable can take the backup, then pass `--no-backup` to the current (`main`) installer; an older tag's own script has neither the backup nor the flag.
-2. **This Mac:** `scripts/install.sh --version vX.Y.Z`, then `herdr-threads daemon stop; herdr-threads daemon ensure`, and compare the binary hash with the archive's.
-3. **blacky.dayton:** `curl …/vX.Y.Z/scripts/install.sh | bash -s -- --setup --version vX.Y.Z`, `daemon stop` and `daemon ensure`, then check `/proc/PID/exe` against the archive.
-4. Confirm both daemons report the new version and the peer link is active.
+1. **Backup:** the installer automatically backs up the store, `node.key` and `node.json` into `~/.local/state/herdr/plugins/herdr-threads-backups/` and prunes older backups ([docs/install.md](docs/install.md#updating), "Pre-upgrade backup"); confirm its `backed up ... (schema N, integrity ok)` line on each host.
+2. **Each active host:** run `scripts/install.sh --version vX.Y.Z` (or `curl …/vX.Y.Z/scripts/install.sh | bash -s -- --setup --version vX.Y.Z` on remote hosts). The installer already restarts and verifies stale daemons; confirm the running daemon reports `vX.Y.Z`, its binary hash matches the release archive, and the peer link is active — only run manual `herdr-threads daemon stop; herdr-threads daemon ensure` if verification shows a stale daemon is still running.
 
 ## 8. Record and announce
 
-Add the release record to `docs/release.md` under "Current release status": source SHA, what changed, qualification results (commands and counts, plus what was reused and from which SHA), CI run links, archive verification outcome. The repository is public: leave out the local setup (host names, installs, local paths, evidence locations, credential profiles). Commit and push `main`. Announce on `herdr-threads-dev` (version, headline changes, any one-way upgrade, what to do). Tell any tab waiting on the release.
+Add a concise release entry to `docs/release.md` under "Current release status": tag, source SHA, headline changes, qualification/CI/archive outcomes (noting what was reused and from which SHA). The repository is public: leave out local setup (host names, installs, local paths, evidence locations, credential profiles). Commit and push `main`. Announce on `herdr-threads-dev` (version, headline changes, any one-way upgrade, what to do). Tell any tab waiting on the release.
 
 ## 9. Clean up
 
