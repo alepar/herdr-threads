@@ -3029,3 +3029,175 @@ fn service_restore_of_an_already_resolved_seat_is_a_no_op() {
         ErrorCode::ServiceBusy
     );
 }
+
+#[test]
+fn warning_during_reversible_retirement_is_attributed_and_settles_on_unretire() {
+    let f = fx(&["s1", "s2", "s3"]);
+    f.key("s1");
+    let m1 = f.send("m1", &["s2"], 50).unwrap();
+    f.drain(&m1);
+
+    // s1 retires reversibly; s3 retires finally (operator retire).
+    f.at(200);
+    assert_eq!(f.close("s1").unwrap(), RetirementStart::Reversible);
+    f.operator_retire("s3", "final-s3").unwrap();
+    f.settle_job("s3");
+
+    // s2's receipt becomes overdue while s1 is reversibly retired, and its warning
+    // attribution job runs to completion during the reversible window.
+    f.at(1_000);
+    let mut db = f.db();
+    let mut cursor = receipts::ReceiptDueCursor::default();
+    assert_eq!(
+        receipts::scan_due(&f.store.context, &mut db, 10, &mut cursor)
+            .unwrap()
+            .warnings,
+        1
+    );
+    let warning: String = db
+        .query_row(
+            "SELECT warning_message_id FROM receipt_state WHERE message_id=?1 AND seat_id='s2'",
+            [m1.as_str()],
+            |r| r.get(0),
+        )
+        .unwrap();
+    let job = format!("work:{warning}");
+    while materialization::advance_work(
+        &mut db,
+        &job,
+        crate::ports::DurableWorkAdmission::new(16).unwrap(),
+        &budget(),
+        f.store.context.clock(),
+    )
+    .unwrap()
+    .has_more
+    {}
+
+    // Reversibly retired s1 received both warning_recipients and digest_programmatic_warnings,
+    // while finally retired s3 received neither.
+    assert!(
+        effective::is_warning_recipient(&db, &warning, "s1").unwrap(),
+        "reversibly retired seat stays a recipient"
+    );
+    assert!(
+        !effective::is_warning_recipient(&db, &warning, "s3").unwrap(),
+        "finally retired seat is not a recipient"
+    );
+    assert_eq!(
+        db.query_row(
+            "SELECT count(*) FROM warning_recipients WHERE warning_id=?1 AND seat_id='s1'",
+            [&warning],
+            |r| r.get::<_, i64>(0),
+        )
+        .unwrap(),
+        1,
+        "warning_unit must attribute warnings while seat is reversibly retired"
+    );
+    assert_eq!(
+        db.query_row(
+            "SELECT count(*) FROM warning_recipients WHERE warning_id=?1 AND seat_id='s3'",
+            [&warning],
+            |r| r.get::<_, i64>(0),
+        )
+        .unwrap(),
+        0,
+        "finally retired seat must not be attributed"
+    );
+
+    // Affected-seat phase also attributes a reversibly retired affected_seat_id even outside intervals.
+    let w_affected = "warn-affected-reversible";
+    db.execute_batch(&format!(
+        "INSERT INTO messages(id,instance_id,thread_id,sequence,kind,event_json,decision_at,decision_seq,event_offset) \
+         VALUES ('{w_affected}','{INSTANCE}','t',999,'warn','{{}}',1000,999,1);\
+         INSERT INTO warning_jobs(warning_id,event_seq,thread_id,interval_high_water,affected_seat_id,condition_kind,condition_id,phase) \
+         VALUES ('{w_affected}',999,'t',0,'s1','receipt','rcpt-affected','affected');\
+         INSERT INTO work_jobs(id,kind,subject_id,high_water) VALUES ('work:{w_affected}','warning_attribution','{w_affected}',0);"
+    ))
+    .unwrap();
+    while materialization::advance_work(
+        &mut db,
+        &format!("work:{w_affected}"),
+        crate::ports::DurableWorkAdmission::new(16).unwrap(),
+        &budget(),
+        f.store.context.clock(),
+    )
+    .unwrap()
+    .has_more
+    {}
+    assert_eq!(
+        db.query_row(
+            "SELECT count(*) FROM warning_recipients WHERE warning_id=?1 AND seat_id='s1'",
+            [w_affected],
+            |r| r.get::<_, i64>(0),
+        )
+        .unwrap(),
+        1,
+        "affected phase must attribute reversibly retired seat"
+    );
+
+    // Un-retire s1, rebind it, and confirm the notice is offered once and then settles cleanly.
+    drop(db);
+    f.unretire("s1", "u1").unwrap();
+    let host = crate::test_support::test_host_id();
+    {
+        let mut db = f.db();
+        let tx = db.transaction().unwrap();
+        seats::operator::rebind_unresolved_seat(
+            &tx,
+            INSTANCE,
+            host,
+            &SeatId::new("s1"),
+            "s1",
+            1,
+            UtcMillis(1_100),
+        )
+        .unwrap();
+        tx.execute(
+            "INSERT INTO occupant_bindings(seat_id,generation,target_generation,target_id,host_boot,host_epoch,harness,native_session,execution_id,observation_provenance,observed_at,terminal_id,incarnation,registered_at,binding_id) \
+             SELECT id,generation,target_generation,target_id,'b',1,'codex','n-after','exec-after','cooperative_top_level',1100,'term-s1','inc',1100,'bind-s1-after' FROM seats WHERE id='s1'",
+            [],
+        )
+        .unwrap();
+        tx.commit().unwrap();
+    }
+    let db = f.db();
+    let binding = crate::protocol::ids::BindingId::new("bind-s1-after");
+    crate::store::attention::seed_notice_frontier(&db, &binding).unwrap();
+
+    assert_eq!(
+        crate::store::attention::informational_notice_pending_for(
+            &db,
+            "s1",
+            &warning,
+            Some(binding.as_str()),
+        )
+        .unwrap(),
+        Some(true)
+    );
+    let page = crate::store::attention::notice_offer_page_for(&db, "s1", &binding, 16).unwrap();
+    assert_eq!(
+        page.iter()
+            .map(|n| n.notice.warning.as_str())
+            .collect::<Vec<_>>(),
+        vec![warning.as_str()],
+        "unretired seat must receive the projected notice in its offer page"
+    );
+    crate::store::attention::settle_offered_notices(&db, "s1", &binding, &page).unwrap();
+
+    assert_eq!(
+        crate::store::attention::informational_notice_pending_for(
+            &db,
+            "s1",
+            &warning,
+            Some(binding.as_str()),
+        )
+        .unwrap(),
+        Some(false),
+        "offered notice must settle once instead of re-injecting forever"
+    );
+    assert!(
+        crate::store::attention::notice_offer_page_for(&db, "s1", &binding, 16)
+            .unwrap()
+            .is_empty()
+    );
+}

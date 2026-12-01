@@ -403,6 +403,163 @@ fn presentation_q3_quiet_ordinary_sibling_ack_before_materialization_drains_pass
     );
 }
 
+#[test]
+fn presentation_v2_preexisting_ordinary_and_p0_mail_arms_stall_and_falls_back_to_native() {
+    use crate::{
+        ports::ModChannels,
+        protocol::{
+            commands::{DeliveryMode, SendMessage},
+            delivery::{
+                DeliveryPullReplyV2, DeliveryPullV2, PresentationConsumer,
+                PresentationRenderRequest,
+            },
+            priority::DeliveryPriority,
+            watch::{
+                MOD_STALL_AFTER_MS, ModDeliverySetting, WatchCloseReason, WatchFrame, WatchRequest,
+            },
+        },
+        service::mod_channels::ModChannelRegistry,
+    };
+
+    for is_p0_lazy in [false, true] {
+        let mut f = fixture(0);
+        let recipient = check_in(
+            &f,
+            fixture_claim(&f, "c", "pc", Harness::Claude, "pres-stall-reader"),
+            "pres-stall-reader-ci",
+        );
+        let sender = check_in(
+            &f,
+            fixture_claim(&f, "x", "px", fourth(), "pres-stall-sender"),
+            "pres-stall-sender-ci",
+        );
+        let kicks = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let kick_count = Arc::clone(&kicks);
+        let registry = Arc::new(ModChannelRegistry::new(
+            f.clock.clone(),
+            Arc::new(GuardModStoreReads(f.store.clone())),
+            "34750f98bd59fcfc946da45aaabe933b".into(),
+            Arc::new(move || {
+                kick_count.fetch_add(1, Ordering::SeqCst);
+            }),
+            ModDeliverySetting::On,
+        ));
+        f.service = DomainService::new(
+            "34750f98bd59fcfc946da45aaabe933b".into(),
+            f.store.clone(),
+            f.clock.clone(),
+        )
+        .with_cooperative_owner(501, Arc::new(FairWriter::new(32)))
+        .with_delivery_pull(f.state.clone())
+        .with_mod_channels(registry.clone());
+
+        // Seed mail BEFORE watch_register so last_fingerprint is None at registration.
+        let CommandResult::MessageSent(msg) = f
+            .service
+            .handle(
+                Command::SendMessage(SendMessage {
+                    priority: is_p0_lazy.then(|| DeliveryPriority::new(0).unwrap()),
+                    delivery_mode: DeliveryMode::Ordinary,
+                    user_intent: None,
+                    thread: ThreadId::new("t"),
+                    body: "preexisting wake-class mail".into(),
+                    direct_recipient: None,
+                    invited_recipients: if is_p0_lazy {
+                        vec![]
+                    } else {
+                        ack_all_but(&sender)
+                    },
+                    deadline_millis: None,
+                    operation: OperationId::new(format!("pres-stall-send-{is_p0_lazy}")),
+                    claim: sender,
+                    relays_user: false,
+                }),
+                peer(),
+                &budget(),
+            )
+            .unwrap()
+        else {
+            panic!("expected MessageSent")
+        };
+        if !is_p0_lazy {
+            let job: String = f
+                .db
+                .query_row(
+                    "SELECT id FROM work_jobs WHERE kind='send_attention' AND subject_id=(SELECT preparation_id FROM send_manifests WHERE message_id=?1)",
+                    [msg.as_str()],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            finish_presentation_attention_job(&f, &job);
+        }
+
+        let sink = Arc::new(Q3Sink::default());
+        let (channel, _) = f
+            .service
+            .watch_register(
+                &WatchRequest {
+                    presentation_v2: true,
+                    claim: recipient.clone(),
+                },
+                sink.clone(),
+                &budget(),
+            )
+            .unwrap();
+        let lease = registry.presentation_lease(channel).unwrap();
+
+        // Simulate client initial DeliveryPullV2 (no Attention control emitted, so no Confirm).
+        let CommandResult::DeliveryPulledV2(DeliveryPullReplyV2::Page(page)) = f
+            .service
+            .handle(
+                Command::DeliveryPullV2(DeliveryPullV2 {
+                    defer_notice_settlement: false,
+                    claim: recipient.clone(),
+                    consumer: PresentationConsumer::Watch,
+                    render: PresentationRenderRequest::WatchJsonLinesV1,
+                    presentation_lease: Some(lease),
+                    marker_prefix: vec![],
+                }),
+                peer(),
+                &budget(),
+            )
+            .unwrap()
+        else {
+            panic!("expected initial Page")
+        };
+        assert!(page.emitted_controls.is_empty());
+
+        // Worker pass on the PresentationV2 channel must see pending wake-class mail and arm stall timer.
+        registry.pass(now_utc(&f)).unwrap();
+        assert!(
+            !sink.0.lock().unwrap().is_empty(),
+            "is_p0_lazy={is_p0_lazy}: first pass must notice preexisting wake-class mail"
+        );
+
+        // Advance past MOD_STALL_AFTER_MS without ACKing/displaying -> must close as Stalled & kick native wake.
+        f.clock
+            .0
+            .fetch_add(MOD_STALL_AFTER_MS as i64 + 1_000, Ordering::SeqCst);
+        let kicks_before = kicks.load(Ordering::SeqCst);
+        assert!(
+            registry.stalled(&recipient.seat, now_utc(&f)),
+            "is_p0_lazy={is_p0_lazy}: channel with preexisting unacked mail must report stalled"
+        );
+        registry.sweep(now_utc(&f));
+        assert!(!registry.seat_live(&recipient.seat));
+        assert!(!registry.wake_suppressed(&recipient.seat));
+        assert!(kicks.load(Ordering::SeqCst) > kicks_before);
+        assert!(
+            sink.0.lock().unwrap().iter().any(|frame| matches!(
+                frame,
+                WatchFrame::Close {
+                    reason: WatchCloseReason::Stalled
+                }
+            )),
+            "is_p0_lazy={is_p0_lazy}: expected Stalled close frame"
+        );
+    }
+}
+
 // Kills treating transport drain requests as message ACK/wake authority. Both
 // paths use actual producers and materializers; their resulting items differ.
 #[test]

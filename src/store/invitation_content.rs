@@ -1476,6 +1476,10 @@ impl Controls {
         }
         Ok(())
     }
+    fn reopen(&mut self, version: u64) -> Result<(), ApiError> {
+        self.last_exact = Some(false);
+        self.open(version)
+    }
     fn absent(&mut self) {
         use crate::protocol::delivery::PresentationControlStampV2 as Stamp;
         self.last_exact = Some(false);
@@ -1657,6 +1661,27 @@ fn legacy_warning_offer(descriptor: &FrozenPresentation) -> Result<Option<i64>, 
         return Err(invalid());
     }
     Ok(Some(cutoff))
+}
+
+fn unoffered_seat_alert(
+    db: &Connection,
+    seat_id: &str,
+    binding: &BindingId,
+) -> Result<bool, ApiError> {
+    let Some(alert_seq) =
+        super::handoff_obligations::latest_alert_seq(db, seat_id).map_err(store_error)?
+    else {
+        return Ok(false);
+    };
+    let offered: Option<i64> = db
+        .query_row(
+            "SELECT offered_through_seq FROM warning_offer WHERE binding_id=?1",
+            [binding.as_str()],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(store_error)?;
+    Ok(offered.is_none_or(|seq| alert_seq > seq))
 }
 
 fn legacy_warning_offer_key(db: &Connection) -> Result<String, ApiError> {
@@ -2343,7 +2368,7 @@ pub(super) fn pull(
         .is_some_and(|v| !v.remaining.is_empty());
     let claim = &input.pull.claim;
     let mut state = load(db, claim, &binding, consumer)?;
-    if !input.pull.defer_notice_settlement {
+    if consumer == PresentationConsumer::Watch && !input.pull.defer_notice_settlement {
         let descriptors: Vec<FrozenPresentation> = decode(&state.outbox_descriptors)?;
         let (retired, _) = checked_masks(
             &descriptors,
@@ -2416,6 +2441,20 @@ pub(super) fn pull(
             ordinary_due_update,
             owner_progress,
         );
+    }
+    let alert_reopen = !readonly
+        && (consumer == PresentationConsumer::Hook
+            || (consumer == PresentationConsumer::Watch
+                && input.pull.defer_notice_settlement
+                && crate::harness::registry::builtins()
+                    .channel_owned_delivery(claim.harness.as_str())));
+    if alert_reopen
+        && proof.relevance == super::presentation_relevance::Relevance::Open
+        && controls.pending().is_none()
+        && unoffered_seat_alert(db, claim.seat.as_str(), &binding)?
+    {
+        controls.reopen(input.attention_version)?;
+        state.control_state = encode(&controls)?;
     }
     if state.render_key != render_key {
         state.render_key = render_key.clone();
@@ -2967,11 +3006,14 @@ pub(super) fn pull(
         let mut trial = outputs.clone();
         trial.push(output.clone());
         if outputs.len() < 32 && sizer.measure(&input.render_profile, &trial).is_ok() {
-            let context_key = if input.pull.defer_notice_settlement
-                && consumer == PresentationConsumer::Watch
-                && matches!(stamp, Stamp::Attention { .. })
-                && crate::harness::registry::builtins()
-                    .channel_owned_delivery(claim.harness.as_str())
+            let context_key = if matches!(stamp, Stamp::Attention { .. })
+                && ((input.pull.defer_notice_settlement
+                    && consumer == PresentationConsumer::Watch
+                    && crate::harness::registry::builtins()
+                        .channel_owned_delivery(claim.harness.as_str()))
+                    || (consumer == PresentationConsumer::Hook
+                        && !readonly
+                        && super::presentation_relevance::alert_pending(db, claim, &binding)?))
             {
                 Some(legacy_warning_offer_key(db)?)
             } else {

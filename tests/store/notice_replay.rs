@@ -1531,4 +1531,238 @@ mod legacy_pi_attention_offer {
         }
         panic!("bounded canonical Notice page missing");
     }
+
+    #[test]
+    fn agy_hook_pull_delivers_seat_alert_and_stops_native_wake_loop() {
+        use crate::protocol::delivery::{DeliveryPullV2, PresentationRenderRequest};
+        use crate::store::handoff_obligations::{
+            NewObligation, insert_or_get, mark_alerts_shown, mark_overdue,
+        };
+        let mut f = fixture();
+        let agy = Harness::Agent(crate::harness::registry::builtins().agent("agy").unwrap());
+        let owner = check_in(
+            &f,
+            fixture_claim(&f, "s", "p", agy, "agy-alert-reader"),
+            "agy-alert-start",
+        );
+        let binding = binding_for_claim(&f, &owner);
+        fn insert_overdue_alert(f: &mut Fixture, req: &str) -> i64 {
+            let tx = f.db.transaction().unwrap();
+            let (_, inserted) = insert_or_get(
+                &tx,
+                &NewObligation {
+                    request: req,
+                    target_node: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+                    author: "s",
+                    message: &format!("msg-{req}"),
+                    requested_at: 100,
+                    deadline_at: Some(200),
+                    request_bytes: b"req",
+                },
+            )
+            .unwrap();
+            assert!(inserted);
+            assert!(mark_overdue(&tx, req, 300).unwrap());
+            tx.commit().unwrap();
+            crate::store::handoff_obligations::latest_alert_seq(&f.db, "s")
+                .unwrap()
+                .unwrap()
+        }
+        fn pull_hook(f: &Fixture, owner: &CallerClaim) -> DeliveryPullReplyV2 {
+            let result = f
+                .service
+                .handle(
+                    Command::DeliveryPullV2(DeliveryPullV2 {
+                        defer_notice_settlement: false,
+                        claim: owner.clone(),
+                        consumer: PresentationConsumer::Hook,
+                        render: PresentationRenderRequest::Hook {
+                            confirmable_selector: 0,
+                            passive_selector: 0,
+                        },
+                        presentation_lease: None,
+                        marker_prefix: Vec::new(),
+                    }),
+                    peer(),
+                    &budget(),
+                )
+                .unwrap();
+            let CommandResult::DeliveryPulledV2(reply) = result else {
+                panic!("unexpected pull reply {result:?}");
+            };
+            reply
+        }
+        fn confirm_hook(
+            f: &Fixture,
+            owner: &CallerClaim,
+            page: &DeliveryPageV2,
+        ) -> DeliveryPresentationConfirmationV2 {
+            let req = DeliveryPresentationConfirmV2 {
+                claim: owner.clone(),
+                consumer: PresentationConsumer::Hook,
+                presentation_lease: None,
+                token: page.presentation_token.clone().unwrap(),
+                emitted_controls: page.emitted_controls.clone(),
+            };
+            f.store
+                .presentation_confirm(&req, &budget())
+                .unwrap()
+                .status
+        }
+
+        let req1 = "000000000000000000000000000000000001";
+        let seq1 = insert_overdue_alert(&mut f, req1);
+        let wake1 = candidate(&f);
+        assert_eq!(wake1.actionable_warning_seq, Some(seq1 as u64));
+        assert!(!wake1.warning_offered_for_current_occupant());
+        assert!(wake1.has_actionable_work());
+
+        let page1 = match pull_hook(&f, &owner) {
+            DeliveryPullReplyV2::Page(page) => page,
+            other => panic!("expected hook pull page with alert Attention, got {other:?}"),
+        };
+        assert!(
+            page1
+                .items
+                .iter()
+                .any(|item| matches!(item, PresentationItemV2::Attention { text, .. } if text.contains("inbox"))),
+            "hook pull page must carry Attention pointer: {page1:?}"
+        );
+        assert_eq!(
+            confirm_hook(&f, &owner, &page1),
+            DeliveryPresentationConfirmationV2::Confirmed
+        );
+        assert!(
+            offer(&f, &owner).is_some_and(|offered| offered >= seq1),
+            "hook confirm must advance warning_offer past alert {seq1}: {:?}",
+            offer(&f, &owner)
+        );
+        let after1 = f
+            .store
+            .wake_candidates(
+                crate::test_support::test_host_id(),
+                Default::default(),
+                &budget(),
+            )
+            .unwrap();
+        assert!(
+            after1.items.iter().all(|v| v.seat != owner.seat),
+            "agy must not loop native wakes after confirming Attention for alert 1"
+        );
+        assert!(
+            matches!(pull_hook(&f, &owner), DeliveryPullReplyV2::Unchanged { .. }),
+            "subsequent hook turn must stay Unchanged until alert clears or another arrives"
+        );
+
+        // A second newer overdue alert while alert 1 is still unshown in `inbox`
+        // must open a fresh Attention offer rather than looping Unchanged.
+        let req2 = "000000000000000000000000000000000002";
+        let seq2 = insert_overdue_alert(&mut f, req2);
+        let wake2 = candidate(&f);
+        assert_eq!(wake2.actionable_warning_seq, Some(seq2 as u64));
+        assert!(!wake2.warning_offered_for_current_occupant());
+        let page2 = match pull_hook(&f, &owner) {
+            DeliveryPullReplyV2::Page(page) => page,
+            other => panic!("expected fresh Attention for alert 2, got {other:?}"),
+        };
+        assert!(
+            page2
+                .items
+                .iter()
+                .any(|item| matches!(item, PresentationItemV2::Attention { .. })),
+            "{page2:?}"
+        );
+        assert_eq!(
+            confirm_hook(&f, &owner, &page2),
+            DeliveryPresentationConfirmationV2::Confirmed
+        );
+        assert!(offer(&f, &owner).is_some_and(|offered| offered >= seq2));
+        let after2 = f
+            .store
+            .wake_candidates(
+                crate::test_support::test_host_id(),
+                Default::default(),
+                &budget(),
+            )
+            .unwrap();
+        assert!(after2.items.iter().all(|v| v.seat != owner.seat));
+
+        // Clearing both alerts in the canonical ledger emits AttentionCleared.
+        mark_alerts_shown(&f.db, "s", &[req1.to_owned(), req2.to_owned()], 500).unwrap();
+        let cleared = match pull_hook(&f, &owner) {
+            DeliveryPullReplyV2::Page(page) => page,
+            other => {
+                panic!("expected AttentionCleared after inbox marks alerts shown, got {other:?}")
+            }
+        };
+        assert!(
+            cleared
+                .items
+                .iter()
+                .any(|item| matches!(item, PresentationItemV2::AttentionCleared { .. })),
+            "{cleared:?}"
+        );
+        let _ = binding;
+    }
+
+    #[test]
+    fn agy_hook_pull_unconfirmed_alert_attention_replays_without_busy_refusal() {
+        use crate::protocol::delivery::{DeliveryPullV2, PresentationRenderRequest};
+        use crate::store::handoff_obligations::{NewObligation, insert_or_get, mark_overdue};
+        let mut f = fixture();
+        let agy = Harness::Agent(crate::harness::registry::builtins().agent("agy").unwrap());
+        let owner = check_in(
+            &f,
+            fixture_claim(&f, "s", "p", agy, "agy-alert-replay"),
+            "agy-alert-replay-start",
+        );
+        let tx = f.db.transaction().unwrap();
+        insert_or_get(
+            &tx,
+            &NewObligation {
+                request: "000000000000000000000000000000000003",
+                target_node: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+                author: "s",
+                message: "msg-replay",
+                requested_at: 100,
+                deadline_at: Some(200),
+                request_bytes: b"req",
+            },
+        )
+        .unwrap();
+        assert!(mark_overdue(&tx, "000000000000000000000000000000000003", 300).unwrap());
+        tx.commit().unwrap();
+
+        let pull_hook = || {
+            let CommandResult::DeliveryPulledV2(reply) = f
+                .service
+                .handle(
+                    Command::DeliveryPullV2(DeliveryPullV2 {
+                        defer_notice_settlement: false,
+                        claim: owner.clone(),
+                        consumer: PresentationConsumer::Hook,
+                        render: PresentationRenderRequest::Hook {
+                            confirmable_selector: 0,
+                            passive_selector: 0,
+                        },
+                        presentation_lease: None,
+                        marker_prefix: Vec::new(),
+                    }),
+                    peer(),
+                    &budget(),
+                )
+                .unwrap()
+            else {
+                panic!("wrong pull result")
+            };
+            reply
+        };
+        let DeliveryPullReplyV2::Page(first) = pull_hook() else {
+            panic!("expected initial Page")
+        };
+        let DeliveryPullReplyV2::Page(replay) = pull_hook() else {
+            panic!("unconfirmed Hook page must replay instead of Busy refusal")
+        };
+        assert_eq!(replay.presentation_token, first.presentation_token);
+    }
 }

@@ -357,6 +357,67 @@ pub(crate) fn seat_alerts(
     ))
 }
 
+fn seat_has_writable_wake_target(db: &Connection, seat_id: &str) -> Result<bool, ApiError> {
+    let (connected, writable): (i64, i64) = db
+        .query_row(
+            "SELECT COUNT(*),COALESCE(SUM(CASE WHEN readonly=0 THEN 1 ELSE 0 END),0) \
+             FROM occupant_bindings \
+             WHERE seat_id=?1 AND ended_at IS NULL AND liveness='connected' \
+             AND role='top_level' AND harness<>'human'",
+            [seat_id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .map_err(store_error)?;
+    if connected > 0 {
+        return Ok(writable > 0);
+    }
+    match super::lazy_delivery::dormant_top_level(db, seat_id)? {
+        Some(binding) => Ok(!super::bindings::is_readonly(db, &BindingId::new(binding))?),
+        None => Ok(true),
+    }
+}
+
+/// Whether `seat_id` has a waking non-alert warning beyond seat-addressed handoff alerts.
+pub(crate) fn has_non_alert_wake_warning(db: &Connection, seat_id: &str) -> Result<bool, ApiError> {
+    let warnings =
+        native_wake_warnings(db, seat_id, seat_pending_warnings(db, seat_id, &|| Ok(()))?)?;
+    if warnings.items.is_empty() {
+        return Ok(false);
+    }
+    if seat_has_pending_wake_notices(db, seat_id)? {
+        return Ok(true);
+    }
+    let backlog = warning_backlog(db, seat_id, &|| Ok(()))?;
+    for warning in backlog.items {
+        if informational_notice_pending(db, seat_id, &warning.id)? == Some(true)
+            && warning_wakes_seat(db, seat_id, &warning.id)?
+        {
+            return Ok(true);
+        }
+    }
+    if !unoffered_open_origin_warnings(db, seat_id)?
+        .items
+        .is_empty()
+    {
+        return Ok(true);
+    }
+    let offered: Option<i64> = db
+        .query_row(
+            "SELECT o.offered_through_seq FROM warning_offer o \
+             JOIN occupant_bindings b ON b.binding_id=o.binding_id \
+             WHERE o.seat_id=?1 \
+             ORDER BY (b.ended_at IS NULL) DESC,b.ordinal DESC LIMIT 1",
+            [seat_id],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(store_error)?;
+    Ok(warnings
+        .items
+        .first()
+        .is_some_and(|w| offered.is_none_or(|seq| w.key.0 > seq)))
+}
+
 fn frontier_key(set: &PendingSet) -> Result<Option<LogicalPublicationKey>, ApiError> {
     set.items
         .first()
@@ -1387,11 +1448,24 @@ pub(super) fn carried_notice_prefix(
     Ok(page)
 }
 
+macro_rules! prepared_unavailable_seat_scope_sql {
+    () => {
+        "NOT EXISTS(SELECT 1 FROM warning_jobs wj WHERE wj.warning_id=w.warning_id) \
+         AND (w.affected_seat_id=?2 \
+              OR EXISTS(SELECT 1 FROM membership_intervals mi INDEXED BY membership_intervals_seat_thread \
+                        WHERE mi.seat_id=?2 AND mi.thread_id=sm.thread_id \
+                          AND mi.ordinal<=sm.interval_high_water \
+                          AND mi.joined_seq<=sm.decision_seq \
+                          AND (mi.left_seq IS NULL OR mi.left_seq>sm.decision_seq)) \
+              OR EXISTS(SELECT 1 FROM warning_recipients wr WHERE wr.warning_id=w.warning_id AND wr.seat_id=?2))"
+    };
+}
+
 /// The seat's pending warnings still in the projection backlog, read once
 /// per request: `WINDOW` walks (newest first) of outstanding warning
-/// attribution jobs and of outstanding `send_attention` jobs. A job names a
-/// candidate only while its projection has not reached the seat: an
-/// unattributed warning (judged by `is_warning_recipient` and
+/// attribution jobs and of outstanding `send_attention` jobs scoped to
+/// `seat_id`. A job names a candidate only while its projection has not reached
+/// the seat: an unattributed warning (judged by `is_warning_recipient` and
 /// `warning_condition_actionable`), a staged recipient of a published
 /// programmatic warn notice not yet projected (so never carried by an offer
 /// page), or a published manifest's unavailable warning whose attribution
@@ -1402,12 +1476,54 @@ pub fn warning_backlog(
     seat_id: &str,
     check_budget: &dyn Fn() -> Result<(), ApiError>,
 ) -> Result<PendingSet, ApiError> {
+    const WARNING_JOBS_SQL: &str = "SELECT w.warning_id \
+        FROM warning_jobs w INDEXED BY warning_jobs_ready \
+        WHERE w.status=?1 \
+          AND (w.affected_seat_id=?2 \
+               OR EXISTS(SELECT 1 FROM membership_intervals mi INDEXED BY membership_intervals_seat_thread \
+                         WHERE mi.seat_id=?2 AND mi.thread_id=w.thread_id \
+                           AND mi.joined_seq<=COALESCE(w.recipient_cutoff_seq,w.event_seq) \
+                           AND (mi.left_seq IS NULL OR mi.left_seq>COALESCE(w.recipient_cutoff_seq,w.event_seq))) \
+               OR EXISTS(SELECT 1 FROM warning_recipients wr WHERE wr.warning_id=w.warning_id AND wr.seat_id=?2) \
+               OR EXISTS(SELECT 1 FROM service_notification_publications p \
+                         JOIN service_notification_recipients r ON r.preparation_id=p.preparation_id \
+                         WHERE p.message_id=w.warning_id AND r.seat_id=?2)) \
+        ORDER BY w.ordinal DESC LIMIT ?3";
+    const WORK_JOBS_SQL: &str = concat!(
+        "SELECT j.subject_id ",
+        "FROM work_jobs j INDEXED BY work_jobs_ready ",
+        "WHERE j.status=?1 AND j.kind='send_attention' ",
+        "  AND ((substr(j.subject_id,1,15)='service-notify:' ",
+        "        AND EXISTS(SELECT 1 FROM service_notification_recipients r ",
+        "                  JOIN service_notification_publications p ON p.preparation_id=r.preparation_id ",
+        "                  JOIN messages m ON m.id=p.message_id ",
+        "                  WHERE r.preparation_id=substr(j.subject_id,16) ",
+        "                    AND r.seat_id=?2 ",
+        "                    AND m.kind='warn' AND m.author_kind='programmatic' ",
+        "                    AND NOT EXISTS(SELECT 1 FROM warning_recipients wr WHERE wr.warning_id=m.id AND wr.seat_id=?2))) ",
+        "       OR (substr(j.subject_id,1,15)<>'service-notify:' ",
+        "           AND EXISTS(SELECT 1 FROM send_manifests sm ",
+        "                     JOIN prepared_unavailable_warnings w ON w.preparation_id=sm.preparation_id ",
+        "                     WHERE sm.preparation_id=j.subject_id ",
+        "                       AND sm.warning_count>0 ",
+        "                       AND ",
+        prepared_unavailable_seat_scope_sql!(),
+        "))) ",
+        "ORDER BY j.ordinal DESC LIMIT ?3",
+    );
+    const SUBJECT_WARNINGS_SQL: &str = concat!(
+        "SELECT w.warning_id FROM prepared_unavailable_warnings w ",
+        "JOIN send_manifests sm ON sm.preparation_id=w.preparation_id ",
+        "WHERE w.preparation_id=?1 AND ",
+        prepared_unavailable_seat_scope_sql!(),
+        " ORDER BY w.warning_offset LIMIT ?3",
+    );
     let mut gather = Gather::default();
     for status in ["pending", "failed"] {
         let jobs: Vec<String> = rows(
             db,
-            "SELECT warning_id FROM warning_jobs INDEXED BY warning_jobs_ready WHERE status=?1 ORDER BY ordinal DESC LIMIT ?2",
-            params![status, WINDOW_SQL],
+            WARNING_JOBS_SQL,
+            params![status, seat_id, WINDOW_SQL],
             |r| r.get(0),
         )?;
         gather.window(jobs.len());
@@ -1423,8 +1539,8 @@ pub fn warning_backlog(
     for status in ["pending", "failed"] {
         let jobs: Vec<String> = rows(
             db,
-            "SELECT subject_id FROM work_jobs INDEXED BY work_jobs_ready WHERE status=?1 AND kind='send_attention' ORDER BY ordinal DESC LIMIT ?2",
-            params![status, WINDOW_SQL],
+            WORK_JOBS_SQL,
+            params![status, seat_id, WINDOW_SQL],
             |r| r.get(0),
         )?;
         gather.window(jobs.len());
@@ -1457,11 +1573,11 @@ pub fn warning_backlog(
             let remaining = (WINDOW - staged) as i64;
             let warnings: Vec<String> = rows(
                 db,
-                "SELECT w.warning_id FROM prepared_unavailable_warnings w WHERE w.preparation_id=?1 AND NOT EXISTS(SELECT 1 FROM warning_jobs j WHERE j.warning_id=w.warning_id) ORDER BY w.warning_offset LIMIT ?2",
-                params![subject, remaining],
+                SUBJECT_WARNINGS_SQL,
+                params![subject, seat_id, remaining],
                 |r| r.get(0),
             )?;
-            staged += warnings.len().max(1);
+            staged += warnings.len();
             for warning in warnings {
                 gather.steps += 1;
                 if let Some(item) = judged_warning(db, &warning, Some(seat_id))? {
@@ -1955,7 +2071,11 @@ pub fn wake_seat_attention(db: &Connection, seat_id: &str) -> Result<WakeSeatAtt
     let receipts = pending_receipts(db, seat_id, None)?;
     let warnings =
         native_wake_warnings(db, seat_id, seat_pending_warnings(db, seat_id, &|| Ok(()))?)?;
-    let (_, alert_key) = seat_alerts(db, seat_id)?;
+    let (_, alert_key) = if seat_has_writable_wake_target(db, seat_id)? {
+        seat_alerts(db, seat_id)?
+    } else {
+        (0, None)
+    };
     let alert_seq = alert_key.map(|key| i64::try_from(key.decision_seq).unwrap_or(i64::MAX));
     let latest_warning_seq = warnings.items.first().map(|item| item.key.0).max(alert_seq);
     // A pending delivery row wakes the seat iff its priority is admitted by the seat's current

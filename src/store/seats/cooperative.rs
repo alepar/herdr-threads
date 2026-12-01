@@ -1505,6 +1505,15 @@ pub fn presentation_seat_view(
 ) -> Result<Option<crate::ports::ModSeatView>, ApiError> {
     mod_seat_view_mode(db, instance, seat, binding, false)
 }
+fn seat_invitations_and_alerts(db: &Connection, seat_id: &str) -> Result<u64, ApiError> {
+    Ok(
+        super::super::attention::pending_confirming_invitations(db, seat_id, None, i64::MAX)?
+            .count()
+            .0
+            + super::super::attention::seat_alerts(db, seat_id)?.0,
+    )
+}
+
 fn mod_seat_view_mode(
     db: &Connection,
     instance: &str,
@@ -1569,6 +1578,29 @@ fn mod_seat_view_mode(
     let attention_version = u64::try_from(attention_version)
         .map_err(|_| api_error(ErrorCode::StoreCorrupt, "negative attention version"))?;
     if !legacy_digest {
+        let receipts = super::super::attention::pending_receipts(db, seat.as_str(), None)?;
+        let pending_receipts = receipts.count().0;
+        let max_pending_ordinal = receipts.items.first().map_or(0, |item| item.key.0);
+        let (lazy_pending, max_lazy_rowid) =
+            match binding.as_ref().filter(|held| held.holds_channel()) {
+                Some(_) => {
+                    let threshold = super::nudge_threshold(db, seat)?;
+                    match super::super::lazy_delivery::wake_frontier(db, seat.as_str(), threshold)?
+                    {
+                        Some(seq) => (1, seq),
+                        None => (0, 0),
+                    }
+                }
+                None => (0, 0),
+            };
+        let other_pending = seat_invitations_and_alerts(db, seat.as_str())?
+            + super::super::attention::open_origin_warnings(db, seat.as_str())?
+                .count()
+                .0
+            + u64::from(super::super::attention::seat_has_pending_wake_notices(
+                db,
+                seat.as_str(),
+            )?);
         return Ok(Some(ModSeatView {
             seat: seat.clone(),
             retired: state == "retired",
@@ -1579,13 +1611,13 @@ fn mod_seat_view_mode(
             fingerprint: ModFingerprint {
                 attention_version,
                 binding_generation: binding.as_ref().map(|b| b.generation),
-                pending_receipts: 0,
-                max_pending_ordinal: 0,
-                lazy_pending: 0,
-                max_lazy_rowid: 0,
+                pending_receipts,
+                max_pending_ordinal,
+                lazy_pending,
+                max_lazy_rowid,
                 unread: 0,
                 max_unread_rowid: 0,
-                other_pending: 0,
+                other_pending,
             },
             binding,
             newest_pending_notice: None,
@@ -1636,15 +1668,7 @@ fn mod_seat_view_mode(
         max_lazy_rowid,
         unread,
         max_unread_rowid,
-        other_pending: super::super::attention::pending_confirming_invitations(
-            db,
-            seat.as_str(),
-            None,
-            i64::MAX,
-        )?
-        .count()
-        .0 + waking_warnings
-            + super::super::attention::seat_alerts(db, seat.as_str())?.0,
+        other_pending: seat_invitations_and_alerts(db, seat.as_str())? + waking_warnings,
         binding_generation: binding.as_ref().map(|b| b.generation),
     };
     // Notices above the binding's own frontier (spec §2 Hook notifications); the seat view's

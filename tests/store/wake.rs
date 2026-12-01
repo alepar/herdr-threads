@@ -4561,3 +4561,68 @@ fn wake_discovery_budget_check_separates_cancellation_from_the_deadline() {
         ErrorCode::ReadBudgetExhausted
     );
 }
+
+#[test]
+fn seat_alert_targets_exclude_readonly_bindings() {
+    let path =
+        crate::test_support::scratch::temp_path(format!("herdr-wake-{}.db", uuid::Uuid::new_v4()));
+    let context = StoreContext::new(path.clone(), Arc::new(WakeClock)).with_test_host();
+    let db = context.open_writer().unwrap();
+    db.execute_batch("\
+        UPDATE herdr_hosts SET host_boot='host',host_epoch=1; UPDATE local_node SET decision_seq=5;\
+        INSERT INTO seats(id,instance_id,state,role,target_id,generation,target_generation,created_at,home_node,is_local,host_id) VALUES ('s','34750f98bd59fcfc946da45aaabe933b','resolved','native','pane',1,1,0,(SELECT id FROM local_node),1,(SELECT min(host_id) FROM herdr_hosts));\
+        INSERT INTO observed_targets(host_id,target_id,host_boot,epoch,generation,observed_at,provenance,occupancy,ui_state,terminal_id,incarnation,incarnation_source_kind,connection_epoch) VALUES ((SELECT min(host_id) FROM herdr_hosts),'pane','host',1,1,0,'fresh','occupied','idle','term-pane','inc','coherent_enumeration',1);\
+        INSERT INTO occupant_bindings(seat_id,generation,target_generation,target_id,host_boot,host_epoch,harness,native_session,execution_id,observation_provenance,observed_at,terminal_id,incarnation,binding_id,role,liveness,liveness_pid,liveness_start,readonly) VALUES ('s',1,1,'pane','host',1,'codex','sess-rw','exec-rw','cooperative_top_level',0,'term-pane','inc','b-rw','top_level','connected',10,1,0);\
+        INSERT INTO occupant_bindings(seat_id,generation,target_generation,target_id,host_boot,host_epoch,harness,native_session,execution_id,observation_provenance,observed_at,terminal_id,incarnation,binding_id,role,liveness,liveness_pid,liveness_start,readonly) VALUES ('s',1,1,'pane','host',1,'codex','sess-ro','exec-ro','cooperative_top_level',0,'term-pane','inc','b-ro','top_level','connected',20,1,1);\
+        INSERT INTO handoff_obligations(request,target_node,author,message,requested_at,deadline_at,request_bytes,state,overdue_seq,created_at,expires_at,updated_at) VALUES ('000000000000000000000000000000000001','bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb','s','m1',1,2,X'01','sent',5,1,1000,2);\
+    ").unwrap();
+    drop(db);
+    let store = SqliteStore::new(
+        context,
+        "34750f98bd59fcfc946da45aaabe933b",
+        StoreSettings::default(),
+    )
+    .unwrap();
+
+    // Seat has both writable (b-rw) and readonly (b-ro) connected bindings:
+    // only b-rw can discharge the seat alert, so b-ro must never be a target.
+    let candidate = StorePort::wake_candidates(
+        &store,
+        crate::test_support::test_host_id(),
+        PageRequest::default(),
+        &budget(),
+    )
+    .unwrap()
+    .items
+    .into_iter()
+    .find(|c| c.seat.as_str() == "s")
+    .expect("writable sibling receives seat alert candidate");
+    let target_ids: Vec<&str> = candidate
+        .targets
+        .iter()
+        .map(|t| t.binding.as_str())
+        .collect();
+    assert_eq!(target_ids, vec!["b-rw"]);
+
+    // Once only readonly bindings remain, the seat alert produces no wake candidate.
+    store
+        .context
+        .open_writer()
+        .unwrap()
+        .execute(
+            "UPDATE occupant_bindings SET readonly=1 WHERE binding_id='b-rw'",
+            [],
+        )
+        .unwrap();
+    let after = StorePort::wake_candidates(
+        &store,
+        crate::test_support::test_host_id(),
+        PageRequest::default(),
+        &budget(),
+    )
+    .unwrap();
+    assert!(after.items.iter().all(|c| c.seat.as_str() != "s"));
+
+    drop(store);
+    let _ = std::fs::remove_file(path);
+}

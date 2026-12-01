@@ -4603,4 +4603,177 @@ mod alert {
             assert_eq!(after.frontier.actionable_warning, None, "T={threshold}");
         }
     }
+
+    #[test]
+    fn readonly_bindings_skip_seat_alert_wake_without_writable_target() {
+        let db = empty();
+        db.execute(
+            "UPDATE seats SET state='resolved', target_id='p1', generation=1, target_generation=0 WHERE id='s'",
+            [],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO occupant_bindings(binding_id,seat_id,generation,target_id,host_boot,host_epoch,target_generation,harness,native_session,execution_id,observation_provenance,observed_at,terminal_id,incarnation,liveness,readonly) VALUES ('b-ro','s',1,'p1','b',1,0,'codex','sess-ro','exec-ro','cooperative_top_level',0,'term-1','inc','connected',1)",
+            [],
+        )
+        .unwrap();
+        overdue(&db, REQ);
+        let alert = seq(&db, REQ);
+
+        // Connected readonly binding alone cannot mark_alerts_shown, so it must not wake.
+        let ro_only = wake_attention(&db, "s").attention;
+        assert_eq!(ro_only.latest_warning_seq, None);
+        assert_eq!(ro_only.frontier.actionable_warning, None);
+
+        // A dormant readonly binding cannot mark_alerts_shown either.
+        db.execute(
+            "UPDATE occupant_bindings SET liveness='disconnected', disconnect_reason='host_session_restore', disconnected_at=10 WHERE binding_id='b-ro'",
+            [],
+        )
+        .unwrap();
+        let ro_dormant = wake_attention(&db, "s").attention;
+        assert_eq!(ro_dormant.latest_warning_seq, None);
+        assert_eq!(ro_dormant.frontier.actionable_warning, None);
+
+        // Reconnect b-ro and add a writable sibling: now the seat has a writable wake target.
+        db.execute(
+            "UPDATE occupant_bindings SET liveness='connected', disconnect_reason=NULL, disconnected_at=NULL WHERE binding_id='b-ro'",
+            [],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO occupant_bindings(binding_id,seat_id,generation,target_id,host_boot,host_epoch,target_generation,harness,native_session,execution_id,observation_provenance,observed_at,terminal_id,incarnation,liveness,readonly) VALUES ('b-rw','s',1,'p1','b',1,0,'codex','sess-rw','exec-rw','cooperative_top_level',0,'term-1','inc','connected',0)",
+            [],
+        )
+        .unwrap();
+        let with_writable = wake_attention(&db, "s").attention;
+        assert_eq!(with_writable.latest_warning_seq, Some(alert as i64));
+        assert_eq!(with_writable.frontier.actionable_warning, key(alert));
+    }
+}
+
+#[test]
+fn unrelated_failed_warning_and_work_jobs_do_not_saturate_backlog_or_promote_notices() {
+    let db = empty();
+    db.execute_batch(
+        "\
+        INSERT INTO service_authors(id,instance_id,created_at) VALUES ('svc-other','34750f98bd59fcfc946da45aaabe933b',0);
+        INSERT INTO threads(id,instance_id,topic,goal,created_at,updated_at,journaled) VALUES
+            ('t-s','34750f98bd59fcfc946da45aaabe933b','s-thread','g',0,0,0),
+            ('t-other','34750f98bd59fcfc946da45aaabe933b','other-thread','g',0,0,0);
+        INSERT INTO membership_intervals(thread_id,seat_id,episode,joined_seq) VALUES
+            ('t-s','s',1,1),('t-s','o',1,1),('t-other','o',1,1);
+        INSERT INTO invitations(id,thread_id,seat_id,episode,state,created_at,created_decision_seq,deadline_at,frozen_duration_ms,origin_node)
+            VALUES ('inv-o-info','t-s','o',1,'pending',0,10,100,100,(SELECT id FROM local_node));
+        INSERT INTO messages(id,instance_id,thread_id,sequence,kind,event_json,decision_at,decision_seq,event_offset,author_kind,author_service_id)
+            VALUES ('w-s-info','34750f98bd59fcfc946da45aaabe933b','t-s',1,'warn','{}',0,20,1,'programmatic','svc-other');
+        INSERT INTO warning_conditions(condition_kind,thread_id,condition_id,affected_seat_id,open_warning_id,opened_seq)
+            VALUES ('invitation','t-s','inv-o-info','o','w-s-info',20);
+        INSERT INTO warning_recipients(warning_id,seat_id,generation) VALUES ('w-s-info','s',20);
+        ",
+    )
+    .unwrap();
+
+    // Baseline: s only has a non-waking informational notice, so backlog is unsaturated and no wake fires.
+    assert!(!warning_backlog(&db, "s", &no_budget).unwrap().saturated);
+    assert_eq!(wake_attention(&db, "s").attention.latest_warning_seq, None);
+
+    // Phase 1: WINDOW failed warning_jobs in t-other (affecting o) must not saturate s or promote s's notice.
+    let window = WINDOW as i64;
+    db.execute_batch(&format!(
+        "\
+        WITH RECURSIVE n(x) AS (VALUES(1) UNION ALL SELECT x+1 FROM n WHERE x<={window})
+        INSERT INTO invitations(id,thread_id,seat_id,episode,state,created_at,created_decision_seq,deadline_at,frozen_duration_ms,origin_node)
+            SELECT 'inv-other-'||x,'t-other','o',x,'pending',0,100+x,100,100,(SELECT id FROM local_node) FROM n;
+        WITH RECURSIVE n(x) AS (VALUES(1) UNION ALL SELECT x+1 FROM n WHERE x<={window})
+        INSERT INTO messages(id,instance_id,thread_id,sequence,kind,event_json,decision_at,decision_seq,event_offset)
+            SELECT 'w-other-'||x,'34750f98bd59fcfc946da45aaabe933b','t-other',x,'warn','{{}}',0,200+x,1 FROM n;
+        WITH RECURSIVE n(x) AS (VALUES(1) UNION ALL SELECT x+1 FROM n WHERE x<={window})
+        INSERT INTO warning_jobs(warning_id,event_seq,thread_id,interval_high_water,affected_seat_id,condition_kind,condition_id,status)
+            SELECT 'w-other-'||x,200+x,'t-other',100,'o','invitation','inv-other-'||x,'failed' FROM n;
+        "
+    ))
+    .unwrap();
+
+    let backlog = warning_backlog(&db, "s", &no_budget).unwrap();
+    assert!(
+        !backlog.saturated,
+        "unrelated warning_jobs must not saturate s's backlog"
+    );
+    assert_eq!(wake_attention(&db, "s").attention.latest_warning_seq, None);
+    assert!(!digest(&db, "s").digest.warnings.count_has_more);
+
+    // Phase 2: Mark those warning_jobs complete and saturate work_jobs (send_attention) with unrelated sends:
+    // ordinary sends (warning_count=0), unavailable-warning sends in t-other, and service-notify for o.
+    db.execute(
+        "UPDATE warning_jobs SET status='complete',phase='complete'",
+        [],
+    )
+    .unwrap();
+    db.execute_batch(
+        "\
+        WITH RECURSIVE n(x) AS (VALUES(1) UNION ALL SELECT x+1 FROM n WHERE x<=751)
+        INSERT INTO send_preparations(id,instance_id,operation_scope,operation_key,digest,thread_id,captured_membership_revision,captured_lifecycle_revision,captured_eligibility_revision,captured_timeline_revision,captured_config_revision,interval_high_water,recipient_high_water,warning_count,status)
+            SELECT 'prep-other-'||x,'34750f98bd59fcfc946da45aaabe933b','seat:o','op-'||x,zeroblob(32),'t-other',0,0,0,0,0,0,0,CASE WHEN x<=500 THEN 0 ELSE 1 END,'sealed' FROM n;
+        WITH RECURSIVE n(x) AS (VALUES(1) UNION ALL SELECT x+1 FROM n WHERE x<=751)
+        INSERT INTO messages(id,instance_id,thread_id,sequence,kind,body,decision_at,decision_seq)
+            SELECT 'm-other-'||x,'34750f98bd59fcfc946da45aaabe933b','t-other',2000+x,'ordinary','hi',0,2000+x FROM n;
+        WITH RECURSIVE n(x) AS (VALUES(1) UNION ALL SELECT x+1 FROM n WHERE x<=751)
+        INSERT INTO send_manifests(preparation_id,message_id,instance_id,thread_id,decision_seq,decision_at,base_sequence,interval_high_water,recipient_count,warning_count)
+            SELECT 'prep-other-'||x,'m-other-'||x,'34750f98bd59fcfc946da45aaabe933b','t-other',2000+x,0,2000+x,0,0,CASE WHEN x<=500 THEN 0 ELSE 1 END FROM n;
+        WITH RECURSIVE n(x) AS (VALUES(501) UNION ALL SELECT x+1 FROM n WHERE x<=751)
+        INSERT INTO prepared_unavailable_warnings(preparation_id,warning_key,warning_id,affected_seat_id,unavailability_episode,warning_offset,event_json)
+            SELECT 'prep-other-'||x,'k-other-'||x,'wu-other-'||x,'o',x,1,'{}' FROM n;
+        WITH RECURSIVE n(x) AS (VALUES(1) UNION ALL SELECT x+1 FROM n WHERE x<=751)
+        INSERT INTO work_jobs(id,kind,subject_id,high_water,status)
+            SELECT 'work:send:m-other-'||x,'send_attention','prep-other-'||x,1,'failed' FROM n;
+        WITH RECURSIVE n(x) AS (VALUES(1) UNION ALL SELECT x+1 FROM n WHERE x<=250)
+        INSERT INTO service_notification_preparations(id,instance_id,author_id,operation_key,digest,thread_id,membership_revision,lifecycle_revision,interval_high_water,requirement_high_water,recipient_count,status)
+            SELECT 'np-other-'||x,'34750f98bd59fcfc946da45aaabe933b','svc-other','svc-op-'||x,zeroblob(32),'t-other',0,0,0,0,1,'published' FROM n;
+        WITH RECURSIVE n(x) AS (VALUES(1) UNION ALL SELECT x+1 FROM n WHERE x<=250)
+        INSERT INTO service_notification_recipients(preparation_id,seat_id)
+            SELECT 'np-other-'||x,'o' FROM n;
+        WITH RECURSIVE n(x) AS (VALUES(1) UNION ALL SELECT x+1 FROM n WHERE x<=250)
+        INSERT INTO messages(id,instance_id,thread_id,sequence,kind,event_json,decision_at,decision_seq,event_offset,author_kind,author_service_id)
+            SELECT 'svc-w-'||x,'34750f98bd59fcfc946da45aaabe933b','t-other',3000+x,'warn','{}',0,3000+x,1,'programmatic','svc-other' FROM n;
+        WITH RECURSIVE n(x) AS (VALUES(1) UNION ALL SELECT x+1 FROM n WHERE x<=250)
+        INSERT INTO service_notification_publications(preparation_id,message_id,decision_seq,recipient_count)
+            SELECT 'np-other-'||x,'svc-w-'||x,3000+x,1 FROM n;
+        WITH RECURSIVE n(x) AS (VALUES(1) UNION ALL SELECT x+1 FROM n WHERE x<=250)
+        INSERT INTO work_jobs(id,kind,subject_id,high_water,status)
+            SELECT 'work:service-notify:np-other-'||x,'send_attention','service-notify:np-other-'||x,1,'failed' FROM n;
+        ",
+    )
+    .unwrap();
+
+    let backlog = warning_backlog(&db, "s", &no_budget).unwrap();
+    assert!(
+        !backlog.saturated,
+        "unrelated send_attention jobs must not saturate s's backlog"
+    );
+    assert_eq!(wake_attention(&db, "s").attention.latest_warning_seq, None);
+    assert!(!digest(&db, "s").digest.warnings.count_has_more);
+
+    // Phase 3: An actual pending warning targeting s (behind the unrelated jobs) still wakes s.
+    db.execute_batch(
+        "\
+        INSERT INTO invitations(id,thread_id,seat_id,episode,state,created_at,created_decision_seq,deadline_at,frozen_duration_ms,origin_node)
+            VALUES ('inv-s-wake','t-s','s',1,'pending',0,39,100,100,(SELECT id FROM local_node));
+        INSERT INTO messages(id,instance_id,thread_id,sequence,kind,event_json,decision_at,decision_seq,event_offset)
+            VALUES ('w-s-wake','34750f98bd59fcfc946da45aaabe933b','t-s',2,'warn','{}',0,41,1);
+        INSERT INTO warning_jobs(warning_id,event_seq,thread_id,interval_high_water,affected_seat_id,condition_kind,condition_id,status)
+            VALUES ('w-s-wake',41,'t-s',100,'s','invitation','inv-s-wake','pending');
+        ",
+    )
+    .unwrap();
+    let backlog = warning_backlog(&db, "s", &no_budget).unwrap();
+    assert!(
+        backlog.items.iter().any(|item| item.id == "w-s-wake"),
+        "pending warning targeting s must still surface: {:?}",
+        backlog.items
+    );
+    assert_eq!(
+        wake_attention(&db, "s").attention.latest_warning_seq,
+        Some(41)
+    );
 }

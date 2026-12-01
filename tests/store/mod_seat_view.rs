@@ -870,3 +870,91 @@ fn other_pending_counts_the_handoff_alert() {
     }
     assert_eq!(fp(&store).other_pending, before);
 }
+
+#[test]
+fn presentation_seat_view_reports_wake_class_pending_without_passive_noise() {
+    use crate::store::handoff_obligations as ledger;
+    let (store, conn, _) = fixture();
+    base(&conn);
+    check_in(
+        &store,
+        lifecycle(
+            claude_claim("pres-session", "00000000-0000-4000-8000-000000000099"),
+            "op-pres-1",
+        ),
+    )
+    .unwrap();
+    let binding = {
+        let db = store.context.open_query(budget()).unwrap();
+        crate::store::bindings::list_open_top_level(&db, &seat_s())
+            .unwrap()
+            .into_iter()
+            .next()
+            .unwrap()
+    };
+    let pres_fp = || {
+        store
+            .presentation_seat_view(&seat_s(), ModBindingRef::Id(&binding), &budget())
+            .unwrap()
+            .unwrap()
+            .fingerprint
+    };
+    assert!(
+        !pres_fp().has_pending(),
+        "empty seat has no pending attention"
+    );
+
+    conn.execute_batch(
+        "INSERT INTO memberships(thread_id,seat_id,state) VALUES ('t2','s','joined');\
+         INSERT INTO membership_intervals(thread_id,seat_id,episode,joined_seq) VALUES ('t2','s',1,1);",
+    )
+    .unwrap();
+
+    // Passive p1 lazy row at T = 0 must keep ModFingerprint quiet.
+    seed_stall_row(&conn, 1, 1, 5, 200, 10);
+    let passive = pres_fp();
+    assert_eq!(passive.lazy_pending, 0);
+    assert_eq!(passive.unread, 0);
+    assert!(!passive.has_pending());
+
+    // Threshold-admitted p0 lazy row must report pending and set has_pending().
+    seed_stall_row(&conn, 2, 0, 6, 400, 10);
+    let p0 = pres_fp();
+    assert!(p0.lazy_pending > 0);
+    assert_eq!(p0.max_lazy_rowid, 6);
+    assert!(p0.has_pending());
+
+    // Advance binding cursor past p0 lazy, then add an ordinary pending receipt.
+    conn.execute(
+        "INSERT OR REPLACE INTO binding_cursors(binding_id,thread_id,seq) VALUES (?1,'t2',100)",
+        [binding.as_str()],
+    )
+    .unwrap();
+    assert!(!pres_fp().has_pending());
+    seed_stall_receipt(&conn, "m-pres-rcpt", 3, 7, 500, 10);
+    let rcpt = pres_fp();
+    assert_eq!(rcpt.pending_receipts, 1);
+    assert_eq!(rcpt.max_pending_ordinal, 7);
+    assert!(rcpt.has_pending());
+
+    // Add an overdue handoff alert: other_pending reflects waking attention too.
+    let before_other = rcpt.other_pending;
+    {
+        let turn = store.writer(&budget()).unwrap();
+        ledger::insert_or_get(
+            &turn,
+            &ledger::NewObligation {
+                request: "000000000000000000000000000000000011",
+                target_node: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+                author: "s",
+                message: "m-pres-alert",
+                requested_at: 1,
+                deadline_at: Some(2),
+                request_bytes: b"r",
+            },
+        )
+        .unwrap();
+        assert!(ledger::mark_overdue(&turn, "000000000000000000000000000000000011", 3).unwrap());
+    }
+    assert!(pres_fp().other_pending > before_other);
+}

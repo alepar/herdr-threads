@@ -1270,17 +1270,21 @@ pub fn scan_effective_warning_recipients(
     let mut seats = Vec::new();
     let mut visited = 0;
     while visited < max_candidates {
-        type IntervalColumns = Option<(i64, String, i64, Option<i64>, Option<i64>)>;
+        type IntervalColumns = Option<(i64, String, i64, Option<i64>, Option<i64>, bool)>;
         let interval: IntervalColumns = db.query_row(
-            "SELECT mi.ordinal,mi.seat_id,mi.joined_seq,mi.left_seq,s.retired_seq FROM membership_intervals mi JOIN seats s ON s.id=mi.seat_id WHERE mi.thread_id=?1 AND mi.ordinal>?2 AND mi.ordinal<=?3 ORDER BY mi.ordinal LIMIT 1",
+            concat!(
+                "SELECT mi.ordinal,mi.seat_id,mi.joined_seq,mi.left_seq,s.retired_seq,",
+                crate::store::seats::reversible::held_open_seat_sql!("s.id"),
+                " FROM membership_intervals mi JOIN seats s ON s.id=mi.seat_id WHERE mi.thread_id=?1 AND mi.ordinal>?2 AND mi.ordinal<=?3 ORDER BY mi.ordinal LIMIT 1"
+            ),
             params![warning.thread_id,position.interval_after,position.interval_high_water],
-            |r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?))).optional().map_err(store_error)?;
-        if let Some((ordinal, seat, joined, left, retired)) = interval {
+            |r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?,r.get(5)?))).optional().map_err(store_error)?;
+        if let Some((ordinal, seat, joined, left, retired, held_open)) = interval {
             position.interval_after = ordinal;
             visited += 1;
             if joined <= recipient_seq
                 && left.is_none_or(|left| left > recipient_seq)
-                && retired.is_none_or(|retired| retired > recipient_seq)
+                && (retired.is_none_or(|retired| retired > recipient_seq) || held_open)
             {
                 seats.push(seat);
             }
@@ -1291,7 +1295,11 @@ pub fn scan_effective_warning_recipients(
             visited += 1;
             if let Some(seat) = affected.as_deref() {
                 let already_joined: bool=db.query_row(
-                    "SELECT EXISTS(SELECT 1 FROM membership_intervals mi JOIN seats s ON s.id=mi.seat_id WHERE mi.thread_id=?1 AND mi.seat_id=?2 AND mi.ordinal<=?3 AND mi.joined_seq<=?4 AND (mi.left_seq IS NULL OR mi.left_seq>?4) AND (s.retired_seq IS NULL OR s.retired_seq>?4))",
+                    concat!(
+                        "SELECT EXISTS(SELECT 1 FROM membership_intervals mi JOIN seats s ON s.id=mi.seat_id WHERE mi.thread_id=?1 AND mi.seat_id=?2 AND mi.ordinal<=?3 AND mi.joined_seq<=?4 AND (mi.left_seq IS NULL OR mi.left_seq>?4) AND (s.retired_seq IS NULL OR s.retired_seq>?4 OR ",
+                        crate::store::seats::reversible::held_open_seat_sql!("s.id"),
+                        "))"
+                    ),
                     params![warning.thread_id,seat,position.interval_high_water,recipient_seq],|r|r.get(0)).map_err(store_error)?;
                 if !already_joined && is_warning_recipient(db, warning_id, seat)? {
                     seats.push(seat.to_owned());
@@ -1749,16 +1757,24 @@ pub fn is_warning_recipient(db: &Connection, id: &str, seat_id: &str) -> Result<
     if warning.affected_seat_id.as_deref() == Some(seat_id) {
         return db
             .query_row(
-                "SELECT retired_seq IS NULL OR retired_seq>?2 FROM seats WHERE id=?1",
+                concat!(
+                    "SELECT retired_seq IS NULL OR retired_seq>?2 OR ",
+                    crate::store::seats::reversible::held_open_seat_sql!("seats.id"),
+                    " FROM seats WHERE id=?1"
+                ),
                 params![seat_id, recipient_seq],
                 |r| r.get(0),
             )
             .map_err(store_error);
     }
     db.query_row(
-        "SELECT EXISTS(SELECT 1 FROM membership_intervals mi JOIN seats s ON s.id=mi.seat_id \
-         WHERE mi.thread_id=?1 AND mi.seat_id=?2 AND mi.ordinal<=?3 AND mi.joined_seq<=?4 \
-         AND (mi.left_seq IS NULL OR mi.left_seq>?4) AND (s.retired_seq IS NULL OR s.retired_seq>?4))",
+        concat!(
+            "SELECT EXISTS(SELECT 1 FROM membership_intervals mi JOIN seats s ON s.id=mi.seat_id \
+             WHERE mi.thread_id=?1 AND mi.seat_id=?2 AND mi.ordinal<=?3 AND mi.joined_seq<=?4 \
+             AND (mi.left_seq IS NULL OR mi.left_seq>?4) AND (s.retired_seq IS NULL OR s.retired_seq>?4 OR ",
+            crate::store::seats::reversible::held_open_seat_sql!("s.id"),
+            "))"
+        ),
         params![warning.thread_id, seat_id, high_water, recipient_seq], |r| r.get(0),
     ).map_err(store_error)
 }

@@ -416,12 +416,24 @@ fn warning_unit(
     let (event_seq,recipient_seq,thread,affected,phase):(i64,i64,String,Option<String>,String)=tx.query_row("SELECT event_seq,COALESCE(recipient_cutoff_seq,event_seq),thread_id,affected_seat_id,phase FROM warning_jobs WHERE warning_id=?1 AND status IN ('pending','failed')",[warning],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?))).map_err(store_error)?;
     match phase.as_str() {
         "intervals" => {
-            type RowColumns = Option<(i64, String, i64, Option<i64>, Option<i64>)>;
-            let row:RowColumns=tx.query_row("SELECT mi.ordinal,mi.seat_id,mi.joined_seq,mi.left_seq,s.retired_seq FROM membership_intervals mi JOIN seats s ON s.id=mi.seat_id WHERE mi.thread_id=?1 AND mi.ordinal>?2 AND mi.ordinal<=?3 ORDER BY mi.ordinal LIMIT 1",params![thread,sql(position)?,sql(high_water)?],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?))).optional().map_err(store_error)?;
-            if let Some((ordinal, seat, joined, left, retired)) = row {
+            type RowColumns = Option<(i64, String, i64, Option<i64>, Option<i64>, bool)>;
+            let row: RowColumns = tx
+                .query_row(
+                    concat!(
+                        "SELECT mi.ordinal,mi.seat_id,mi.joined_seq,mi.left_seq,s.retired_seq,",
+                        super::seats::reversible::held_open_seat_sql!("s.id"),
+                        " FROM membership_intervals mi JOIN seats s ON s.id=mi.seat_id \
+                         WHERE mi.thread_id=?1 AND mi.ordinal>?2 AND mi.ordinal<=?3 ORDER BY mi.ordinal LIMIT 1"
+                    ),
+                    params![thread, sql(position)?, sql(high_water)?],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)),
+                )
+                .optional()
+                .map_err(store_error)?;
+            if let Some((ordinal, seat, joined, left, retired, held_open)) = row {
                 if joined <= recipient_seq
                     && left.is_none_or(|v| v > recipient_seq)
-                    && retired.is_none_or(|v| v > recipient_seq)
+                    && (retired.is_none_or(|v| v > recipient_seq) || held_open)
                 {
                     attribute(tx, warning, &seat, event_seq)?;
                 }
@@ -438,14 +450,18 @@ fn warning_unit(
         }
         "affected" => {
             if let Some(seat) = affected {
-                let retired: Option<i64> = tx
+                let recipient: bool = tx
                     .query_row(
-                        "SELECT retired_seq FROM seats WHERE id=?1",
-                        [seat.as_str()],
+                        concat!(
+                            "SELECT retired_seq IS NULL OR retired_seq>?2 OR ",
+                            super::seats::reversible::held_open_seat_sql!("seats.id"),
+                            " FROM seats WHERE id=?1"
+                        ),
+                        params![seat.as_str(), recipient_seq],
                         |r| r.get(0),
                     )
                     .map_err(store_error)?;
-                if retired.is_none_or(|v| v > recipient_seq) {
+                if recipient {
                     attribute(tx, warning, &seat, event_seq)?;
                 }
             }

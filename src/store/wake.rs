@@ -277,12 +277,13 @@ pub fn load_candidate(
     let targets = wake_targets_in(
         db,
         seat,
-        TargetScope::of(
-            attention.has_pending_invitation
-                || attention.has_pending_receipt
-                || attention.latest_warning_seq.is_some(),
+        TargetScope::for_seat(
+            db,
+            seat,
+            attention.has_pending_invitation || attention.has_pending_receipt,
+            attention.latest_warning_seq.is_some(),
             attention.frontier.lazy.is_some(),
-        ),
+        )?,
     )?;
     // Served in-turn is per binding (ht-705): the seat's pending items count as served only when
     // every binding a wake could reach saw them, so one binding's turn never hides a sibling's
@@ -381,7 +382,11 @@ enum TargetScope {
     /// with one of them (a `/side` sibling that already displayed the row is still in that
     /// process's wake).
     Process,
-    /// Invitation, receipt, warning or soft deadline: every connected binding can act on it.
+    /// Seat-addressed alert only (no invitation, receipt or non-alert warning): only writable
+    /// bindings (`readonly = 0`) can discharge seat alerts, plus `Process` lazy targets when
+    /// `lazy` is true.
+    SeatWritable { lazy: bool },
+    /// Invitation, receipt, non-alert warning or soft deadline: every connected binding can act on it.
     Seat,
 }
 
@@ -396,16 +401,38 @@ impl TargetScope {
         }
     }
 
+    fn for_seat(
+        db: &Connection,
+        seat: &SeatId,
+        inv_or_receipt: bool,
+        warning: bool,
+        lazy: bool,
+    ) -> Result<Self, ApiError> {
+        if inv_or_receipt {
+            Ok(Self::Seat)
+        } else if warning {
+            if super::attention::has_non_alert_wake_warning(db, seat.as_str())? {
+                Ok(Self::Seat)
+            } else {
+                Ok(Self::SeatWritable { lazy })
+            }
+        } else {
+            Ok(Self::of(false, lazy))
+        }
+    }
+
     /// The scope a reservation was made under, from its reasons.
-    fn of_reservation(reasons: &[String]) -> Self {
+    fn of_reservation(
+        db: &Connection,
+        seat: &SeatId,
+        reasons: &[String],
+    ) -> Result<Self, ApiError> {
         let has = |names: &[&str]| reasons.iter().any(|r| names.contains(&r.as_str()));
-        Self::of(
-            has(&[
-                "pending_invitation",
-                "pending_receipt",
-                "actionable_warning",
-                "soft_deadline",
-            ]),
+        Self::for_seat(
+            db,
+            seat,
+            has(&["pending_invitation", "pending_receipt", "soft_deadline"]),
+            has(&["actionable_warning"]),
             has(&["lazy"]),
         )
     }
@@ -437,7 +464,7 @@ fn wake_target_rows(
     seat: &SeatId,
     scope: TargetScope,
 ) -> Result<Vec<TargetRow>, ApiError> {
-    const COLUMNS: &str = "SELECT binding_id,harness,liveness_pid,generation,target_generation,target_id,terminal_id,incarnation,registered_at IS NOT NULL,observation_provenance,liveness_start,liveness_boot FROM occupant_bindings";
+    const COLUMNS: &str = "SELECT binding_id,harness,liveness_pid,generation,target_generation,target_id,terminal_id,incarnation,registered_at IS NOT NULL,observation_provenance,liveness_start,liveness_boot,readonly<>0 FROM occupant_bindings";
     let dormant = super::lazy_delivery::dormant_top_level(db, seat.as_str())?;
     let (sql, key) = match &dormant {
         Some(binding) => (format!("{COLUMNS} WHERE binding_id=?1"), binding.as_str()),
@@ -465,31 +492,50 @@ fn wake_target_rows(
                 r.get::<_, String>(9)?,
                 r.get::<_, Option<i64>>(10)?,
                 r.get::<_, Option<String>>(11)?,
+                r.get::<_, bool>(12)?,
             ))
         })
         .map_err(store_error)?
         .collect::<Result<Vec<_>, _>>()
         .map_err(store_error)?;
     let corrupt = |_| api_error(ErrorCode::StoreCorrupt, "invalid binding row");
-    // Per row: is it owed by itself (a dormant target, or the row unread). The `Process` scope then
-    // adds the rows sharing a harness process (pid, start stamp, boot) with an owed one; a row with
-    // no recorded pid shares nothing.
-    let mut owed_rows = Vec::with_capacity(rows.len());
+    let process_scope = matches!(
+        scope,
+        TargetScope::Process | TargetScope::SeatWritable { lazy: true }
+    );
+    // Per row: is it owed by writable seat attention or unread/dormant lazy state. The `Process`
+    // scope then adds the rows sharing a harness process (pid, start stamp, boot) with an unread
+    // row; a writable-only alert never pulls a readonly sibling into targets via shared process.
+    let mut seat_owed_rows = Vec::with_capacity(rows.len());
+    let mut unread_rows = Vec::with_capacity(rows.len());
     for row in &rows {
-        let binding = BindingId::parse(row.0.clone()).map_err(corrupt)?;
-        owed_rows.push(
-            scope == TargetScope::Seat
-                || if dormant.is_some() {
-                    super::lazy_delivery::wake_frontier(
-                        db,
-                        seat.as_str(),
-                        super::seats::nudge_threshold(db, seat)?,
-                    )?
-                    .is_some()
-                } else {
-                    super::read_cursors::has_unread(db, &binding)?
-                },
-        );
+        let readonly = row.12;
+        seat_owed_rows.push(match scope {
+            TargetScope::Seat => true,
+            TargetScope::SeatWritable { .. } => !readonly,
+            TargetScope::Process | TargetScope::Unread => false,
+        });
+        let needs_unread = match scope {
+            TargetScope::Seat => false,
+            TargetScope::SeatWritable { lazy } => lazy,
+            TargetScope::Process | TargetScope::Unread => true,
+        };
+        let unread = if needs_unread {
+            if dormant.is_some() {
+                super::lazy_delivery::wake_frontier(
+                    db,
+                    seat.as_str(),
+                    super::seats::nudge_threshold(db, seat)?,
+                )?
+                .is_some()
+            } else {
+                let binding = BindingId::parse(row.0.clone()).map_err(corrupt)?;
+                super::read_cursors::has_unread(db, &binding)?
+            }
+        } else {
+            false
+        };
+        unread_rows.push(unread);
     }
     let process_keys: Vec<Option<(i64, i64, Option<String>)>> = rows
         .iter()
@@ -501,8 +547,8 @@ fn wake_target_rows(
         .collect();
     let owed_processes: Vec<&(i64, i64, Option<String>)> = process_keys
         .iter()
-        .zip(&owed_rows)
-        .filter_map(|(key, owed)| key.as_ref().filter(|_| *owed))
+        .zip(&unread_rows)
+        .filter_map(|(key, unread)| key.as_ref().filter(|_| *unread))
         .collect();
     let mut targets = Vec::with_capacity(rows.len());
     for (
@@ -519,15 +565,19 @@ fn wake_target_rows(
             provenance,
             _,
             _,
+            _,
         ),
-        (owed, key),
-    ) in rows
-        .into_iter()
-        .zip(owed_rows.into_iter().zip(&process_keys))
-    {
+        ((seat_owed, unread), key),
+    ) in rows.into_iter().zip(
+        seat_owed_rows
+            .into_iter()
+            .zip(unread_rows)
+            .zip(&process_keys),
+    ) {
         let binding = BindingId::parse(binding).map_err(corrupt)?;
-        let owed = owed
-            || (scope == TargetScope::Process
+        let owed = seat_owed
+            || unread
+            || (process_scope
                 && key
                     .as_ref()
                     .is_some_and(|key| owed_processes.contains(&key)));
@@ -783,7 +833,7 @@ pub fn wake_text_evidence_current(
     let current: Vec<_> = wake_target_rows(
         db,
         &reservation.seat,
-        TargetScope::of_reservation(&reservation.reasons),
+        TargetScope::of_reservation(db, &reservation.seat, &reservation.reasons)?,
     )?
     .into_iter()
     .map(|row| row.target)
@@ -998,7 +1048,7 @@ pub fn reserve(
         let Some(target)=target.map(HostTargetId::new) else {return Ok(None)};
         let boot=HostBootId::new(boot);
         let host_epoch:i64=tx.query_row("SELECT host_epoch FROM herdr_hosts WHERE host_id=?1",[host.get()],|r|r.get(0)).map_err(store_error)?;
-        let scope=TargetScope::of(current.has_pending_invitation||current.has_pending_receipt||current.actionable_warning_seq.is_some(),witness.frontier().lazy.is_some());
+        let scope=TargetScope::for_seat(tx,&candidate.seat,current.has_pending_invitation||current.has_pending_receipt,current.actionable_warning_seq.is_some(),witness.frontier().lazy.is_some())?;
         let Some(authority)=current_authority(tx,host,&candidate.seat,&target,nonnegative(generation)?,nonnegative(target_generation)?,&boot,nonnegative(host_epoch)?,scope)? else {return Ok(None)};
         Ok(Some((target,boot,nonnegative(host_epoch)?,nonnegative(target_generation)?,authority,current)))
     },|tx,at,prepared|{
@@ -1109,6 +1159,13 @@ pub fn validate_reservation(
     // The seat generation, exactly as at reservation: a cooperative binding
     // may carry an older host epoch (the D2 reasoning) and so is not the
     // candidate's epoch-current binding.
+    let scope = TargetScope::for_seat(
+        db,
+        &reservation.seat,
+        candidate.has_pending_invitation || candidate.has_pending_receipt,
+        candidate.actionable_warning_seq.is_some(),
+        candidate.pending_lazy().is_some(),
+    )?;
     let current = current_authority(
         db,
         HostId::from_row(host_id),
@@ -1118,12 +1175,7 @@ pub fn validate_reservation(
         reservation.target_generation,
         &reservation.host_boot,
         reservation.host_epoch,
-        TargetScope::of(
-            candidate.has_pending_invitation
-                || candidate.has_pending_receipt
-                || candidate.actionable_warning_seq.is_some(),
-            candidate.pending_lazy().is_some(),
-        ),
+        scope,
     )?;
     // The target list is the frozen delivery plan: a binding reading its mail since the
     // reservation does not void it (the scope, not the list, is the fence). One exception: a

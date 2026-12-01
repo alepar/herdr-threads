@@ -622,7 +622,9 @@ retire and `--replace`, and an unretired seat's finalization, stays final. A nam
   open is not a close: it writes no row, retires nothing and keeps the seat for a relaunch in that pane (B3).
 - *Frozen.* What the seat owes is skipped by the due scans (overdue, soft poke, invitation due), so a frozen row
   neither warns nor fills a page. Its own outgoing requests keep their deadlines. It stays a live member for archival,
-  and a recipient of its invitations' overdue and clear warnings, so they are there on reattach.
+  and a recipient of warning-job materialization (joined member notices and affected-seat conditions) as well as its
+  invitations' overdue and clear warnings, so they are there and settle normally on reattach (only the SQL triggers
+  for departed ACK-request origins skip retired seats; Accepted limits).
 - *Un-retire.* `UnretireSeat`, the key owner only (another author or no key row is `Unauthorized`; a seat that is not
   reversible is not found), makes the seat `unresolved` (reason `other`) with no target and no structural proof,
   clears `retired_at` and `retired_seq`, bumps its generation and opens a new unavailability episode. Each pending
@@ -2628,9 +2630,10 @@ introduced.
   is timed (ht-eu3v) and finalizes on its own.
 - A keyless seat's close is un-retired only through a resurrect (ht-ma6i.3, amended ht-eu3v). `UnretireSeat` stays the
   key owner's; a keyless seat comes back through `seat rebind --operator` or `ResurrectSeat`, which also place it.
-- A frozen seat misses ACK warnings (ht-ma6i.3). ACK-request warnings reach their origin through SQL triggers that skip
-  a retired seat, so an origin frozen when one fires gets no row, and sees the state in `pending-receipts` on reattach.
-  Rewriting the triggers for one informational warning is not worth it; invitation warnings do reach it.
+- A frozen seat misses ACK warnings (ht-ma6i.3). ACK-request warnings reach their departed origin through SQL triggers
+  that skip a retired seat, so an origin frozen when one fires gets no row, and sees the state in `pending-receipts` on
+  reattach. Rewriting the triggers for one informational warning is not worth it; invitation warnings and materialized
+  warning jobs (`warning_unit` / `is_warning_recipient`) do reach it.
 - A store restored from its own log (ht-ma6i.3, ht-ma6i.7). Keys are local and facts do not carry them, so a seat
   restored reversible keeps its row and reads retired with no key row: `UnretireSeat` answers `Unauthorized`. The row is
   timed (ht-eu3v), so it expires and finalizes on the keyless clocks, any service session or the operator can finalize
@@ -2724,7 +2727,11 @@ introduced.
   display-like settlement (inbox display ACK, mod or hook delivery confirmation) made under it settles
   nothing, and no pull of its offers a receipt-bearing row, whether a hook pull, a mod channel's presentation
   pull or the watch fallback's page: they stay pending for a writable binding, and an explicit `ack` is
-  unchanged. Its mod channel is never judged stalled and does not suppress the seat's wake, since it cannot
+  unchanged. Seat-addressed handoff alerts (`handoff_obligations`, N5) follow the same limit: a read-only
+  pull omits their `lw1:` warning-offer controls, and when a seat's reachable top-level wake targets
+  (connected non-human top-level bindings, or its dormant binding when none are connected) are all read-only,
+  seat-addressed alerts neither target read-only bindings nor natively wake the seat (they wait until a
+  writable target exists). Its mod channel is never judged stalled and does not suppress the seat's wake, since it cannot
   discharge the row (a seat whose only channels are read-only has no channel wake, and a read-only
   channel does not keep a stalled writable sibling from falling back to the native wake).
   ACK obligations belong to the role and the first writable display discharges them, so a headless
@@ -4652,14 +4659,16 @@ non-control descriptors in one transaction. A prefix mismatch retires nothing an
 controls. Client counts, keys and IDs are never frontier authority. A default pull cannot automatically
 consume an unretired tagged Notice; execution reset preserves the unadvanced canonical frontier.
 
-An emitted Open Attention control for a manual, channel-owned consumer may also freeze a legacy
+An emitted Open Attention control for a manual, channel-owned consumer (or a non-read-only `HookPull`
+consumer with an unoffered seat-addressed handoff alert) may also freeze a legacy
 warning-offer cutoff in its private context_key as `lw1:<decision-sequence>` (at most 23 ASCII bytes).
 Only confirmation of that exact requested, unretired, applicable control under the current binding
 and token advances warning_offer to the captured cutoff, after all page validation and in the same
 transaction. It never reads a newer cutoff at confirmation. This records the legacy attention offer,
 not a warning-body receipt, obligation settlement or notice-frontier advance. Lifecycle output,
 omitted or foreign controls, AttentionCleared and duplicate confirmation cannot supply that evidence.
-A default pull cannot flush-confirm an unretired tagged Attention control. Modern notice eligibility
+A default pull cannot flush-confirm an unretired tagged Attention control, while confirmed `HookPull`
+attention advances `warning_offer` through its `lw1:` control without granting receipt authority. Modern notice eligibility
 remains independently governed by its projection ordinal; inherited scalar legacy-offer semantics do
 not become an exact per-warning presentation claim.
 

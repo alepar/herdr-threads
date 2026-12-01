@@ -381,6 +381,26 @@ fn fence(db: &Connection) -> Result<i64, ApiError> {
 fn confirming(db: &Connection, claim: &CallerClaim) -> Result<bool, ApiError> {
     db.query_row("SELECT EXISTS(SELECT 1 FROM presentation_confirming_invitations INDEXED BY presentation_confirming_invitations_seat WHERE seat_id=?1)",[claim.seat.as_str()],|r|r.get(0)).map_err(store_error)
 }
+/// Read-only and subagent bindings cannot acknowledge handoff alerts (`mark_alerts_shown`),
+/// so only writable top-level bindings treat a pending alert as open presentation attention.
+pub(super) fn alert_pending(
+    db: &Connection,
+    claim: &CallerClaim,
+    binding: &BindingId,
+) -> Result<bool, ApiError> {
+    if claim.role != crate::protocol::authority::CallerRole::TopLevel
+        || super::bindings::is_readonly(db, binding)?
+    {
+        return Ok(false);
+    }
+    db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM handoff_obligations INDEXED BY handoff_obligations_alert WHERE author=?1 AND overdue_seq IS NOT NULL AND thread_warned_at IS NULL AND alert_shown_at IS NULL AND state!='linked') \
+         AND EXISTS(SELECT 1 FROM seats WHERE id=?1 AND state!='retired')",
+        [claim.seat.as_str()],
+        |r| r.get(0),
+    )
+    .map_err(store_error)
+}
 fn snapshot(
     db: &Connection,
     claim: &CallerClaim,
@@ -490,7 +510,7 @@ pub(super) fn cached_witness_warning(
     binding: &BindingId,
     consumer: PresentationConsumer,
 ) -> Result<Option<String>, ApiError> {
-    if confirming(db, claim)? {
+    if confirming(db, claim)? || alert_pending(db, claim, binding)? {
         return Ok(None);
     }
     let Some(state) = load(db, claim, binding, consumer)? else {
@@ -1247,7 +1267,7 @@ pub(super) fn advance(
     let Some(binding) = super::invitation_content::binding_scope(db, claim)? else {
         return Ok(result(Relevance::Unknown, work));
     };
-    if confirming(db, claim)? {
+    if confirming(db, claim)? || alert_pending(db, claim, &binding)? {
         return Ok(result(Relevance::Open, work));
     }
     let now = fence(db)?;
@@ -1334,7 +1354,7 @@ pub(super) fn revalidate(
     let Some(binding) = super::invitation_content::binding_scope(db, claim)? else {
         return Ok(result(Relevance::Unknown, work));
     };
-    if confirming(db, claim)? {
+    if confirming(db, claim)? || alert_pending(db, claim, &binding)? {
         return Ok(result(Relevance::Open, work));
     }
     let Some(state) = load(db, claim, &binding, consumer)? else {

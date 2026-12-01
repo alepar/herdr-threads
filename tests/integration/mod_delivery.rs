@@ -3311,6 +3311,25 @@ fn activation_v2_watch_lazy_only_page_is_passive() {
     assert_eq!(rig.host.prompts_since(mark, PANE_B), 0);
 }
 
+#[test]
+fn activation_v2_preexisting_ordinary_mail_stalls_and_hands_over_to_native() {
+    let rig = Rig::activation();
+    let id = rig.send_ordinary("preexisting activation ordinary");
+    let _relay = ActivationRelay::start(&rig, false, ConfirmFault::None);
+    let mut watch = rig.watch(SESSION_B);
+    watch.wait_connected();
+    watch.wait_item(&id);
+    let mark = rig.host.mark();
+    rig.advance(11 * MINUTE_MS);
+    let closing = watch.wait_line("the stalled close", STEP, |line| {
+        line["kind"] == "status" && line["state"] == "closing"
+    });
+    assert_eq!(closing["reason"], "stalled", "{closing}");
+    assert_eq!(watch.exit_code(STEP), 0);
+    rig.wait_channel(None);
+    rig.wait_prompt(mark, PANE_B);
+}
+
 /// A lost pre-dispatch Confirm cannot consume bytes; replacement must physically
 /// emit the page and may only confirm using its own freshly accepted lease.
 #[test]
