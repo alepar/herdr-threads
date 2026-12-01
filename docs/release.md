@@ -2,6 +2,20 @@
 
 ## Current release status
 
+[v3.8.3 is published](https://github.com/alepar/herdr-threads/releases/tag/v3.8.3) from source `ff30a5585`. This patch stops repeated native wakes for receipt and invitation warnings already offered to the originating seat (ht-tucf), recognizes idle agy composers with prompt hints, mode placeholders, or a background status box (ht-inff), and clarifies how to pass literal message text to `send` (ht-q448). There is no store schema or peer wire change.
+
+**Qualification** on `036cbcb0f`:
+
+- `scripts/release-qualify --self-test` passed formatting, harness neutrality, wire compatibility, both Clippy variants, default features, test and release-proof prebuilds, the release build, the Herdr 0.9.1–0.9.5 smoke matrix, and installer checks. The full Nextest suite passed 10,096 tests, with 67 skipped and clean leak checks. It took 964 seconds, exceeding the 300-second timing target.
+- The isolated package lifecycle gate passed on retry, with a clean leak check.
+- The authenticated Herdr 0.9.5 wake matrix passed 120/120, with 60 cases each for Claude and Codex and a clean leak check.
+- `ff30a5585` adds only the frozen wire fixtures generated at `036cbcb0f` and reuses that qualification. Regeneration from the tag matched the fixture payloads byte for byte. The manifest differs in its source reference and commit fields.
+
+**CI and archives**:
+
+- [Candidate CI](https://github.com/alepar/herdr-threads/actions/runs/46586090223) passed on `ff30a5585` after rerunning shard 3 for a PID report fixture race (ht-52ki). The remaining jobs passed on the first attempt.
+- [Release workflow](https://github.com/alepar/herdr-threads/actions/runs/46591654702) passed. All four published archives matched `SHA256SUMS` and GitHub's digests. Each contained the expected 14 files, modes, target, version, licenses, and tagged installer. The credential scan found no matches.
+
 [v3.8.2 is published](https://github.com/alepar/herdr-threads/releases/tag/v3.8.2) from source `4541a7ff1`, a patch release: **`launch`/`handoff --model` for agy, with family aliases** (ht-40hp). No store schema change and no peer wire change; peer wire frozen in `tests/fixtures/peer_wire/3.8.2` (generated at `b44ddb65a`).
 - `--model` maps to agy's `--model`. Full ids pass through without running `agy models`.
 - `<family>[:<effort>]` resolves against `agy models` (bounded 10 s / 64 KiB). A bare family takes effort `high`, else `medium`.
