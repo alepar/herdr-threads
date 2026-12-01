@@ -178,33 +178,18 @@ fn lazy_display_human_full_body_durable() {
 
 struct Client {
     calls: std::sync::Mutex<Vec<herdr_threads::protocol::commands::Command>>,
-    v2: bool,
     result: CommandResult,
 }
 impl herdr_threads::ports::LocalClient for Client {
-    fn supports_capability(
-        &self,
-        name: &str,
-        _: &herdr_threads::protocol::time::CallBudget,
-    ) -> bool {
-        self.v2 && name == herdr_threads::protocol::capabilities::INBOX_BATCH_V2
-    }
     fn call(
         &self,
         c: herdr_threads::protocol::commands::Command,
         _: &herdr_threads::protocol::time::CallBudget,
     ) -> Result<CommandResult, herdr_threads::protocol::results::ApiError> {
-        use herdr_threads::protocol::{commands::Command, results::CapabilityList};
+        use herdr_threads::protocol::commands::Command;
         self.calls.lock().unwrap().push(c.clone());
         match c {
-            Command::Capabilities => Ok(CommandResult::Capabilities(CapabilityList {
-                capabilities: if self.v2 {
-                    vec![herdr_threads::protocol::capabilities::INBOX_BATCH_V2.into()]
-                } else {
-                    vec![]
-                },
-            })),
-            Command::InboxBatchV2(query) if self.v2 => {
+            Command::InboxBatchV2(query) => {
                 let mut result = self.result.clone();
                 if let CommandResult::InboxBatchV2(page) = &mut result
                     && page.items.is_empty()
@@ -230,7 +215,7 @@ impl herdr_threads::ports::LocalClient for Client {
                 }
                 Ok(result)
             }
-            Command::Inbox(_) if !self.v2 => Ok(CommandResult::Inbox(Page {
+            Command::Inbox(_) => Ok(CommandResult::Inbox(Page {
                 items: vec![],
                 next_cursor: None,
                 next_argv: None,
@@ -240,8 +225,11 @@ impl herdr_threads::ports::LocalClient for Client {
                 stop_reason: StopReason::Complete,
                 consistency: Consistency::BoundedLive,
             })),
-            Command::CompleteInboxDelivery(completion) if self.v2 => {
+            Command::CompleteInboxDelivery(completion) => {
                 Ok(CommandResult::InboxDeliveryCompleted(completion.messages))
+            }
+            Command::AdvanceCursors(cursors) => {
+                Ok(CommandResult::CursorsAdvanced(cursors.displayed))
             }
             _ => panic!("unexpected mutation/read: {c:?}"),
         }
@@ -337,7 +325,6 @@ fn lazy_display_json_machine_explicit_selector_readonly() {
         let f = Fixture::new();
         let c = Client {
             calls: std::sync::Mutex::new(vec![]),
-            v2: true,
             result: page(0, 10),
         };
         let out = run(&f, &argv, &c, Role::TopLevel);
@@ -361,7 +348,6 @@ fn lazy_display_json_machine_explicit_selector_readonly() {
     let f = Fixture::new();
     let c = Client {
         calls: std::sync::Mutex::new(vec![]),
-        v2: true,
         result: page(0, 10),
     };
     run(&f, &["ht", "inbox"], &c, Role::Subagent);
@@ -385,7 +371,6 @@ fn lazy_display_default_text_routes_v2_settles_complete_body() {
     }
     let c = Client {
         calls: std::sync::Mutex::new(vec![]),
-        v2: true,
         result,
     };
     let out = run(
@@ -414,11 +399,11 @@ fn lazy_display_default_text_routes_v2_settles_complete_body() {
     assert_eq!(
         calls.len(),
         3,
-        "capabilities, v2 read and independent completion"
+        "v2 read, independent completion, and cursor advance"
     );
     use herdr_threads::protocol::commands::Command;
-    assert!(matches!(calls[0], Command::Capabilities));
-    assert!(matches!(calls[1], Command::InboxBatchV2(_)));
+    assert!(matches!(calls[0], Command::InboxBatchV2(_)));
+    assert!(matches!(calls[1], Command::AdvanceCursors(_)));
     let Command::CompleteInboxDelivery(completion) = &calls[2] else {
         panic!(
             "lazy completion cannot become an ordinary ACK: {:?}",
@@ -462,7 +447,6 @@ fn lazy_display_empty_continuation_not_empty_inbox() {
     ]);
     let c = Client {
         calls: std::sync::Mutex::new(vec![]),
-        v2: true,
         result: CommandResult::InboxBatchV2(p),
     };
     let out = String::from_utf8(run(
@@ -494,27 +478,6 @@ fn lazy_display_empty_continuation_not_empty_inbox() {
         8
     );
     assert!(!out.contains("empty"));
-    assert!(!has_lazy_progress(&f));
-}
-#[test]
-fn lazy_display_legacy_readonly_fallback() {
-    let f = Fixture::new();
-    let c = Client {
-        calls: std::sync::Mutex::new(vec![]),
-        v2: false,
-        result: page(0, 10),
-    };
-    let out = run(
-        &f,
-        &["ht", "inbox", "--machine"],
-        &c,
-        herdr_threads::harness::context::Role::TopLevel,
-    );
-    assert!(!out.is_empty());
-    assert!(matches!(
-        c.calls.lock().unwrap().as_slice(),
-        [herdr_threads::protocol::commands::Command::Inbox(_)]
-    ));
     assert!(!has_lazy_progress(&f));
 }
 #[test]
@@ -711,7 +674,6 @@ fn continuation_empty_work_page_preserves_invocation() {
         ]);
         let c = Client {
             calls: Default::default(),
-            v2: true,
             result: CommandResult::InboxBatchV2(p),
         };
         let mut argv = vec!["ht"];
@@ -756,7 +718,6 @@ fn continuation_empty_work_page_preserves_invocation() {
         assert!(!has_lazy_progress(&f));
         let c = Client {
             calls: Default::default(),
-            v2: true,
             result: page(0, 4),
         };
         let refs: Vec<_> = next.iter().map(String::as_str).collect();
@@ -887,7 +848,6 @@ fn continuation_mixed_sources_preserve_invocation() {
     ]);
     let c = Client {
         calls: Default::default(),
-        v2: true,
         result: CommandResult::InboxBatchV2(p),
     };
     let out = String::from_utf8(run(
@@ -907,7 +867,6 @@ fn continuation_mixed_sources_preserve_invocation() {
     assert_eq!(next[at + 1], "foreign");
     let c = Client {
         calls: Default::default(),
-        v2: true,
         result: page(4, 10),
     };
     let refs: Vec<_> = next.iter().map(String::as_str).collect();
@@ -925,26 +884,13 @@ struct RefitClient {
     calls: std::sync::Mutex<Vec<herdr_threads::protocol::commands::Command>>,
 }
 impl herdr_threads::ports::LocalClient for RefitClient {
-    fn supports_capability(
-        &self,
-        name: &str,
-        _: &herdr_threads::protocol::time::CallBudget,
-    ) -> bool {
-        name == herdr_threads::protocol::capabilities::INBOX_BATCH_V2
-    }
     fn call(
         &self,
         command: herdr_threads::protocol::commands::Command,
         _: &herdr_threads::protocol::time::CallBudget,
     ) -> Result<CommandResult, herdr_threads::protocol::results::ApiError> {
-        use herdr_threads::protocol::{commands::Command, results::CapabilityList};
         self.calls.lock().unwrap().push(command.clone());
-        match command {
-            Command::Capabilities => Ok(CommandResult::Capabilities(CapabilityList {
-                capabilities: vec![herdr_threads::protocol::capabilities::INBOX_BATCH_V2.into()],
-            })),
-            _ => panic!("unexpected accountable call {command:?}"),
-        }
+        panic!("unexpected accountable call {command:?}");
     }
     fn call_with_output(
         &self,
@@ -1045,7 +991,6 @@ fn continuation_final_argv_budget_blocks_proof_and_mutation() {
     ]);
     let c = Client {
         calls: Default::default(),
-        v2: true,
         result: CommandResult::InboxBatchV2(p),
     };
     let state = format!(
@@ -1176,7 +1121,6 @@ fn continuation_explicit_pane_stays_readonly_at_direct_entry() {
     let f = Fixture::new();
     let c = Client {
         calls: Default::default(),
-        v2: true,
         result: page(0, 10),
     };
     let out = run(&f, &["ht", "inbox", "--pane", "pane"], &c, Role::TopLevel);
@@ -1213,7 +1157,6 @@ fn continuation_server_routing_fallback_stays_passive() {
     ]);
     let c = Client {
         calls: Default::default(),
-        v2: true,
         result: CommandResult::InboxBatchV2(p),
     };
     let out =

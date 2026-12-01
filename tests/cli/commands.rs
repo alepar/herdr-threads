@@ -3364,7 +3364,6 @@ fn inbox_v2_continuation_validates_without_changing_own_text_action() {
         WireCommand::Inbox(query.clone()).validate().is_err(),
         "legacy wire still rejects ib2"
     );
-    assert!(WireCommand::InboxBatch(query.clone()).validate().is_err());
     assert!(WireCommand::InboxBatchV2(query).validate().is_ok());
     for prefix in [
         vec!["ht", "read", "t"],
@@ -4837,33 +4836,6 @@ fn seat_inspect_binding_details_selects_opt_in_read() {
     SeatSlot::InspectSeat.set(&mut action, SeatId::new("frozen")).unwrap();
     assert_eq!(SeatSlot::InspectSeat.current(&action), Some("frozen"));
     assert!(matches!(action, CliAction::Wire(WireCommand::SeatInspectBindings(q)) if q.seat.as_str() == "frozen"));
-}
-
-#[test]
-fn seat_inspect_binding_details_refuses_an_older_daemon_before_query() {
-    struct OlderDaemon;
-    impl crate::ports::LocalClient for OlderDaemon {
-        fn call(&self, _: WireCommand, _: &crate::protocol::time::CallBudget) -> Result<CommandResult, ApiError> {
-            panic!("an unsupported details query must not be sent");
-        }
-        fn call_with_output(&self, _: WireCommand, _: &OutputSpec, _: &crate::protocol::time::CallBudget) -> Result<CommandResult, ApiError> {
-            panic!("an unsupported details query must not be sent");
-        }
-        fn supports_capability(&self, _: &str, _: &crate::protocol::time::CallBudget) -> bool { false }
-    }
-    let mut out = Vec::new();
-    let err = crate::cli::run_wire(
-        WireCommand::SeatInspectBindings(SeatInspectQuery {
-            seat: SeatId::new("s"), page: crate::protocol::pagination::PageRequest::default(),
-        }),
-        &OutputSpec { format: OutputFormat::Json, context: Default::default() },
-        &OlderDaemon,
-        &|| crate::protocol::time::CallBudget {
-            deadline: crate::protocol::time::MonoInstant(u64::MAX), cancellation: Default::default(),
-        }, &mut out,
-    ).unwrap_err();
-    assert!(err.to_string().contains("seat.binding_details_v1"));
-    assert!(out.is_empty());
 }
 
 /// Every `--help` page is harness-neutral: no harness name, native hook event or design

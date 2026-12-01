@@ -68,13 +68,6 @@ pub(crate) fn prepare<C: LocalClient + ?Sized>(
     if participants.is_empty() {
         return Prepared::default();
     }
-    let supported = matches!(client.call(Command::Capabilities,budget),Ok(CommandResult::Capabilities(list)) if list.capabilities.iter().any(|name|name==crate::protocol::capabilities::PARTICIPANT_LOCATIONS));
-    if !supported {
-        return Prepared {
-            unavailable: true,
-            ..Default::default()
-        };
-    }
     let Some(thread) = thread else {
         return Prepared {
             unavailable: true,

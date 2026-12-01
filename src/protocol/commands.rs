@@ -38,10 +38,7 @@ pub enum Command {
     /// Read-only per-binding identity and liveness; gated by seat.binding_details_v1.
     SeatInspectBindings(SeatInspectQuery),
     Inbox(InboxQuery),
-    /// Bounded read-only content page for the text inbox. Receipt changes use
-    /// a separate accountable command after the caller displays this page.
-    InboxBatch(InboxQuery),
-    /// Read-only v2 inbox contract; advertised only when its handler lands.
+    /// Read-only v2 inbox contract.
     InboxBatchV2(InboxQuery),
     MessageDeliveryModes(MessageDeliveryModesQuery),
     /// Read a seat's `wake_on` preference; gated by `seat.wake_on_v1`.
@@ -115,11 +112,10 @@ pub enum Command {
     /// The bundled Claude mod reports items it delivered (spec D6); sent only to a
     /// daemon advertising `mod.watch_v1`. Decided per id against A2.
     AckModDelivered(AckModDelivered),
-    /// Hook-pull read (delivery-policy DP4); gated by `delivery.pull_v1`.
-    DeliveryPull(crate::protocol::delivery::DeliveryPull),
+    /// Hook-pull read (delivery-policy DP4).
     DeliveryPullV2(crate::protocol::delivery::DeliveryPullV2),
     DeliveryPresentationConfirmV2(crate::protocol::delivery::DeliveryPresentationConfirmV2),
-    /// Hook-pull settlement (DP4); gated by `delivery.pull_v1`.
+    /// Hook-pull settlement (DP4).
     DeliveryConfirm(crate::protocol::delivery::DeliveryConfirm),
     /// Whether an ending turn owes the caller's seat a continuation; gated by
     /// `turn_end.due_v1`. Read-only.
@@ -1476,7 +1472,6 @@ impl Command {
     /// bootstrap commands, which carry a claim without being accountable mutations).
     pub fn host_claim(&self) -> Option<&CallerClaim> {
         match self {
-            Self::DeliveryPull(v) => Some(&v.claim),
             Self::DeliveryPullV2(v) => Some(&v.claim),
             Self::DeliveryPresentationConfirmV2(v) => Some(&v.claim),
             Self::DeliveryConfirm(v) => Some(&v.claim),
@@ -1584,7 +1579,7 @@ impl Command {
             }
             _ => {}
         }
-        if let Self::Inbox(v) | Self::InboxBatch(v) = self
+        if let Self::Inbox(v) = self
             && v.thread.is_some()
         {
             return Err("thread-scoped inbox is a v2 batch read only");
@@ -1595,12 +1590,12 @@ impl Command {
         {
             return Err("a thread-scoped inbox page has no continuation");
         }
-        if let Self::Inbox(v) | Self::InboxBatch(v) = self
+        if let Self::Inbox(v) = self
             && v.pushed
         {
             return Err("a pushed inbox page is a v2 batch read only");
         }
-        if let Self::Inbox(v) | Self::InboxBatch(v) = self
+        if let Self::Inbox(v) = self
             && v.seat_alerts
         {
             return Err("seat alerts are a v2 batch read only");
@@ -1628,7 +1623,6 @@ impl Command {
         // Hook-pull delivery answers a subagent with its own refusal reply (delivery-policy DP6),
         // so it is not an early-refused accountable claim; its binding fields are still checked.
         let claim = self.accountable_claim().or(match self {
-            Self::DeliveryPull(v) => Some(&v.claim),
             Self::DeliveryPullV2(v) => Some(&v.claim),
             Self::DeliveryPresentationConfirmV2(v) => Some(&v.claim),
             Self::DeliveryConfirm(v) => Some(&v.claim),
@@ -1826,7 +1820,6 @@ impl Command {
             Self::AckModDelivered(ack) if !mod_ack_row_valid(ack.via, ack.row.as_deref()) => {
                 Err("invalid mod delivery ack row")
             }
-            Self::DeliveryPull(pull) => pull.validate(),
             Self::DeliveryPullV2(pull) => pull.validate(),
             Self::DeliveryPresentationConfirmV2(confirm) => confirm.validate(),
             Self::DeliveryConfirm(confirm) => confirm.validate(),
@@ -1839,7 +1832,7 @@ impl Command {
             Self::PickerDirectory(v) => Some(&v.page),
             Self::Seats(v) => Some(&v.page),
             Self::SeatInspect(v) | Self::SeatInspectBindings(v) => Some(&v.page),
-            Self::Inbox(v) | Self::InboxBatch(v) | Self::InboxBatchV2(v) => Some(&v.page),
+            Self::Inbox(v) | Self::InboxBatchV2(v) => Some(&v.page),
             Self::Warnings(v) => Some(&v.page),
             Self::ActiveWarnings(v) => Some(&v.page),
             Self::Thread(v) => Some(&v.page),

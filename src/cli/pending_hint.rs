@@ -21,7 +21,6 @@ use crate::{
     ports::LocalClient,
     protocol::{
         authority::{CallerClaim, CallerRole, Harness},
-        capabilities::{BINDING_DIGEST, CLI_PENDING_HINT, LAZY_HOOK_DELIVERY},
         commands::{AttentionDigestQuery, Command},
         output::{OutputFormat, OutputSpec, format_command_argv},
         results::CommandResult,
@@ -71,18 +70,11 @@ fn line<C: LocalClient + ?Sized>(
     {
         return None;
     }
-    let probe = budget();
-    if ![CLI_PENDING_HINT, BINDING_DIGEST]
-        .into_iter()
-        .all(|name| client.supports_capability(name, &probe))
-    {
-        return None;
-    }
     let result = client
         .call(
             Command::AttentionDigest(AttentionDigestQuery {
                 seat: claim.seat.clone(),
-                lazy: client.supports_capability(LAZY_HOOK_DELIVERY, &probe),
+                lazy: true,
                 claim: Some(claim.clone()),
                 cli_hint: true,
             }),

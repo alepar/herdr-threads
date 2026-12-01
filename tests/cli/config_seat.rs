@@ -26,12 +26,11 @@ fn empty<T>() -> crate::protocol::pagination::Page<T> {
     }
 }
 
-/// A daemon double: seat config values by (seat, key), the capabilities it advertises, and an
-/// optional refusal for every config command.
+/// A daemon double: seat config values by (seat, key) and an optional refusal for every config
+/// command.
 struct Client {
     calls: std::sync::Mutex<Vec<Command>>,
     values: std::sync::Mutex<BTreeMap<(String, String), String>>,
-    config_capability: bool,
     wake: std::sync::Mutex<Option<WakeBlock>>,
     refusal: std::sync::Mutex<Option<ApiError>>,
     generation: std::sync::atomic::AtomicU64,
@@ -77,15 +76,6 @@ impl Client {
 }
 
 impl LocalClient for Client {
-    fn supports_capability(&self, name: &str, _: &crate::protocol::time::CallBudget) -> bool {
-        match name {
-            n if n == crate::protocol::capabilities::SEAT_CONFIG_V1 => self.config_capability,
-            n if n == crate::protocol::capabilities::WAKE_STATUS_V1 => {
-                self.wake.lock().unwrap().is_some()
-            }
-            _ => false,
-        }
-    }
     fn call_with_output(
         &self,
         command: Command,
@@ -242,9 +232,6 @@ struct Fixture {
 }
 impl Fixture {
     fn new() -> Self {
-        Self::with_capability(true)
-    }
-    fn with_capability(config_capability: bool) -> Self {
         let root = crate::test_support::scratch::temp_path(format!(
             "cli-config-seat-{}",
             uuid::Uuid::new_v4()
@@ -269,7 +256,6 @@ impl Fixture {
             client: Client {
                 calls: Default::default(),
                 values: Default::default(),
-                config_capability,
                 wake: Default::default(),
                 refusal: Default::default(),
                 generation: std::sync::atomic::AtomicU64::new(1),
@@ -524,8 +510,8 @@ fn an_agent_set_sends_the_agent_tier_with_a_claim_and_no_seat() {
     result.unwrap();
     assert_eq!(out, "nudge_threshold: 3 (changed)\n");
     let sent = fixture.sent();
-    let [Command::SetSeatConfig(set)] = sent.as_slice() else {
-        panic!("expected one SetSeatConfig, got {sent:?}");
+    let [Command::SetSeatConfig(set), Command::WakeStatus(_)] = sent.as_slice() else {
+        panic!("expected SetSeatConfig + WakeStatus, got {sent:?}");
     };
     assert_eq!(set.tier, ConfigTier::Agent);
     assert_eq!(set.seat, None);
@@ -571,8 +557,8 @@ fn an_agent_unset_sends_unset_with_a_claim() {
     result.unwrap();
     assert_eq!(out, "nudge_threshold: 0 (changed)\n");
     let sent = fixture.sent();
-    let [Command::UnsetSeatConfig(unset)] = sent.as_slice() else {
-        panic!("expected one UnsetSeatConfig, got {sent:?}");
+    let [Command::UnsetSeatConfig(unset), Command::WakeStatus(_)] = sent.as_slice() else {
+        panic!("expected UnsetSeatConfig + WakeStatus, got {sent:?}");
     };
     assert_eq!(unset.tier, ConfigTier::Agent);
     assert_eq!(unset.seat, None);
@@ -667,7 +653,7 @@ fn a_human_set_with_seat_sends_the_human_tier_without_a_claim() {
     assert_eq!(out, "programmatic_wake: on (changed)\n");
     let sent = fixture.sent();
     let [Command::SetSeatConfig(set)] = sent.as_slice() else {
-        panic!("expected one SetSeatConfig, got {sent:?}");
+        panic!("expected SetSeatConfig, got {sent:?}");
     };
     assert_eq!(set.tier, ConfigTier::Human);
     assert_eq!(set.seat, Some(SeatId::new("target")));
@@ -770,69 +756,7 @@ fn a_seatless_human_write_without_seat_prints_the_stated_line() {
     assert!(fixture.sent().is_empty());
 }
 
-// ---- capability gate and passthrough ----
-
-// Kills: a request sent to a daemon that predates seat.config_v1.
-#[test]
-fn a_daemon_without_the_capability_gets_the_one_line_refusal_and_nothing_is_sent() {
-    let fixture = Fixture::with_capability(false);
-    assert_eq!(SEAT_CONFIG_REFUSAL.len(), 54);
-    for argv in [
-        vec!["herdr-threads", "config", "seat", "get", "--seat", "s"],
-        vec![
-            "herdr-threads",
-            "human",
-            "config",
-            "seat",
-            "set",
-            "--seat",
-            "s",
-            "programmatic_wake",
-            "on",
-        ],
-        vec![
-            "herdr-threads",
-            "human",
-            "config",
-            "seat",
-            "unset",
-            "--seat",
-            "s",
-            "programmatic_wake",
-        ],
-    ] {
-        let (result, out) = fixture.run_unselected(&argv);
-        assert_eq!(detail(result), SEAT_CONFIG_REFUSAL, "{argv:?}");
-        assert!(out.is_empty());
-    }
-    for argv in [
-        ["herdr-threads", "config", "seat", "get"].as_slice(),
-        [
-            "herdr-threads",
-            "config",
-            "seat",
-            "set",
-            "nudge_threshold",
-            "1",
-        ]
-        .as_slice(),
-        [
-            "herdr-threads",
-            "config",
-            "seat",
-            "unset",
-            "nudge_threshold",
-        ]
-        .as_slice(),
-    ] {
-        let (result, out) = fixture.run(argv);
-        assert_eq!(detail(result), SEAT_CONFIG_REFUSAL, "{argv:?}");
-        assert!(out.is_empty());
-    }
-    assert!(fixture.client.calls.lock().unwrap().is_empty());
-    // list never contacts the daemon, capability or not.
-    assert!(list_text().starts_with("nudge_threshold "));
-}
+// ---- daemon refusal passthrough ----
 
 #[test]
 fn a_daemon_refusal_passes_through_unchanged() {
@@ -863,9 +787,6 @@ struct PaneClient<'a> {
     inner: &'a Client,
 }
 impl LocalClient for PaneClient<'_> {
-    fn supports_capability(&self, name: &str, budget: &crate::protocol::time::CallBudget) -> bool {
-        self.inner.supports_capability(name, budget)
-    }
     fn call_with_output(
         &self,
         command: Command,

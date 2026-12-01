@@ -37,7 +37,6 @@ use crate::{
     host::observation::HostTopology,
     ports::LocalClient,
     protocol::{
-        capabilities::{HOST_SITES_V1, HOST_TOPOLOGIES_V1, INVITATION_CONFIRMATION_V1},
         commands::{Command, SeatFilter, SeatInspectQuery, SeatsQuery},
         ids::{HostLocator, HostTargetId, NAMED_HOST_LOCATOR, SeatId},
         pagination::PageRequest,
@@ -428,7 +427,6 @@ where
         return Ok(());
     }
     let (instance, client) = connection.get()?;
-    run_gates(parsed, client, clock.as_ref())?;
     // Two cores' `t2` are two targets.
     let mut allocated: HashMap<(Option<HostLocator>, HostTargetId), SeatId> = HashMap::new();
     for entry in &deferred.entries {
@@ -764,12 +762,6 @@ where
             return Ok(None);
         };
         let (_, client) = self.connection.get()?;
-        if !client.supports_capability(
-            HOST_SITES_V1,
-            &super::cooperative_budget(self.clock.as_ref()),
-        ) {
-            return Ok(None);
-        }
         let locator = HostLocator::parse(NAMED_HOST_LOCATOR).map_err(run_error)?;
         super::pane_seat_on(
             client,
@@ -811,9 +803,6 @@ where
                 ),
                 cancellation: crate::protocol::time::Cancellation::default(),
             };
-            if !client.supports_capability(HOST_TOPOLOGIES_V1, &budget) {
-                return Default::default();
-            }
             match client.call(Command::HostTopologies, &budget) {
                 Ok(CommandResult::HostTopologies(rows)) => hc_cores_from(&rows),
                 _ => Default::default(),
@@ -1426,46 +1415,6 @@ mod remote_error {
     }
 }
 
-/// The one gate point before the first journaled allocation (pass 2 runs it once): p0 sends
-/// need the send-time receipts capability, confirmed non-operator invites the invitation
-/// confirmation capability, and a direct send the direct-thread capabilities `start` demands.
-/// The caller derivation and the agent-without-session refusal have already run by then.
-fn run_gates<C: LocalClient + ?Sized>(
-    parsed: &ParsedCli,
-    client: &C,
-    clock: &dyn Clock,
-) -> Result<(), RunError> {
-    let p0 = match &parsed.action {
-        CliAction::Mutation(MutationSpec::Send { priority, .. }) => priority.get() == 0,
-        CliAction::Mutation(MutationSpec::DirectSend(request)) => {
-            request.priority.is_some_and(|priority| priority.get() == 0)
-        }
-        _ => false,
-    };
-    if p0 {
-        super::require_send_time_receipts_capability(client, clock)?;
-    }
-    if let CliAction::Mutation(MutationSpec::DirectSend(request)) = &parsed.action {
-        super::direct_send::require_capabilities(request, client, clock)?;
-    }
-    if matches!(
-        &parsed.action,
-        CliAction::Mutation(MutationSpec::Invite {
-            confirmation: Some(_),
-            operator: false,
-            ..
-        })
-    ) {
-        super::require_mutation_capability(
-            client,
-            clock,
-            INVITATION_CONFIRMATION_V1,
-            "requesting invitation confirmation policy",
-        )?;
-    }
-    Ok(())
-}
-
 /// Checks over frozen IDs (a name and an ID can spell the same seat): a direct ACK names only the
 /// target; explicit recipients are deduplicated keeping the first occurrence. A repeated or
 /// name/ID-equivalent recipient is deduplicated, not refused, so the daemon's own duplicate
@@ -1583,9 +1532,6 @@ mod hc_selector_tests {
     /// A client that counts `HostTopologies` calls and serves two-core rows.
     struct Counting(std::sync::atomic::AtomicUsize);
     impl LocalClient for Counting {
-        fn supports_capability(&self, name: &str, _: &crate::protocol::time::CallBudget) -> bool {
-            name == HOST_TOPOLOGIES_V1
-        }
         fn call(
             &self,
             command: Command,
@@ -1732,14 +1678,10 @@ mod named_stage_tests {
 
     /// Serves one named-host seat for `reviewer`; records every command it is sent.
     struct Named {
-        host_sites: bool,
         sent: Mutex<Vec<Command>>,
     }
 
     impl LocalClient for Named {
-        fn supports_capability(&self, name: &str, _: &crate::protocol::time::CallBudget) -> bool {
-            self.host_sites && name == HOST_SITES_V1
-        }
         fn call(
             &self,
             command: Command,
@@ -1829,10 +1771,7 @@ mod named_stage_tests {
 
     /// Runs `inbox --seat reviewer` through pass 1 and returns the parsed seat and the commands
     /// the daemon was sent.
-    fn resolve(
-        host_sites: bool,
-        topology: Result<HostTopology, ApiError>,
-    ) -> (Result<String, String>, Vec<Command>) {
+    fn resolve(topology: Result<HostTopology, ApiError>) -> (Result<String, String>, Vec<Command>) {
         let mut parsed =
             crate::cli::commands::parse_argv(["herdr-threads", "inbox", "--seat", "reviewer"])
                 .unwrap();
@@ -1840,7 +1779,6 @@ mod named_stage_tests {
             Ok((
                 crate::node::NodeUuid::new_v4(),
                 Named {
-                    host_sites,
                     sent: Mutex::new(Vec::new()),
                 },
             ))
@@ -1867,7 +1805,7 @@ mod named_stage_tests {
 
     #[test]
     fn bare_token_with_no_pane_match_reads_as_a_named_seat() {
-        let (seat, sent) = resolve(true, Ok(topology(None)));
+        let (seat, sent) = resolve(Ok(topology(None)));
         assert_eq!(seat.unwrap(), "snSGnamed0001");
         assert!(
             sent.iter().any(|c| matches!(c, Command::Seats(q)
@@ -1878,28 +1816,18 @@ mod named_stage_tests {
 
     #[test]
     fn bare_token_reads_as_a_name_when_no_herdr_topology_is_reachable() {
-        let (seat, _) = resolve(true, Err(ApiError::invalid_request("no herdr")));
+        let (seat, _) = resolve(Err(ApiError::invalid_request("no herdr")));
         assert_eq!(seat.unwrap(), "snSGnamed0001");
     }
 
     #[test]
     fn a_matching_pane_path_wins_and_the_named_host_is_never_asked() {
-        let (seat, sent) = resolve(true, Ok(topology(Some("reviewer"))));
+        let (seat, sent) = resolve(Ok(topology(Some("reviewer"))));
         // The pane reading wins: the lookup is for pane `w1:p1`, never for the name.
         assert!(seat.is_err(), "{seat:?}");
         assert!(
             !sent.iter().any(|c| matches!(c, Command::Seats(q)
                 if q.host.as_ref().is_some_and(HostLocator::is_named_host))),
-            "{sent:?}"
-        );
-    }
-
-    #[test]
-    fn without_the_host_sites_capability_a_name_resolves_nothing() {
-        let (seat, sent) = resolve(false, Ok(topology(None)));
-        assert!(seat.is_err(), "{seat:?}");
-        assert!(
-            !sent.iter().any(|c| matches!(c, Command::Seats(_))),
             "{sent:?}"
         );
     }

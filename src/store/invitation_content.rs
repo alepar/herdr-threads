@@ -2738,6 +2738,7 @@ pub(super) fn pull(
         .into_iter()
         .take(16)
         .map(|notice| {
+            let pulled = super::attention::enrich_offered_notice(db, notice.clone())?;
             let output = OutputItem::Notice {
                 warning: notice.notice.warning.clone(),
                 thread: notice.notice.thread.clone(),
@@ -2745,10 +2746,19 @@ pub(super) fn pull(
                     &input.pull.marker_prefix,
                     &notice.notice.warning,
                 ),
+                thread_name: crate::delivery::assemble::label(&pulled.topic),
+                sender: pulled.author.clone(),
+                sender_name: Some(
+                    pulled
+                        .author
+                        .as_ref()
+                        .map_or_else(|| "service".to_owned(), |a| a.as_str().to_owned()),
+                ),
+                sender_label: pulled.author_label,
             };
-            (notice, output)
+            Ok((notice, output))
         })
-        .collect::<Vec<_>>();
+        .collect::<Result<Vec<_>, ApiError>>()?;
     let mut outputs = Vec::new();
     let mut offered = Vec::new();
     let mut truncated = Vec::new();

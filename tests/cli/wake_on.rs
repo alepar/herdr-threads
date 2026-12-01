@@ -1,6 +1,5 @@
 use crate::cli::commands::{CliAction, ParseFailure, parse_argv, parse_argv_or_informational};
 use crate::protocol::{
-    capabilities::{ADVERTISED, SEAT_WAKE_ON_V1},
     commands::{Command, SetWakeOn, WakeOn, WakeOnQuery},
     ids::*,
     results::{CommandResult, WakeOnState},
@@ -118,10 +117,4 @@ fn wire_shapes_round_trip_and_wake_on_is_snake_case() {
     assert!(
         serde_json::from_value::<WakeOnQuery>(serde_json::json!({"seat":"s","extra":1})).is_err()
     );
-}
-
-#[test]
-fn the_capability_is_advertised() {
-    assert_eq!(SEAT_WAKE_ON_V1, "seat.wake_on_v1");
-    assert!(ADVERTISED.contains(&SEAT_WAKE_ON_V1));
 }

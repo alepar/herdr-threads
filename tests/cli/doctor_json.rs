@@ -33,6 +33,11 @@ impl LocalClient for CurrentHealthDoctorClient {
                 })
             }
             Command::HarnessHealthV2 => CommandResult::HarnessHealthV2(self.0.report_v2(budget)?),
+            Command::HarnessStates => CommandResult::HarnessStates(HarnessStatesReport {
+                harnesses: vec![],
+                mod_channels: None,
+            }),
+            Command::WakeStatus(_) => CommandResult::WakeStatus(vec![]),
             _ => panic!("unexpected current health doctor command"),
         };
         // Exercise the same strict result decoding as the wire client.
@@ -264,7 +269,7 @@ impl LocalClient for DoctorClient {
                     ));
                 }
                 let capabilities = if matches!(self.mode, DoctorMode::Absent) {
-                    vec![crate::protocol::capabilities::HARNESS_STATES.into()]
+                    vec![]
                 } else {
                     vec![crate::protocol::capabilities::HARNESS_HEALTH_V2.into()]
                 };
@@ -295,6 +300,7 @@ impl LocalClient for DoctorClient {
                 harnesses: vec![],
                 mod_channels: None,
             })),
+            Command::WakeStatus(_) => Ok(CommandResult::WakeStatus(vec![])),
             _ => panic!("unexpected doctor request"),
         }
     }
@@ -328,7 +334,12 @@ fn doctor_negotiates_rich_health_once_with_decreasing_budget() {
         *client.calls.lock().unwrap(),
         vec![
             ("Capabilities".into(), 2100),
-            ("HarnessHealthV2".into(), 2100)
+            ("HarnessHealthV2".into(), 2100),
+            ("HarnessStates".into(), 2100),
+            (
+                "WakeStatus(WakeStatusQuery { all: true, seats: [], message: None, observer: None })".into(),
+                2100
+            )
         ]
     );
 }
@@ -337,31 +348,48 @@ fn doctor_negotiates_rich_health_once_with_decreasing_budget() {
 /// uses the labeled legacy projection, never a fabricated complete rich report.
 #[test]
 fn doctor_v2_absent_wrong_failed_and_timeout_remain_explicit() {
+    let wake_call =
+        "WakeStatus(WakeStatusQuery { all: true, seats: [], message: None, observer: None })";
     for (mode, expected, calls) in [
         (
             DoctorMode::Absent,
             "does not advertise harness.health_v2",
-            vec!["Capabilities", "HarnessStates"],
+            vec!["Capabilities", "HarnessStates", wake_call],
         ),
         (
             DoctorMode::Wrong,
             "returned another result",
-            vec!["Capabilities", "HarnessHealthV2"],
+            vec![
+                "Capabilities",
+                "HarnessHealthV2",
+                "HarnessStates",
+                wake_call,
+            ],
         ),
         (
             DoctorMode::Failed,
             "fixture v2 unavailable",
-            vec!["Capabilities", "HarnessHealthV2"],
+            vec![
+                "Capabilities",
+                "HarnessHealthV2",
+                "HarnessStates",
+                wake_call,
+            ],
         ),
         (
             DoctorMode::Timeout,
             "deadline elapsed",
-            vec!["Capabilities", "HarnessHealthV2"],
+            vec![
+                "Capabilities",
+                "HarnessHealthV2",
+                "HarnessStates",
+                wake_call,
+            ],
         ),
         (
             DoctorMode::CapabilityFailure,
             "fixture capabilities unavailable",
-            vec!["Capabilities"],
+            vec!["Capabilities", "HarnessStates", wake_call],
         ),
     ] {
         let clock = Arc::new(DoctorClock(std::sync::atomic::AtomicU64::new(100)));
@@ -400,7 +428,7 @@ fn doctor_v2_absent_wrong_failed_and_timeout_remain_explicit() {
                 .iter()
                 .all(|(_, deadline)| *deadline == 2100)
         );
-        assert_eq!(details.states.is_ok(), matches!(mode, DoctorMode::Absent));
+        assert!(details.states.is_ok());
     }
 }
 

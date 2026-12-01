@@ -52,7 +52,7 @@ use crate::{
     },
     ports::LocalClient,
     protocol::{
-        capabilities::{Capabilities, HARNESS_EVIDENCE, HARNESS_EVIDENCE_V2},
+        capabilities::{Capabilities, HARNESS_EVIDENCE_V2},
         commands::{Command, HarnessEvidence, HarnessEvidenceOutcome},
         results::CommandResult,
         time::{CallBudget, Clock},
@@ -545,12 +545,9 @@ pub fn run_registered(
     if budget.is_exhausted(clock) {
         return Delivery::Unavailable;
     }
-    let Some((client, capabilities)) = connect(budget) else {
+    let Some((client, _)) = connect(budget) else {
         return Delivery::Unavailable;
     };
-    if !capabilities.supports(HARNESS_EVIDENCE) {
-        return Delivery::Unavailable;
-    }
     let event = classified.event.clone();
     let outcome = classified.outcome.clone();
     let input = crate::harness::adapter::HookInput {
@@ -951,6 +948,7 @@ fn unix_ms() -> u64 {
 fn connect_running(
     args: &HookArgs,
     clock: &Arc<dyn Clock>,
+    probe_capabilities: bool,
     budget: &CallBudget,
 ) -> Option<(Arc<dyn LocalClient>, Capabilities)> {
     let context =
@@ -966,7 +964,11 @@ fn connect_running(
         instance,
         Some(descriptor.boot_id),
     );
-    let capabilities = client.capabilities(budget);
+    let capabilities = if probe_capabilities {
+        client.capabilities(budget)
+    } else {
+        Capabilities::none()
+    };
     Some((Arc::new(client), capabilities))
 }
 
@@ -1000,7 +1002,14 @@ pub fn report(
             state_dir,
             unix_ms(),
             (&budget, clock.as_ref()),
-            |budget| connect_running(args, &clock, budget),
+            |budget| {
+                connect_running(
+                    args,
+                    &clock,
+                    registration.legacy_contract_id().is_none(),
+                    budget,
+                )
+            },
         );
     }));
 }

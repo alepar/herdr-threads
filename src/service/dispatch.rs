@@ -2241,7 +2241,6 @@ impl LocalService for DomainService {
             | Command::SeatInspect(_)
             | Command::SeatInspectBindings(_)
             | Command::Inbox(_)
-            | Command::InboxBatch(_)
             | Command::InboxBatchV2(_)
             | Command::MessageDeliveryModes(_)
             | Command::WakeOn(_)
@@ -2301,7 +2300,6 @@ impl LocalService for DomainService {
             }
             Command::AdvanceCursors(request) => self.advance_cursors(&request, peer, budget),
             Command::BindingEvent(request) => self.binding_event(&request, peer, budget),
-            Command::DeliveryPull(pull) => self.delivery_pull(pull, peer, budget, &read),
             Command::DeliveryConfirm(confirm) => self.delivery_confirm(confirm, peer, budget, read),
             Command::TurnEndDue(request) => self.turn_end_due(&request, peer, budget),
             Command::TurnState(request) => self.turn_state_edge(&request, peer, budget),
@@ -2525,9 +2523,7 @@ impl LocalService for DomainService {
 /// plus the inbox and digest reads a hook or the model issues.
 fn contact_claim(command: &Command) -> Option<&crate::protocol::authority::CallerClaim> {
     match command {
-        Command::Inbox(query) | Command::InboxBatch(query) | Command::InboxBatchV2(query) => {
-            query.claim.as_ref()
-        }
+        Command::Inbox(query) | Command::InboxBatchV2(query) => query.claim.as_ref(),
         Command::AttentionDigest(query) | Command::AttentionDigestDelivery(query) => {
             query.claim.as_ref()
         }
@@ -2607,7 +2603,7 @@ mod operator_tests {
         use crate::protocol::{
             authority::{CallerClaim, CallerRole, Harness},
             commands::{AttentionDigestQuery, CheckIn, CheckInMode, InboxQuery},
-            delivery::DeliveryPull,
+            delivery::{DeliveryPullV2, PresentationConsumer, PresentationRenderRequest},
             ids::{ExecutionId, NativeSessionId, SeatId},
             pagination::PageRequest,
         };
@@ -2652,13 +2648,15 @@ mod operator_tests {
                 operation: OperationId::new("op"),
                 continuity_key: None,
             }),
-            Command::DeliveryPull(DeliveryPull {
+            Command::DeliveryPullV2(DeliveryPullV2 {
+                defer_notice_settlement: false,
+                render: PresentationRenderRequest::WatchJsonLinesV1,
                 claim: claim.clone(),
-                seen_attention_version: None,
+                consumer: PresentationConsumer::Watch,
+                presentation_lease: Some("0123456789abcdef0123456789abcdef".into()),
                 marker_prefix: Vec::new(),
             }),
             Command::Inbox(inbox(Some(claim.clone()))),
-            Command::InboxBatch(inbox(Some(claim.clone()))),
             Command::InboxBatchV2(inbox(Some(claim.clone()))),
             Command::AttentionDigest(digest.clone()),
             Command::AttentionDigestDelivery(digest),

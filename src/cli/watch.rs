@@ -19,15 +19,11 @@ use crate::{
     ports::LocalClient,
     protocol::{
         authority::CallerClaim,
-        capabilities::{
-            BINDING_CURSORS, DELIVERY_PRESENTATION_V2, MOD_ACK_ROW_V1, MOD_WATCH,
-            MOD_WATCH_PRESENTATION_V2,
-        },
         commands::{AckModDelivered, Command, InboxQuery},
         ids::{HostTargetId, MessageId, NativeSessionId, OperationId, SeatId},
         pagination::{Page, PageRequest},
         results::{ApiError, CommandResult, ErrorCode, InboxBatchV2Item},
-        time::{CallBudget, Clock},
+        time::Clock,
         watch::{
             ModAckItem, ModAckOutcome, ModAckReason, ModDeliveryVia, WATCH_EXIT_ERROR,
             WATCH_EXIT_STREAM_ENDED, WatchAttention, WatchAttentionCleared, WatchFrame, WatchItem,
@@ -356,83 +352,13 @@ pub(crate) struct WatchSession<'a> {
     pub hint_path: Option<PathBuf>,
 }
 
-/// What discovery learned about Watch registration and its presentation mode.
-enum Probe {
-    Supported {
-        presentation: bool,
-        deferred_notices: bool,
-        /// The daemon serves per-binding unread streams (`inbox.binding_cursors_v1`).
-        cursors: bool,
-    },
-    /// The daemon answered, and it has no such feature.
-    Unsupported,
-    /// The call itself failed (busy, timeout, booting daemon, transport loss): the daemon
-    /// may well support the feature, so the mod retries instead of stopping for the session.
-    Failed,
-}
-
-/// Whether the daemon advertises `name`; `None` when the call failed, which `supports_capability`
-/// would read as "no capabilities".
-fn probe_capability(client: &dyn LocalClient, name: &str, clock: &dyn Clock) -> Option<bool> {
-    match client.call_definitive(Command::Capabilities, &cooperative_budget(clock)) {
-        Ok(Ok(CommandResult::Capabilities(list))) => {
-            Some(list.capabilities.iter().any(|c| c == name))
-        }
-        Ok(Err(error))
-            if matches!(
-                error.code,
-                ErrorCode::UnknownWireVersion | ErrorCode::Unsupported
-            ) =>
-        {
-            Some(false)
-        }
-        Ok(Ok(_)) => Some(false),
-        Ok(Err(_)) | Err(_) => None,
-    }
-}
-
-/// A fresh, fallible capability call: unlike `LocalClient::supports_capability`, a failed
-/// call is not read as "no capabilities".
-fn probe_mod_watch(client: &dyn LocalClient, budget: &CallBudget) -> Probe {
-    match client.call_definitive(Command::Capabilities, budget) {
-        Ok(Ok(CommandResult::Capabilities(list))) => {
-            if list.capabilities.iter().any(|c| c == MOD_WATCH) {
-                let supports = |name: &str| list.capabilities.iter().any(|c| c == name);
-                let cursors = supports(BINDING_CURSORS);
-                Probe::Supported {
-                    presentation: supports(DELIVERY_PRESENTATION_V2)
-                        && supports(MOD_WATCH_PRESENTATION_V2)
-                        && cursors,
-                    deferred_notices: supports(
-                        crate::protocol::capabilities::DELIVERY_PRESENTATION_DEFERRED_NOTICE_V1,
-                    ),
-                    cursors,
-                }
-            } else {
-                Probe::Unsupported
-            }
-        }
-        // Correlated, definitive answers that mean "this daemon has no such feature".
-        Ok(Err(error))
-            if matches!(
-                error.code,
-                ErrorCode::UnknownWireVersion | ErrorCode::Unsupported
-            ) =>
-        {
-            Probe::Unsupported
-        }
-        Ok(Ok(_)) => Probe::Unsupported,
-        Ok(Err(_)) | Err(_) => Probe::Failed,
-    }
-}
-
 /// Test entry: the bare marker prefix.
 #[cfg(test)]
 fn run_session(session: WatchSession<'_>, out: &mut dyn Write, alive: impl FnMut() -> bool) -> i32 {
     run_session_marked(session, Vec::new(), false, out, alive)
 }
 
-/// Capability check, registration, then the stream loop. Returns the exit code.
+/// Registration, then the stream loop. Returns the exit code.
 fn run_session_marked(
     session: WatchSession<'_>,
     command_prefix: Vec<String>,
@@ -443,29 +369,13 @@ fn run_session_marked(
     let mut state = EmitState::new(session.hint_path.clone())
         .with_command_prefix(command_prefix)
         .with_readonly(super::caller_location::CallerEnv::from_process().readonly());
-    let (presentation, cursors) =
-        match probe_mod_watch(session.client, &cooperative_budget(session.clock)) {
-            Probe::Supported {
-                presentation,
-                cursors,
-                deferred_notices,
-            } => {
-                if manual_presentation && !(presentation && deferred_notices) {
-                    return refuse(&mut state, out, WatchStatusReason::Unsupported);
-                }
-                (presentation, cursors)
-            }
-            Probe::Unsupported => return refuse(&mut state, out, WatchStatusReason::Unsupported),
-            Probe::Failed => return refuse(&mut state, out, WatchStatusReason::DaemonUnavailable),
-        };
-    // The historical fallback reads this binding's stream only after negotiation.
-    let reader = cursors.then(|| session.claim.clone());
+    let reader = Some(session.claim.clone());
     let seat = session.claim.seat.clone();
     let (reply, mut conn) = match open_watch(
         session.socket,
         session.instance,
         session.claim.clone(),
-        presentation,
+        true,
     ) {
         Ok(opened) => opened,
         Err(OpenError::Unavailable) => {
@@ -481,11 +391,10 @@ fn run_session_marked(
             refuse(&mut state, out, WatchStatusReason::from(refusal.reason))
         }
         WatchOutcome::Accepted(accepted)
-            if presentation
-                && accepted
-                    .presentation_lease
-                    .as_deref()
-                    .is_some_and(crate::protocol::delivery::valid_presentation_token) =>
+            if accepted
+                .presentation_lease
+                .as_deref()
+                .is_some_and(crate::protocol::delivery::valid_presentation_token) =>
         {
             watch_presentation_loop_mode(
                 &mut conn,
@@ -1047,16 +956,9 @@ fn run_ack_lines(
         .collect();
     let mut failed_chunks = 0usize;
     let mut chunk_count = 0usize;
-    // An older daemon refuses the unknown field: it gets the row-less ACK it always got. A probe
-    // that fails says nothing about the daemon, so nothing is sent and the mod retries with the row.
-    let row = match &request.row {
-        Some(row) if !remote.is_empty() => match probe_capability(client, MOD_ACK_ROW_V1, clock) {
-            Some(true) => Some(row),
-            Some(false) => None,
-            None => return 1,
-        },
-        _ => None,
-    };
+    let row = (!remote.is_empty())
+        .then_some(request.row.as_ref())
+        .flatten();
     for chunk in remote.chunks(crate::protocol::commands::MAX_BATCH_ITEMS) {
         chunk_count += 1;
         let result = client.call(

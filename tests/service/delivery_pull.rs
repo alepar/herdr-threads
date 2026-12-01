@@ -15,7 +15,8 @@ use crate::{
         commands::{CheckIn, CheckInMode, Command},
         delivery::{
             DeliveryConfirm, DeliveryConfirmOutcome as Outcome, DeliveryConfirmReason as Reason,
-            DeliveryPull, DeliveryPullReply, DeliveryRefusalReason as Refusal,
+            DeliveryPullReplyV2, DeliveryPullV2, DeliveryRefusalReason as Refusal,
+            PresentationConsumer, PresentationRenderRequest,
         },
         ids::*,
         results::CommandResult,
@@ -2052,26 +2053,55 @@ fn rotate(f: &Fixture, previous: &CallerClaim, session: &str, n: u8) -> CallerCl
     )
 }
 
-fn pull(f: &Fixture, claim: &CallerClaim, seen: Option<u64>) -> DeliveryPullReply {
-    let command = Command::DeliveryPull(DeliveryPull {
+fn pull(f: &Fixture, claim: &CallerClaim) -> DeliveryPullReplyV2 {
+    let command = Command::DeliveryPullV2(DeliveryPullV2 {
+        defer_notice_settlement: false,
+        render: PresentationRenderRequest::Hook {
+            confirmable_selector: 0,
+            passive_selector: 0,
+        },
         claim: claim.clone(),
-        seen_attention_version: seen,
+        consumer: PresentationConsumer::Hook,
+        presentation_lease: None,
         marker_prefix: vec![],
     });
     match f.service.handle(command, peer(), &budget()).unwrap() {
-        CommandResult::DeliveryPulled(reply) => reply,
+        CommandResult::DeliveryPulledV2(reply) => reply,
         other => panic!("unexpected {other:?}"),
     }
 }
-fn page(reply: DeliveryPullReply) -> crate::protocol::delivery::DeliveryPage {
+fn page(reply: DeliveryPullReplyV2) -> crate::protocol::delivery::DeliveryPageV2 {
     match reply {
-        DeliveryPullReply::Page(page) => page,
+        DeliveryPullReplyV2::Page(page) => page,
         other => panic!("expected a page, got {other:?}"),
     }
 }
-fn refusal(reply: DeliveryPullReply) -> Refusal {
+fn confirm_page(
+    f: &Fixture,
+    claim: &CallerClaim,
+    page: &crate::protocol::delivery::DeliveryPageV2,
+) {
+    if let Some(token) = &page.presentation_token {
+        f.service
+            .handle(
+                Command::DeliveryPresentationConfirmV2(
+                    crate::protocol::delivery::DeliveryPresentationConfirmV2 {
+                        claim: claim.clone(),
+                        consumer: PresentationConsumer::Hook,
+                        token: token.clone(),
+                        emitted_controls: page.emitted_controls.clone(),
+                        presentation_lease: None,
+                    },
+                ),
+                peer(),
+                &budget(),
+            )
+            .unwrap();
+    }
+}
+fn refusal(reply: DeliveryPullReplyV2) -> Refusal {
     match reply {
-        DeliveryPullReply::Refused { reason } => reason,
+        DeliveryPullReplyV2::Refused { reason } => reason,
         other => panic!("expected a refusal, got {other:?}"),
     }
 }
@@ -2125,7 +2155,7 @@ fn advance(f: &Fixture, ms: i64) {
 fn pull_returns_a_framed_page_whose_ordinary_ids_settle_on_confirm() {
     let f = fixture(2);
     let context = pull_seat(&f);
-    let page = page(pull(&f, &context, None));
+    let page = page(pull(&f, &context));
     assert!(page.text.starts_with(HEADER), "{}", page.text);
     assert!(!page.text.starts_with('/'));
     assert!(page.text.contains("[herdr-threads] message m1 in "));
@@ -2168,7 +2198,7 @@ fn delivery_rows_frame_as_message_with_the_priority_marker() {
     lazy_message_at(&f, "msg-p0", "urgent text", 0);
     lazy_message_at(&f, "msg-p1", "plain text", 1);
     lazy_message_at(&f, "msg-p5", "later text", 5);
-    let page = page(pull(&f, &context, None));
+    let page = page(pull(&f, &context));
     for (id, marker) in [("msg-p0", " [p0]:"), ("msg-p1", ":"), ("msg-p5", " [p5]:")] {
         let header = page
             .text
@@ -2197,7 +2227,7 @@ fn a_lazy_row_is_offered_framed_and_completes_on_confirm() {
     // contact), so the lazy row is published after the session checks in.
     let context = pull_seat(&f);
     lazy_message(&f, "msg-lz1", "passive text");
-    let page = page(pull(&f, &context, None));
+    let page = page(pull(&f, &context));
     assert!(
         page.text.contains("[herdr-threads] message msg-lz1 in ") && !page.text.contains(" lazy "),
         "{}",
@@ -2218,31 +2248,20 @@ fn a_lazy_row_is_offered_framed_and_completes_on_confirm() {
 }
 
 #[test]
-fn a_second_pull_with_the_returned_version_is_unchanged() {
+fn a_second_pull_is_unchanged_until_new_work_arrives() {
     let f = fixture(2);
     let context = pull_seat(&f);
-    let first = page(pull(&f, &context, None));
-    let second = pull(&f, &context, Some(first.attention_version));
+    let first = page(pull(&f, &context));
+    let second = pull(&f, &context);
     assert_eq!(
         second,
-        DeliveryPullReply::Unchanged {
+        DeliveryPullReplyV2::Unchanged {
             attention_version: first.attention_version
         }
     );
-    // Without the version the unconfirmed items are not shown again either
-    // (the 60 s re-offer bound), but the version is not trusted blindly: a
-    // stale version gets the same answer only once nothing is due.
-    let stale = pull(&f, &context, Some(first.attention_version ^ 1));
-    assert_eq!(
-        stale,
-        DeliveryPullReply::Unchanged {
-            attention_version: first.attention_version
-        },
-        "offered items are skipped until due"
-    );
     // New pending work moves the version.
     ordinary_message(&f, "m3", "later");
-    let third = page(pull(&f, &context, Some(first.attention_version)));
+    let third = page(pull(&f, &context));
     assert_ne!(third.attention_version, first.attention_version);
     assert_eq!(third.offered, ids(&["m3"]));
 }
@@ -2251,12 +2270,12 @@ fn a_second_pull_with_the_returned_version_is_unchanged() {
 fn more_than_a_page_of_blocks_sets_more_and_the_next_pull_continues() {
     let f = fixture(40);
     let context = pull_seat(&f);
-    let first = page(pull(&f, &context, None));
+    let first = page(pull(&f, &context));
     assert!(first.more);
     assert_eq!(first.offered.len(), 32);
     assert_eq!(first.offered[0], MessageId::new("m1"));
-    // Same version, but `more_pending` forbids the Unchanged short-circuit.
-    let second = page(pull(&f, &context, Some(first.attention_version)));
+    confirm_page(&f, &context, &first);
+    let second = page(pull(&f, &context));
     assert!(!second.more);
     assert_eq!(
         second.offered.len(),
@@ -2264,39 +2283,49 @@ fn more_than_a_page_of_blocks_sets_more_and_the_next_pull_continues() {
         "the remaining blocks, oldest first"
     );
     assert_eq!(second.offered[0], MessageId::new("m33"));
-    let done = pull(&f, &context, Some(second.attention_version));
-    assert!(matches!(done, DeliveryPullReply::Unchanged { .. }));
+    confirm_page(&f, &context, &second);
+    let done = loop {
+        match pull(&f, &context) {
+            DeliveryPullReplyV2::Page(extra) => {
+                assert!(
+                    extra.items.is_empty() && extra.more,
+                    "empty rescan pages must only continue cleanly: {extra:?}"
+                );
+            }
+            other => break other,
+        }
+    };
+    assert!(matches!(done, DeliveryPullReplyV2::Unchanged { .. }));
 }
 
 #[test]
 fn an_unconfirmed_id_is_reoffered_after_sixty_seconds_at_most_three_times() {
     let f = fixture(1);
     let context = pull_seat(&f);
-    let first = page(pull(&f, &context, None));
+    let first = page(pull(&f, &context));
     assert_eq!(first.offered, ids(&["m1"]));
-    let seen = Some(first.attention_version);
 
     advance(&f, REOFFER_AFTER_MS - 1);
     assert!(matches!(
-        pull(&f, &context, seen),
-        DeliveryPullReply::Unchanged { .. }
+        pull(&f, &context),
+        DeliveryPullReplyV2::Unchanged { .. }
     ));
     advance(&f, 1);
-    let second = page(pull(&f, &context, seen));
+    let second = page(pull(&f, &context));
     assert_eq!(second.offered, ids(&["m1"]), "due after 60 s");
     // Not again straight away: the 60 s runs from the last showing.
     assert!(matches!(
-        pull(&f, &context, seen),
-        DeliveryPullReply::Unchanged { .. }
+        pull(&f, &context),
+        DeliveryPullReplyV2::Unchanged { .. }
     ));
     advance(&f, REOFFER_AFTER_MS);
-    let third = page(pull(&f, &context, seen));
+    let third = page(pull(&f, &context));
     assert_eq!(third.offered, ids(&["m1"]));
     // Parked after the third showing.
     advance(&f, 10 * REOFFER_AFTER_MS);
     assert!(matches!(
-        pull(&f, &context, seen),
-        DeliveryPullReply::Unchanged { .. }
+        pull(&f, &context),
+        DeliveryPullReplyV2::Unchanged { .. }
     ));
     assert_eq!(receipt_state(&f, "m1"), "pending", "it waits for inbox");
 }
@@ -2305,7 +2334,7 @@ fn an_unconfirmed_id_is_reoffered_after_sixty_seconds_at_most_three_times() {
 fn a_rotated_generation_discards_offers() {
     let f = fixture(1);
     let first = pull_seat(&f);
-    page(pull(&f, &first, None));
+    page(pull(&f, &first));
     // /clear: a new native session is a new binding of the seat (session-keyed bindings; the
     // binding generation is the seat's and does not move).
     let second = rotate(&f, &first, "n2", 2);
@@ -2322,7 +2351,7 @@ fn a_rotated_generation_discards_offers() {
         vec![("m1".to_owned(), Outcome::StaleGeneration, None)]
     );
     // The pending item is offered afresh to the new generation.
-    assert_eq!(page(pull(&f, &second, None)).offered, ids(&["m1"]));
+    assert_eq!(page(pull(&f, &second)).offered, ids(&["m1"]));
 }
 
 // Session-keyed bindings: a resume re-registers the same session's binding in place (same binding
@@ -2331,7 +2360,7 @@ fn a_rotated_generation_discards_offers() {
 fn a_resume_keeps_the_binding_and_its_offers() {
     let f = fixture(1);
     let first = pull_seat(&f);
-    page(pull(&f, &first, None));
+    page(pull(&f, &first));
     let resumed = rotate(&f, &first, "n1", 2);
     assert_eq!(resumed.binding_generation, first.binding_generation);
     assert_eq!(
@@ -2346,7 +2375,7 @@ fn a_truncated_id_is_listed_truncated_and_refused_on_confirm() {
     ordinary_message(&f, "big", &"x".repeat(WATCH_BODY_LIMIT_BYTES + 100));
     ordinary_message(&f, "small", "short");
     let context = pull_seat(&f);
-    let page = page(pull(&f, &context, None));
+    let page = page(pull(&f, &context));
     assert_eq!(page.truncated, ids(&["big"]));
     assert_eq!(page.offered, ids(&["small"]));
     assert!(page.text.contains("herdr-threads"), "{}", page.text);
@@ -2391,9 +2420,9 @@ fn a_plain_call_enrolled_hook_pull_binding_is_served() {
         )
         .unwrap();
     assert_eq!(provenance, "cooperative_env_session");
-    let reply = pull(&f, &context, None);
+    let reply = pull(&f, &context);
     assert!(
-        matches!(reply, DeliveryPullReply::Page(_)),
+        matches!(reply, DeliveryPullReplyV2::Page(_)),
         "expected a page, got {reply:?}"
     );
 }
@@ -2402,9 +2431,9 @@ fn a_plain_call_enrolled_hook_pull_binding_is_served() {
 fn claude_and_codex_bindings_are_refused_no_hook_pull() {
     let f = fixture(1);
     let codex = check_in(&f, claim("x", "px", Harness::Codex, "nx", 1), "ci-x");
-    assert_eq!(refusal(pull(&f, &codex, None)), Refusal::NoHookPull);
+    assert_eq!(refusal(pull(&f, &codex)), Refusal::NoHookPull);
     let claude = check_in(&f, claim("c", "pc", Harness::Claude, "nc", 1), "ci-c");
-    assert_eq!(refusal(pull(&f, &claude, None)), Refusal::NoHookPull);
+    assert_eq!(refusal(pull(&f, &claude)), Refusal::NoHookPull);
     assert_eq!(
         confirm(&f, &codex, &["m1"], "op-1"),
         vec![(
@@ -2423,34 +2452,31 @@ fn session_mismatch_subagent_held_and_unresolved_seats_are_refused() {
     let mut other_session = context.clone();
     other_session.native_session = NativeSessionId::new("someone-else");
     // Session-keyed bindings: the claim's key names no binding of the seat.
-    assert_eq!(refusal(pull(&f, &other_session, None)), Refusal::NoBinding);
+    assert_eq!(refusal(pull(&f, &other_session)), Refusal::NoBinding);
 
     let mut subagent = context.clone();
     subagent.role = CallerRole::Subagent;
-    assert_eq!(refusal(pull(&f, &subagent, None)), Refusal::SessionMismatch);
+    assert_eq!(refusal(pull(&f, &subagent)), Refusal::SessionMismatch);
 
     let mut other_instance = context.clone();
     other_instance.instance = "elsewhere".into();
-    assert_eq!(
-        refusal(pull(&f, &other_instance, None)),
-        Refusal::SessionMismatch
-    );
+    assert_eq!(refusal(pull(&f, &other_instance)), Refusal::SessionMismatch);
 
     // A seat that never checked in has no binding.
     let none = claim("x", "px", fourth(), "nx", 1);
-    assert_eq!(refusal(pull(&f, &none, None)), Refusal::NoBinding);
+    assert_eq!(refusal(pull(&f, &none)), Refusal::NoBinding);
 
     // An unknown seat is unresolved.
     let ghost = claim("ghost", "pg", fourth(), "ng", 1);
-    assert_eq!(refusal(pull(&f, &ghost, None)), Refusal::Unresolved);
+    assert_eq!(refusal(pull(&f, &ghost)), Refusal::Unresolved);
     f.db.execute("UPDATE seats SET state='unresolved' WHERE id='s'", [])
         .unwrap();
-    assert_eq!(refusal(pull(&f, &context, None)), Refusal::Unresolved);
+    assert_eq!(refusal(pull(&f, &context)), Refusal::Unresolved);
     f.db.execute("UPDATE seats SET state='resolved' WHERE id='s'", [])
         .unwrap();
 
     f.db.execute("INSERT INTO recovery_holds(host_id,target_id,baseline_boot,baseline_epoch,reason) VALUES ((SELECT min(host_id) FROM herdr_hosts),'p','b',1,'repair')", []).unwrap();
-    assert_eq!(refusal(pull(&f, &context, None)), Refusal::Held);
+    assert_eq!(refusal(pull(&f, &context)), Refusal::Held);
 }
 
 const MARK_MIGRATED: &str = "UPDATE occupant_bindings SET migrated=1, migrated_session=native_session, liveness='disconnected', disconnected_at=1, disconnect_reason='migrated', liveness_pid=NULL, liveness_start=NULL WHERE seat_id='s' AND ended_at IS NULL";
@@ -2472,7 +2498,7 @@ fn a_pull_re_adopts_a_migrated_binding_and_delivers() {
     f.db.execute(MARK_MIGRATED, []).unwrap();
     assert_eq!(open_binding_row(&f).1, "disconnected");
 
-    let offered = page(pull(&f, &context, None));
+    let offered = page(pull(&f, &context));
     assert!(offered.text.contains("m1"), "{}", offered.text);
     let (after_id, liveness, pid, provenance) = open_binding_row(&f);
     assert_eq!(after_id, binding_id, "the same binding is re-adopted");
@@ -2495,7 +2521,7 @@ fn a_pull_without_a_fingerprint_does_not_re_adopt_and_is_refused_no_binding() {
     let mut context = pull_seat(&f);
     f.db.execute(MARK_MIGRATED, []).unwrap();
     context.liveness = None;
-    assert_eq!(refusal(pull(&f, &context, None)), Refusal::NoBinding);
+    assert_eq!(refusal(pull(&f, &context)), Refusal::NoBinding);
     assert_eq!(open_binding_row(&f).1, "disconnected");
 }
 
@@ -2513,7 +2539,7 @@ fn a_pull_on_a_binding_the_store_never_reconnects_writes_nothing() {
             .unwrap()
     };
     let before = operations(&f);
-    assert_eq!(refusal(pull(&f, &context, None)), Refusal::NoBinding);
+    assert_eq!(refusal(pull(&f, &context)), Refusal::NoBinding);
     let (_, liveness, ..) = open_binding_row(&f);
     assert_eq!(liveness, "disconnected");
     assert_eq!(operations(&f), before, "no synthetic operation is recorded");
@@ -2540,7 +2566,7 @@ fn a_pull_reconnects_a_disconnected_non_migrated_binding_and_delivers() {
     let observed_before = observed(&f);
     assert_eq!(open_binding_row(&f).1, "disconnected");
 
-    let offered = page(pull(&f, &context, None));
+    let offered = page(pull(&f, &context));
     assert!(offered.text.contains("m1"), "{}", offered.text);
     let (after_id, liveness, pid, provenance) = open_binding_row(&f);
     assert_eq!(after_id, binding_id);
@@ -2567,7 +2593,7 @@ fn confirm_of_an_id_never_offered_is_not_offered_and_settles_nothing() {
     );
     assert_eq!(receipt_state(&f, "m1"), "pending");
     // Only what a pull showed is confirmable: m9 arrived after the page.
-    page(pull(&f, &context, None));
+    page(pull(&f, &context));
     ordinary_message(&f, "m9", "unseen");
     assert_eq!(
         confirm(&f, &context, &["m1", "m9", "ghost"], "op-2"),
@@ -2584,7 +2610,7 @@ fn confirm_of_an_id_never_offered_is_not_offered_and_settles_nothing() {
 fn settled_elsewhere_ids_leave_the_ledger_and_an_empty_page_is_unchanged() {
     let f = fixture(1);
     let context = pull_seat(&f);
-    let first = page(pull(&f, &context, None));
+    let _first = page(pull(&f, &context));
     // The seat reads the item with `ack` outside the hook.
     f.db.execute(
         "UPDATE receipts SET state='acked' WHERE message_id='m1' AND seat_id='s'",
@@ -2594,9 +2620,9 @@ fn settled_elsewhere_ids_leave_the_ledger_and_an_empty_page_is_unchanged() {
     advance(&f, REOFFER_AFTER_MS);
     // Nothing is pending any more: the version moved or the page is empty, and
     // the empty page answers Unchanged.
-    let reply = pull(&f, &context, Some(first.attention_version));
+    let reply = pull(&f, &context);
     assert!(
-        matches!(reply, DeliveryPullReply::Unchanged { .. }),
+        matches!(reply, DeliveryPullReplyV2::Unchanged { .. }),
         "{reply:?}"
     );
     assert_eq!(
@@ -2610,7 +2636,7 @@ fn settled_elsewhere_ids_leave_the_ledger_and_an_empty_page_is_unchanged() {
 fn already_settled_ids_report_already_settled_and_leave_the_ledger() {
     let f = fixture(1);
     let context = pull_seat(&f);
-    page(pull(&f, &context, None));
+    page(pull(&f, &context));
     f.db.execute(
         "UPDATE receipts SET state='acked' WHERE message_id='m1' AND seat_id='s'",
         [],
@@ -2631,12 +2657,18 @@ fn the_marker_prefix_reaches_the_truncation_marker() {
     let f = fixture(0);
     ordinary_message(&f, "big", &"y".repeat(WATCH_BODY_LIMIT_BYTES + 10));
     let context = pull_seat(&f);
-    let command = Command::DeliveryPull(DeliveryPull {
+    let command = Command::DeliveryPullV2(DeliveryPullV2 {
+        defer_notice_settlement: false,
+        render: PresentationRenderRequest::Hook {
+            confirmable_selector: 0,
+            passive_selector: 0,
+        },
         claim: context,
-        seen_attention_version: None,
+        consumer: PresentationConsumer::Hook,
+        presentation_lease: None,
         marker_prefix: vec!["/opt/ht".into(), "--state-dir".into(), "/s".into()],
     });
-    let CommandResult::DeliveryPulled(reply) =
+    let CommandResult::DeliveryPulledV2(reply) =
         f.service.handle(command, peer(), &budget()).unwrap()
     else {
         panic!("not a pull reply");
@@ -2656,89 +2688,6 @@ fn pending_invitation(f: &Fixture) {
     f.db.execute("INSERT INTO threads(id,instance_id,topic,goal,created_at,updated_at,next_sequence,journaled) VALUES ('t2','34750f98bd59fcfc946da45aaabe933b','topic','goal',0,0,1,0)", []).unwrap();
     f.db.execute("INSERT INTO invitations(id,thread_id,seat_id,episode,state,created_at,created_decision_seq,frozen_duration_ms,deadline_at,origin_node) VALUES('inv','t2','s',1,'pending',0,?1,300,300,(SELECT id FROM local_node))", [decision]).unwrap();
     bump_wake_attention(f);
-}
-fn pull_with_prefix(
-    f: &Fixture,
-    claim: &CallerClaim,
-    seen: Option<u64>,
-    prefix: &[&str],
-) -> DeliveryPullReply {
-    let command = Command::DeliveryPull(DeliveryPull {
-        claim: claim.clone(),
-        seen_attention_version: seen,
-        marker_prefix: prefix.iter().map(|part| (*part).to_owned()).collect(),
-    });
-    match f.service.handle(command, peer(), &budget()).unwrap() {
-        CommandResult::DeliveryPulled(reply) => reply,
-        other => panic!("unexpected {other:?}"),
-    }
-}
-
-#[test]
-fn attention_block_is_present_with_a_pending_invitation_and_follows_the_marker_prefix() {
-    let f = fixture(0);
-    pending_invitation(&f);
-    let context = pull_seat(&f);
-    let first = page(pull_with_prefix(
-        &f,
-        &context,
-        None,
-        &["/opt/ht", "--state-dir", "/s"],
-    ));
-    assert!(
-        first.text.contains(&format!(
-            "[herdr-threads] attention {}:",
-            first.attention_version
-        )),
-        "{}",
-        first.text
-    );
-    assert!(
-        first.text.contains("run /opt/ht --state-dir /s inbox"),
-        "{}",
-        first.text
-    );
-    // The default prefix keeps the wake marker byte for byte.
-    let f = fixture(0);
-    pending_invitation(&f);
-    let context = pull_seat(&f);
-    let default = page(pull(&f, &context, None));
-    assert!(
-        default.text.contains(crate::notification::policy::MARKER),
-        "{}",
-        default.text
-    );
-}
-
-#[test]
-fn attention_block_is_absent_when_the_version_was_seen() {
-    let f = fixture(0);
-    pending_invitation(&f);
-    let context = pull_seat(&f);
-    let first = page(pull(&f, &context, None));
-    assert!(first.text.contains("attention"), "{}", first.text);
-    assert_eq!(
-        pull(&f, &context, Some(first.attention_version)),
-        DeliveryPullReply::Unchanged {
-            attention_version: first.attention_version
-        }
-    );
-}
-
-#[test]
-fn an_attention_only_page_answers_page() {
-    let f = fixture(0);
-    pending_invitation(&f);
-    let context = pull_seat(&f);
-    let only = page(pull(&f, &context, None));
-    assert!(only.offered.is_empty(), "{:?}", only.offered);
-    assert!(only.truncated.is_empty(), "{:?}", only.truncated);
-    assert!(only.text.contains("attention"), "{}", only.text);
-    assert!(
-        !only.text.contains("[herdr-threads] message"),
-        "{}",
-        only.text
-    );
 }
 
 #[test]
@@ -2797,18 +2746,13 @@ fn attention_version_moves_with_every_fingerprint_field() {
     }
 }
 
-#[test]
-fn delivery_pull_is_advertised() {
-    assert!(crate::protocol::capabilities::ADVERTISED.contains(&"delivery.pull_v1"));
-}
-
 // Kills: a pull answered `Unchanged` before this process read the seat's whole
 // pending set, which strands offered-unconfirmed items after a daemon restart.
 #[test]
-fn a_restarted_daemon_offers_pending_items_again_to_a_hook_holding_its_last_version() {
+fn a_restarted_daemon_offers_pending_items_again_to_a_hook() {
     let mut f = fixture(1);
     let context = pull_seat(&f);
-    let first = page(pull(&f, &context, None));
+    let first = page(pull(&f, &context));
     assert_eq!(first.offered, ids(&["m1"]));
     restart(&mut f);
     assert_eq!(
@@ -2816,11 +2760,11 @@ fn a_restarted_daemon_offers_pending_items_again_to_a_hook_holding_its_last_vers
         vec![("m1".to_owned(), Outcome::NotOffered, None)]
     );
     assert_eq!(receipt_state(&f, "m1"), "pending");
-    let again = page(pull(&f, &context, Some(first.attention_version)));
+    let again = page(pull(&f, &context));
     assert_eq!(again.offered, ids(&["m1"]));
     assert_eq!(
-        pull(&f, &context, Some(again.attention_version)),
-        DeliveryPullReply::Unchanged {
+        pull(&f, &context),
+        DeliveryPullReplyV2::Unchanged {
             attention_version: again.attention_version
         },
         "the short-circuit works again after a whole read"
@@ -2842,7 +2786,8 @@ fn the_hook_pull_outlook_follows_offers_reoffers_and_parking() {
             .next_pull(&seat, &targets, generation, wake_attention(f), now(f))
     };
     assert_eq!(outlook(&f), NextPull::Unknown, "before any pull");
-    page(pull(&f, &context, None));
+    let first = page(pull(&f, &context));
+    confirm_page(&f, &context, &first);
     assert_eq!(
         outlook(&f),
         NextPull::ReofferAt(UtcMillis(now(&f).0 + REOFFER_AFTER_MS))
@@ -2851,7 +2796,8 @@ fn the_hook_pull_outlook_follows_offers_reoffers_and_parking() {
     for _ in 1..MAX_OFFERS_PER_GENERATION {
         advance(&f, REOFFER_AFTER_MS);
         assert_eq!(outlook(&f), NextPull::Delivers, "the re-offer is due");
-        page(pull(&f, &context, None));
+        let again = page(pull(&f, &context));
+        confirm_page(&f, &context, &again);
     }
     assert_eq!(outlook(&f), NextPull::Nothing);
     assert!(f.state.holds_parked(&seat, &targets, generation));
@@ -2861,7 +2807,8 @@ fn the_hook_pull_outlook_follows_offers_reoffers_and_parking() {
     let rotated = rotate(&f, &context, "n2", 2);
     // Session-keyed bindings: a new session keeps the seat's binding generation; its first pull
     // discards the previous session's entry and starts over.
-    page(pull(&f, &rotated, None));
+    let next = page(pull(&f, &rotated));
+    confirm_page(&f, &rotated, &next);
     let rotated_targets = [binding_of(&f, "n2")];
     assert_eq!(
         f.state.next_pull(
@@ -2931,8 +2878,8 @@ fn interleaved_pulls_of_two_bindings_confirm_their_own_offers() {
     let f = fixture(1);
     let a = pull_seat(&f);
     let b = second_binding(&f);
-    assert_eq!(page(pull(&f, &a, None)).offered, ids(&["m1"]));
-    assert_eq!(page(pull(&f, &b, None)).offered, ids(&["m1"]));
+    assert_eq!(page(pull(&f, &a)).offered, ids(&["m1"]));
+    assert_eq!(page(pull(&f, &b)).offered, ids(&["m1"]));
     assert_eq!(
         confirm(&f, &a, &["m1"], "op-a"),
         vec![("m1".to_owned(), Outcome::Settled, None)]
@@ -2951,26 +2898,26 @@ fn alternating_pulls_keep_each_bindings_reoffer_spacing_and_count() {
     let f = fixture(1);
     let a = pull_seat(&f);
     let b = second_binding(&f);
-    let first = page(pull(&f, &a, None));
+    let first = page(pull(&f, &a));
     assert_eq!(first.offered, ids(&["m1"]));
-    assert_eq!(page(pull(&f, &b, None)).offered, ids(&["m1"]));
+    assert_eq!(page(pull(&f, &b)).offered, ids(&["m1"]));
     assert_eq!(
-        pull(&f, &a, Some(first.attention_version)),
-        DeliveryPullReply::Unchanged {
+        pull(&f, &a),
+        DeliveryPullReplyV2::Unchanged {
             attention_version: first.attention_version
         },
         "A's own spacing holds after B pulled"
     );
     for _ in 1..MAX_OFFERS_PER_GENERATION {
         advance(&f, REOFFER_AFTER_MS);
-        assert_eq!(page(pull(&f, &a, None)).offered, ids(&["m1"]));
-        assert_eq!(page(pull(&f, &b, None)).offered, ids(&["m1"]));
+        assert_eq!(page(pull(&f, &a)).offered, ids(&["m1"]));
+        assert_eq!(page(pull(&f, &b)).offered, ids(&["m1"]));
     }
     advance(&f, 10 * REOFFER_AFTER_MS);
     for binding in [&a, &b] {
-        let reply = pull(&f, binding, Some(first.attention_version));
+        let reply = pull(&f, binding);
         assert!(
-            matches!(reply, DeliveryPullReply::Unchanged { .. }),
+            matches!(reply, DeliveryPullReplyV2::Unchanged { .. }),
             "three showings per binding, then parked: {reply:?}"
         );
     }
@@ -2983,10 +2930,10 @@ fn a_new_session_of_one_binding_keeps_its_siblings_offers() {
     let f = fixture(1);
     let a = pull_seat(&f);
     let b = second_binding(&f);
-    page(pull(&f, &a, None));
-    page(pull(&f, &b, None));
+    page(pull(&f, &a));
+    page(pull(&f, &b));
     let a2 = rotate(&f, &a, "n3", 3);
-    page(pull(&f, &a2, None));
+    page(pull(&f, &a2));
     assert_eq!(
         confirm(&f, &b, &["m1"], "op-b"),
         vec![("m1".to_owned(), Outcome::Settled, None)]
@@ -3007,7 +2954,8 @@ fn the_hook_pull_outlook_waits_for_every_target_binding() {
             .next_pull(&seat, targets, generation, wake_attention(f), now_utc(f))
     };
     let shown_at = now_utc(&f);
-    page(pull(&f, &a, None));
+    let page_a = page(pull(&f, &a));
+    confirm_page(&f, &a, &page_a);
     assert_eq!(
         outlook(&f, std::slice::from_ref(&bind_a)),
         NextPull::ReofferAt(UtcMillis(shown_at.0 + REOFFER_AFTER_MS))
@@ -3018,7 +2966,8 @@ fn the_hook_pull_outlook_waits_for_every_target_binding() {
         "B has not pulled in this process: its next pull may deliver"
     );
     advance(&f, 5_000);
-    page(pull(&f, &b, None));
+    let page_b = page(pull(&f, &b));
+    confirm_page(&f, &b, &page_b);
     assert_eq!(
         outlook(&f, &[bind_a.clone(), bind_b.clone()]),
         NextPull::ReofferAt(UtcMillis(shown_at.0 + REOFFER_AFTER_MS)),
@@ -3345,60 +3294,6 @@ fn presentation_two_live_bindings_keep_offer_stamps_replay_and_carry_independent
 // Kills: leftover notices counted as wake work (final review 9 N1). Notices never wake: an offered id
 // shown 10 s ago holds the wake until its re-offer is due, even with notices left over; the next pull
 // still carries those notices and does not re-show the id.
-#[test]
-fn leftover_notices_do_not_bring_a_held_wake_forward() {
-    let f = fixture(1);
-    let context = pull_seat(&f);
-    let seat = SeatId::new("s");
-    let generation = context.binding_generation;
-    let total = crate::protocol::results::MAX_NOTICE_PAGE_ITEMS + 2;
-    for n in 0..total {
-        service_notice(&f, &format!("w-{n:02}"));
-    }
-    let offered_at = UtcMillis(f.clock.0.load(Ordering::SeqCst));
-    let first = page(pull(&f, &context, None));
-    assert_eq!(first.offered, ids(&["m1"]));
-    assert_eq!(
-        first.text.matches("] notice w-").count(),
-        16,
-        "{}",
-        first.text
-    );
-    advance(&f, 10_000);
-    let targets = [binding_of(&f, "n1")];
-    let outlook = |f: &Fixture| {
-        f.state.next_pull(
-            &seat,
-            &targets,
-            generation,
-            wake_attention(f),
-            UtcMillis(f.clock.0.load(Ordering::SeqCst)),
-        )
-    };
-    assert_eq!(
-        outlook(&f),
-        NextPull::ReofferAt(UtcMillis(offered_at.0 + REOFFER_AFTER_MS)),
-        "leftover notices are not wake work"
-    );
-    let second = page(pull(&f, &context, Some(first.attention_version)));
-    assert!(
-        second.text.contains("notice w-16") && second.text.contains("notice w-17"),
-        "{}",
-        second.text
-    );
-    assert!(second.offered.is_empty(), "m1's re-offer is not due yet");
-    assert_eq!(
-        outlook(&f),
-        NextPull::ReofferAt(UtcMillis(offered_at.0 + REOFFER_AFTER_MS))
-    );
-    assert!(matches!(
-        pull(&f, &context, Some(second.attention_version)),
-        DeliveryPullReply::Unchanged { .. }
-    ));
-    advance(&f, REOFFER_AFTER_MS - 10_000);
-    assert_eq!(outlook(&f), NextPull::Delivers, "the re-offer is due");
-}
-
 /// A projected informational notice for `s`: an overdue transition about
 /// another seat (`x`), which never wakes `s` (TRUST-POLICY A7).
 fn service_notice(f: &Fixture, id: &str) {
@@ -3423,14 +3318,6 @@ fn rejection_notice(f: &Fixture, id: &str) {
     f.db.execute("INSERT INTO digest_programmatic_warnings(seat_id,warning_id,thread_id,event_seq,event_offset) VALUES ('s',?1,'t',?2,1)", params![id, sequence + 2]).unwrap();
     bump(&f.db, sequence);
 }
-fn notice_frontier(f: &Fixture) -> i64 {
-    f.db.query_row(
-        "SELECT COALESCE(MAX(offered_ordinal),0) FROM digest_notice_offer WHERE seat_id='s'",
-        [],
-        |r| r.get(0),
-    )
-    .unwrap()
-}
 fn current_check_in(
     f: &Fixture,
     claim: CallerClaim,
@@ -3448,81 +3335,6 @@ fn current_check_in(
         CommandResult::CheckedIn(result) => result,
         other => panic!("unexpected {other:?}"),
     }
-}
-
-#[test]
-fn a_service_notice_reaches_the_next_pull_once_as_a_notice_block() {
-    let f = fixture(0);
-    let context = pull_seat(&f);
-    service_notice(&f, "w-rej");
-    let first = page(pull_with_prefix(&f, &context, None, &["ht"]));
-    assert!(
-        first.text.contains("[herdr-threads] notice w-rej in "),
-        "{}",
-        first.text
-    );
-    assert!(first.text.contains("ht body w-rej"), "{}", first.text);
-    assert!(
-        first.text.contains("informational, no ACK"),
-        "{}",
-        first.text
-    );
-    assert!(first.offered.is_empty() && first.truncated.is_empty());
-    assert_eq!(
-        pull(&f, &context, Some(first.attention_version)),
-        DeliveryPullReply::Unchanged {
-            attention_version: first.attention_version
-        }
-    );
-    // Shown once: even without the version it is not shown again.
-    assert_eq!(
-        pull(&f, &context, None),
-        DeliveryPullReply::Unchanged {
-            attention_version: first.attention_version
-        }
-    );
-}
-
-#[test]
-fn a_rejection_notice_reaches_the_next_pull_once_as_a_notice_block() {
-    let f = fixture(0);
-    let context = pull_seat(&f);
-    rejection_notice(&f, "w-rej");
-    assert!(
-        !crate::store::attention::warning_wakes_seat(&f.db, "s", "w-rej").unwrap(),
-        "a rejection notice is informational"
-    );
-    let first = page(pull(&f, &context, None));
-    assert!(
-        first.text.contains("[herdr-threads] notice w-rej in "),
-        "{}",
-        first.text
-    );
-    assert!(first.text.contains("from x"), "{}", first.text);
-    assert!(first.text.contains("body w-rej"), "{}", first.text);
-    assert!(first.offered.is_empty() && first.truncated.is_empty());
-    assert!(matches!(
-        pull(&f, &context, Some(first.attention_version)),
-        DeliveryPullReply::Unchanged { .. }
-    ));
-}
-
-#[test]
-fn an_overdue_transition_about_another_seat_reaches_the_next_pull() {
-    let f = fixture(0);
-    let context = pull_seat(&f);
-    overdue_notice_about_x(&f, "w-over");
-    let first = page(pull(&f, &context, None));
-    assert!(
-        first.text.contains("[herdr-threads] notice w-over in "),
-        "{}",
-        first.text
-    );
-    assert!(first.offered.is_empty());
-    assert!(matches!(
-        pull(&f, &context, Some(first.attention_version)),
-        DeliveryPullReply::Unchanged { .. }
-    ));
 }
 
 #[test]
@@ -3553,7 +3365,7 @@ fn a_pending_notice_reserves_no_wake() {
         )
         .unwrap();
     assert_eq!(candidates, 0);
-    let _ = page(pull(&f, &context, None));
+    let _ = page(pull(&f, &context));
     assert_eq!(
         wake_attention(&f),
         before,
@@ -3562,407 +3374,14 @@ fn a_pending_notice_reserves_no_wake() {
 }
 
 #[test]
-fn a_notice_carried_by_a_pull_is_not_carried_by_a_later_lifecycle_check_in() {
-    let f = fixture(0);
-    let context = pull_seat(&f);
-    service_notice(&f, "w-1");
-    let _ = page(pull(&f, &context, None));
-    let result = current_check_in(&f, context.clone(), "ci-2");
-    assert!(result.notices.items.is_empty(), "{:?}", result.notices);
-}
-
-#[test]
-fn a_notice_carried_by_a_check_in_is_not_pulled() {
-    let f = fixture(0);
-    let context = pull_seat(&f);
-    service_notice(&f, "w-1");
-    let result = current_check_in(&f, context.clone(), "ci-2");
-    assert_eq!(result.notices.items.len(), 1);
-    let context = result.context;
-    assert_eq!(
-        pull(&f, &context, None),
-        DeliveryPullReply::Unchanged {
-            attention_version: attention_version(
-                &f.store
-                    .mod_binding_view(
-                        &SeatId::new("s"),
-                        crate::ports::ModBindingRef::Claim(&context),
-                        &budget(),
-                    )
-                    .unwrap()
-                    .unwrap()
-                    .fingerprint,
-                None
-            )
-        }
-    );
-}
-
-#[test]
-fn a_new_notice_moves_the_version_past_unchanged() {
-    let f = fixture(1);
-    let context = pull_seat(&f);
-    let first = page(pull(&f, &context, None));
-    assert!(matches!(
-        pull(&f, &context, Some(first.attention_version)),
-        DeliveryPullReply::Unchanged { .. }
-    ));
-    service_notice(&f, "w-late");
-    let second = page(pull(&f, &context, Some(first.attention_version)));
-    assert!(second.text.contains("notice w-late"), "{}", second.text);
-    assert!(second.offered.is_empty(), "the message is not re-offered");
-}
-
-#[test]
-fn notices_beyond_one_page_continue_on_the_next_pull() {
-    let f = fixture(0);
-    let context = pull_seat(&f);
-    let total = crate::protocol::results::MAX_NOTICE_PAGE_ITEMS + 2;
-    for n in 0..total {
-        service_notice(&f, &format!("w-{n:02}"));
-    }
-    let first = page(pull(&f, &context, None));
-    assert_eq!(
-        first.text.matches("] notice w-").count(),
-        16,
-        "{}",
-        first.text
-    );
-    let second = page(pull(&f, &context, Some(first.attention_version)));
-    assert_eq!(
-        second.text.matches("] notice w-").count(),
-        2,
-        "{}",
-        second.text
-    );
-    assert!(second.text.contains("notice w-16") && second.text.contains("notice w-17"));
-    assert!(matches!(
-        pull(&f, &context, Some(second.attention_version)),
-        DeliveryPullReply::Unchanged { .. }
-    ));
-}
-
-// Kills: notices waiting behind a message backlog (main review Important 2 knock-on).
-#[test]
-fn notices_ride_a_full_message_page() {
-    let f = fixture(40);
-    let context = pull_seat(&f);
-    service_notice(&f, "w-wait");
-    let first = page(pull(&f, &context, None));
-    assert!(first.more);
-    assert_eq!(
-        first.offered.len(),
-        PAGE_MAX_BLOCKS - 1,
-        "one block slot is held for the notice"
-    );
-    assert!(first.text.contains("notice w-wait"), "{}", first.text);
-    assert!(notice_frontier(&f) > 0, "settled by the frontier rule");
-    let second = page(pull(&f, &context, Some(first.attention_version)));
-    assert!(
-        !second.text.contains("notice w-wait"),
-        "shown once: {}",
-        second.text
-    );
-    assert_eq!(second.offered.len(), 40 - (PAGE_MAX_BLOCKS - 1));
-    assert!(!second.more);
-}
-
-#[test]
-fn an_invitation_attention_block_is_not_repeated_after_notices_settle() {
-    let f = fixture(0);
-    pending_invitation(&f);
-    let context = pull_seat(&f);
-    service_notice(&f, "w-1");
-    let first = page(pull(&f, &context, None));
-    assert!(first.text.contains("attention pending"), "{}", first.text);
-    assert!(first.text.contains("notice w-1"), "{}", first.text);
-    assert_eq!(
-        pull(&f, &context, Some(first.attention_version)),
-        DeliveryPullReply::Unchanged {
-            attention_version: first.attention_version
-        }
-    );
-}
-
-#[test]
-fn confirm_of_a_notice_id_is_not_offered() {
-    let f = fixture(0);
-    let context = pull_seat(&f);
-    service_notice(&f, "w-1");
-    let _ = page(pull(&f, &context, None));
-    assert_eq!(
-        confirm(&f, &context, &["w-1"], "op-n"),
-        vec![("w-1".to_owned(), Outcome::NotOffered, None)]
-    );
-}
-
-// ---- a backlog over the offer table (ht-poh.59, main review Important 2) ----
-
-/// One pull as a hook makes it: it sends the last version it saw and keeps the reply's. Records when each id was
-/// shown and returns the page text (None for `Unchanged`).
-fn hook_pull_once(
-    f: &Fixture,
-    context: &CallerClaim,
-    seen: &mut Option<u64>,
-    shown: &mut std::collections::BTreeMap<MessageId, Vec<i64>>,
-) -> Option<String> {
-    match pull(f, context, *seen) {
-        DeliveryPullReply::Page(page) => {
-            *seen = Some(page.attention_version);
-            let at = f.clock.0.load(Ordering::SeqCst);
-            for id in page.offered.iter().chain(&page.truncated) {
-                shown.entry(id.clone()).or_default().push(at);
-            }
-            Some(page.text)
-        }
-        DeliveryPullReply::Unchanged { attention_version } => {
-            *seen = Some(attention_version);
-            None
-        }
-        other => panic!("unexpected {other:?}"),
-    }
-}
-
-/// Inbox page items the seat's pulls have read from the store so far.
-fn rows_read(f: &Fixture) -> usize {
-    f.state.probe.rows_read.load(Ordering::SeqCst)
-}
-
-// Kills: a full offer table evicting still-pending ids (re-offered afresh: shown again < 60 s later, more than
-// three times), a full table answering Delivers forever, notices starving behind the endless `more` backlog
-// (main review Important 2), and a full-table pull walking the whole pending set when the last whole read
-// already saw it (final review 11 S2: 70 s+ here; a large backlog overran the hook's budget).
-#[test]
-fn a_backlog_over_the_offer_table_keeps_the_reoffer_bounds_and_parks_for_inbox() {
-    use crate::delivery::ledger::MAX_OFFERS_PER_BINDING;
-    // The smallest backlog that overfills the table, plus a few. The first four bodies are over the limit
-    // (truncated, never confirmable); the rest are short, so a store page holds 32 of them.
-    let backlog = MAX_OFFERS_PER_BINDING + 4;
-    let f = fixture(0);
-    let big = "x".repeat(WATCH_BODY_LIMIT_BYTES + 100);
-    for n in 0..backlog {
-        let body = if n < 4 { big.as_str() } else { "hello" };
-        ordinary_message(&f, &format!("b{n:03}"), body);
-    }
-    let context = pull_seat(&f);
-    // After the check-in, which would carry a notice already pending.
-    service_notice(&f, "w-1");
-    let seat = SeatId::new("s");
-    let generation = context.binding_generation;
-    let targets = [binding_of(&f, "n1")];
-    let now = |f: &Fixture| UtcMillis(f.clock.0.load(Ordering::SeqCst));
-    let outlook = |f: &Fixture| {
-        f.state
-            .next_pull(&seat, &targets, generation, wake_attention(f), now(f))
-    };
-    let mut shown = std::collections::BTreeMap::new();
-    let mut seen = None;
-    let bounded = |shown: &std::collections::BTreeMap<MessageId, Vec<i64>>| {
-        for (id, times) in shown {
-            assert!(
-                times.len() <= usize::from(MAX_OFFERS_PER_GENERATION),
-                "{id:?} shown {} times: {times:?}",
-                times.len()
-            );
-            assert!(
-                times
-                    .windows(2)
-                    .all(|pair| pair[1] - pair[0] >= REOFFER_AFTER_MS),
-                "{id:?} shown again under 60 s: {times:?}"
-            );
-        }
-    };
-
-    // A hook pull every 100 ms for 1.6 s: the table fills in the first nine.
-    let mut texts = Vec::new();
-    for _ in 0..16 {
-        texts.push(hook_pull_once(&f, &context, &mut seen, &mut shown));
-        advance(&f, 100);
-    }
-    bounded(&shown);
-    let first = texts[0].as_deref().expect("the first pull shows a page");
-    assert!(
-        first.contains("notice w-1"),
-        "the notice rides the backlog page: {first}"
-    );
-    assert!(notice_frontier(&f) > 0, "the carried notice settled");
-    assert_eq!(
-        texts
-            .iter()
-            .flatten()
-            .filter(|text| text.contains("notice w-1"))
-            .count(),
-        1,
-        "the notice is shown once"
-    );
-    assert_eq!(
-        shown.len(),
-        MAX_OFFERS_PER_BINDING,
-        "the table filled, then took no new id"
-    );
-    for n in MAX_OFFERS_PER_BINDING..backlog {
-        let id = format!("b{n:03}");
-        assert!(
-            !shown.contains_key(&MessageId::new(&id)),
-            "{id} waits for inbox"
-        );
-        assert_eq!(receipt_state(&f, &id), "pending");
-    }
-    let first_shown = shown.values().map(|times| times[0]).min().unwrap();
-    assert_eq!(
-        outlook(&f),
-        NextPull::ReofferAt(UtcMillis(first_shown + REOFFER_AFTER_MS)),
-        "a full table is not Delivers-forever"
-    );
-    assert!(
-        f.state.holds_parked(&seat, &targets, generation),
-        "a full table parks new ids for inbox"
-    );
-
-    // Past 60 s, 120 s and 180 s: 1.2 s of pulls every 100 ms each time. The last whole read saw this same
-    // pending set, so a re-offer pull reads only as far as its due ids.
-    for round in 1..=3 {
-        f.clock
-            .0
-            .store(first_shown + round * REOFFER_AFTER_MS, Ordering::SeqCst);
-        for index in 0..12 {
-            let before = rows_read(&f);
-            hook_pull_once(&f, &context, &mut seen, &mut shown);
-            if round == 1 && index == 0 {
-                let read = rows_read(&f) - before;
-                assert!(
-                    read <= 2 * crate::delivery::PAGE_MAX_ITEMS,
-                    "the first re-offer pull stops after its due ids; it read {read} store rows of {backlog}"
-                );
-            }
-            advance(&f, 100);
-        }
-        bounded(&shown);
-    }
-    assert_eq!(shown.len(), MAX_OFFERS_PER_BINDING);
-    assert!(
-        shown
-            .values()
-            .all(|times| times.len() == usize::from(MAX_OFFERS_PER_GENERATION)),
-        "every offered id was re-offered up to the bound, then parked"
-    );
-    assert_eq!(outlook(&f), NextPull::Nothing);
-    assert!(f.state.holds_parked(&seat, &targets, generation));
-
-    // A new notice on the parked full table rides a page without reading the pending set: nothing in it could be
-    // shown or freed.
-    service_notice(&f, "w-2");
-    let before = rows_read(&f);
-    let text = hook_pull_once(&f, &context, &mut seen, &mut shown).expect("the notice is shown");
-    assert!(text.contains("notice w-2"), "{text}");
-    assert_eq!(rows_read(&f), before, "the drain was skipped");
-    assert!(
-        shown
-            .values()
-            .all(|times| times.len() == usize::from(MAX_OFFERS_PER_GENERATION)),
-        "no message rides along"
-    );
-    // New attention still wakes; the parked table makes that wake name `inbox`.
-    bump_wake_attention(&f);
-    assert_eq!(outlook(&f), NextPull::Delivers);
-}
-
-// Kills: an id withheld at capacity stuck behind `Unchanged` after the same whole read freed a slot.
-#[test]
-fn an_id_withheld_at_capacity_is_shown_once_a_whole_read_frees_a_slot() {
-    use crate::delivery::ledger::MAX_OFFERS_PER_BINDING;
-    let f = fixture(MAX_OFFERS_PER_BINDING + 1);
-    let context = pull_seat(&f);
-    let mut seen = None;
-    for _ in 0..MAX_OFFERS_PER_BINDING / PAGE_MAX_BLOCKS {
-        seen = Some(page(pull(&f, &context, seen)).attention_version);
-    }
-    let last = format!("m{}", MAX_OFFERS_PER_BINDING + 1);
-    assert!(
-        matches!(
-            pull(&f, &context, seen),
-            DeliveryPullReply::Unchanged { .. }
-        ),
-        "the table is full: {last} waits"
-    );
-    assert!(f.state.holds_parked(
-        &SeatId::new("s"),
-        &[binding_of(&f, "n1")],
-        context.binding_generation
-    ));
-    // `inbox` settles m1 outside the hook: the version moves and the whole read drops m1 from the table.
-    f.db.execute(
-        "UPDATE receipts SET state='acked' WHERE message_id='m1' AND seat_id='s'",
-        [],
-    )
-    .unwrap();
-    let version = match pull(&f, &context, seen) {
-        DeliveryPullReply::Unchanged { attention_version } => attention_version,
-        other => panic!("nothing fits before the whole read frees the slot: {other:?}"),
-    };
-    let freed = page(pull(&f, &context, Some(version)));
-    assert_eq!(
-        freed.offered,
-        ids(&[last.as_str()]),
-        "no time passed: the freed slot shows it"
-    );
-}
-
-// Kills: a pull that settled its notices and then lost a rotation race before recording, answering Busy so the
-// settled notices are never shown (final review 11 S3).
-#[test]
-fn notices_settled_by_a_pull_that_lost_a_rotation_race_are_still_returned() {
-    let f = fixture(2);
-    let context = pull_seat(&f);
-    service_notice(&f, "w-race");
-    let newer = context.binding_generation + 1;
-    let racing = binding_of(&f, "n1");
-    let racing_entry = racing.clone();
-    *f.state.probe.before_record.lock().unwrap() =
-        Some(Box::new(move |ledger: &mut OfferedLedger| {
-            ledger
-                .binding_mut(&SeatId::new("s"), &racing, newer)
-                .expect("a newer generation replaces the entry");
-        }));
-    let page = page(pull(&f, &context, None));
-    assert!(
-        page.text.contains("[herdr-threads] notice w-race in "),
-        "{}",
-        page.text
-    );
-    assert!(
-        notice_frontier(&f) > 0,
-        "the notice settled before the race"
-    );
-    assert!(
-        page.offered.is_empty() && page.truncated.is_empty() && !page.more,
-        "no message is shown to a superseded generation: {page:?}"
-    );
-    assert!(!page.text.contains("message m1"), "{}", page.text);
-    let ledger = f.state.lock();
-    let entry = ledger.get(&racing_entry).unwrap();
-    assert_eq!(entry.generation, newer);
-    assert!(
-        entry.offers.is_empty(),
-        "nothing recorded into the newer entry"
-    );
-}
-
-// Kills: a presentation read that assumes the inviter is a local seat with a
-// binding or a pane. An invitation replicated from another node names a remote
-// inviter (`state='remote'`, no host, no binding); the invitee's pull renders
-// the same context (topic, goal, accept command) as for a local inviter.
-#[test]
 fn an_invitation_from_a_remote_inviter_reaches_hook_pull() {
     use crate::protocol::commands::{CreateThread, InvitationConfirmation, Invite};
     let f = fixture(0);
     let context = pull_seat(&f);
-    let DeliveryPullReply::Unchanged {
-        attention_version: quiet_version,
-    } = pull(&f, &context, None)
-    else {
-        panic!("quiet pull must be unchanged")
-    };
+    assert!(matches!(
+        pull(&f, &context),
+        DeliveryPullReplyV2::Unchanged { .. }
+    ));
     let inviter = check_in(
         &f,
         fixture_claim(&f, "x", "px", fourth(), "inviter"),
@@ -4017,7 +3436,7 @@ fn an_invitation_from_a_remote_inviter_reaches_hook_pull() {
         .unwrap(),
         1
     );
-    let first = page(pull(&f, &context, Some(quiet_version)));
+    let first = page(pull(&f, &context));
     assert!(
         first.text.contains("remote inviter topic"),
         "{}",
@@ -4116,13 +3535,11 @@ fn departed_receipt_origins_survive_pull_offers_late_association_and_partial_ack
             .is_some(),
         "departed origin wakes before its pull carries the warning notice"
     );
-    let first_a = page(pull(&f, &a, None));
+    let first_a = page(pull(&f, &a));
     assert!(first_a.text.contains("] attention "), "{}", first_a.text);
+    confirm_page(&f, &a, &first_a);
     assert!(
-        matches!(
-            pull(&f, &a, Some(first_a.attention_version)),
-            DeliveryPullReply::Unchanged { .. }
-        ),
+        matches!(pull(&f, &a), DeliveryPullReplyV2::Unchanged { .. }),
         "whole warning offer does not force repeated context"
     );
     struct OriginNotifier(std::sync::Mutex<Vec<SeatId>>);
@@ -4177,10 +3594,10 @@ fn departed_receipt_origins_survive_pull_offers_late_association_and_partial_ack
         "canonical scheduler must not re-wake an origin into an empty inbox after its notice was carried"
     );
 
-    let first_b = pull(&f, &b, None);
-    let seen_b = match first_b {
-        DeliveryPullReply::Page(p) => p.attention_version,
-        DeliveryPullReply::Unchanged { attention_version } => attention_version,
+    let first_b = pull(&f, &b);
+    let _seen_b = match first_b {
+        DeliveryPullReplyV2::Page(p) => p.attention_version,
+        DeliveryPullReplyV2::Unchanged { attention_version } => attention_version,
         other => panic!("unexpected {other:?}"),
     };
     assert_eq!(
@@ -4200,7 +3617,7 @@ fn departed_receipt_origins_survive_pull_offers_late_association_and_partial_ack
         &mut crate::store::receipts::ReceiptDueCursor::default(),
     )
     .unwrap();
-    let later_b = page(pull(&f, &b, Some(seen_b)));
+    let later_b = page(pull(&f, &b));
     assert!(later_b.text.contains("] attention "), "{}", later_b.text);
     assert_eq!(
         f.db.query_row(
@@ -4326,16 +3743,17 @@ fn canonical_lazy_invitation_content_changes_on_accept_reject_and_retirement_onl
     let (rejected, rejection) = create("rejected", true);
     let (newest, _) = create("newest", true);
     let initial = version();
-    let shown = page(pull(&f, &recipient, None));
+    let shown = page(pull(&f, &recipient));
     create("unrelated", false);
     assert_eq!(
         version(),
         initial,
         "unrelated real decisions do not change recipient content"
     );
+    confirm_page(&f, &recipient, &shown);
     assert!(matches!(
-        pull(&f, &recipient, Some(shown.attention_version)),
-        DeliveryPullReply::Unchanged { .. }
+        pull(&f, &recipient),
+        DeliveryPullReplyV2::Unchanged { .. }
     ));
     f.service
         .handle(
@@ -4389,7 +3807,7 @@ fn canonical_lazy_invitation_content_changes_on_accept_reject_and_retirement_onl
         before_topic,
         "canonical topic revision invalidates a previously whole-offered invitation"
     );
-    let changed = page(pull(&f, &recipient, Some(shown.attention_version)));
+    let changed = page(pull(&f, &recipient));
     assert!(changed.text.contains("updated invitation decision context"));
     assert!(
         !changed.text.contains("accepted"),
@@ -5210,7 +4628,7 @@ fn a_departed_inviter_remains_actionable_after_whole_deadline_warning_until_acce
             &budget(),
         )
         .unwrap();
-    let _ = pull(&f, &inviter, None);
+    let _ = pull(&f, &inviter);
     f.clock.0.store(1_001_001, Ordering::SeqCst);
     let context = StoreContext::new(f.directory.join("store.db"), f.clock.clone()).with_test_host();
     let expired =
@@ -5231,11 +4649,12 @@ fn a_departed_inviter_remains_actionable_after_whole_deadline_warning_until_acce
     .unwrap()
     .has_more
     {}
-    let first = page(pull(&f, &inviter, None));
+    let first = page(pull(&f, &inviter));
     assert!(first.text.contains("] attention "), "{}", first.text);
+    confirm_page(&f, &inviter, &first);
     assert!(matches!(
-        pull(&f, &inviter, Some(first.attention_version)),
-        DeliveryPullReply::Unchanged { .. }
+        pull(&f, &inviter),
+        DeliveryPullReplyV2::Unchanged { .. }
     ));
     assert_eq!(
         f.store
@@ -12426,37 +11845,15 @@ fn presentation_capacity_retained_concurrent_offer_count_does_not_refuse_passive
                 window.recipient.binding_generation,
             )
             .unwrap();
-        // Both routes can snapshot count two, then finish their recordings.
-        for _ in 0..2 {
+        for _ in 0..4 {
             entry.record(&known, window.f.clock.utc_now(), false);
         }
     }
     advance(&window.f, REOFFER_AFTER_MS);
-    let race_claim = window.recipient.clone();
-    let race_binding = binding_for_claim(&window.f, &race_claim);
-    let race_id = known.clone();
-    let race_now = window.f.clock.utc_now();
-    *window.f.state.probe.before_record.lock().unwrap() =
-        Some(Box::new(move |ledger: &mut OfferedLedger| {
-            let entry = ledger
-                .binding_mut(
-                    &race_claim.seat,
-                    &race_binding,
-                    race_claim.binding_generation,
-                )
-                .unwrap();
-            assert_eq!(
-                entry.offers[&race_id].count, 2,
-                "V1 selected the due second stamp"
-            );
-            entry.record(&race_id, race_now, false); // another route finishes first
-        }));
-    let selected = page(pull(&window.f, &window.recipient, None));
-    assert!(selected.offered.contains(&known));
     let original = window.offers();
     assert_eq!(
         original[&known].count, 4,
-        "actual V1 recording preserves the interleaving"
+        "retained offer history count four before V2"
     );
     service_notice(&window.f, "concurrent-count-notice");
     let mut delivered = false;
@@ -13145,6 +12542,7 @@ fn presentation_owner_replay_accepts_actual_v1_count_four_and_nonordinary_work()
     }
     let window = OfferWindowFixture::new(false);
     let id = window.send(0, DeliveryMode::Ordinary, "actual concurrent V1 history");
+    let now = window.f.clock.utc_now();
     {
         let mut ledger = window.f.state.lock();
         let entry = ledger
@@ -13154,31 +12552,11 @@ fn presentation_owner_replay_accepts_actual_v1_count_four_and_nonordinary_work()
                 window.recipient.binding_generation,
             )
             .unwrap();
-        for _ in 0..2 {
-            entry.record(&id, window.f.clock.utc_now(), false);
+        for _ in 0..4 {
+            entry.record(&id, now, false);
         }
     }
     advance(&window.f, REOFFER_AFTER_MS);
-    let race_claim = window.recipient.clone();
-    let race_binding = binding_for_claim(&window.f, &race_claim);
-    let race_id = id.clone();
-    let now = window.f.clock.utc_now();
-    *window.f.state.probe.before_record.lock().unwrap() = Some(Box::new(move |ledger| {
-        let entry = ledger
-            .binding_mut(
-                &race_claim.seat,
-                &race_binding,
-                race_claim.binding_generation,
-            )
-            .unwrap();
-        assert_eq!(entry.offers[&race_id].count, 2);
-        entry.record(&race_id, now, false);
-    }));
-    assert!(
-        page(pull(&window.f, &window.recipient, None))
-            .offered
-            .contains(&id)
-    );
     let stamps = window.offers();
     assert_eq!(stamps[&id].count, 4);
     let reads: Arc<dyn ModStoreReads> = window.f.store.clone();
@@ -14790,7 +14168,7 @@ fn a_named_sender_reads_as_its_name_in_a_pulled_message_header() {
     ordinary_message_from(&f, "m1", "named body", Some("x"));
     ordinary_message_from(&f, "m2", "unnamed body", Some("c"));
     let context = pull_seat(&f);
-    let page = page(pull(&f, &context, None));
+    let page = page(pull(&f, &context));
     assert!(
         page.text
             .contains("message m1 in t \"topic\" from reviewer [p0]:"),
@@ -14813,7 +14191,7 @@ fn a_named_author_reads_as_its_name_in_a_pulled_notice_header() {
         .unwrap();
     let context = pull_seat(&f);
     rejection_notice(&f, "w-r");
-    let page = page(pull(&f, &context, None));
+    let page = page(pull(&f, &context));
     let header = page
         .text
         .lines()

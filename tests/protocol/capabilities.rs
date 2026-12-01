@@ -1,11 +1,4 @@
 use super::*;
-
-#[test]
-fn hook_context_receipt_capability_is_additive() {
-    assert!(ADVERTISED.contains(&"hook.context_receipts_v1"));
-    assert!(ADVERTISED.contains(&LAZY_HOOK_DELIVERY));
-    assert!(!Capabilities::none().supports("hook.context_receipts_v1"));
-}
 use crate::{
     client::local::LocalSocketClient,
     daemon::{
@@ -249,130 +242,30 @@ fn probe_seat_managed_launch() {
     );
 }
 
-fn probe_inbox_batch() {
-    use crate::protocol::commands::InboxQuery;
-    let handler = daemon_handler(crate::node::NodeUuid::new_v4(), Uuid::new_v4());
-    let command = Command::InboxBatch(InboxQuery {
-        pushed: false,
-        thread: None,
-        claim: None,
-        seat: Some(crate::protocol::ids::SeatId::new("seat-probe")),
-        page: Default::default(),
-        seat_alerts: false,
-    });
-    assert!(command.validate().is_ok());
-    let json = serde_json::to_value(&command).unwrap();
-    assert_eq!(serde_json::from_value::<Command>(json).unwrap(), command);
-    let outcome = handler.handle(command, PeerIdentity::from_kernel(501), &budget());
-    assert_eq!(
-        outcome.expect_err("NoDomain answers NotFound").code,
-        ErrorCode::NotFound
-    );
-}
-
 #[test]
 fn capability_constants_are_stable() {
-    assert_eq!(HISTORY_FULL_BODIES, "history.full_bodies");
-    assert_eq!(HOOK_PARSE_FAILURE_REPORT, "hook.parse_failure_report");
-    assert_eq!(SERVICE_SEND_V1, "service.send_v1");
-    assert_eq!(HARNESS_EVIDENCE, "hook.harness_evidence");
-    assert_eq!(HARNESS_STATES, "harness.states");
-    assert_eq!(SEAT_MANAGED_LAUNCH, "seat.managed_launch");
-    assert_eq!(SEAT_BINDING_DETAILS_V1, "seat.binding_details_v1");
-    assert_eq!(SEAT_READONLY_V1, "seat.readonly_v1");
-    assert_eq!(SEAT_CONTINUITY_KEY_V1, "seat.continuity_key_v1");
-    assert_eq!(SEAT_AUXILIARY_SESSION_V1, "seat.auxiliary_session_v1");
-    assert_eq!(INBOX_BATCH, "inbox.batch_v1");
-    assert_eq!(LAZY_HOOK_DELIVERY, "hook.lazy_delivery_v1");
-    assert_eq!(HOOK_CONTEXT_RECEIPTS_V1, "hook.context_receipts_v1");
-    assert_eq!(DELIVERY_PRESENTATION_V2, "delivery.presentation_v2");
-    assert_eq!(MOD_WATCH_PRESENTATION_V2, "mod.watch_presentation_v2");
-    assert_eq!(MOD_ACK_ROW_V1, "mod.ack_row_v1");
-    assert_eq!(BINDING_CURSORS, "inbox.binding_cursors_v1");
-    assert_eq!(BINDING_DIGEST, "attention.binding_digest_v1");
-    assert_eq!(IN_TURN_OFFER, "inbox.in_turn_offer_v1");
-    assert_eq!(INBOX_THREAD_SCOPE, "inbox.thread_scope_v1");
-    assert_eq!(INBOX_PUSHED_HOLD, "inbox.pushed_hold_v1");
-    assert_eq!(INBOX_SEAT_ALERTS_V1, "inbox.seat_alerts_v1");
-    assert_eq!(CLI_PENDING_HINT, "attention.cli_pending_hint_v1");
-    assert_eq!(TURN_END_DUE, "turn_end.due_v1");
-    assert_eq!(WAKE_STATUS_V1, "seat.wake_status_v1");
-    assert_eq!(PEER_PRUNE_V1, "peer.prune_v1");
-    assert_eq!(PEER_EVENTS_V1, "peer.events_v1");
-    assert_eq!(HOST_TOPOLOGIES_V1, "topology.host_topologies_v1");
-    assert_eq!(HOST_SITES_V1, "seat.host_sites_v1");
-    assert_eq!(TURN_STATE_EDGE, "turn_state.edge_v1");
-    assert_eq!(NATIVE_TURN_OBSERVATION, "wake.native_turn_observation_v1");
-    assert_eq!(TERMINAL_SITES_V1, "seat.terminal_sites_v1");
-    assert_eq!(AUTOMATIC_TARGET_V1, "handoff.automatic_target_v1");
-    assert_eq!(LAUNCH_GATE_V1, "launch.gate_v1");
-    assert_eq!(LOCAL_LAUNCH_GATE_V1, "launch.local_gate_v1");
-    assert_eq!(PEER_HANDOFF_STAGE_V1, "handoff.peer_stage_v1");
-    assert_eq!(SEAT_CONFIG_V1, "seat.config_v1");
+    assert_eq!(
+        BOOTSTRAP_INSPECTED_RECOVERY_V1,
+        "handoff.bootstrap_inspected_recovery_v1"
+    );
+    assert_eq!(
+        BOOTSTRAP_GUARDED_RESOLUTION_V1,
+        "handoff.bootstrap_guarded_resolution_v1"
+    );
+    assert_eq!(HARNESS_EVIDENCE_V2, "hook.harness_evidence_v2");
+    assert_eq!(HARNESS_HEALTH_V2, "harness.health_v2");
+    assert_eq!(AUTOMATIC_HANDOFF_V1, "handoff.automatic_v1");
+    assert_eq!(
+        AUTOMATIC_HANDOFF_COMPOSED_ARGV_V1,
+        "handoff.automatic_composed_argv_v1"
+    );
+    assert_eq!(
+        HANDOFF_LAUNCH_DIRECTORIES_V1,
+        "handoff.launch_directories_v1"
+    );
     assert_eq!(
         ADVERTISED,
-        &[
-            "history.full_bodies",
-            "hook.parse_failure_report",
-            "service.send_v1",
-            "messages.send_time_receipts_v1",
-            "hook.harness_evidence",
-            "hook.harness_evidence_v2",
-            "harness.states",
-            "harness.health_v2",
-            "seat.managed_launch",
-            "seat.binding_details_v1",
-            "seat.continuity_same_session_v1",
-            "inbox.batch_v1",
-            "invitation.reject_v1",
-            "thread.join_v1",
-            "thread.direct_v1",
-            "direct_threads.ensure_creation_policy_v1",
-            "participants.locations_v1",
-            "seats.directory_v1",
-            "picker.directory_v1",
-            "attention.notice_delivery_v1",
-            "messages.delivery_modes_v1",
-            "send.lazy_v1",
-            "inbox.batch_v2",
-            "mod.watch_v1",
-            "mod.watch_presentation_v2",
-            "mod.ack_row_v1",
-            "seat.wake_on_v1",
-            "seat.readonly_v1",
-            "seat.continuity_key_v1",
-            "seat.auxiliary_session_v1",
-            "delivery.pull_v1",
-            "hook.lazy_delivery_v1",
-            "hook.context_receipts_v1",
-            "delivery.presentation_v2",
-            "delivery.presentation_deferred_notice_v1",
-            "inbox.binding_cursors_v1",
-            "attention.binding_digest_v1",
-            "inbox.in_turn_offer_v1",
-            "inbox.thread_scope_v1",
-            "send.priority_v1",
-            "seat.nudge_threshold_v1",
-            "direct.auto_join_v1",
-            "inbox.pushed_hold_v1",
-            "inbox.seat_alerts_v1",
-            "attention.cli_pending_hint_v1",
-            "turn_end.due_v1",
-            "seat.wake_status_v1",
-            "peer.prune_v1",
-            "peer.events_v1",
-            "caller.locate_v1",
-            "topology.host_topologies_v1",
-            "seat.host_sites_v1",
-            "turn_state.edge_v1",
-            "wake.native_turn_observation_v1",
-            "seat.terminal_sites_v1",
-            "handoff.automatic_target_v1",
-            "launch.gate_v1",
-            "launch.local_gate_v1",
-            "handoff.peer_stage_v1",
-            "seat.config_v1"
-        ]
+        &["hook.harness_evidence_v2", "harness.health_v2"]
     );
 }
 
@@ -390,705 +283,601 @@ fn probe_sync_commands(commands: &[crate::protocol::sync_admin::SyncCommand]) {
     }
 }
 
-/// Every capability this daemon advertises names a feature it serves: a bead
-/// that lands a capability adds its arm here with a probe that drives the
-/// handler through the daemon. Kills: advertising a capability whose request
-/// field the daemon ignores or refuses (ht-p03.105).
+/// Every capability this daemon advertises names a feature it serves.
 #[test]
 fn every_advertised_capability_has_a_handler() {
     for name in ADVERTISED {
         match *name {
-            HISTORY_FULL_BODIES => probe_history_full_bodies(),
-            HOOK_PARSE_FAILURE_REPORT => probe_hook_parse_failure_report(),
-            SERVICE_SEND_V1 => probe_service_send_v1(),
-            HARNESS_EVIDENCE => probe_harness_evidence(),
             HARNESS_EVIDENCE_V2 => v2_capability_is_negotiated_only_with_recorder(),
-            HARNESS_STATES => probe_harness_states(),
             HARNESS_HEALTH_V2 => health_v2_capability_is_negotiated_only_with_cached_provider(),
-            SEAT_MANAGED_LAUNCH => probe_seat_managed_launch(),
-            SEAT_BINDING_DETAILS_V1 => {
-                let command =
-                    Command::SeatInspectBindings(crate::protocol::commands::SeatInspectQuery {
-                        seat: crate::protocol::ids::SeatId::new("missing-seat"),
-                        page: Default::default(),
-                    });
-                assert!(command.validate().is_ok());
-                assert_eq!(
-                    serde_json::from_value::<Command>(serde_json::to_value(&command).unwrap())
-                        .unwrap(),
-                    command
-                );
-                assert_eq!(
-                    daemon_handler(crate::node::NodeUuid::new_v4(), Uuid::new_v4())
-                        .handle(command, PeerIdentity::from_kernel(501), &budget())
-                        .unwrap_err()
-                        .code,
-                    ErrorCode::NotFound
-                );
-            }
-            SAME_SESSION_CONTINUITY_V1 => {
-                let command =
-                    Command::ContinuityCheckIn(crate::protocol::commands::ContinuityCheckIn {
-                        target: crate::protocol::ids::HostTargetId::new("pane"),
-                        host: crate::test_support::test_host_locator(),
-                        harness: crate::protocol::authority::Harness::Codex,
-                        native_session: crate::protocol::ids::NativeSessionId::new("session"),
-                        source: "same_session".into(),
-                        operation: crate::protocol::ids::OperationId::new("capability-probe"),
-                        execution: crate::protocol::ids::ExecutionId::new("execution"),
-                        liveness: Some(crate::protocol::authority::LivenessFingerprint::TEST),
-                        continuity_key: None,
-                    });
-                assert!(command.validate().is_ok());
-                assert_eq!(
-                    daemon_handler(crate::node::NodeUuid::new_v4(), Uuid::new_v4())
-                        .handle(command, PeerIdentity::from_kernel(501), &budget())
-                        .unwrap_err()
-                        .code,
-                    ErrorCode::NotFound
-                );
-            }
-            INBOX_BATCH => probe_inbox_batch(),
-            INBOX_BATCH_V2 => {
-                let command = Command::InboxBatchV2(crate::protocol::commands::InboxQuery {
-                    pushed: false,
-                    thread: None,
-                    claim: None,
-                    seat: Some(crate::protocol::ids::SeatId::new("seat-probe")),
-                    page: Default::default(),
-                    seat_alerts: false,
-                });
-                assert!(command.validate().is_ok());
-                assert_eq!(
-                    serde_json::from_value::<Command>(serde_json::to_value(&command).unwrap())
-                        .unwrap(),
-                    command
-                );
-                let isolation =
-                    crate::test_support::isolation::TestIsolation::new("lazy-capability");
-                let context = crate::store::connection::StoreContext::new(
-                    isolation.path("store.db"),
-                    Arc::new(FixedClock),
-                )
-                .with_test_host();
-                context.open_writer().unwrap();
-                let outcome = crate::store::queries::query(
-                    &context,
-                    "34750f98bd59fcfc946da45aaabe933b",
-                    &command,
-                    &budget(),
-                );
-                assert_eq!(outcome.unwrap_err().code, ErrorCode::NotFound);
-            }
-            LAZY_SEND | SEND_TIME_RECEIPTS_V1 => {
-                let command: Command=serde_json::from_value(serde_json::json!({"kind":"send_message","args":{"delivery_mode":if *name == LAZY_SEND { "lazy" } else { "ordinary" },"thread":"t","body":"quiet","invited_recipients":[],"deadline_millis":null,"operation":"op","claim":{"instance":"34750f98bd59fcfc946da45aaabe933b","host":"/host.sock","seat":"a","binding_generation":1,"role":"top_level","harness":"codex","native_session":"n","execution":"00000000-0000-4000-8000-0000000000aa","target":"pa"}}})).unwrap();
-                assert!(command.validate().is_ok());
-                let handler = daemon_handler(crate::node::NodeUuid::new_v4(), Uuid::new_v4());
-                assert_eq!(
-                    handler
-                        .handle(command, PeerIdentity::from_kernel(501), &budget())
-                        .unwrap_err()
-                        .code,
-                    ErrorCode::NotFound
-                );
-            }
-            SEND_PRIORITY_V1 => {
-                // The explicit priority is on the wire, validates and routes to the domain; the
-                // store freezes it (`store::messages::priority_send_tests`).
-                let command: Command=serde_json::from_value(serde_json::json!({"kind":"send_message","args":{"priority":3,"thread":"t","body":"quiet","invited_recipients":[],"deadline_millis":null,"operation":"op","claim":{"host":"/host.sock","instance":"34750f98bd59fcfc946da45aaabe933b","seat":"a","binding_generation":1,"role":"top_level","harness":"codex","native_session":"n","execution":"00000000-0000-4000-8000-0000000000aa","target":"pa"}}})).unwrap();
-                assert!(command.validate().is_ok());
-                let wire = serde_json::to_value(&command).unwrap();
-                assert_eq!(wire["args"]["priority"], 3);
-                let handler = daemon_handler(crate::node::NodeUuid::new_v4(), Uuid::new_v4());
-                assert_eq!(
-                    handler
-                        .handle(command, PeerIdentity::from_kernel(501), &budget())
-                        .unwrap_err()
-                        .code,
-                    ErrorCode::NotFound
-                );
-            }
-            INVITATION_REJECT => probe_invitation_reject(),
-            THREAD_JOIN => probe_thread_join(),
-            // `DIRECT_AUTO_JOIN_V1` shares the Ensure wire probe; the handler's auto-join itself is
-            // driven through the store in `tests/store/pair_auto_join.rs`.
-            DIRECT_THREADS_V1 | ENSURE_CREATION_POLICY_V1 | DIRECT_AUTO_JOIN_V1 => {
-                let command =
-                    Command::EnsureDirectThread(crate::protocol::commands::EnsureDirectThread {
-                        creation_policy: (*name == ENSURE_CREATION_POLICY_V1).then_some(
-                            crate::protocol::commands::EnsureCreationPolicy {
-                                confirmation:
-                                    crate::protocol::commands::InvitationConfirmation::Lazy,
-                                deadline_millis: None,
-                            },
-                        ),
-                        recipient: crate::protocol::ids::SeatId::new("peer"),
-                        operation: crate::protocol::ids::OperationId::new("direct-probe"),
-                        claim: crate::protocol::authority::CallerClaim {
-                            auxiliary_session: false,
-                            host: crate::test_support::test_host_locator(),
-                            instance: "34750f98bd59fcfc946da45aaabe933b".into(),
-                            seat: crate::protocol::ids::SeatId::new("sender"),
-                            binding_generation: 1,
-                            role: crate::protocol::authority::CallerRole::TopLevel,
-                            harness: crate::protocol::authority::Harness::Codex,
-                            native_session: crate::protocol::ids::NativeSessionId::new("n"),
-                            execution: crate::protocol::ids::ExecutionId::new(
-                                "00000000-0000-4000-8000-000000000001",
-                            ),
-                            target: crate::protocol::ids::HostTargetId::new("p"),
-                            agent_id: None,
-                            liveness: None,
-                        },
-                    });
-                assert!(command.validate().is_ok());
-                assert_eq!(
-                    daemon_handler(crate::node::NodeUuid::new_v4(), Uuid::new_v4())
-                        .handle(command, PeerIdentity::from_kernel(501), &budget())
-                        .unwrap_err()
-                        .code,
-                    ErrorCode::NotFound
-                );
-                assert!(!ADVERTISED.contains(&AUTOMATIC_HANDOFF_V1));
-            }
-            PARTICIPANT_LOCATIONS => probe_participant_locations(),
-            SEATS_DIRECTORY_V1 => probe_seats_directory(),
-            WAKE_STATUS_V1 => probe_wake_status(),
-            HOST_TOPOLOGIES_V1 => probe_host_topologies(),
-            HOST_SITES_V1 => probe_host_sites(),
-            TURN_STATE_EDGE => {
-                // The command decodes, validates and routes to the domain service; this daemon
-                // has no cooperative runtime, so it refuses the caller.
-                let handler = daemon_handler(crate::node::NodeUuid::new_v4(), Uuid::new_v4());
-                let command: Command = serde_json::from_value(serde_json::json!({"kind":"turn_state","args":{"edge":"busy","claim":{"instance":"34750f98bd59fcfc946da45aaabe933b","host":"/host.sock","seat":"nobody","binding_generation":1,"role":"top_level","harness":"codex","native_session":"n","execution":"00000000-0000-4000-8000-0000000000aa","target":"pa"}}})).unwrap();
-                assert!(command.validate().is_ok());
-                assert!(
-                    handler
-                        .handle(command, PeerIdentity::from_kernel(501), &budget())
-                        .is_err()
-                );
-            }
-            NATIVE_TURN_OBSERVATION => probe_native_turn_observation(),
-            TERMINAL_SITES_V1 => probe_terminal_sites(),
-            AUTOMATIC_TARGET_V1 => probe_automatic_target(),
-            LAUNCH_GATE_V1 => {
-                let command = Command::AuthorizeLaunchGate(Box::new(
-                    crate::protocol::handoff::AuthorizeLaunchGate {
-                        compound: crate::protocol::ids::OperationId::new("capability-probe"),
-                        attempt: crate::protocol::handoff::BootstrapAttempt::new(1).unwrap(),
-                        core_id: "core".into(),
-                        terminal: "t1".into(),
-                        timeout_ms: 1,
-                        socket: None,
-                    },
-                ));
-                assert!(command.validate().is_ok());
-                assert_eq!(
-                    serde_json::from_value::<Command>(serde_json::to_value(&command).unwrap())
-                        .unwrap(),
-                    command
-                );
-                // The control service's domain stub answers like the other probes; the decision
-                // itself is driven by `tests/hc_handoff.rs` through `service::launch_gate`.
-                assert_eq!(
-                    daemon_handler(crate::node::NodeUuid::new_v4(), Uuid::new_v4())
-                        .handle(command, PeerIdentity::from_kernel(501), &budget())
-                        .unwrap_err()
-                        .code,
-                    ErrorCode::NotFound
-                );
-            }
-            LOCAL_LAUNCH_GATE_V1 => {
-                use crate::protocol::handoff::{LocalLaunchGate, LocalLaunchGateAction};
-                let open = LocalLaunchGate {
-                    id: crate::protocol::ids::OperationId::new("capability-probe"),
-                    host: crate::protocol::ids::HostLocator::parse("/core.sock").unwrap(),
-                    action: LocalLaunchGateAction::Open,
-                };
-                let command = Command::LocalLaunchGate(Box::new(open.clone()));
-                assert!(command.validate().is_ok());
-                assert_eq!(
-                    serde_json::from_value::<Command>(serde_json::to_value(&command).unwrap())
-                        .unwrap(),
-                    command
-                );
-                // A record names an agent: a person is refused at validation.
-                let placement = crate::ports::Placement::NewTerminal {
-                    parent: crate::protocol::ids::HostTargetId::new("t1"),
-                };
-                let created = crate::ports::CreatedTarget {
-                    correlation: crate::protocol::ids::HostCallId::new("c"),
-                    placement,
-                    target: crate::protocol::ids::HostTargetId::new("t2"),
-                    root_pane: None,
-                    terminal: crate::protocol::ids::TerminalId::new("t2"),
-                    host_incarnation: crate::protocol::ids::HostBootId::new(
-                        "hc-core:core-a:pid=42:start=7:uid=501",
-                    ),
-                    witness: crate::ports::HostWitness::HcCore {
-                        core_id: "core-a".into(),
-                        peer: crate::ports::HcPeer {
-                            pid: 42,
-                            start_seconds: 7,
-                            uid: 501,
-                        },
-                    },
-                };
-                let record = |harness| {
-                    Command::LocalLaunchGate(Box::new(LocalLaunchGate {
-                        action: LocalLaunchGateAction::Record {
-                            harness,
-                            created: Box::new(created.clone()),
-                        },
-                        ..open.clone()
-                    }))
-                };
-                assert!(
-                    record(crate::protocol::authority::Harness::Claude)
-                        .validate()
-                        .is_ok()
-                );
-                assert!(
-                    record(crate::protocol::authority::Harness::Human)
-                        .validate()
-                        .is_err()
-                );
-                // The control service's domain stub answers like the other probes; the
-                // handler is driven end to end by `tests/hc_handoff.rs`.
-                assert_eq!(
-                    daemon_handler(crate::node::NodeUuid::new_v4(), Uuid::new_v4())
-                        .handle(command, PeerIdentity::from_kernel(501), &budget())
-                        .unwrap_err()
-                        .code,
-                    ErrorCode::NotFound
-                );
-            }
-            SEAT_CONFIG_V1 => {
-                // The three commands are on the wire, new fields default (a minimal payload
-                // decodes), and the daemon routes the read (an unknown seat is NotFound) and the
-                // human-tier writes (NotFound from the stub, not an unknown command).
-                let handler = daemon_handler(crate::node::NodeUuid::new_v4(), Uuid::new_v4());
-                let get: Command = serde_json::from_value(
-                    serde_json::json!({"kind":"get_seat_config","args":{"seat":"nobody"}}),
-                )
-                .unwrap();
-                assert!(get.validate().is_ok());
-                assert_eq!(
-                    handler
-                        .handle(get, PeerIdentity::from_kernel(501), &budget())
-                        .unwrap_err()
-                        .code,
-                    ErrorCode::NotFound
-                );
-                for json in [
-                    serde_json::json!({"kind":"set_seat_config","args":{"key":"programmatic_wake","value":"on","tier":"human","operation":"op"}}),
-                    serde_json::json!({"kind":"unset_seat_config","args":{"key":"programmatic_wake","tier":"human","operation":"op"}}),
-                ] {
-                    let command: Command = serde_json::from_value(json).unwrap();
-                    assert!(command.validate().is_ok());
-                    let round = serde_json::to_value(&command).unwrap();
-                    assert_eq!(serde_json::from_value::<Command>(round).unwrap(), command);
-                    // The control service's domain stub answers like the other probes; the
-                    // handlers are driven by `tests/service/seat_config.rs`.
-                    assert_eq!(
-                        handler
-                            .handle(command, PeerIdentity::from_kernel(501), &budget())
-                            .unwrap_err()
-                            .code,
-                        ErrorCode::NotFound
-                    );
-                }
-            }
-            PEER_HANDOFF_STAGE_V1 => {
-                let command = Command::PeerHandoffStage {
-                    request: "00000000-0000-0000-0000-000000000001".into(),
-                    seat: crate::protocol::ids::SeatId::new("sAbc12345678"),
-                };
-                assert!(command.validate().is_ok());
-                assert_eq!(
-                    serde_json::from_value::<Command>(serde_json::to_value(&command).unwrap())
-                        .unwrap(),
-                    command
-                );
-                let empty = Command::PeerHandoffStage {
-                    request: String::new(),
-                    seat: crate::protocol::ids::SeatId::new("sAbc12345678"),
-                };
-                assert!(empty.validate().is_err());
-                // The control service's domain stub answers like the other probes; the staging
-                // itself is driven by `tests/store/peer_handoff.rs`.
-                assert_eq!(
-                    daemon_handler(crate::node::NodeUuid::new_v4(), Uuid::new_v4())
-                        .handle(command, PeerIdentity::from_kernel(501), &budget())
-                        .unwrap_err()
-                        .code,
-                    ErrorCode::NotFound
-                );
-            }
-            PEER_PRUNE_V1 => probe_sync_commands(&[
-                crate::protocol::sync_admin::SyncCommand::PeerPrune {
-                    host: None,
-                    older_than_ms: 1,
-                    apply: false,
-                    list: false,
-                },
-                crate::protocol::sync_admin::SyncCommand::PeerUnforget {
-                    target: "Abc".into(),
-                    apply: false,
-                },
-            ]),
-            PEER_EVENTS_V1 => {
-                probe_sync_commands(&[crate::protocol::sync_admin::SyncCommand::PeerEvents {
-                    node: None,
-                    before: None,
-                    limit: 1,
-                }])
-            }
-            LOCATE_CALLER_V1 => {
-                let command = Command::LocateCaller(crate::protocol::locate::LocateCaller {
-                    candidates: vec![crate::protocol::locate::LocateCandidate::Pane {
-                        id: "p".into(),
-                    }],
-                    subject: None,
-                });
-                assert!(command.validate().is_ok());
-                assert_eq!(
-                    serde_json::from_value::<Command>(serde_json::to_value(&command).unwrap())
-                        .unwrap(),
-                    command
-                );
-                let iso = crate::test_support::isolation::TestIsolation::new("cap-locate-caller");
-                let clock: Arc<dyn crate::protocol::time::Clock> = Arc::new(FixedClock);
-                let store = Arc::new(
-                    crate::store::SqliteStore::new(
-                        crate::store::connection::StoreContext::new(
-                            iso.state_root().join("store.db"),
-                            Arc::clone(&clock),
-                        )
-                        .with_test_host(),
-                        "34750f98bd59fcfc946da45aaabe933b",
-                        crate::store::StoreSettings::default(),
-                    )
-                    .unwrap(),
-                );
-                let result = crate::service::dispatch::DomainService::new(
-                    "34750f98bd59fcfc946da45aaabe933b".into(),
-                    store,
-                    clock,
-                )
-                .handle(command, PeerIdentity::from_kernel(501), &budget())
-                .unwrap();
-                assert!(matches!(
-                    result,
-                    CommandResult::Located(crate::protocol::locate::LocateReply::Unverified { .. })
-                ));
-            }
-            PICKER_DIRECTORY_V1 => probe_picker_directory(),
-            MESSAGE_DELIVERY_MODES => probe_message_delivery_modes(),
-            ATTENTION_NOTICE_DELIVERY => {
-                let handler = daemon_handler(crate::node::NodeUuid::new_v4(), Uuid::new_v4());
-                let command = Command::AttentionDigestDelivery(
-                    crate::protocol::commands::AttentionDigestQuery {
-                        seat: crate::protocol::ids::SeatId::new("s"),
-                        lazy: false,
-                        claim: None,
-                        cli_hint: false,
-                    },
-                );
-                assert!(command.validate().is_ok());
-                let json = serde_json::to_value(&command).unwrap();
-                assert_eq!(serde_json::from_value::<Command>(json).unwrap(), command);
-                assert_eq!(
-                    handler
-                        .handle(command, PeerIdentity::from_kernel(501), &budget())
-                        .unwrap_err()
-                        .code,
-                    ErrorCode::NotFound
-                );
-            }
-            MOD_WATCH => probe_mod_watch(false),
-            MOD_WATCH_PRESENTATION_V2 => probe_mod_watch(true),
-            DELIVERY_PRESENTATION_DEFERRED_NOTICE_V1 => {
-                presentation_capability_routes_use_configured_domain()
-            }
-            MOD_ACK_ROW_V1 => {
-                // The row decodes into `AckModDelivered` and is validated; the store records it
-                // in the ACK observation (`tests/store/mod_ack.rs`).
-                let ack = |via: &str, row: &str| -> Command {
-                    serde_json::from_value(serde_json::json!({"kind":"ack_mod_delivered","args":{"via":via,"messages":["m1"],"operation":"op","row":row,"claim":{"instance":"34750f98bd59fcfc946da45aaabe933b","host":"/host.sock","seat":"nobody","binding_generation":1,"role":"top_level","harness":"claude","native_session":"n","execution":"00000000-0000-4000-8000-0000000000aa","target":"pa"}}})).unwrap()
-                };
-                assert!(ack("append", "3f2a-row_1").validate().is_ok());
-                assert!(ack("context", "3f2a-row_1").validate().is_err());
-                assert!(ack("append", "no spaces").validate().is_err());
-            }
-            DELIVERY_PRESENTATION_V2 => presentation_capability_routes_use_configured_domain(),
-            DELIVERY_PULL => {
-                // The command decodes and routes to the domain service (served by
-                // `service::delivery_pull`, tested there); this daemon has none.
-                let handler = daemon_handler(crate::node::NodeUuid::new_v4(), Uuid::new_v4());
-                let command: Command = serde_json::from_value(serde_json::json!({"kind":"delivery_pull","args":{"claim":{"instance":"34750f98bd59fcfc946da45aaabe933b","host":"/host.sock","seat":"nobody","binding_generation":1,"role":"top_level","harness":"codex","native_session":"n","execution":"00000000-0000-4000-8000-0000000000aa","target":"pa"}}})).unwrap();
-                assert!(command.validate().is_ok());
-                assert_eq!(
-                    handler
-                        .handle(command, PeerIdentity::from_kernel(501), &budget())
-                        .unwrap_err()
-                        .code,
-                    ErrorCode::NotFound
-                );
-            }
-            TURN_END_DUE => {
-                // The command decodes and routes to the domain service (its store decision is
-                // `WakeCandidate::owes_turn_end`, the turn-end continuation the hook e2e pins);
-                // this daemon has none.
-                let handler = daemon_handler(crate::node::NodeUuid::new_v4(), Uuid::new_v4());
-                let command: Command = serde_json::from_value(serde_json::json!({"kind":"turn_end_due","args":{"claim":{"instance":"34750f98bd59fcfc946da45aaabe933b","host":"/host.sock","seat":"nobody","binding_generation":1,"role":"top_level","harness":"codex","native_session":"n","execution":"00000000-0000-4000-8000-0000000000aa","target":"pa"}}})).unwrap();
-                assert!(command.validate().is_ok());
-                assert_eq!(
-                    handler
-                        .handle(command, PeerIdentity::from_kernel(501), &budget())
-                        .unwrap_err()
-                        .code,
-                    ErrorCode::NotFound
-                );
-            }
-            SEAT_WAKE_ON_V1 => {
-                // The daemon serves the read: an unknown seat is NotFound (a
-                // daemon without the handler would refuse the command itself).
-                let handler = daemon_handler(crate::node::NodeUuid::new_v4(), Uuid::new_v4());
-                let command = Command::WakeOn(crate::protocol::commands::WakeOnQuery {
-                    seat: crate::protocol::ids::SeatId::new("nobody"),
-                });
-                assert!(command.validate().is_ok());
-                let json = serde_json::to_value(&command).unwrap();
-                assert_eq!(serde_json::from_value::<Command>(json).unwrap(), command);
-                assert_eq!(
-                    handler
-                        .handle(command, PeerIdentity::from_kernel(501), &budget())
-                        .unwrap_err()
-                        .code,
-                    ErrorCode::NotFound
-                );
-            }
-            SEAT_CONTINUITY_KEY_V1 => {
-                // `CheckIn.continuity_key` decodes and round-trips; the daemon refuses the claim
-                // (no such seat), not the field.
-                let handler = daemon_handler(crate::node::NodeUuid::new_v4(), Uuid::new_v4());
-                let command: Command = serde_json::from_value(serde_json::json!({"kind":"check_in","args":{"mode":{"kind":"current"},"continuity_key":"clone-1","operation":"op","claim":{"host":"/host.sock","instance":"34750f98bd59fcfc946da45aaabe933b","seat":"nobody","binding_generation":1,"role":"top_level","harness":"codex","native_session":"n","execution":"00000000-0000-4000-8000-0000000000aa","target":"pa"}}})).unwrap();
-                let Command::CheckIn(check) = &command else {
-                    panic!("expected CheckIn")
-                };
-                assert_eq!(check.continuity_key.as_ref().unwrap().as_str(), "clone-1");
-                assert!(command.validate().is_ok());
-                let json = serde_json::to_value(&command).unwrap();
-                assert_eq!(serde_json::from_value::<Command>(json).unwrap(), command);
-                let error = handler
-                    .handle(command, PeerIdentity::from_kernel(501), &budget())
-                    .unwrap_err();
-                assert_ne!(error.code, ErrorCode::InvalidRequest, "{error:?}");
-            }
-            SEAT_AUXILIARY_SESSION_V1 => {
-                // `CallerClaim.auxiliary_session` decodes, round-trips and stays out of a default
-                // claim's bytes; the daemon refuses the claim (no such seat), not the field.
-                let handler = daemon_handler(crate::node::NodeUuid::new_v4(), Uuid::new_v4());
-                let wire = |extra: serde_json::Value| {
-                    let mut claim = serde_json::json!({"host":"/host.sock","instance":"34750f98bd59fcfc946da45aaabe933b","seat":"nobody","binding_generation":1,"role":"top_level","harness":"codex","native_session":"n","execution":"00000000-0000-4000-8000-0000000000aa","target":"pa"});
-                    if !extra.is_null() {
-                        claim["auxiliary_session"] = extra;
-                    }
-                    serde_json::from_value::<Command>(serde_json::json!({"kind":"check_in","args":{"mode":{"kind":"current"},"operation":"op","claim":claim}})).unwrap()
-                };
-                let command = wire(serde_json::json!(true));
-                let Command::CheckIn(check) = &command else {
-                    panic!("expected CheckIn")
-                };
-                assert!(check.claim.auxiliary_session);
-                assert!(command.validate().is_ok());
-                let json = serde_json::to_value(&command).unwrap();
-                assert_eq!(serde_json::from_value::<Command>(json).unwrap(), command);
-                let Command::CheckIn(plain) = wire(serde_json::Value::Null) else {
-                    panic!("expected CheckIn")
-                };
-                assert!(!plain.claim.auxiliary_session);
-                assert!(
-                    serde_json::to_value(&plain.claim)
-                        .unwrap()
-                        .get("auxiliary_session")
-                        .is_none(),
-                    "a default claim's bytes are unchanged"
-                );
-                let error = handler
-                    .handle(command, PeerIdentity::from_kernel(501), &budget())
-                    .unwrap_err();
-                assert_ne!(error.code, ErrorCode::InvalidRequest, "{error:?}");
-            }
-            SEAT_READONLY_V1 => {
-                // `CheckIn.readonly` decodes and round-trips; the daemon refuses the claim (no
-                // such seat), not the field.
-                let handler = daemon_handler(crate::node::NodeUuid::new_v4(), Uuid::new_v4());
-                let command: Command = serde_json::from_value(serde_json::json!({"kind":"check_in","args":{"mode":{"kind":"current"},"readonly":true,"operation":"op","claim":{"host":"/host.sock","instance":"34750f98bd59fcfc946da45aaabe933b","seat":"nobody","binding_generation":1,"role":"top_level","harness":"codex","native_session":"n","execution":"00000000-0000-4000-8000-0000000000aa","target":"pa"}}})).unwrap();
-                let Command::CheckIn(check) = &command else {
-                    panic!("expected CheckIn")
-                };
-                assert!(check.readonly);
-                assert!(command.validate().is_ok());
-                let json = serde_json::to_value(&command).unwrap();
-                assert_eq!(serde_json::from_value::<Command>(json).unwrap(), command);
-                let error = handler
-                    .handle(command, PeerIdentity::from_kernel(501), &budget())
-                    .unwrap_err();
-                assert_ne!(error.code, ErrorCode::InvalidRequest);
-            }
-            SEAT_NUDGE_THRESHOLD_V1 => {
-                // The daemon serves the read and routes the set: both are on the wire and
-                // round-trip; an unknown seat is NotFound (a daemon without the handlers would
-                // refuse the command itself). The store tests cover set-then-read.
-                let handler = daemon_handler(crate::node::NodeUuid::new_v4(), Uuid::new_v4());
-                let command =
-                    Command::NudgeThreshold(crate::protocol::commands::NudgeThresholdQuery {
-                        seat: crate::protocol::ids::SeatId::new("nobody"),
-                    });
-                assert!(command.validate().is_ok());
-                let json = serde_json::to_value(&command).unwrap();
-                assert_eq!(serde_json::from_value::<Command>(json).unwrap(), command);
-                assert_eq!(
-                    handler
-                        .handle(command, PeerIdentity::from_kernel(501), &budget())
-                        .unwrap_err()
-                        .code,
-                    ErrorCode::NotFound
-                );
-                let set: Command = serde_json::from_value(serde_json::json!({"kind":"set_nudge_threshold","args":{"value":3,"operation":"op","claim":{"host":"/host.sock","instance":"34750f98bd59fcfc946da45aaabe933b","seat":"nobody","binding_generation":1,"role":"top_level","harness":"codex","native_session":"n","execution":"00000000-0000-4000-8000-0000000000aa","target":"pa"}}})).unwrap();
-                assert!(set.validate().is_ok());
-                assert_eq!(
-                    handler
-                        .handle(set, PeerIdentity::from_kernel(501), &budget())
-                        .unwrap_err()
-                        .code,
-                    ErrorCode::NotFound
-                );
-            }
-            LAZY_HOOK_DELIVERY => {
-                // The lazy digest request is routed to the store's
-                // seat-scoped read: an unknown seat is NotFound.
-                let handler = daemon_handler(crate::node::NodeUuid::new_v4(), Uuid::new_v4());
-                let command = Command::AttentionDigestDelivery(
-                    crate::protocol::commands::AttentionDigestQuery {
-                        seat: crate::protocol::ids::SeatId::new("s"),
-                        lazy: true,
-                        claim: None,
-                        cli_hint: false,
-                    },
-                );
-                assert!(command.validate().is_ok());
-                let json = serde_json::to_value(&command).unwrap();
-                assert_eq!(serde_json::from_value::<Command>(json).unwrap(), command);
-                assert_eq!(
-                    handler
-                        .handle(command, PeerIdentity::from_kernel(501), &budget())
-                        .unwrap_err()
-                        .code,
-                    ErrorCode::NotFound
-                );
-            }
-            HOOK_CONTEXT_RECEIPTS_V1 => probe_hook_context_receipts(),
-            BINDING_CURSORS => probe_binding_cursors(),
-            INBOX_THREAD_SCOPE => probe_inbox_thread_scope(),
-            INBOX_PUSHED_HOLD => probe_inbox_pushed_hold(),
-            INBOX_SEAT_ALERTS_V1 => probe_inbox_seat_alerts(),
-            IN_TURN_OFFER => {
-                // The in-turn flag and its invitations are on the wire only when set and
-                // round-trip; the store records them
-                // (`lazy_attention::in_turn_display_of_a_nudge_owes_no_idle_wake`).
-                let command = Command::AdvanceCursors(crate::protocol::commands::AdvanceCursors {
-                    in_turn: true,
-                    claim: crate::protocol::authority::CallerClaim {
-                        auxiliary_session: false,
-                        host: crate::test_support::test_host_locator(),
-                        instance: "34750f98bd59fcfc946da45aaabe933b".into(),
-                        seat: crate::protocol::ids::SeatId::new("s"),
-                        binding_generation: 1,
-                        role: crate::protocol::authority::CallerRole::TopLevel,
-                        harness: crate::protocol::authority::Harness::Codex,
-                        native_session: crate::protocol::ids::NativeSessionId::new("n"),
-                        execution: crate::protocol::ids::ExecutionId::new("e"),
-                        target: crate::protocol::ids::HostTargetId::new("p"),
-                        agent_id: None,
-                        liveness: None,
-                    },
-                    operation: crate::protocol::ids::OperationId::new("op"),
-                    displayed: vec![crate::protocol::ids::MessageId::new("m")],
-                    invitations: vec![crate::protocol::ids::InvitationId::new(
-                        "34750f98bd59fcfc946da45aaabe933b",
-                    )],
-                    alerts: Vec::new(),
-                });
-                assert!(command.validate().is_ok());
-                let json = serde_json::to_value(&command).unwrap();
-                assert_eq!(json.to_string().matches("\"in_turn\":true").count(), 1);
-                assert_eq!(serde_json::from_value::<Command>(json).unwrap(), command);
-            }
-            BINDING_DIGEST => {
-                // A claimed digest request round-trips and is routed to the store's seat-scoped
-                // read: an unknown seat is NotFound, whoever the claim names.
-                let handler = daemon_handler(crate::node::NodeUuid::new_v4(), Uuid::new_v4());
-                let command =
-                    Command::AttentionDigest(crate::protocol::commands::AttentionDigestQuery {
-                        seat: crate::protocol::ids::SeatId::new("s"),
-                        lazy: false,
-                        claim: Some(crate::protocol::authority::CallerClaim {
-                            auxiliary_session: false,
-                            host: crate::test_support::test_host_locator(),
-                            instance: "34750f98bd59fcfc946da45aaabe933b".into(),
-                            seat: crate::protocol::ids::SeatId::new("s"),
-                            binding_generation: 1,
-                            role: crate::protocol::authority::CallerRole::Subagent,
-                            harness: crate::protocol::authority::Harness::Claude,
-                            native_session: crate::protocol::ids::NativeSessionId::new("n"),
-                            execution: crate::protocol::ids::ExecutionId::new("e"),
-                            target: crate::protocol::ids::HostTargetId::new("p"),
-                            agent_id: Some(crate::protocol::ids::AgentId::new("ag")),
-                            liveness: None,
-                        }),
-                        cli_hint: false,
-                    });
-                // A subagent may read its own digest: validation does not refuse the role.
-                assert!(command.validate().is_ok());
-                let json = serde_json::to_value(&command).unwrap();
-                assert_eq!(serde_json::from_value::<Command>(json).unwrap(), command);
-                assert_eq!(
-                    handler
-                        .handle(command, PeerIdentity::from_kernel(501), &budget())
-                        .unwrap_err()
-                        .code,
-                    ErrorCode::NotFound
-                );
-            }
-            CLI_PENDING_HINT => {
-                // The opt-in flag is on the wire only when set, round-trips, and reaches the
-                // store's digest read (an unknown seat is NotFound). The decision itself:
-                // `pending_hint::hookless_caller_sees_pending_count_on_top_of_text_commands`.
-                let handler = daemon_handler(crate::node::NodeUuid::new_v4(), Uuid::new_v4());
-                let command =
-                    Command::AttentionDigest(crate::protocol::commands::AttentionDigestQuery {
-                        seat: crate::protocol::ids::SeatId::new("s"),
-                        lazy: false,
-                        claim: None,
-                        cli_hint: true,
-                    });
-                assert!(command.validate().is_ok());
-                let json = serde_json::to_value(&command).unwrap();
-                assert_eq!(json.to_string().matches("\"cli_hint\":true").count(), 1);
-                assert_eq!(serde_json::from_value::<Command>(json).unwrap(), command);
-                assert_eq!(
-                    handler
-                        .handle(command, PeerIdentity::from_kernel(501), &budget())
-                        .unwrap_err()
-                        .code,
-                    ErrorCode::NotFound
-                );
-            }
             other => panic!("{other} is advertised but has no handler probe here"),
         }
+    }
+}
+
+#[test]
+fn v10_protocol_commands_validate_and_route() {
+    probe_history_full_bodies();
+    probe_hook_parse_failure_report();
+    probe_service_send_v1();
+    probe_harness_evidence();
+    probe_harness_states();
+    probe_seat_managed_launch();
+    {
+        let command = Command::SeatInspectBindings(crate::protocol::commands::SeatInspectQuery {
+            seat: crate::protocol::ids::SeatId::new("missing-seat"),
+            page: Default::default(),
+        });
+        assert!(command.validate().is_ok());
+        assert_eq!(
+            serde_json::from_value::<Command>(serde_json::to_value(&command).unwrap()).unwrap(),
+            command
+        );
+        assert_eq!(
+            daemon_handler(crate::node::NodeUuid::new_v4(), Uuid::new_v4())
+                .handle(command, PeerIdentity::from_kernel(501), &budget())
+                .unwrap_err()
+                .code,
+            ErrorCode::NotFound
+        );
+    }
+    {
+        let command = Command::ContinuityCheckIn(crate::protocol::commands::ContinuityCheckIn {
+            target: crate::protocol::ids::HostTargetId::new("pane"),
+            host: crate::test_support::test_host_locator(),
+            harness: crate::protocol::authority::Harness::Codex,
+            native_session: crate::protocol::ids::NativeSessionId::new("session"),
+            source: "same_session".into(),
+            operation: crate::protocol::ids::OperationId::new("capability-probe"),
+            execution: crate::protocol::ids::ExecutionId::new("execution"),
+            liveness: Some(crate::protocol::authority::LivenessFingerprint::TEST),
+            continuity_key: None,
+        });
+        assert!(command.validate().is_ok());
+        assert_eq!(
+            daemon_handler(crate::node::NodeUuid::new_v4(), Uuid::new_v4())
+                .handle(command, PeerIdentity::from_kernel(501), &budget())
+                .unwrap_err()
+                .code,
+            ErrorCode::NotFound
+        );
+    }
+    {
+        let command = Command::InboxBatchV2(crate::protocol::commands::InboxQuery {
+            pushed: false,
+            thread: None,
+            claim: None,
+            seat: Some(crate::protocol::ids::SeatId::new("seat-probe")),
+            page: Default::default(),
+            seat_alerts: false,
+        });
+        assert!(command.validate().is_ok());
+        assert_eq!(
+            serde_json::from_value::<Command>(serde_json::to_value(&command).unwrap()).unwrap(),
+            command
+        );
+        let isolation = crate::test_support::isolation::TestIsolation::new("lazy-capability");
+        let context = crate::store::connection::StoreContext::new(
+            isolation.path("store.db"),
+            Arc::new(FixedClock),
+        )
+        .with_test_host();
+        context.open_writer().unwrap();
+        let outcome = crate::store::queries::query(
+            &context,
+            "34750f98bd59fcfc946da45aaabe933b",
+            &command,
+            &budget(),
+        );
+        assert_eq!(outcome.unwrap_err().code, ErrorCode::NotFound);
+    }
+    for mode in ["lazy", "ordinary"] {
+        let command: Command = serde_json::from_value(serde_json::json!({"kind":"send_message","args":{"delivery_mode":mode,"thread":"t","body":"quiet","invited_recipients":[],"deadline_millis":null,"operation":"op","claim":{"instance":"34750f98bd59fcfc946da45aaabe933b","host":"/host.sock","seat":"a","binding_generation":1,"role":"top_level","harness":"codex","native_session":"n","execution":"00000000-0000-4000-8000-0000000000aa","target":"pa"}}})).unwrap();
+        assert!(command.validate().is_ok());
+        let handler = daemon_handler(crate::node::NodeUuid::new_v4(), Uuid::new_v4());
+        assert_eq!(
+            handler
+                .handle(command, PeerIdentity::from_kernel(501), &budget())
+                .unwrap_err()
+                .code,
+            ErrorCode::NotFound
+        );
+    }
+    {
+        let command: Command = serde_json::from_value(serde_json::json!({"kind":"send_message","args":{"priority":3,"thread":"t","body":"quiet","invited_recipients":[],"deadline_millis":null,"operation":"op","claim":{"host":"/host.sock","instance":"34750f98bd59fcfc946da45aaabe933b","seat":"a","binding_generation":1,"role":"top_level","harness":"codex","native_session":"n","execution":"00000000-0000-4000-8000-0000000000aa","target":"pa"}}})).unwrap();
+        assert!(command.validate().is_ok());
+        let wire = serde_json::to_value(&command).unwrap();
+        assert_eq!(wire["args"]["priority"], 3);
+        let handler = daemon_handler(crate::node::NodeUuid::new_v4(), Uuid::new_v4());
+        assert_eq!(
+            handler
+                .handle(command, PeerIdentity::from_kernel(501), &budget())
+                .unwrap_err()
+                .code,
+            ErrorCode::NotFound
+        );
+    }
+    probe_invitation_reject();
+    probe_thread_join();
+    for with_policy in [false, true] {
+        let command = Command::EnsureDirectThread(crate::protocol::commands::EnsureDirectThread {
+            creation_policy: with_policy.then_some(
+                crate::protocol::commands::EnsureCreationPolicy {
+                    confirmation: crate::protocol::commands::InvitationConfirmation::Lazy,
+                    deadline_millis: None,
+                },
+            ),
+            recipient: crate::protocol::ids::SeatId::new("peer"),
+            operation: crate::protocol::ids::OperationId::new("direct-probe"),
+            claim: crate::protocol::authority::CallerClaim {
+                auxiliary_session: false,
+                host: crate::test_support::test_host_locator(),
+                instance: "34750f98bd59fcfc946da45aaabe933b".into(),
+                seat: crate::protocol::ids::SeatId::new("sender"),
+                binding_generation: 1,
+                role: crate::protocol::authority::CallerRole::TopLevel,
+                harness: crate::protocol::authority::Harness::Codex,
+                native_session: crate::protocol::ids::NativeSessionId::new("n"),
+                execution: crate::protocol::ids::ExecutionId::new(
+                    "00000000-0000-4000-8000-000000000001",
+                ),
+                target: crate::protocol::ids::HostTargetId::new("p"),
+                agent_id: None,
+                liveness: None,
+            },
+        });
+        assert!(command.validate().is_ok());
+        assert_eq!(
+            daemon_handler(crate::node::NodeUuid::new_v4(), Uuid::new_v4())
+                .handle(command, PeerIdentity::from_kernel(501), &budget())
+                .unwrap_err()
+                .code,
+            ErrorCode::NotFound
+        );
+        assert!(!ADVERTISED.contains(&AUTOMATIC_HANDOFF_V1));
+    }
+    probe_participant_locations();
+    probe_seats_directory();
+    probe_wake_status();
+    probe_host_topologies();
+    probe_host_sites();
+    {
+        let handler = daemon_handler(crate::node::NodeUuid::new_v4(), Uuid::new_v4());
+        let command: Command = serde_json::from_value(serde_json::json!({"kind":"turn_state","args":{"edge":"busy","claim":{"instance":"34750f98bd59fcfc946da45aaabe933b","host":"/host.sock","seat":"nobody","binding_generation":1,"role":"top_level","harness":"codex","native_session":"n","execution":"00000000-0000-4000-8000-0000000000aa","target":"pa"}}})).unwrap();
+        assert!(command.validate().is_ok());
+        assert!(
+            handler
+                .handle(command, PeerIdentity::from_kernel(501), &budget())
+                .is_err()
+        );
+    }
+    probe_native_turn_observation();
+    probe_terminal_sites();
+    probe_automatic_target();
+    {
+        let command =
+            Command::AuthorizeLaunchGate(Box::new(crate::protocol::handoff::AuthorizeLaunchGate {
+                compound: crate::protocol::ids::OperationId::new("capability-probe"),
+                attempt: crate::protocol::handoff::BootstrapAttempt::new(1).unwrap(),
+                core_id: "core".into(),
+                terminal: "t1".into(),
+                timeout_ms: 1,
+                socket: None,
+            }));
+        assert!(command.validate().is_ok());
+        assert_eq!(
+            serde_json::from_value::<Command>(serde_json::to_value(&command).unwrap()).unwrap(),
+            command
+        );
+        assert_eq!(
+            daemon_handler(crate::node::NodeUuid::new_v4(), Uuid::new_v4())
+                .handle(command, PeerIdentity::from_kernel(501), &budget())
+                .unwrap_err()
+                .code,
+            ErrorCode::NotFound
+        );
+    }
+    {
+        use crate::protocol::handoff::{LocalLaunchGate, LocalLaunchGateAction};
+        let open = LocalLaunchGate {
+            id: crate::protocol::ids::OperationId::new("capability-probe"),
+            host: crate::protocol::ids::HostLocator::parse("/core.sock").unwrap(),
+            action: LocalLaunchGateAction::Open,
+        };
+        let command = Command::LocalLaunchGate(Box::new(open.clone()));
+        assert!(command.validate().is_ok());
+        assert_eq!(
+            serde_json::from_value::<Command>(serde_json::to_value(&command).unwrap()).unwrap(),
+            command
+        );
+        let placement = crate::ports::Placement::NewTerminal {
+            parent: crate::protocol::ids::HostTargetId::new("t1"),
+        };
+        let created = crate::ports::CreatedTarget {
+            correlation: crate::protocol::ids::HostCallId::new("c"),
+            placement,
+            target: crate::protocol::ids::HostTargetId::new("t2"),
+            root_pane: None,
+            terminal: crate::protocol::ids::TerminalId::new("t2"),
+            host_incarnation: crate::protocol::ids::HostBootId::new(
+                "hc-core:core-a:pid=42:start=7:uid=501",
+            ),
+            witness: crate::ports::HostWitness::HcCore {
+                core_id: "core-a".into(),
+                peer: crate::ports::HcPeer {
+                    pid: 42,
+                    start_seconds: 7,
+                    uid: 501,
+                },
+            },
+        };
+        let record = |harness| {
+            Command::LocalLaunchGate(Box::new(LocalLaunchGate {
+                action: LocalLaunchGateAction::Record {
+                    harness,
+                    created: Box::new(created.clone()),
+                },
+                ..open.clone()
+            }))
+        };
+        assert!(
+            record(crate::protocol::authority::Harness::Claude)
+                .validate()
+                .is_ok()
+        );
+        assert!(
+            record(crate::protocol::authority::Harness::Human)
+                .validate()
+                .is_err()
+        );
+        assert_eq!(
+            daemon_handler(crate::node::NodeUuid::new_v4(), Uuid::new_v4())
+                .handle(command, PeerIdentity::from_kernel(501), &budget())
+                .unwrap_err()
+                .code,
+            ErrorCode::NotFound
+        );
+    }
+    {
+        let handler = daemon_handler(crate::node::NodeUuid::new_v4(), Uuid::new_v4());
+        let get: Command = serde_json::from_value(
+            serde_json::json!({"kind":"get_seat_config","args":{"seat":"nobody"}}),
+        )
+        .unwrap();
+        assert!(get.validate().is_ok());
+        assert_eq!(
+            handler
+                .handle(get, PeerIdentity::from_kernel(501), &budget())
+                .unwrap_err()
+                .code,
+            ErrorCode::NotFound
+        );
+        for json in [
+            serde_json::json!({"kind":"set_seat_config","args":{"key":"programmatic_wake","value":"on","tier":"human","operation":"op"}}),
+            serde_json::json!({"kind":"unset_seat_config","args":{"key":"programmatic_wake","tier":"human","operation":"op"}}),
+        ] {
+            let command: Command = serde_json::from_value(json).unwrap();
+            assert!(command.validate().is_ok());
+            let round = serde_json::to_value(&command).unwrap();
+            assert_eq!(serde_json::from_value::<Command>(round).unwrap(), command);
+            assert_eq!(
+                handler
+                    .handle(command, PeerIdentity::from_kernel(501), &budget())
+                    .unwrap_err()
+                    .code,
+                ErrorCode::NotFound
+            );
+        }
+    }
+    {
+        let command = Command::PeerHandoffStage {
+            request: "00000000-0000-0000-0000-000000000001".into(),
+            seat: crate::protocol::ids::SeatId::new("sAbc12345678"),
+        };
+        assert!(command.validate().is_ok());
+        assert_eq!(
+            serde_json::from_value::<Command>(serde_json::to_value(&command).unwrap()).unwrap(),
+            command
+        );
+        let empty = Command::PeerHandoffStage {
+            request: String::new(),
+            seat: crate::protocol::ids::SeatId::new("sAbc12345678"),
+        };
+        assert!(empty.validate().is_err());
+        assert_eq!(
+            daemon_handler(crate::node::NodeUuid::new_v4(), Uuid::new_v4())
+                .handle(command, PeerIdentity::from_kernel(501), &budget())
+                .unwrap_err()
+                .code,
+            ErrorCode::NotFound
+        );
+    }
+    probe_sync_commands(&[
+        crate::protocol::sync_admin::SyncCommand::PeerPrune {
+            host: None,
+            older_than_ms: 1,
+            apply: false,
+            list: false,
+        },
+        crate::protocol::sync_admin::SyncCommand::PeerUnforget {
+            target: "Abc".into(),
+            apply: false,
+        },
+        crate::protocol::sync_admin::SyncCommand::PeerEvents {
+            node: None,
+            before: None,
+            limit: 1,
+        },
+    ]);
+    {
+        let command = Command::LocateCaller(crate::protocol::locate::LocateCaller {
+            candidates: vec![crate::protocol::locate::LocateCandidate::Pane { id: "p".into() }],
+            subject: None,
+        });
+        assert!(command.validate().is_ok());
+        assert_eq!(
+            serde_json::from_value::<Command>(serde_json::to_value(&command).unwrap()).unwrap(),
+            command
+        );
+        let iso = crate::test_support::isolation::TestIsolation::new("cap-locate-caller");
+        let clock: Arc<dyn crate::protocol::time::Clock> = Arc::new(FixedClock);
+        let store = Arc::new(
+            crate::store::SqliteStore::new(
+                crate::store::connection::StoreContext::new(
+                    iso.state_root().join("store.db"),
+                    Arc::clone(&clock),
+                )
+                .with_test_host(),
+                "34750f98bd59fcfc946da45aaabe933b",
+                crate::store::StoreSettings::default(),
+            )
+            .unwrap(),
+        );
+        let result = crate::service::dispatch::DomainService::new(
+            "34750f98bd59fcfc946da45aaabe933b".into(),
+            store,
+            clock,
+        )
+        .handle(command, PeerIdentity::from_kernel(501), &budget())
+        .unwrap();
+        assert!(matches!(
+            result,
+            CommandResult::Located(crate::protocol::locate::LocateReply::Unverified { .. })
+        ));
+    }
+    probe_picker_directory();
+    probe_message_delivery_modes();
+    for lazy in [false, true] {
+        let handler = daemon_handler(crate::node::NodeUuid::new_v4(), Uuid::new_v4());
+        let command =
+            Command::AttentionDigestDelivery(crate::protocol::commands::AttentionDigestQuery {
+                seat: crate::protocol::ids::SeatId::new("s"),
+                lazy,
+                claim: None,
+                cli_hint: false,
+            });
+        assert!(command.validate().is_ok());
+        let json = serde_json::to_value(&command).unwrap();
+        assert_eq!(serde_json::from_value::<Command>(json).unwrap(), command);
+        assert_eq!(
+            handler
+                .handle(command, PeerIdentity::from_kernel(501), &budget())
+                .unwrap_err()
+                .code,
+            ErrorCode::NotFound
+        );
+    }
+    probe_mod_watch(false);
+    probe_mod_watch(true);
+    {
+        let ack = |via: &str, row: &str| -> Command {
+            serde_json::from_value(serde_json::json!({"kind":"ack_mod_delivered","args":{"via":via,"messages":["m1"],"operation":"op","row":row,"claim":{"instance":"34750f98bd59fcfc946da45aaabe933b","host":"/host.sock","seat":"nobody","binding_generation":1,"role":"top_level","harness":"claude","native_session":"n","execution":"00000000-0000-4000-8000-0000000000aa","target":"pa"}}})).unwrap()
+        };
+        assert!(ack("append", "3f2a-row_1").validate().is_ok());
+        assert!(ack("context", "3f2a-row_1").validate().is_err());
+        assert!(ack("append", "no spaces").validate().is_err());
+    }
+    {
+        let handler = daemon_handler(crate::node::NodeUuid::new_v4(), Uuid::new_v4());
+        let command: Command = serde_json::from_value(serde_json::json!({"kind":"turn_end_due","args":{"claim":{"instance":"34750f98bd59fcfc946da45aaabe933b","host":"/host.sock","seat":"nobody","binding_generation":1,"role":"top_level","harness":"codex","native_session":"n","execution":"00000000-0000-4000-8000-0000000000aa","target":"pa"}}})).unwrap();
+        assert!(command.validate().is_ok());
+        assert_eq!(
+            handler
+                .handle(command, PeerIdentity::from_kernel(501), &budget())
+                .unwrap_err()
+                .code,
+            ErrorCode::NotFound
+        );
+    }
+    {
+        let handler = daemon_handler(crate::node::NodeUuid::new_v4(), Uuid::new_v4());
+        let command = Command::WakeOn(crate::protocol::commands::WakeOnQuery {
+            seat: crate::protocol::ids::SeatId::new("nobody"),
+        });
+        assert!(command.validate().is_ok());
+        let json = serde_json::to_value(&command).unwrap();
+        assert_eq!(serde_json::from_value::<Command>(json).unwrap(), command);
+        assert_eq!(
+            handler
+                .handle(command, PeerIdentity::from_kernel(501), &budget())
+                .unwrap_err()
+                .code,
+            ErrorCode::NotFound
+        );
+    }
+    {
+        let handler = daemon_handler(crate::node::NodeUuid::new_v4(), Uuid::new_v4());
+        let command: Command = serde_json::from_value(serde_json::json!({"kind":"check_in","args":{"mode":{"kind":"current"},"continuity_key":"clone-1","operation":"op","claim":{"host":"/host.sock","instance":"34750f98bd59fcfc946da45aaabe933b","seat":"nobody","binding_generation":1,"role":"top_level","harness":"codex","native_session":"n","execution":"00000000-0000-4000-8000-0000000000aa","target":"pa"}}})).unwrap();
+        let Command::CheckIn(check) = &command else {
+            panic!("expected CheckIn")
+        };
+        assert_eq!(check.continuity_key.as_ref().unwrap().as_str(), "clone-1");
+        assert!(command.validate().is_ok());
+        let json = serde_json::to_value(&command).unwrap();
+        assert_eq!(serde_json::from_value::<Command>(json).unwrap(), command);
+        let error = handler
+            .handle(command, PeerIdentity::from_kernel(501), &budget())
+            .unwrap_err();
+        assert_ne!(error.code, ErrorCode::InvalidRequest, "{error:?}");
+    }
+    {
+        let handler = daemon_handler(crate::node::NodeUuid::new_v4(), Uuid::new_v4());
+        let wire = |extra: serde_json::Value| {
+            let mut claim = serde_json::json!({"host":"/host.sock","instance":"34750f98bd59fcfc946da45aaabe933b","seat":"nobody","binding_generation":1,"role":"top_level","harness":"codex","native_session":"n","execution":"00000000-0000-4000-8000-0000000000aa","target":"pa"});
+            if !extra.is_null() {
+                claim["auxiliary_session"] = extra;
+            }
+            serde_json::from_value::<Command>(serde_json::json!({"kind":"check_in","args":{"mode":{"kind":"current"},"operation":"op","claim":claim}})).unwrap()
+        };
+        let command = wire(serde_json::json!(true));
+        let Command::CheckIn(check) = &command else {
+            panic!("expected CheckIn")
+        };
+        assert!(check.claim.auxiliary_session);
+        assert!(command.validate().is_ok());
+        let json = serde_json::to_value(&command).unwrap();
+        assert_eq!(serde_json::from_value::<Command>(json).unwrap(), command);
+        let Command::CheckIn(plain) = wire(serde_json::Value::Null) else {
+            panic!("expected CheckIn")
+        };
+        assert!(!plain.claim.auxiliary_session);
+        assert!(
+            serde_json::to_value(&plain.claim)
+                .unwrap()
+                .get("auxiliary_session")
+                .is_none(),
+            "a default claim's bytes are unchanged"
+        );
+        let error = handler
+            .handle(command, PeerIdentity::from_kernel(501), &budget())
+            .unwrap_err();
+        assert_ne!(error.code, ErrorCode::InvalidRequest, "{error:?}");
+    }
+    {
+        let handler = daemon_handler(crate::node::NodeUuid::new_v4(), Uuid::new_v4());
+        let command: Command = serde_json::from_value(serde_json::json!({"kind":"check_in","args":{"mode":{"kind":"current"},"readonly":true,"operation":"op","claim":{"host":"/host.sock","instance":"34750f98bd59fcfc946da45aaabe933b","seat":"nobody","binding_generation":1,"role":"top_level","harness":"codex","native_session":"n","execution":"00000000-0000-4000-8000-0000000000aa","target":"pa"}}})).unwrap();
+        let Command::CheckIn(check) = &command else {
+            panic!("expected CheckIn")
+        };
+        assert!(check.readonly);
+        assert!(command.validate().is_ok());
+        let json = serde_json::to_value(&command).unwrap();
+        assert_eq!(serde_json::from_value::<Command>(json).unwrap(), command);
+        let error = handler
+            .handle(command, PeerIdentity::from_kernel(501), &budget())
+            .unwrap_err();
+        assert_ne!(error.code, ErrorCode::InvalidRequest);
+    }
+    {
+        let handler = daemon_handler(crate::node::NodeUuid::new_v4(), Uuid::new_v4());
+        let command = Command::NudgeThreshold(crate::protocol::commands::NudgeThresholdQuery {
+            seat: crate::protocol::ids::SeatId::new("nobody"),
+        });
+        assert!(command.validate().is_ok());
+        let json = serde_json::to_value(&command).unwrap();
+        assert_eq!(serde_json::from_value::<Command>(json).unwrap(), command);
+        assert_eq!(
+            handler
+                .handle(command, PeerIdentity::from_kernel(501), &budget())
+                .unwrap_err()
+                .code,
+            ErrorCode::NotFound
+        );
+        let set: Command = serde_json::from_value(serde_json::json!({"kind":"set_nudge_threshold","args":{"value":3,"operation":"op","claim":{"host":"/host.sock","instance":"34750f98bd59fcfc946da45aaabe933b","seat":"nobody","binding_generation":1,"role":"top_level","harness":"codex","native_session":"n","execution":"00000000-0000-4000-8000-0000000000aa","target":"pa"}}})).unwrap();
+        assert!(set.validate().is_ok());
+        assert_eq!(
+            handler
+                .handle(set, PeerIdentity::from_kernel(501), &budget())
+                .unwrap_err()
+                .code,
+            ErrorCode::NotFound
+        );
+    }
+    probe_hook_context_receipts();
+    probe_binding_cursors();
+    probe_inbox_thread_scope();
+    probe_inbox_pushed_hold();
+    probe_inbox_seat_alerts();
+    {
+        let command = Command::AdvanceCursors(crate::protocol::commands::AdvanceCursors {
+            in_turn: true,
+            claim: crate::protocol::authority::CallerClaim {
+                auxiliary_session: false,
+                host: crate::test_support::test_host_locator(),
+                instance: "34750f98bd59fcfc946da45aaabe933b".into(),
+                seat: crate::protocol::ids::SeatId::new("s"),
+                binding_generation: 1,
+                role: crate::protocol::authority::CallerRole::TopLevel,
+                harness: crate::protocol::authority::Harness::Codex,
+                native_session: crate::protocol::ids::NativeSessionId::new("n"),
+                execution: crate::protocol::ids::ExecutionId::new("e"),
+                target: crate::protocol::ids::HostTargetId::new("p"),
+                agent_id: None,
+                liveness: None,
+            },
+            operation: crate::protocol::ids::OperationId::new("op"),
+            displayed: vec![crate::protocol::ids::MessageId::new("m")],
+            invitations: vec![crate::protocol::ids::InvitationId::new(
+                "34750f98bd59fcfc946da45aaabe933b",
+            )],
+            alerts: Vec::new(),
+        });
+        assert!(command.validate().is_ok());
+        let json = serde_json::to_value(&command).unwrap();
+        assert_eq!(json.to_string().matches("\"in_turn\":true").count(), 1);
+        assert_eq!(serde_json::from_value::<Command>(json).unwrap(), command);
+    }
+    {
+        let handler = daemon_handler(crate::node::NodeUuid::new_v4(), Uuid::new_v4());
+        let command = Command::AttentionDigest(crate::protocol::commands::AttentionDigestQuery {
+            seat: crate::protocol::ids::SeatId::new("s"),
+            lazy: false,
+            claim: Some(crate::protocol::authority::CallerClaim {
+                auxiliary_session: false,
+                host: crate::test_support::test_host_locator(),
+                instance: "34750f98bd59fcfc946da45aaabe933b".into(),
+                seat: crate::protocol::ids::SeatId::new("s"),
+                binding_generation: 1,
+                role: crate::protocol::authority::CallerRole::Subagent,
+                harness: crate::protocol::authority::Harness::Claude,
+                native_session: crate::protocol::ids::NativeSessionId::new("n"),
+                execution: crate::protocol::ids::ExecutionId::new("e"),
+                target: crate::protocol::ids::HostTargetId::new("p"),
+                agent_id: Some(crate::protocol::ids::AgentId::new("ag")),
+                liveness: None,
+            }),
+            cli_hint: false,
+        });
+        assert!(command.validate().is_ok());
+        let json = serde_json::to_value(&command).unwrap();
+        assert_eq!(serde_json::from_value::<Command>(json).unwrap(), command);
+        assert_eq!(
+            handler
+                .handle(command, PeerIdentity::from_kernel(501), &budget())
+                .unwrap_err()
+                .code,
+            ErrorCode::NotFound
+        );
+    }
+    {
+        let handler = daemon_handler(crate::node::NodeUuid::new_v4(), Uuid::new_v4());
+        let command = Command::AttentionDigest(crate::protocol::commands::AttentionDigestQuery {
+            seat: crate::protocol::ids::SeatId::new("s"),
+            lazy: false,
+            claim: None,
+            cli_hint: true,
+        });
+        assert!(command.validate().is_ok());
+        let json = serde_json::to_value(&command).unwrap();
+        assert_eq!(json.to_string().matches("\"cli_hint\":true").count(), 1);
+        assert_eq!(serde_json::from_value::<Command>(json).unwrap(), command);
+        assert_eq!(
+            handler
+                .handle(command, PeerIdentity::from_kernel(501), &budget())
+                .unwrap_err()
+                .code,
+            ErrorCode::NotFound
+        );
     }
 }
 
@@ -1139,11 +928,6 @@ fn probe_native_turn_observation() {
             .get("native_turn_id")
             .is_none()
     );
-    assert!(!Capabilities::none().supports(NATIVE_TURN_OBSERVATION));
-    assert!(
-        !Capabilities::from_list(vec![TURN_STATE_EDGE.to_owned()])
-            .supports(NATIVE_TURN_OBSERVATION)
-    );
 
     let store = Arc::new(store);
     let instance = crate::node::NodeUuid::parse_str(native_turn_fixture::INSTANCE).unwrap();
@@ -1169,14 +953,6 @@ fn probe_native_turn_observation() {
             )
             .unwrap()
     };
-    let CommandResult::Capabilities(caps) = call(Command::Capabilities) else {
-        panic!("capabilities")
-    };
-    assert!(
-        caps.capabilities
-            .iter()
-            .any(|cap| cap == NATIVE_TURN_OBSERVATION)
-    );
     let key = TurnKey {
         seat: reservation.seat,
         generation: preparation.target.scope.generation,
@@ -1263,15 +1039,6 @@ fn probe_hook_context_receipts() {
             .handle(command, PeerIdentity::from_kernel(501), &budget())
             .unwrap()
     };
-    let CommandResult::Capabilities(caps) = call(Command::Capabilities) else {
-        panic!("capabilities")
-    };
-    assert!(
-        caps.capabilities
-            .iter()
-            .any(|name| name == HOOK_CONTEXT_RECEIPTS_V1),
-        "configured actual capability response must advertise the selected routes"
-    );
     let check_in = |seat: &str| {
         let session = format!("session-{seat}");
         let claim = CallerClaim {
@@ -1511,7 +1278,7 @@ fn capabilities_reply_round_trips_and_defaults_empty() {
         request_id: "r1".into(),
         instance: instance.clone(),
         daemon_boot: boot.clone(),
-        result: Ok(list(&[HISTORY_FULL_BODIES, "x.y"])),
+        result: Ok(list(&[HARNESS_EVIDENCE_V2, "x.y"])),
     };
     let json = serde_json::to_string(&response).unwrap();
     assert_eq!(
@@ -1532,7 +1299,7 @@ fn capabilities_reply_round_trips_and_defaults_empty() {
 }
 
 #[test]
-fn bare_daemon_advertises_legacy_capabilities_without_v2_recorder() {
+fn bare_daemon_advertises_no_optional_capabilities() {
     let handler = daemon_handler(crate::node::NodeUuid::new_v4(), Uuid::new_v4());
     let result = handler
         .handle(
@@ -1544,79 +1311,12 @@ fn bare_daemon_advertises_legacy_capabilities_without_v2_recorder() {
     let CommandResult::Capabilities(advertised) = result else {
         panic!("expected a capabilities result, got {result:?}");
     };
-    assert_eq!(
-        advertised.capabilities,
-        [
-            "history.full_bodies",
-            "hook.parse_failure_report",
-            "service.send_v1",
-            "messages.send_time_receipts_v1",
-            "hook.harness_evidence",
-            "harness.states",
-            "seat.managed_launch",
-            "seat.binding_details_v1",
-            "seat.continuity_same_session_v1",
-            "inbox.batch_v1",
-            "invitation.reject_v1",
-            "thread.join_v1",
-            "thread.direct_v1",
-            "direct_threads.ensure_creation_policy_v1",
-            "participants.locations_v1",
-            "seats.directory_v1",
-            "picker.directory_v1",
-            "attention.notice_delivery_v1",
-            "messages.delivery_modes_v1",
-            "send.lazy_v1",
-            "inbox.batch_v2",
-            "mod.watch_v1",
-            "mod.watch_presentation_v2",
-            "mod.ack_row_v1",
-            "seat.wake_on_v1",
-            "seat.readonly_v1",
-            "seat.continuity_key_v1",
-            "seat.auxiliary_session_v1",
-            "delivery.pull_v1",
-            "hook.lazy_delivery_v1",
-            "hook.context_receipts_v1",
-            "delivery.presentation_v2",
-            "delivery.presentation_deferred_notice_v1",
-            "inbox.binding_cursors_v1",
-            "attention.binding_digest_v1",
-            "inbox.in_turn_offer_v1",
-            "inbox.thread_scope_v1",
-            "send.priority_v1",
-            "seat.nudge_threshold_v1",
-            "direct.auto_join_v1",
-            "inbox.pushed_hold_v1",
-            "inbox.seat_alerts_v1",
-            "attention.cli_pending_hint_v1",
-            "turn_end.due_v1",
-            "seat.wake_status_v1",
-            "peer.prune_v1",
-            "peer.events_v1",
-            "caller.locate_v1",
-            "topology.host_topologies_v1",
-            "seat.host_sites_v1",
-            "turn_state.edge_v1",
-            "wake.native_turn_observation_v1",
-            "seat.terminal_sites_v1",
-            "handoff.automatic_target_v1",
-            "launch.gate_v1",
-            "launch.local_gate_v1",
-            "handoff.peer_stage_v1",
-            "seat.config_v1",
-            "invitation.confirmation_v1",
-            "handoff.summary_prompt_v1",
-            "handoff.sender_prompt_v2",
-            "handoff.atomic_remote_v1"
-        ]
+    assert!(
+        advertised.capabilities.is_empty(),
+        "bare NoDomain daemon has no runtime-conditional capabilities: {:?}",
+        advertised.capabilities
     );
     let caps = Capabilities::from_list(advertised.capabilities);
-    assert!(
-        !caps.supports(HOOK_PARSE_FAILURE_REPORT)
-            || ADVERTISED.contains(&HOOK_PARSE_FAILURE_REPORT)
-    );
-    assert!(!caps.supports(HISTORY_FULL_BODIES) || ADVERTISED.contains(&HISTORY_FULL_BODIES));
     assert!(!caps.supports(HARNESS_EVIDENCE_V2));
     assert!(!caps.supports(HARNESS_HEALTH_V2));
     assert!(!caps.supports("nonexistent.capability"));
@@ -1631,7 +1331,7 @@ fn old_daemon_that_closes_reads_as_no_capabilities() {
     let caps = client.capabilities(&budget());
     assert!(start.elapsed() < Duration::from_secs(2));
     assert!(caps.is_empty());
-    assert!(!caps.supports(HISTORY_FULL_BODIES));
+    assert!(!caps.supports(HARNESS_EVIDENCE_V2));
 }
 
 #[test]
@@ -1645,7 +1345,7 @@ fn old_daemon_that_answers_an_error_reads_as_no_capabilities() {
     let client = fixture.client();
     let caps = client.capabilities(&budget());
     assert!(caps.is_empty());
-    assert!(!caps.supports(HISTORY_FULL_BODIES));
+    assert!(!caps.supports(HARNESS_EVIDENCE_V2));
     assert_eq!(fixture.accepted.load(Ordering::SeqCst), 1);
 }
 
@@ -1702,12 +1402,12 @@ fn pre_change_cli_decodes_this_daemons_hello_and_history() {
 
 #[test]
 fn client_caches_capabilities_per_session() {
-    let fixture = Fixture::start(|_| Some(Ok(list(&[HISTORY_FULL_BODIES]))));
+    let fixture = Fixture::start(|_| Some(Ok(list(&[HARNESS_EVIDENCE_V2]))));
     let client = fixture.client();
     let first = client.capabilities(&budget());
     let second = client.capabilities(&budget());
-    assert!(first.supports(HISTORY_FULL_BODIES));
-    assert!(!first.supports(HOOK_PARSE_FAILURE_REPORT));
+    assert!(first.supports(HARNESS_EVIDENCE_V2));
+    assert!(!first.supports(HARNESS_HEALTH_V2));
     assert_eq!(first, second);
     assert_eq!(fixture.accepted.load(Ordering::SeqCst), 1);
 }
@@ -2383,12 +2083,6 @@ fn v2_capability_is_negotiated_only_with_recorder() {
             .iter()
             .filter(|name| **name != HARNESS_HEALTH_V2)
             .copied()
-            .chain([
-                INVITATION_CONFIRMATION_V1,
-                HANDOFF_SUMMARY_PROMPT_V1,
-                HANDOFF_SENDER_PROMPT_V2,
-                HANDOFF_ATOMIC_REMOTE_V1,
-            ])
             .collect::<Vec<_>>()
     );
     let d = crate::harness::claude::ClaudeAdapter.contracts()[0];
@@ -3075,27 +2769,6 @@ fn public_operation_status_cannot_bypass_send_time_capability_guard() {
 }
 
 #[test]
-fn invitation_confirmation_capability_is_advertised_with_active_lifecycle() {
-    let handler = daemon_handler(crate::node::NodeUuid::new_v4(), Uuid::new_v4());
-    let CommandResult::Capabilities(reply) = handler
-        .handle(
-            Command::Capabilities,
-            PeerIdentity::from_kernel(501),
-            &budget(),
-        )
-        .unwrap()
-    else {
-        panic!()
-    };
-    assert!(
-        reply
-            .capabilities
-            .iter()
-            .any(|value| value == INVITATION_CONFIRMATION_V1)
-    );
-}
-
-#[test]
 fn automatic_contract_declarations_do_not_advertise_an_unimplemented_runtime() {
     let handler = daemon_handler(crate::node::NodeUuid::new_v4(), Uuid::new_v4());
     let CommandResult::Capabilities(caps) = handler
@@ -3167,15 +2840,6 @@ fn presentation_capability_routes_use_configured_domain() {
             .handle(command, PeerIdentity::from_kernel(501), &budget())
             .unwrap()
     };
-    let CommandResult::Capabilities(caps) = call(Command::Capabilities) else {
-        panic!("capabilities")
-    };
-    assert!(
-        caps.capabilities
-            .iter()
-            .any(|name| name == DELIVERY_PRESENTATION_V2),
-        "configured actual capability response must advertise the selected routes"
-    );
     let check_in = |seat: &str| {
         let session = format!("session-{seat}");
         let claim = CallerClaim {
@@ -3306,7 +2970,6 @@ fn probe_inbox_pushed_hold() {
     let plain = serde_json::to_value(Command::InboxBatchV2(query(false, None))).unwrap();
     assert!(!plain.to_string().contains("\"pushed\""), "{plain}");
     assert!(Command::Inbox(query(true, None)).validate().is_err());
-    assert!(Command::InboxBatch(query(true, None)).validate().is_err());
     assert!(
         Command::InboxBatchV2(query(true, Some("v2:x")))
             .validate()
@@ -3336,7 +2999,6 @@ fn probe_inbox_seat_alerts() {
     let plain = serde_json::to_value(Command::InboxBatchV2(query(false))).unwrap();
     assert!(!plain.to_string().contains("seat_alerts"), "{plain}");
     assert!(Command::Inbox(query(true)).validate().is_err());
-    assert!(Command::InboxBatch(query(true)).validate().is_err());
 }
 
 /// `inbox.thread_scope_v1` (ht-br0): `InboxQuery.thread` is on the wire only when set and
@@ -3367,11 +3029,6 @@ fn probe_inbox_thread_scope() {
     let plain = serde_json::to_value(Command::InboxBatchV2(query(None, None))).unwrap();
     assert!(!plain.to_string().contains("\"thread\""), "{plain}");
     assert!(Command::Inbox(query(Some("t"), None)).validate().is_err());
-    assert!(
-        Command::InboxBatch(query(Some("t"), None))
-            .validate()
-            .is_err()
-    );
     assert!(
         Command::InboxBatchV2(query(Some("t"), Some("v2:x")))
             .validate()

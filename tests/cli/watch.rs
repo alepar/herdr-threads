@@ -121,18 +121,6 @@ type Handler = Box<dyn Fn(&Command) -> Result<CommandResult, ApiError> + Send + 
 struct FakeClient {
     handler: Handler,
     calls: Mutex<Vec<Command>>,
-    watch_capability: bool,
-    presentation_capability: bool,
-    /// The daemon also serves per-binding unread streams (`inbox.binding_cursors_v1`).
-    cursors_capability: bool,
-    /// Explicit Watch-mode agreement, independent of generic presentation support.
-    watch_presentation_capability: bool,
-    deferred_notice_capability: bool,
-    /// The daemon records append rows (`mod.ack_row_v1`).
-    ack_row_capability: bool,
-    /// Makes the capability probe fail: `Err` is an outer (transport) failure,
-    /// `Ok` a definitive daemon rejection.
-    probe: Option<Result<ApiError, ApiError>>,
 }
 
 impl FakeClient {
@@ -142,13 +130,6 @@ impl FakeClient {
         Self {
             handler: Box::new(handler),
             calls: Mutex::new(Vec::new()),
-            watch_capability: true,
-            presentation_capability: false,
-            cursors_capability: false,
-            watch_presentation_capability: false,
-            deferred_notice_capability: false,
-            ack_row_capability: false,
-            probe: None,
         }
     }
 
@@ -158,15 +139,11 @@ impl FakeClient {
 }
 
 impl LocalClient for FakeClient {
-    fn supports_capability(&self, name: &str, _: &CallBudget) -> bool {
-        self.watch_capability && name == MOD_WATCH
-    }
-    fn call(&self, command: Command, budget: &CallBudget) -> Result<CommandResult, ApiError> {
+    fn call(&self, command: Command, _budget: &CallBudget) -> Result<CommandResult, ApiError> {
         if matches!(command, Command::Capabilities) {
-            return match self.call_definitive(command, budget) {
-                Ok(answer) => answer,
-                Err(error) => Err(error),
-            };
+            return Ok(CommandResult::Capabilities(CapabilityList {
+                capabilities: Vec::new(),
+            }));
         }
         self.calls.lock().unwrap().push(command.clone());
         (self.handler)(&command)
@@ -176,38 +153,6 @@ impl LocalClient for FakeClient {
         command: Command,
         budget: &CallBudget,
     ) -> Result<Result<CommandResult, ApiError>, ApiError> {
-        if matches!(command, Command::Capabilities) {
-            // Not recorded in `calls()`: the probe is not part of the stream's traffic.
-            return match &self.probe {
-                Some(Err(outer)) => Err(outer.clone()),
-                Some(Ok(rejection)) => Ok(Err(rejection.clone())),
-                None => Ok(Ok(CommandResult::Capabilities(CapabilityList {
-                    capabilities: if self.watch_capability {
-                        let mut list = vec![MOD_WATCH.to_owned()];
-                        if self.presentation_capability {
-                            list.push(
-                                crate::protocol::capabilities::DELIVERY_PRESENTATION_V2.to_owned(),
-                            );
-                        }
-                        if self.cursors_capability {
-                            list.push(crate::protocol::capabilities::BINDING_CURSORS.to_owned());
-                        }
-                        if self.watch_presentation_capability {
-                            list.push("mod.watch_presentation_v2".to_owned());
-                        }
-                        if self.deferred_notice_capability {
-                            list.push(crate::protocol::capabilities::DELIVERY_PRESENTATION_DEFERRED_NOTICE_V1.to_owned());
-                        }
-                        if self.ack_row_capability {
-                            list.push(crate::protocol::capabilities::MOD_ACK_ROW_V1.to_owned());
-                        }
-                        list
-                    } else {
-                        Vec::new()
-                    },
-                }))),
-            };
-        }
         self.call(command, budget).map(Ok)
     }
     fn call_with_output(
@@ -1697,11 +1642,7 @@ fn q3_true_watch_opt_in_is_explicit_and_strictly_typed() {
     );
 }
 
-fn q3_negotiated_session(
-    presentation: bool,
-    cursors: bool,
-    channel: bool,
-) -> (Vec<u8>, Vec<Command>) {
+fn q3_negotiated_session() -> (Vec<u8>, Vec<Command>) {
     let captured = Arc::new(Mutex::new(None));
     let capture = captured.clone();
     let lease = "0123456789abcdef0123456789abcdef";
@@ -1730,7 +1671,7 @@ fn q3_negotiated_session(
             },
         );
     });
-    let mut client = FakeClient::new(|command| match command {
+    let client = FakeClient::new(|command| match command {
         Command::InboxBatchV2(_) => Ok(CommandResult::InboxBatchV2(page(vec![], None))),
         Command::DeliveryPullV2(_) => Ok(CommandResult::DeliveryPulledV2(
             crate::protocol::delivery::DeliveryPullReplyV2::Unchanged {
@@ -1739,9 +1680,6 @@ fn q3_negotiated_session(
         )),
         other => panic!("unexpected negotiation command {other:?}"),
     });
-    client.presentation_capability = presentation;
-    client.cursors_capability = cursors;
-    client.watch_presentation_capability = channel;
     let clock = clock();
     let mut out = Vec::new();
     let result = run_session(session(&client, &clock, &server.socket), &mut out, || true);
@@ -1758,48 +1696,8 @@ fn q3_negotiated_session(
 }
 
 #[test]
-fn q3_missing_watch_mode_capability_keeps_old_wire_and_consumer() {
-    let (bytes, calls) = q3_negotiated_session(true, true, false);
-    let historical: Q3HistoricalWatchWire = serde_json::from_slice(&bytes).unwrap();
-    assert_eq!(serde_json::to_vec(&historical).unwrap(), bytes);
-    assert!(
-        matches!(calls.as_slice(), [Command::InboxBatchV2(_)]),
-        "{calls:?}"
-    );
-}
-
-#[test]
-fn q3_missing_generic_presentation_capability_keeps_old_wire_and_consumer() {
-    let (bytes, calls) = q3_negotiated_session(false, true, true);
-    let historical: Q3HistoricalWatchWire = serde_json::from_slice(&bytes).unwrap();
-    assert_eq!(serde_json::to_vec(&historical).unwrap(), bytes);
-    assert!(
-        matches!(calls.as_slice(), [Command::InboxBatchV2(_)]),
-        "{calls:?}"
-    );
-}
-
-#[test]
-fn q3_missing_binding_cursors_capability_keeps_old_wire_and_consumer() {
-    let (bytes, calls) = q3_negotiated_session(true, false, true);
-    let historical: Q3HistoricalWatchWire = serde_json::from_slice(&bytes).unwrap();
-    assert_eq!(serde_json::to_vec(&historical).unwrap(), bytes);
-    assert!(
-        matches!(calls.as_slice(), [Command::InboxBatchV2(_)]),
-        "{calls:?}"
-    );
-    let Command::InboxBatchV2(query) = &calls[0] else {
-        unreachable!()
-    };
-    assert!(
-        query.claim.is_none(),
-        "historical seat stream remains available without cursors"
-    );
-}
-
-#[test]
 fn q3_all_watch_mode_capabilities_send_true_and_use_the_accepted_lease() {
-    let (bytes, calls) = q3_negotiated_session(true, true, true);
+    let (bytes, calls) = q3_negotiated_session();
     let value: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
     assert_eq!(value["watch"]["presentation_v2"], true);
     assert!(serde_json::from_slice::<Q3HistoricalWatchWire>(&bytes).is_err());
@@ -1808,71 +1706,6 @@ fn q3_all_watch_mode_capabilities_send_true_and_use_the_accepted_lease() {
         if pull.presentation_lease.as_deref() == Some("0123456789abcdef0123456789abcdef")),
         "{calls:?}"
     );
-}
-
-#[test]
-fn q3_watch_discovery_failure_never_opens_a_registration_socket() {
-    let dir = temp_dir("probe-failure");
-    let socket = dir.join("s");
-    let listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
-    listener.set_nonblocking(true).unwrap();
-    for probe in [
-        Err(ApiError::host_unavailable("lost")),
-        Ok(ApiError::store_busy("busy")),
-    ] {
-        let mut client = empty_inbox();
-        client.presentation_capability = true;
-        client.cursors_capability = true;
-        client.watch_presentation_capability = true;
-        client.probe = Some(probe);
-        let clock = clock();
-        let mut out = Vec::new();
-        assert_eq!(
-            run_session(session(&client, &clock, &socket), &mut out, || true),
-            1
-        );
-        assert_eq!(
-            status_of(&lines(&out)[0]).reason,
-            Some(WatchStatusReason::DaemonUnavailable)
-        );
-        assert!(client.calls().is_empty());
-        assert_eq!(
-            listener.accept().unwrap_err().kind(),
-            io::ErrorKind::WouldBlock
-        );
-    }
-    drop(listener);
-    std::fs::remove_dir_all(dir).unwrap();
-}
-
-#[test]
-fn q3_missing_mod_watch_capability_never_opens_a_registration_socket() {
-    let dir = temp_dir("probe-unsupported");
-    let socket = dir.join("s");
-    let listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
-    listener.set_nonblocking(true).unwrap();
-    let mut client = empty_inbox();
-    client.watch_capability = false;
-    client.presentation_capability = true;
-    client.cursors_capability = true;
-    client.watch_presentation_capability = true;
-    let clock = clock();
-    let mut out = Vec::new();
-    assert_eq!(
-        run_session(session(&client, &clock, &socket), &mut out, || true),
-        3
-    );
-    assert_eq!(
-        status_of(&lines(&out)[0]).reason,
-        Some(WatchStatusReason::Unsupported)
-    );
-    assert!(client.calls().is_empty());
-    assert_eq!(
-        listener.accept().unwrap_err().kind(),
-        io::ErrorKind::WouldBlock
-    );
-    drop(listener);
-    std::fs::remove_dir_all(dir).unwrap();
 }
 
 #[test]
@@ -2086,98 +1919,6 @@ fn dead_parent_stops_the_stream_loop_without_a_status_line() {
     server.finish();
 }
 
-/// Runs `run_session` against a client whose capability probe is rigged and
-/// returns the exit code and the single status line it printed.
-fn run_probe(client: &FakeClient) -> (i32, WatchStatus) {
-    let clock = clock();
-    let mut out = Vec::new();
-    // No server exists: the capability check precedes any connection.
-    let exit = run_session(
-        session(client, &clock, Path::new("/nonexistent/htw.sock")),
-        &mut out,
-        || true,
-    );
-    let got = lines(&out);
-    assert_eq!(got.len(), 1, "exactly one status line: {got:?}");
-    (exit, status_of(&got[0]).clone())
-}
-
-#[test]
-fn failed_capability_probe_exits_retryable_daemon_unavailable() {
-    let mut client = empty_inbox();
-    client.probe = Some(Err(ApiError::host_unavailable("daemon booting")));
-    let (exit, status) = run_probe(&client);
-    let retryable = WatchStatusReason::DaemonUnavailable.exit_code();
-    assert_eq!(exit, retryable);
-    assert_ne!(exit, 3, "exit 3 stops the mod for the whole session");
-    assert_eq!(
-        status,
-        WatchStatus {
-            state: WatchStatusState::Refused,
-            reason: Some(WatchStatusReason::DaemonUnavailable),
-            exit: Some(retryable),
-        }
-    );
-}
-
-#[test]
-fn busy_or_timed_out_probe_is_retryable() {
-    for code in [
-        ErrorCode::StoreBusy,
-        ErrorCode::ServiceBusy,
-        ErrorCode::DeadlineExceeded,
-        ErrorCode::DaemonBootChanged,
-    ] {
-        let mut client = empty_inbox();
-        client.probe = Some(Ok(ApiError::new(code.clone(), "probe rejected")));
-        let (exit, status) = run_probe(&client);
-        assert_ne!(exit, 3, "{code:?} must not stop the mod");
-        assert_eq!(exit, WatchStatusReason::DaemonUnavailable.exit_code());
-        assert_eq!(
-            status.reason,
-            Some(WatchStatusReason::DaemonUnavailable),
-            "{code:?}"
-        );
-    }
-}
-
-#[test]
-fn definitive_unknown_wire_version_probe_exits_3_unsupported() {
-    let mut client = empty_inbox();
-    client.probe = Some(Ok(ApiError::new(
-        ErrorCode::UnknownWireVersion,
-        "older daemon",
-    )));
-    let (exit, status) = run_probe(&client);
-    assert_eq!(exit, 3);
-    assert_eq!(status.reason, Some(WatchStatusReason::Unsupported));
-}
-
-#[test]
-fn missing_mod_watch_capability_exits_3_unsupported() {
-    let mut client = empty_inbox();
-    client.watch_capability = false;
-    let clock = clock();
-    let mut out = Vec::new();
-    // No server exists: the capability check precedes any connection.
-    let exit = run_session(
-        session(&client, &clock, Path::new("/nonexistent/htw.sock")),
-        &mut out,
-        || true,
-    );
-    assert_eq!(exit, 3);
-    let got = lines(&out);
-    assert_eq!(got.len(), 1);
-    assert_eq!(
-        status_of(&got[0]),
-        &WatchStatus {
-            state: WatchStatusState::Refused,
-            reason: Some(WatchStatusReason::Unsupported),
-            exit: Some(3),
-        }
-    );
-}
-
 #[test]
 fn unknown_wire_version_reply_exits_3_unsupported() {
     let server = Server::start(|stream, request| {
@@ -2268,54 +2009,19 @@ fn sent_rows(client: &FakeClient) -> Vec<Option<String>> {
         .collect()
 }
 
-/// ht-admission-ack: the row goes only to a daemon that advertises `mod.ack_row_v1`; a daemon
-/// that answers without it gets the row-less ACK; a failed probe sends nothing and exits 1, so
-/// the mod retries with its row instead of settling without the evidence.
+/// A present `row` is sent unconditionally on `watch ack`.
 #[test]
-fn watch_ack_row_follows_the_daemon_capability() {
+fn watch_ack_sends_the_row_evidence() {
     let request = WatchAckRequest {
         row: Some("row-1".into()),
         via: ModDeliveryVia::Append,
         ..ack_request(&["m1"])
     };
-    let run = |client: &FakeClient| {
-        let mut out = Vec::new();
-        let exit = run_ack_lines(client, &clock(), &request, claim(), None, &mut out);
-        (exit, out)
-    };
-
-    let mut new = settle_all();
-    new.ack_row_capability = true;
-    let (exit, out) = run(&new);
+    let client = settle_all();
+    let mut out = Vec::new();
+    let exit = run_ack_lines(&client, &clock(), &request, claim(), None, &mut out);
     assert_eq!((exit, ack_lines(&out)), (0, vec![settled("m1")]));
-    assert_eq!(sent_rows(&new), vec![Some("row-1".to_owned())]);
-
-    let old = settle_all();
-    let (exit, out) = run(&old);
-    assert_eq!((exit, ack_lines(&out)), (0, vec![settled("m1")]));
-    assert_eq!(sent_rows(&old), vec![None]);
-    for code in [ErrorCode::UnknownWireVersion, ErrorCode::Unsupported] {
-        let mut rejecting = settle_all();
-        rejecting.probe = Some(Ok(ApiError::new(code, "old")));
-        run(&rejecting);
-        assert_eq!(sent_rows(&rejecting), vec![None]);
-    }
-
-    for probe in [
-        Err(ApiError::host_unavailable("lost")),
-        Ok(ApiError::store_busy("busy")),
-    ] {
-        let mut failed = settle_all();
-        failed.ack_row_capability = true;
-        failed.probe = Some(probe);
-        let (exit, out) = run(&failed);
-        assert_eq!(exit, 1);
-        assert!(out.is_empty());
-        assert!(
-            sent_rows(&failed).is_empty(),
-            "nothing is acked without the row"
-        );
-    }
+    assert_eq!(sent_rows(&client), vec![Some("row-1".to_owned())]);
 }
 
 #[test]
@@ -2701,14 +2407,10 @@ fn watch_carries_a_passive_invitation_as_invitation_content_never_a_message() {
     assert!(value.get("ack_required").is_none(), "not a message receipt");
 }
 
-/// Either missing negotiation leg must retain the historical consumer.
+/// Missing or invalid accepted lease retains the historical consumer.
 #[test]
-fn presentation_watch_requires_both_capability_and_valid_accepted_lease() {
-    for (capability, lease) in [
-        (false, Some("0123456789abcdef0123456789abcdef")),
-        (true, None),
-        (true, Some("not-a-presentation-lease")),
-    ] {
+fn presentation_watch_requires_valid_accepted_lease() {
+    for lease in [None, Some("not-a-presentation-lease")] {
         let server = Server::start(move |stream, request| {
             write_frame(
                 stream,
@@ -2721,16 +2423,13 @@ fn presentation_watch_requires_both_capability_and_valid_accepted_lease() {
                 ),
             );
         });
-        let mut client = FakeClient::new(|command| match command {
+        let client = FakeClient::new(|command| match command {
             Command::InboxBatchV2(_) => Ok(CommandResult::InboxBatchV2(page(
                 vec![whole("historical-item", "historical body")],
                 None,
             ))),
             other => panic!("inactive negotiation issued {other:?}"),
         });
-        client.presentation_capability = capability;
-        client.cursors_capability = true;
-        client.watch_presentation_capability = true;
         let clock = clock();
         let mut out = Vec::new();
         assert_eq!(
@@ -2743,7 +2442,7 @@ fn presentation_watch_requires_both_capability_and_valid_accepted_lease() {
                 .map(|line| line.id)
                 .collect::<Vec<_>>(),
             ["status:0", "historical-item", "status:1"],
-            "capability={capability}, lease={lease:?}"
+            "lease={lease:?}"
         );
         assert!(matches!(
             client.calls().as_slice(),
@@ -2778,6 +2477,10 @@ fn capable_watch_streams_ordered_v2_then_explicitly_confirms_captured_controls()
         warning: MessageId::new("watch-v2-notice"),
         thread: ThreadId::new("watch-v2-thread"),
         body: "canonical notice".into(),
+        thread_name: None,
+        sender: None,
+        sender_name: None,
+        sender_label: None,
     };
     let bytes = crate::delivery::presentation::measure(
         &crate::delivery::presentation::PresentationRenderProfile::WatchJsonLinesV1,
@@ -2785,7 +2488,7 @@ fn capable_watch_streams_ordered_v2_then_explicitly_confirms_captured_controls()
     )
     .unwrap()
     .1;
-    let mut client = FakeClient::new(move |command| match command {
+    let client = FakeClient::new(move |command| match command {
         Command::InboxBatchV2(_) => Ok(CommandResult::InboxBatchV2(page(vec![], None))),
         Command::DeliveryPullV2(pull) => {
             assert_eq!(pull.claim, claim());
@@ -2817,9 +2520,6 @@ fn capable_watch_streams_ordered_v2_then_explicitly_confirms_captured_controls()
         }
         other => panic!("unexpected {other:?}"),
     });
-    client.presentation_capability = true;
-    client.cursors_capability = true;
-    client.watch_presentation_capability = true;
     let clock = clock();
     let mut out = Vec::new();
     assert_eq!(
@@ -2859,6 +2559,10 @@ fn presentation_notice_page(more: bool) -> crate::protocol::delivery::DeliveryPa
         warning: MessageId::new("watch-v2-notice"),
         thread: ThreadId::new("watch-v2-thread"),
         body: "canonical notice".into(),
+        thread_name: None,
+        sender: None,
+        sender_name: None,
+        sender_label: None,
     }];
     let size = crate::delivery::presentation::measure(
         &crate::delivery::presentation::PresentationRenderProfile::WatchJsonLinesV1,
@@ -3202,8 +2906,7 @@ fn watch_drain_reads_the_registering_bindings_own_stream() {
     let server = Server::start(|stream, request| {
         write_frame(stream, &reply(&request, accepted(1)));
     });
-    let mut client = empty_inbox();
-    client.cursors_capability = true;
+    let client = empty_inbox();
     let clock = clock();
     let mut out = Vec::new();
     let exit = run_session(session(&client, &clock, &server.socket), &mut out, || true);
@@ -3212,25 +2915,6 @@ fn watch_drain_reads_the_registering_bindings_own_stream() {
     assert!(!claims.is_empty(), "the drain after Accepted ran");
     for read in claims {
         assert_eq!(read, Some(claim()), "the page is the binding's own stream");
-    }
-    server.finish();
-}
-
-/// Control: a daemon without `inbox.binding_cursors_v1` keeps the seat read.
-#[test]
-fn watch_drain_reads_the_seat_without_the_binding_cursors_capability() {
-    let server = Server::start(|stream, request| {
-        write_frame(stream, &reply(&request, accepted(1)));
-    });
-    let client = empty_inbox();
-    let clock = clock();
-    let mut out = Vec::new();
-    let exit = run_session(session(&client, &clock, &server.socket), &mut out, || true);
-    assert_eq!(exit, 0);
-    let claims = inbox_claims(&client);
-    assert!(!claims.is_empty());
-    for read in claims {
-        assert_eq!(read, None);
     }
     server.finish();
 }
@@ -3288,32 +2972,6 @@ fn presentation_watch_lifecycle_close_wins_over_inflight_refusal() {
             );
         }
     }
-}
-
-#[test]
-fn manual_presentation_refuses_old_daemon_before_registration_or_pull() {
-    let mut client = FakeClient::new(|c| panic!("unexpected operation {c:?}"));
-    client.presentation_capability = true;
-    client.cursors_capability = true;
-    client.watch_presentation_capability = true;
-    let clock = clock();
-    let mut out = Vec::new();
-    let socket = std::path::Path::new("/not-contacted");
-    assert_eq!(
-        run_session_marked(
-            session(&client, &clock, socket),
-            vec![],
-            true,
-            &mut out,
-            || true
-        ),
-        crate::protocol::watch::WATCH_EXIT_STOP
-    );
-    assert!(client.calls().is_empty());
-    assert_eq!(
-        status_of(lines(&out).last().unwrap()).reason,
-        Some(WatchStatusReason::Unsupported)
-    );
 }
 
 #[test]
@@ -3419,7 +3077,7 @@ fn manual_presentation_hidden_unknown_makes_finite_pull_progress_without_confirm
 }
 
 #[test]
-fn manual_confirmation_reprobes_capability_and_validates_reply_before_success() {
+fn manual_confirmation_validates_reply_before_success() {
     use crate::protocol::delivery::*;
     for status in [
         DeliveryPresentationConfirmationV2::Confirmed,
@@ -3427,7 +3085,7 @@ fn manual_confirmation_reprobes_capability_and_validates_reply_before_success() 
         DeliveryPresentationConfirmationV2::NotCurrentPage,
         DeliveryPresentationConfirmationV2::StaleBinding,
     ] {
-        let mut client = FakeClient::new(move |c| match c {
+        let client = FakeClient::new(move |c| match c {
             Command::DeliveryPresentationConfirmV2(request) => {
                 assert_eq!(request.claim, claim());
                 assert_eq!(request.consumer, PresentationConsumer::Watch);
@@ -3441,10 +3099,6 @@ fn manual_confirmation_reprobes_capability_and_validates_reply_before_success() 
             }
             other => panic!("unexpected {other:?}"),
         });
-        client.presentation_capability = true;
-        client.cursors_capability = true;
-        client.watch_presentation_capability = true;
-        client.deferred_notice_capability = true;
         let make_receipt = || {
             let bytes = manual::encode_page(
                 &presentation_notice_page(false),
@@ -3470,16 +3124,6 @@ fn manual_confirmation_reprobes_capability_and_validates_reply_before_success() 
         } else {
             assert!(out.is_empty());
         }
-        client.deferred_notice_capability = false;
-        let before = client.calls().len();
-        assert!(
-            manual::confirm(&client, &clock(), claim(), make_receipt(), &mut Vec::new()).is_err()
-        );
-        assert_eq!(
-            client.calls().len(),
-            before,
-            "replacement daemon refusal occurs before confirm"
-        );
     }
 }
 

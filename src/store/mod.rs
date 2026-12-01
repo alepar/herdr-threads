@@ -2022,7 +2022,7 @@ impl StorePort for SqliteStore {
             return Ok(result);
         }
         let mut selected = command.clone();
-        let needs_seat = matches!(&selected,Command::Inbox(q) | Command::InboxBatch(q) | Command::InboxBatchV2(q) if q.seat.is_none())
+        let needs_seat = matches!(&selected,Command::Inbox(q) | Command::InboxBatchV2(q) if q.seat.is_none())
             || matches!(&selected,Command::Directory(q) if q.membership.is_none() && q.membership_filter!=DirectoryMembership::All);
         if needs_seat {
             let Some(OperationReadScope::Seat(seat)) = &read.operation_scope else {
@@ -2046,9 +2046,7 @@ impl StorePort for SqliteStore {
                 ));
             }
             match &mut selected {
-                Command::Inbox(q) | Command::InboxBatch(q) | Command::InboxBatchV2(q) => {
-                    q.seat = Some(seat.clone())
-                }
+                Command::Inbox(q) | Command::InboxBatchV2(q) => q.seat = Some(seat.clone()),
                 Command::Directory(q) => q.membership = Some(seat.clone()),
                 _ => unreachable!(),
             }
@@ -3559,34 +3557,7 @@ impl StorePort for SqliteStore {
             None => attention::notice_offer_page(&db, seat.as_str(), limit)?,
         }
         .into_iter()
-        .map(|offered| {
-            let topic: String = db
-                .query_row(
-                    "SELECT topic FROM threads WHERE id=?1",
-                    [offered.notice.thread.as_str()],
-                    |r| r.get(0),
-                )
-                .map_err(store_error)?;
-            let author: Option<String> = db
-                .query_row(
-                    "SELECT actor_seat_id FROM messages WHERE id=?1",
-                    [offered.notice.warning.as_str()],
-                    |r| r.get(0),
-                )
-                .optional()
-                .map_err(store_error)?
-                .flatten();
-            let author_label = match author.as_deref() {
-                Some(a) => seat_directory::sender_label(&db, a)?,
-                None => None,
-            };
-            Ok(crate::ports::PulledNotice {
-                notice: offered.notice,
-                topic,
-                author: author.map(SeatId::new),
-                author_label,
-            })
-        })
+        .map(|offered| attention::enrich_offered_notice(&db, offered))
         .collect()
     }
     fn settle_pulled_notices(

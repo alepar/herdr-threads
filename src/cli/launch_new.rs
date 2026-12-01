@@ -27,7 +27,6 @@ use crate::{
         HostPort, HostWitness, LocalClient, Placement,
     },
     protocol::{
-        capabilities::LOCAL_LAUNCH_GATE_V1,
         commands::Command,
         handoff::{LocalLaunchGate, LocalLaunchGateAction},
         ids::{HostCallId, HostLocator, HostTargetId, OperationId},
@@ -225,13 +224,6 @@ fn on_core<W: Write>(
     let harness_id = registration.metadata().id;
     let (_, _, client) = super::connect(paths, clock)?;
     let call_budget = || super::cooperative_budget(clock.as_ref());
-    if !client.supports_capability(LOCAL_LAUNCH_GATE_V1, &call_budget()) {
-        return Err(invalid_request(&super::older_daemon_refusal(
-            &client,
-            "a launch onto a herdr-core",
-            &call_budget,
-        )));
-    }
     let handle = LaunchHandle::probed(&target.endpoint, Arc::clone(clock), &call_budget())?;
     let placement = match target.placement {
         Placement::NewTab { space } => {

@@ -12,12 +12,8 @@ use std::sync::Arc;
 struct RecordedStore {
     inner: StoreClient,
     selected: Mutex<Vec<(Command, OutputSpec, CommandResult)>>,
-    advertised: bool,
 }
 impl LocalClient for RecordedStore {
-    fn supports_capability(&self, name: &str, _: &CallBudget) -> bool {
-        self.advertised && name == MESSAGE_DELIVERY_MODES
-    }
     fn call(&self, command: Command, budget: &CallBudget) -> Result<CommandResult, ApiError> {
         self.call_with_output(command, &OutputSpec::default(), budget)
     }
@@ -84,7 +80,6 @@ impl Fixture {
                 calls: Mutex::new(vec![]),
             },
             selected: Mutex::new(vec![]),
-            advertised: true,
         };
         Self {
             _iso: iso,
@@ -559,34 +554,29 @@ fn q5_search_public_reselected_no_lazy_page_still_restores_original_bound() {
     follow(true, 2048, false, true);
 }
 #[test]
-fn q5_public_json_and_unadvertised_modes_keep_initial_serialization_unchanged() {
+fn q5_public_json_keeps_initial_serialization_unchanged() {
     with_render_now(UtcMillis(0), || {
         for search in [false, true] {
-            for json in [false, true] {
-                let mut f = Fixture::new();
-                f.client.advertised = json;
-                let mut args = argv(search, 2048, 0, false);
-                if json {
-                    args.insert(1, "--json".into());
-                }
-                let (command, spec, _) = wire(&args);
-                let expected = encode_selected(&f.raw(&command, &spec).unwrap(), &spec).unwrap();
-                let before = snapshot(&f.db);
-                let (result, actual) = execute_owned(&args, &f.client);
-                result.unwrap();
-                assert_eq!(actual, expected);
-                assert_eq!(f.client.selected.lock().unwrap().len(), 1);
-                assert_eq!(snapshot(&f.db), before);
-                assert!(
-                    f.client
-                        .inner
-                        .calls
-                        .lock()
-                        .unwrap()
-                        .iter()
-                        .all(|c| matches!(c, Command::History(_) | Command::Search(_)))
-                );
-            }
+            let f = Fixture::new();
+            let mut args = argv(search, 2048, 0, false);
+            args.insert(1, "--json".into());
+            let (command, spec, _) = wire(&args);
+            let expected = encode_selected(&f.raw(&command, &spec).unwrap(), &spec).unwrap();
+            let before = snapshot(&f.db);
+            let (result, actual) = execute_owned(&args, &f.client);
+            result.unwrap();
+            assert_eq!(actual, expected);
+            assert_eq!(f.client.selected.lock().unwrap().len(), 1);
+            assert_eq!(snapshot(&f.db), before);
+            assert!(
+                f.client
+                    .inner
+                    .calls
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .all(|c| matches!(c, Command::History(_) | Command::Search(_)))
+            );
         }
     });
 }

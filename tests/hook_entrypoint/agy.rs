@@ -647,7 +647,6 @@ mod activation {
         harness::agy::delivery::{Identity, resolve_identity},
         protocol::{
             authority::CallerClaim,
-            capabilities::DELIVERY_PRESENTATION_V2,
             commands::{
                 CreateThread, DeliveryMode, InvitationConfirmation, Invite, Join, SendMessage,
             },
@@ -656,8 +655,8 @@ mod activation {
                 PresentationControlStampV2, PresentationItemV2, PresentationRenderSelection,
             },
             ids::OperationId,
-            results::{ApiError, ErrorCode},
-            wire::{WireRequest, WireResponse, encode_wire_response},
+            results::ApiError,
+            wire::{WireRequest, WireResponse},
         },
     };
     use std::{
@@ -675,8 +674,6 @@ mod activation {
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     enum Fault {
         None,
-        OmitCapability,
-        RefuseCapabilities,
         DropConfirm,
         LoseConfirmReply,
     }
@@ -777,32 +774,9 @@ mod activation {
                         .set_write_timeout(Some(Duration::from_secs(2)))
                         .unwrap();
                     server.write_all(&request_bytes).unwrap();
-                    let mut response_bytes = frame(&mut server).unwrap();
-                    let mut response: WireResponse =
+                    let response_bytes = frame(&mut server).unwrap();
+                    let response: WireResponse =
                         serde_json::from_slice(&response_bytes[4..]).unwrap();
-                    if matches!(request.command, Command::Capabilities) {
-                        match fault {
-                            Fault::OmitCapability => {
-                                let Ok(CommandResult::Capabilities(capabilities)) =
-                                    &mut response.result
-                                else {
-                                    panic!("real capabilities")
-                                };
-                                capabilities
-                                    .capabilities
-                                    .retain(|name| name != DELIVERY_PRESENTATION_V2);
-                                response_bytes = encode_wire_response(&response).unwrap();
-                            }
-                            Fault::RefuseCapabilities => {
-                                response.result = Err(ApiError::new(
-                                    ErrorCode::Unsupported,
-                                    "historical peer refuses capabilities",
-                                ));
-                                response_bytes = encode_wire_response(&response).unwrap();
-                            }
-                            _ => {}
-                        }
-                    }
                     observed.lock().unwrap().push(Exchange {
                         command: request.command,
                         result: Some(response.result),
@@ -1263,7 +1237,6 @@ mod activation {
             Command::AttentionDigest(_) => "AttentionDigest",
             Command::AttentionDigestDelivery(_) => "AttentionDigestDelivery",
             Command::HotThreads(_) => "HotThreads",
-            Command::DeliveryPull(_) => "DeliveryPull",
             Command::DeliveryPullV2(_) => "DeliveryPullV2",
             Command::DeliveryPresentationConfirmV2(_) => "DeliveryPresentationConfirmV2",
             Command::DeliveryConfirm(_) => "DeliveryConfirm",
@@ -1285,7 +1258,6 @@ mod activation {
             CommandResult::AttentionDigest(_) => "AttentionDigest",
             CommandResult::AttentionDigestDelivery { .. } => "AttentionDigestDelivery",
             CommandResult::HotThreads(_) => "HotThreads",
-            CommandResult::DeliveryPulled(_) => "DeliveryPulled",
             CommandResult::DeliveryPulledV2(_) => "DeliveryPulledV2",
             CommandResult::DeliveryPresentationConfirmedV2(_) => "DeliveryPresentationConfirmedV2",
             CommandResult::DeliveryConfirmed(_) => "DeliveryConfirmed",
@@ -1356,7 +1328,6 @@ mod activation {
             .map(|exchange| {
                 let command = match &exchange.command {
                     Command::Capabilities => "Capabilities",
-                    Command::DeliveryPull(_) => "PullV1",
                     Command::DeliveryPullV2(_) => "PullV2",
                     Command::DeliveryPresentationConfirmV2(_) => "ConfirmV2",
                     Command::CheckIn(_) => "CheckIn",
@@ -1365,12 +1336,7 @@ mod activation {
                 let result = match &exchange.result {
                     None => "dropped".to_owned(),
                     Some(Err(error)) => format!("Err({:?})", error.code),
-                    Some(Ok(CommandResult::Capabilities(caps))) => format!(
-                        "Capabilities(v2={})",
-                        caps.capabilities
-                            .iter()
-                            .any(|name| name == DELIVERY_PRESENTATION_V2)
-                    ),
+                    Some(Ok(CommandResult::Capabilities(_))) => "Capabilities".to_owned(),
                     Some(Ok(CommandResult::DeliveryPulledV2(DeliveryPullReplyV2::Page(page)))) => {
                         format!(
                             "PageV2(items={},controls={})",
@@ -1384,7 +1350,6 @@ mod activation {
                     Some(Ok(CommandResult::DeliveryPulledV2(DeliveryPullReplyV2::Unchanged {
                         ..
                     }))) => "UnchangedV2".to_owned(),
-                    Some(Ok(CommandResult::DeliveryPulled(_))) => "PullV1Reply".to_owned(),
                     Some(Ok(CommandResult::DeliveryPresentationConfirmedV2(reply))) => format!(
                         "ConfirmV2({:?},controls={})",
                         reply.status,
@@ -1416,7 +1381,6 @@ mod activation {
     }
 
     fn actual_page(exchanges: &[Exchange], hook: &Hook, state: &Path) -> DeliveryPageV2 {
-        assert!(exchanges.iter().any(|exchange| matches!(&exchange.result, Some(Ok(CommandResult::Capabilities(caps))) if caps.capabilities.iter().any(|name| name == DELIVERY_PRESENTATION_V2))), "elected daemon must actually advertise V2; {}", observation(exchanges, hook, state));
         exchanges
             .iter()
             .find_map(|exchange| match &exchange.result {
@@ -1425,7 +1389,12 @@ mod activation {
                 }
                 _ => None,
             })
-            .expect("installed registered hook selects real V2 Pull")
+            .unwrap_or_else(|| {
+                panic!(
+                    "installed registered hook selects real V2 Pull; {}",
+                    observation(exchanges, hook, state)
+                )
+            })
     }
 
     fn confirm(exchanges: &[Exchange]) -> &Exchange {
@@ -1711,39 +1680,6 @@ mod activation {
                 );
                 assert_eq!(reply.acknowledged_controls, page.emitted_controls);
             }
-            elected.assert_passive_side_effects();
-        }
-    }
-
-    // Controlled historical peer negatives reach the real registered bridge;
-    // they are never used as active capability or completion evidence.
-    #[test]
-    fn registered_agy_omitted_or_refused_capability_uses_historical_pull() {
-        for fault in [Fault::OmitCapability, Fault::RefuseCapabilities] {
-            let elected = Elected::start();
-            elected.invite();
-            let observer = Observer::start(&elected.fx, fault);
-            let hook = elected.run("PreInvocation", false);
-            assert_eq!(hook.code, Some(0), "{}", hook.stderr);
-            let exchanges = observer.take();
-            assert!(
-                exchanges
-                    .iter()
-                    .any(|exchange| matches!(exchange.command, Command::Capabilities)),
-                "historical capability observation missing; fault={fault:?}; {}",
-                observation(&exchanges, &hook, &elected.adapter_state())
-            );
-            assert!(
-                exchanges
-                    .iter()
-                    .any(|exchange| matches!(exchange.command, Command::DeliveryPull(_))),
-                "historical capability discovery selects real V1 bridge"
-            );
-            assert!(!exchanges.iter().any(|exchange| matches!(
-                exchange.command,
-                Command::DeliveryPullV2(_) | Command::DeliveryPresentationConfirmV2(_)
-            )));
-            assert!(system_message(&hook).contains("registered hook activation"));
             elected.assert_passive_side_effects();
         }
     }

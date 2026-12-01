@@ -190,7 +190,10 @@ impl crate::ports::LocalClient for Transport {
                 .clone()
                 .unwrap_or_else(|| crate::protocol::results::CommandResult::Directory(empty())));
         }
-        if matches!(command, Command::AttentionDigest(_)) {
+        if matches!(
+            command,
+            Command::AttentionDigest(_) | Command::AttentionDigestDelivery(_)
+        ) {
             // The tool boundary reads the digest first; it fails open, so the check-in is reached.
             return Err(crate::protocol::results::ApiError::new(
                 crate::protocol::results::ErrorCode::Unsupported,
@@ -264,7 +267,7 @@ const READONLY_CHILD: &str = "HT_BRIDGE_READONLY_CHILD";
 /// Re-runs itself under `HERDR_THREADS_SEAT_READONLY=1` (the variable is read from the process):
 /// the parent spawns the child, the child runs the assertions.
 #[test]
-fn readonly_check_in_needs_the_capability() {
+fn readonly_check_in_carries_readonly_marker() {
     if std::env::var_os(READONLY_CHILD).is_none() {
         use crate::test_support::spawn::SpawnOwned;
         let mut command = crate::test_support::spawn::command(std::env::current_exe().unwrap());
@@ -272,7 +275,7 @@ fn readonly_check_in_needs_the_capability() {
             .args([
                 "--exact",
                 &format!(
-                    "{}::readonly_check_in_needs_the_capability",
+                    "{}::readonly_check_in_carries_readonly_marker",
                     module_path!().split_once("::").map_or("", |(_, rest)| rest)
                 ),
                 "--nocapture",
@@ -291,29 +294,9 @@ fn readonly_check_in_needs_the_capability() {
     }
     // This child stands in for a real process: it reads the variable the parent set.
     crate::cli::caller::mark_process_entry();
-    let refusal = crate::cli::site_capability::READONLY_REFUSAL;
     let (root, j, cj, seed, event) = fixture();
     let mut out = vec![];
-    // A daemon without the capability: refused with one line, nothing sent.
-    let stale = Transport::new();
-    match run_event(
-        &j,
-        &cj,
-        &event,
-        Some(&seed),
-        1,
-        &stale,
-        &Clock,
-        &Default::default(),
-        &mut out,
-    ) {
-        Err(BridgeError::Api(error)) => assert_eq!(error.detail, refusal),
-        other => panic!("expected the readonly refusal, got {other:?}"),
-    }
-    assert!(stale.calls.lock().unwrap().is_empty());
-    // With the capability the check-in goes out carrying the marker.
-    let mut current = Transport::new();
-    current.capabilities = &[crate::protocol::capabilities::SEAT_READONLY_V1];
+    let current = Transport::new();
     run_event(
         &j,
         &cj,
@@ -333,30 +316,29 @@ fn readonly_check_in_needs_the_capability() {
         };
         assert!(sent.readonly);
     }
-    // The tool-boundary check-in is gated alike; the context now exists.
+    // The tool-boundary check-in carries the same readonly flag; the context now exists.
     let mut tool = tool_event();
     tool.harness = cj.current().unwrap().unwrap().harness;
-    let stale = Transport::new();
-    match tool_boundary_check_in(
+    let boundary = Transport::new();
+    tool_boundary_check_in(
         &cj,
         &tool,
-        &stale,
+        &boundary,
         &Clock,
         &Default::default(),
         &budget(),
         true,
-    ) {
-        Err(BridgeError::Api(error)) => assert_eq!(error.detail, refusal),
-        other => panic!("expected the readonly refusal, got {:?}", other.map(|_| ())),
-    }
-    assert!(
-        !stale
-            .calls
-            .lock()
-            .unwrap()
-            .iter()
-            .any(|call| matches!(call, Command::CheckIn(_)))
-    );
+    )
+    .unwrap();
+    let calls = boundary.calls.lock().unwrap();
+    let sent = calls
+        .iter()
+        .find_map(|call| match call {
+            Command::CheckIn(sent) => Some(sent),
+            _ => None,
+        })
+        .expect("expected CheckIn");
+    assert!(sent.readonly);
     fs::remove_dir_all(root).unwrap();
 }
 #[test]
@@ -1375,6 +1357,12 @@ fn explicit_model_accept_and_ack_are_separate_calls_after_hook_registration() {
             command: Command,
             _: &crate::protocol::time::CallBudget,
         ) -> Result<CommandResult, crate::protocol::results::ApiError> {
+            if matches!(command, Command::AttentionDigest(_)) {
+                return Err(crate::protocol::results::ApiError::new(
+                    crate::protocol::results::ErrorCode::Unsupported,
+                    "no digest",
+                ));
+            }
             self.0.lock().unwrap().push(command.clone());
             Ok(match command {
                 Command::Accept(_) => {
@@ -1432,9 +1420,7 @@ fn cooperative_typed_rejection_discards_intent_but_transport_failure_keeps_it() 
             match command {
                 Command::Capabilities => Ok(CommandResult::Capabilities(
                     crate::protocol::results::CapabilityList {
-                        capabilities: vec![
-                            crate::protocol::capabilities::SEND_TIME_RECEIPTS_V1.into(),
-                        ],
+                        capabilities: vec![],
                     },
                 )),
                 _ => unreachable!("cooperative mutations use the definitive call"),
@@ -1698,9 +1684,6 @@ impl Mailbox {
 }
 impl crate::ports::LocalClient for Mailbox {
     crate::default_output_local_client!();
-    fn supports_capability(&self, name: &str, _budget: &crate::protocol::time::CallBudget) -> bool {
-        name == crate::protocol::capabilities::ATTENTION_NOTICE_DELIVERY
-    }
     fn call(
         &self,
         command: Command,
@@ -2925,8 +2908,8 @@ fn tool_boundary_quiet_and_mark_unchanged_while_mod_channel_live() {
     fs::remove_dir_all(root).unwrap();
 }
 
-// Capability absence uses only the legacy read. Advertised malformed/error/foreign
-// answers fail open to a Current offer without granting a coalescing mark or enrollment.
+// Malformed/error/foreign answers fail open to a Current offer without granting a coalescing
+// mark or enrollment.
 #[test]
 fn notice_delivery_negotiation_negative_paths_preserve_marks_and_tool_authority() {
     struct Client<'a> {
@@ -2935,9 +2918,6 @@ fn notice_delivery_negotiation_negative_paths_preserve_marks_and_tool_authority(
     }
     impl crate::ports::LocalClient for Client<'_> {
         crate::default_output_local_client!();
-        fn supports_capability(&self, name: &str, _: &crate::protocol::time::CallBudget) -> bool {
-            self.mode != 0 && name == crate::protocol::capabilities::ATTENTION_NOTICE_DELIVERY
-        }
         fn call(
             &self,
             command: Command,
@@ -2946,7 +2926,6 @@ fn notice_delivery_negotiation_negative_paths_preserve_marks_and_tool_authority(
         {
             use crate::protocol::results::{ApiError, CommandResult as R};
             if matches!(&command, Command::AttentionDigestDelivery(_)) {
-                assert_ne!(self.mode, 0);
                 return match self.mode {
                     1 => Ok(R::Directory(empty())),
                     2 => {
@@ -2964,7 +2943,7 @@ fn notice_delivery_negotiation_negative_paths_preserve_marks_and_tool_authority(
             crate::ports::LocalClient::call(self.mailbox, command, budget)
         }
     }
-    for mode in 0..=3 {
+    for mode in 1..=3 {
         let (root, journal, contexts, seed, event) = fixture();
         let mailbox = Mailbox::with(&[], &[]);
         register(&journal, &contexts, &event, &seed, &mailbox);
@@ -2985,14 +2964,9 @@ fn notice_delivery_negotiation_negative_paths_preserve_marks_and_tool_authority(
             true,
         )
         .unwrap();
-        if mode == 0 {
-            assert!(result.text.is_empty());
-            assert_eq!(&mailbox.calls.lock().unwrap()[before..], &["digest"]);
-        } else {
-            assert!(result.mark.is_none());
-            assert!(result.digest.is_none());
-            assert_eq!(&mailbox.calls.lock().unwrap()[before..], &["check_in"]);
-        }
+        assert!(result.mark.is_none());
+        assert!(result.digest.is_none());
+        assert_eq!(&mailbox.calls.lock().unwrap()[before..], &["check_in"]);
         assert_eq!(contexts.current().unwrap().unwrap(), saved);
         assert_eq!(contexts.attention_mark(&saved.mark_key()), mark);
         assert!(contexts.pending().unwrap().is_none());

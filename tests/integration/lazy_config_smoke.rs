@@ -1,11 +1,6 @@
-//! Actual executable/current-daemon configuration matrix. Legacy means inbox-v1
-//! capabilities on wire protocol 9, never a historical executable or protocol-1 daemon.
+//! Actual executable/current-daemon configuration matrix.
 use herdr_threads::{
-    daemon::{
-        ownership::{read_descriptor, read_node_uuid_hint},
-        paths::{NodePaths, RuntimeContext},
-    },
-    protocol::wire::PROTOCOL_VERSION,
+    daemon::paths::{NodePaths, RuntimeContext},
     test_support::spawn,
 };
 use serde_json::{Value, json};
@@ -428,7 +423,6 @@ impl Drop for World {
 #[path = "../support/lazy_proxy.rs"]
 mod lazy_proxy;
 pub(super) use lazy_proxy::Proxy;
-use lazy_proxy::{frame, write_frame};
 
 #[test]
 fn lazy_config_default_text_settles() {
@@ -488,86 +482,6 @@ fn lazy_config_json_machine_explicit_seat_are_readonly() {
     }
     w.text(1, false, &["inbox"]);
     assert_eq!(w.state(&m, 1), "displayed");
-}
-#[test]
-fn lazy_config_inbox_v1_client_current_daemon_ordinary_shapes() {
-    let w = World::agents_only();
-    let lazy = w.send("legacy history gets full passive content", &[]);
-    let ordinary = w.send("legacy ordinary item", &["--require-ack", &w.seats[1]]);
-    let p = w.paths();
-    let instance = read_node_uuid_hint(&p).unwrap().unwrap();
-    let d = read_descriptor(&p, instance).unwrap();
-    // Frozen pre-lazy envelope/command: no delivery_mode, v2 item or new selectors.
-    let q = json!({"version":PROTOCOL_VERSION,"request_id":"legacy-inbox-smoke","expected_instance":instance.to_string(),"expected_boot":d.boot_id.to_string(),"command":{"kind":"inbox_batch","args":{"seat":w.seats[1],"page":{"cursor":null,"limit":20,"max_bytes":16384}}}});
-    let mut s = UnixStream::connect(&p.socket_path).unwrap();
-    write_frame(&mut s, &serde_json::to_vec(&q).unwrap());
-    let v: Value = serde_json::from_slice(&frame(&mut s).unwrap()).unwrap();
-    let items = v["result"]["Ok"]["data"]["items"]
-        .as_array()
-        .expect("legacy items");
-    assert!(items.iter().any(|i| i["message"] == ordinary), "{v}");
-    assert!(!items.iter().any(|i| i["message"] == lazy), "{v}");
-    let mut keys: Vec<_> = v["result"]["Ok"]["data"]
-        .as_object()
-        .unwrap()
-        .keys()
-        .map(String::as_str)
-        .collect();
-    keys.sort();
-    assert_eq!(
-        keys,
-        [
-            "consistency",
-            "has_more",
-            "high_water_ordinal",
-            "items",
-            "next_argv",
-            "next_cursor",
-            "scope_revision",
-            "stop_reason"
-        ]
-    );
-    for i in items {
-        assert!(
-            i.as_object().unwrap().keys().all(|k| [
-                "kind",
-                "thread",
-                "topic_data",
-                "message",
-                "sequence",
-                "sender",
-                "author_role",
-                "relays_user",
-                "user_intent",
-                "author_role_backfilled",
-                "body",
-                "body_start",
-                "body_end",
-                "body_len",
-                "ack_candidate"
-            ]
-            .contains(&k.as_str())),
-            "new legacy item field {i}"
-        );
-        assert_ne!(i["kind"], "lazy_message");
-        assert!(i.get("delivery_mode").is_none());
-    }
-    // Frozen legacy body command, so current CLI capability choices cannot mask
-    // a backwards-incompatible body result.
-    let q = json!({"version":PROTOCOL_VERSION,"request_id":"legacy-body-smoke","expected_instance":instance.to_string(),"expected_boot":d.boot_id.to_string(),"command":{"kind":"message","args":{"message":lazy,"body":{"cursor":null,"offset":null,"max_bytes":16384}}}});
-    let mut socket = UnixStream::connect(&p.socket_path).unwrap();
-    write_frame(&mut socket, &serde_json::to_vec(&q).unwrap());
-    let reply: Value = serde_json::from_slice(&frame(&mut socket).unwrap()).unwrap();
-    let body = &reply["result"]["Ok"];
-    assert_eq!(body["kind"], "message");
-    assert_eq!(body["data"]["content"]["kind"], "ordinary");
-    assert_eq!(
-        body["data"]["content"]["body_data"],
-        "legacy history gets full passive content"
-    );
-    assert_eq!(body["data"]["content"]["body_complete"], true);
-    assert!(body["data"]["summary"].get("delivery_mode").is_none());
-    assert_eq!(w.state(&lazy, 1), "pending");
 }
 #[test]
 fn lazy_config_postjoin_human_unavailable_restart() {

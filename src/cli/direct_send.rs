@@ -62,10 +62,6 @@ impl Request {
             None => self.delivery_mode == DeliveryMode::Lazy,
         }
     }
-    /// The legacy mode a plan without a carried priority sends.
-    fn legacy_mode(&self) -> Option<DeliveryMode> {
-        self.priority.is_none().then_some(self.delivery_mode)
-    }
 }
 impl Plan {
     pub fn validate(&self) -> io::Result<()> {
@@ -211,42 +207,6 @@ pub(crate) fn pending(
     };
     Ok((progress.thread, status))
 }
-fn capability<C: LocalClient + ?Sized>(
-    client: &C,
-    clock: &dyn Clock,
-    lazy: bool,
-    modern: bool,
-) -> Result<(), RunError> {
-    match client.call(Command::Capabilities, &super::cooperative_budget(clock)) {
-        Ok(CommandResult::Capabilities(c))
-            if c.capabilities
-                .iter()
-                .any(|v| v == crate::protocol::capabilities::DIRECT_THREADS_V1)
-                && (!modern
-                    || c.capabilities.iter().any(|v| {
-                        v == crate::protocol::capabilities::ENSURE_CREATION_POLICY_V1
-                    }))
-                && (!lazy
-                    || c.capabilities
-                        .iter()
-                        .any(|v| v == crate::protocol::capabilities::LAZY_SEND)) =>
-        {
-            Ok(())
-        }
-        Err(e)
-            if !matches!(
-                e.code,
-                crate::protocol::results::ErrorCode::Unsupported
-                    | crate::protocol::results::ErrorCode::InvalidRequest
-            ) =>
-        {
-            Err(e.into())
-        }
-        _ => Err(super::unsupported(
-            "daemon lacks direct-thread/lazy-send capability; upgrade before direct send",
-        )),
-    }
-}
 fn inspect<C: LocalClient + ?Sized>(
     client: &C,
     clock: &dyn Clock,
@@ -298,26 +258,6 @@ fn inspect<C: LocalClient + ?Sized>(
     }
     Ok(v)
 }
-/// The capability refusals `start` applies before it inspects the caller: send-time receipts for
-/// an ordinary-mode request, then the direct-thread protocol (always with the creation policy
-/// `start` sets, and the lazy-send capability for a lazy request). The seat stage's allocation
-/// gate calls this too, so a capability refusal comes before any allocation (the claim and
-/// caller-binding checks in `start` still run after it).
-pub(crate) fn require_capabilities<C: LocalClient + ?Sized>(
-    request: &Request,
-    client: &C,
-    clock: &dyn Clock,
-) -> Result<(), RunError> {
-    if request.legacy_mode() == Some(DeliveryMode::Ordinary) {
-        super::require_send_time_receipts_capability(client, clock)?;
-    }
-    capability(
-        client,
-        clock,
-        request.legacy_mode() == Some(DeliveryMode::Lazy),
-        true,
-    )
-}
 
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn start<C: LocalClient + ?Sized, W: Write>(
@@ -342,7 +282,6 @@ pub(crate) fn start<C: LocalClient + ?Sized, W: Write>(
         send_key: OperationId::new(uuid::Uuid::new_v4().to_string()),
     };
     p.validate_claim(&claim)?;
-    require_capabilities(&p.request, client, clock)?;
     let caller = inspect(client, clock, &claim.seat, false)?;
     if caller.summary.generation != claim.binding_generation
         || caller.summary.target.as_ref() != Some(&claim.target)
@@ -452,15 +391,6 @@ pub(crate) fn retry<C: LocalClient + ?Sized, W: Write>(
     let result = (|| -> Result<(), RunError> {
         let mut progress: Progress = super::handoff::load_progress(journal, reference)?;
         progress.validate(p, claim)?;
-        if p.request.legacy_mode() == Some(DeliveryMode::Ordinary) && progress.message.is_none() {
-            super::require_send_time_receipts_capability(client, clock)?;
-        }
-        capability(
-            client,
-            clock,
-            p.request.legacy_mode() == Some(DeliveryMode::Lazy),
-            p.creation_policy.is_some(),
-        )?;
         let ensured = client.call(
             Command::EnsureDirectThread(EnsureDirectThread {
                 creation_policy: p.creation_policy.clone(),

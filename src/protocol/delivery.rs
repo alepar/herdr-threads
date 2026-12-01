@@ -1,8 +1,5 @@
-//! Hook-pull delivery wire (delivery-policy spec DP4): `DeliveryPull` and
-//! `DeliveryConfirm` with their replies. Both are ordinary one-shot
-//! `Command`s on protocol version 6 behind the capability
-//! [`super::capabilities::DELIVERY_PULL`] (`delivery.pull_v1`), which the daemon
-//! advertises and serves.
+//! Hook-pull and presentation delivery wire (`DeliveryPullV2`,
+//! `DeliveryPresentationConfirmV2`, and `DeliveryConfirm` with their replies).
 use crate::protocol::{
     authority::CallerClaim,
     ids::{MessageId, OperationId},
@@ -13,50 +10,6 @@ use serde::{Deserialize, Serialize};
 pub const MAX_MARKER_PREFIX_ARGS: usize = 8;
 /// At most this many bytes across all `marker_prefix` arguments.
 pub const MAX_MARKER_PREFIX_BYTES: usize = 4096;
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct DeliveryPull {
-    pub claim: CallerClaim,
-    /// `attention_version` of the last Page/Unchanged reply this conversation saw.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub seen_attention_version: Option<u64>,
-    /// argv the truncation marker's commands start with (`cli::hook::cli_prefix`);
-    /// empty = bare program. At most 8 args and 4096 bytes in total, validated.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub marker_prefix: Vec<String>,
-}
-impl DeliveryPull {
-    pub fn validate(&self) -> Result<(), &'static str> {
-        if self.marker_prefix.len() > MAX_MARKER_PREFIX_ARGS
-            || self.marker_prefix.iter().map(String::len).sum::<usize>() > MAX_MARKER_PREFIX_BYTES
-        {
-            return Err("delivery pull marker prefix exceeds 8 args or 4096 bytes");
-        }
-        Ok(())
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "kind", content = "args", rename_all = "snake_case")]
-pub enum DeliveryPullReply {
-    Unchanged { attention_version: u64 },
-    Page(DeliveryPage),
-    Refused { reason: DeliveryRefusalReason },
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct DeliveryPage {
-    pub attention_version: u64,
-    /// `delivery::frame` output: HEADER first, never starts with '/'.
-    pub text: String,
-    /// Non-truncated message/lazy ids now in the ledger.
-    pub offered: Vec<MessageId>,
-    /// Shown cut; never confirmable.
-    pub truncated: Vec<MessageId>,
-    /// Stopped at a page bound.
-    pub more: bool,
-}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -187,12 +140,12 @@ impl DeliveryPullV2 {
         ) {
             return Err("presentation render consumer mismatch");
         }
-        DeliveryPull {
-            claim: self.claim.clone(),
-            seen_attention_version: None,
-            marker_prefix: self.marker_prefix.clone(),
+        if self.marker_prefix.len() > MAX_MARKER_PREFIX_ARGS
+            || self.marker_prefix.iter().map(String::len).sum::<usize>() > MAX_MARKER_PREFIX_BYTES
+        {
+            return Err("delivery pull marker prefix exceeds 8 args or 4096 bytes");
         }
-        .validate()
+        Ok(())
     }
 }
 
@@ -361,6 +314,14 @@ pub enum PresentationItemV2 {
         warning: MessageId,
         thread: crate::protocol::ids::ThreadId,
         body: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        thread_name: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        sender: Option<crate::protocol::ids::SeatId>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        sender_name: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        sender_label: Option<String>,
     },
     Attention {
         epoch: String,

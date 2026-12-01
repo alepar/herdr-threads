@@ -775,7 +775,10 @@ fn run_inbox(presentation: crate::cli::output::Presentation) -> (String, Vec<Str
         thread: None,
         claim: None,
         seat: Some(SeatId::new("seat-a")),
-        page: Default::default(),
+        page: crate::protocol::pagination::PageRequest {
+            cursor: Some("c3:legacy".into()),
+            ..Default::default()
+        },
         seat_alerts: false,
     };
     let mut out = Vec::new();

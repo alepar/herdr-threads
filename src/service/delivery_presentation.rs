@@ -295,11 +295,24 @@ impl DomainService {
                     }
                     // Passive invitation progress must never consume an open
                     // canonical warning's eligibility or create a native wake.
-                    // Only post-emission exact control confirmation may advance seen attention.
+                    // Only post-emission exact control confirmation may advance seen attention,
+                    // except when no invitations or actionable warnings exist (`other_pending == 0`)
+                    // and the ordinary pull completed cleanly without pending controls.
                     if !output.owner_replay.source.preserves_native_outlook() {
                         entry.more_pending =
                             page.more && (!page.offered.is_empty() || !page.truncated.is_empty());
+                        if !page.more
+                            && page.emitted_controls.is_empty()
+                            && view.fingerprint.other_pending == 0
+                        {
+                            entry.read_attention = Some(view.fingerprint.attention_version);
+                        }
                     }
+                } else if !output.owner_replay.source.preserves_native_outlook()
+                    && view.fingerprint.other_pending == 0
+                {
+                    entry.more_pending = false;
+                    entry.read_attention = Some(view.fingerprint.attention_version);
                 }
                 if let Some(update) = output.ordinary_due_update {
                     entry.apply_due_update(pull.consumer, update);
@@ -350,7 +363,7 @@ impl DomainService {
                 ),
             ));
         }
-        let (_, binding) = admitted.expect("checked presentation admission");
+        let (view, binding) = admitted.expect("checked presentation admission");
         let live = request.consumer != PresentationConsumer::Watch
             || self.mod_channels().presentation_owner_live(
                 &request.claim.seat,
@@ -402,9 +415,8 @@ impl DomainService {
                 for stamp in &reply.acknowledged_controls {
                     match stamp {
                         crate::protocol::delivery::PresentationControlStampV2::Attention {
-                            version,
                             ..
-                        } => entry.read_attention = Some(*version),
+                        } => entry.read_attention = Some(view.fingerprint.attention_version),
                         crate::protocol::delivery::PresentationControlStampV2::Cleared {
                             ..
                         } => entry.read_attention = None,

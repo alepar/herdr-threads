@@ -875,23 +875,6 @@ fn a_failed_send_does_not_close_the_gate() {
     assert_eq!(refusing.calls(CallKind::HarnessEvidence), 2);
 }
 
-#[test]
-fn capability_absent_daemon_gets_nothing() {
-    let fx = Fx::new("hev-older", DaemonVintage::Older);
-    let path = transcript(&fx.iso, "2.1.286");
-    assert_eq!(
-        fx.hook("SessionStart", &start("s", &path), NOW),
-        Delivery::Unavailable
-    );
-    assert_eq!(
-        fx.hook("PreToolUse", &broken_tool("s", &path), NOW),
-        Delivery::Unavailable
-    );
-    assert_eq!(fx.client.total_calls(), 0, "no call besides capabilities");
-    assert_eq!(fx.gate_files(), 0, "no gate file written");
-    assert!(!gate_dir(fx.iso.state_root()).exists());
-}
-
 // Kills: an evidence client built without connect()'s protocol check, which
 // would send a note a previous-protocol daemon drops at decode and so block
 // until the call cap.
@@ -1613,23 +1596,18 @@ fn rich_missing_capability_and_failed_transport_never_close_the_retry_gate() {
         },
         DaemonVintage::Current,
     ));
-    for caps in [
-        Capabilities::none(),
-        Capabilities::from_list([HARNESS_EVIDENCE.into()]),
-    ] {
-        assert_eq!(
-            run_registered(
-                &registration,
-                Some("PreToolUse"),
-                &tool("s", &path),
-                Some(iso.state_root()),
-                NOW,
-                (&budget(), &clock),
-                |_| Some((good.clone() as Arc<dyn LocalClient>, caps))
-            ),
-            Delivery::Unsupported
-        );
-    }
+    assert_eq!(
+        run_registered(
+            &registration,
+            Some("PreToolUse"),
+            &tool("s", &path),
+            Some(iso.state_root()),
+            NOW,
+            (&budget(), &clock),
+            |_| Some((good.clone() as Arc<dyn LocalClient>, Capabilities::none()))
+        ),
+        Delivery::Unsupported
+    );
     assert_eq!(
         good.total_calls(),
         0,
@@ -1805,10 +1783,7 @@ fn legacy_projection_uses_the_resolved_adapter_attribution() {
             Some(iso.state_root()),
             NOW,
             (&budget(), &crate::app::SystemClock::new()),
-            |_| Some((
-                client as Arc<dyn LocalClient>,
-                Capabilities::from_list([HARNESS_EVIDENCE.into()])
-            ))
+            |_| Some((client as Arc<dyn LocalClient>, Capabilities::none()))
         ),
         Delivery::Sent(Some(false))
     );
@@ -1842,10 +1817,7 @@ fn legacy_expired_advisory_result_keeps_the_retry_open() {
             Some(iso.state_root()),
             NOW,
             (&timing, &crate::app::SystemClock::new()),
-            |_| Some((
-                client as Arc<dyn LocalClient>,
-                Capabilities::from_list([HARNESS_EVIDENCE.into()])
-            ))
+            |_| Some((client as Arc<dyn LocalClient>, Capabilities::none()))
         ),
         Delivery::Sent(None)
     );

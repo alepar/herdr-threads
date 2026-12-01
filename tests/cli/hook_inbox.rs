@@ -216,9 +216,9 @@ fn page_is_read_only_for_top_level_claims_on_a_capable_daemon() {
         deadline: crate::protocol::time::MonoInstant(u64::MAX),
         cancellation: Default::default(),
     };
-    assert!(read_page(&NoCaps, claim(), &budget).unwrap().is_none());
     let mut child = claim();
     child.role = CallerRole::Subagent;
+    child.agent_id = Some(crate::protocol::ids::AgentId::new("ag"));
     assert!(read_page(&NoCaps, child, &budget).unwrap().is_none());
 }
 
@@ -366,14 +366,12 @@ impl Clock for StepClock {
 
 /// A daemon that serves `page` and records every command it receives.
 struct Recording {
-    capabilities: Vec<&'static str>,
     page: Page<InboxBatchV2Item>,
     calls: std::sync::Mutex<Vec<Command>>,
 }
 impl Recording {
-    fn new(capabilities: &[&'static str], items: Vec<InboxBatchV2Item>) -> Self {
+    fn new(items: Vec<InboxBatchV2Item>) -> Self {
         Self {
-            capabilities: capabilities.to_vec(),
             page: page_offer(items, false).page,
             calls: Default::default(),
         }
@@ -383,9 +381,6 @@ impl Recording {
     }
 }
 impl LocalClient for Recording {
-    fn supports_capability(&self, name: &str, _: &CallBudget) -> bool {
-        self.capabilities.contains(&name)
-    }
     fn call(&self, command: Command, _: &CallBudget) -> Result<CommandResult, ApiError> {
         self.calls.lock().unwrap().push(command.clone());
         match command {
@@ -408,12 +403,6 @@ impl LocalClient for Recording {
         Ok(CommandResult::InboxBatchV2(self.page.clone()))
     }
 }
-const CAPS: &[&str] = &[
-    crate::protocol::capabilities::HOOK_CONTEXT_RECEIPTS_V1,
-    crate::protocol::capabilities::INBOX_BATCH_V2,
-    crate::protocol::capabilities::LAZY_HOOK_DELIVERY,
-    crate::protocol::capabilities::BINDING_CURSORS,
-];
 fn far_budget() -> CallBudget {
     CallBudget {
         deadline: crate::protocol::time::MonoInstant(u64::MAX),
@@ -440,12 +429,11 @@ fn commit(offer: &InboxOffer, lazy: Vec<MessageId>, displayed: Vec<MessageId>) -
 }
 
 // Kills: reading the seat's page instead of the binding's (no claim in the query), advancing
-// before the output was delivered or after the lazy completion, ACKing from a hook, and
-// advancing on a daemon without per-binding cursors.
+// before the output was delivered or after the lazy completion, and ACKing from a hook.
 #[test]
 fn inbox_sends_claim_and_advances_after_full_flush() {
     let items = vec![lazy("m1", "quiet"), ordinary("m2", "needs receipt", true)];
-    let daemon = Recording::new(CAPS, items);
+    let daemon = Recording::new(items);
     let offer = read_page(&daemon, claim(), &far_budget())
         .unwrap()
         .expect("a page");
@@ -481,32 +469,12 @@ fn inbox_sends_claim_and_advances_after_full_flush() {
         3,
         "one completion and one cursor advance: {calls:?}"
     );
-
-    // A daemon without per-binding cursors gets the seat read and no cursor command.
-    let old = Recording::new(&CAPS[..3], vec![lazy("m1", "quiet")]);
-    let offer = read_page(&old, claim(), &far_budget())
-        .unwrap()
-        .expect("a page");
-    assert!(!offer.cursors);
-    let Command::InboxBatchV2(query) = &old.calls()[0] else {
-        panic!("read")
-    };
-    assert_eq!(query.claim, None);
-    let (_, lazy_ids, displayed) = append_shown(String::new(), &offer, &prefix(), 4096);
-    commit(&offer, lazy_ids, displayed).submit(&old).unwrap();
-    assert!(
-        !old.calls()
-            .iter()
-            .any(|c| matches!(c, Command::AdvanceCursors(_)))
-    );
 }
 
-// ht-705. Kills: claiming in-turn presentation (or sending shown invitations outside a turn) to a
-// daemon that does not record it (an older
-// daemon refuses the unknown field, which would also lose the cursor advance), dropping the
-// hook's in-turn flag on the way to the daemon, and changing the wire form of an ordinary advance.
+// ht-705. Kills: sending shown invitations outside a turn, dropping the hook's in-turn flag on
+// the way to the daemon, and changing the wire form of an ordinary advance.
 #[test]
-fn in_turn_presentation_is_sent_only_to_a_daemon_that_records_it() {
+fn in_turn_presentation_keeps_invitations_off_wire_outside_a_turn() {
     let invite = InboxBatchV2Item::Invitation {
         thread: ThreadId::new("t2"),
         topic_data: "topic".into(),
@@ -518,15 +486,7 @@ fn in_turn_presentation_is_sent_only_to_a_daemon_that_records_it() {
         required_service: None,
     };
     let items = vec![ordinary("m1", "needs receipt", true), invite];
-    let old = Recording::new(CAPS, items.clone());
-    assert!(
-        !read_page(&old, claim(), &far_budget())
-            .unwrap()
-            .expect("a page")
-            .in_turn_offer
-    );
-    let caps = [CAPS, &[crate::protocol::capabilities::IN_TURN_OFFER]].concat();
-    let daemon = Recording::new(&caps, items);
+    let daemon = Recording::new(items);
     let offer = read_page(&daemon, claim(), &far_budget())
         .unwrap()
         .expect("a page");
@@ -583,7 +543,7 @@ fn truncated_page_advances_only_what_was_displayed() {
         vec![MessageId::new("m1")],
         "the big message and everything after it stay unread"
     );
-    let daemon = Recording::new(CAPS, vec![]);
+    let daemon = Recording::new(vec![]);
     let mut offer = offer;
     offer.cursors = true;
     commit(&offer, vec![], displayed).submit(&daemon).unwrap();
@@ -691,11 +651,6 @@ impl LocalClient for Unenrolled {
     fn call(&self, command: Command, _: &CallBudget) -> Result<CommandResult, ApiError> {
         self.calls.lock().unwrap().push(command.clone());
         match command {
-            Command::Capabilities => Ok(CommandResult::Capabilities(
-                crate::protocol::results::CapabilityList {
-                    capabilities: CAPS.iter().map(|name| (*name).to_owned()).collect(),
-                },
-            )),
             Command::AdvanceCursors(advance) => {
                 self.enrolled
                     .store(true, std::sync::atomic::Ordering::SeqCst);
@@ -848,7 +803,7 @@ fn complete_hook_delivery_needs_no_inbox_or_explicit_ack_command() {
 
 #[test]
 fn successful_empty_inbox_is_known_complete() {
-    let daemon = Recording::new(CAPS, vec![]);
+    let daemon = Recording::new(vec![]);
     let offer = read_page(&daemon, claim(), &far_budget())
         .unwrap()
         .expect("successful empty snapshot");
@@ -872,29 +827,8 @@ fn unavailable_and_incomplete_have_one_routed_continuation_only() {
 }
 
 #[test]
-fn legacy_daemon_withholds_receipts_without_unsupported_completion() {
-    let old = Recording::new(
-        &CAPS[1..],
-        vec![lazy("m1", "first"), ordinary("m2", "receipt", true)],
-    );
-    let offer = read_page(&old, claim(), &far_budget()).unwrap().unwrap();
-    assert!(!offer.receipt_completion);
-    let rendered = render(String::new(), &offer, &prefix(), 4096);
-    assert_eq!(rendered.coverage, DeliveryCoverage::Incomplete);
-    assert_eq!(rendered.lazy, vec![MessageId::new("m1")]);
-    assert!(rendered.receipts.is_empty());
-    assert!(!rendered.context.contains("receipt"));
-    assert_eq!(rendered.context.matches("/s inbox").count(), 1);
-    commit(&offer, rendered.lazy, rendered.displayed)
-        .submit(&old)
-        .unwrap();
-    assert!(old.calls().iter().any(|command| matches!(command,
-        Command::CompleteInboxDelivery(done) if done.receipt_candidates.is_empty())));
-}
-
-#[test]
 fn receipt_only_completion_uses_original_claim_and_no_fake_lazy_ids() {
-    let daemon = Recording::new(CAPS, vec![ordinary("m1", "receipt", true)]);
+    let daemon = Recording::new(vec![ordinary("m1", "receipt", true)]);
     let offer = read_page(&daemon, claim(), &far_budget()).unwrap().unwrap();
     let rendered = render(String::new(), &offer, &prefix(), 4096);
     let mut done = commit(&offer, rendered.lazy, rendered.displayed);
@@ -925,9 +859,6 @@ fn read_page_follows_bounded_empty_work_pages() {
         cursors: std::sync::Mutex<Vec<Option<String>>>,
     }
     impl LocalClient for Scripted {
-        fn supports_capability(&self, name: &str, _: &CallBudget) -> bool {
-            CAPS.contains(&name)
-        }
         fn call(&self, _: Command, _: &CallBudget) -> Result<CommandResult, ApiError> {
             unreachable!()
         }

@@ -6,8 +6,7 @@ use crate::{
         ids::*,
         pagination::{Consistency, Page, StopReason},
         results::{
-            ApiError, CapabilityList, CommandResult, ContinuityStatus, MembershipStatus,
-            Participant, SeatDirectory,
+            ApiError, CommandResult, ContinuityStatus, MembershipStatus, Participant, SeatDirectory,
         },
         time::*,
     },
@@ -15,9 +14,9 @@ use crate::{
 
 struct Client {
     calls: std::sync::atomic::AtomicUsize,
-    supported: bool,
+    available: bool,
     /// The daemon's workspace, tab and pane labels for the resolved seat;
-    /// `None` is a daemon that cannot read the host (or predates the read).
+    /// `None` is a daemon that cannot read the host.
     labels: Option<(String, String, String)>,
     /// Seat `s1` is resolved too, and the daemon sends it no labels (its
     /// target was reused by another terminal) while `s0` keeps its own.
@@ -57,14 +56,7 @@ impl LocalClient for Client {
     fn call(&self, command: Command, _: &CallBudget) -> Result<CommandResult, ApiError> {
         self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         match command {
-            Command::Capabilities => Ok(CommandResult::Capabilities(CapabilityList {
-                capabilities: if self.supported {
-                    vec![crate::protocol::capabilities::PARTICIPANT_LOCATIONS.into()]
-                } else {
-                    vec![]
-                },
-            })),
-            Command::ParticipantLocations(q) => {
+            Command::ParticipantLocations(q) if self.available => {
                 assert_eq!(q.seats.len(), 3);
                 Ok(CommandResult::ParticipantLocations(
                     q.seats
@@ -86,6 +78,7 @@ impl LocalClient for Client {
                         .collect(),
                 ))
             }
+            Command::ParticipantLocations(_) => Err(ApiError::unsupported("locations unavailable")),
             other => panic!("unexpected {other:?}"),
         }
     }
@@ -129,10 +122,10 @@ fn budget() -> CallBudget {
         cancellation: Default::default(),
     }
 }
-fn client(supported: bool, labels: Option<(String, String, String)>) -> Client {
+fn client(available: bool, labels: Option<(String, String, String)>) -> Client {
     Client {
         calls: std::sync::atomic::AtomicUsize::new(0),
-        supported,
+        available,
         labels,
         second_resolved: false,
     }
@@ -141,7 +134,7 @@ fn client(supported: bool, labels: Option<(String, String, String)>) -> Client {
 fn participant_locations_batch_once_escape_and_bound_hints_with_honest_fallbacks() {
     let client = client(true, same_labels());
     let ready = prepare(&result(), Some(ThreadId::new("t1")), &client, &budget());
-    assert_eq!(client.calls.load(std::sync::atomic::Ordering::SeqCst), 2);
+    assert_eq!(client.calls.load(std::sync::atomic::Ordering::SeqCst), 1);
     assert!(
         ready.rows[0].1.contains("w1:p0") && ready.rows[0].1.contains("same"),
         "{}",
@@ -174,7 +167,7 @@ fn participant_locations_prints_no_label_for_a_reused_target() {
     assert_eq!(ready.rows[1].1, "- / - / w1:p1 (-) [advisory]");
 }
 #[test]
-fn participant_locations_older_daemon_skips_host_and_keeps_bounded_canonical_text() {
+fn participant_locations_unavailable_keeps_bounded_canonical_text() {
     let client = client(false, None);
     let ready = prepare(&result(), Some(ThreadId::new("t1")), &client, &budget());
     assert_eq!(client.calls.load(std::sync::atomic::Ordering::SeqCst), 1);

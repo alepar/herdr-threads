@@ -142,6 +142,7 @@ pub fn presentation_watch_lines(items: &[Item]) -> Vec<WatchLine> {
                 warning,
                 thread,
                 body,
+                ..
             } => WatchLine::new(
                 format!("notice:{}", warning.as_str()),
                 WatchItem::Notice(WatchNotice {
@@ -208,10 +209,18 @@ pub fn presentation_hook_text(items: &[Item]) -> String {
                 warning,
                 thread,
                 body,
+                thread_name,
+                sender,
+                sender_name,
+                sender_label,
             } => FrameItem {
                 kind: "notice".into(),
                 id: warning.as_str().into(),
                 thread: Some(thread.as_str().into()),
+                thread_name: thread_name.clone(),
+                sender: sender.as_ref().map(|s| s.as_str().into()),
+                sender_name: sender_name.clone(),
+                sender_label: sender_label.clone(),
                 body: body.clone(),
                 ..FrameItem::default()
             },

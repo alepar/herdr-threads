@@ -3,14 +3,12 @@
 //!
 //! A recording proxy takes the daemon's socket pathname (the daemon moves to a
 //! sibling socket; the descriptor is re-pointed at the proxy's inode) so every
-//! request the CLI sends is observed and a daemon vintage can be simulated:
-//! `Old` closes on any request the pre-change daemon could not decode
-//! (`Command::Capabilities`, `Command::HookParseFailure`, or a `full_bodies`
-//! field under its deny_unknown_fields) and forwards the rest unchanged.
+//! request the CLI sends is observed.
 //! "Old CLI" frames are frozen under `tests/fixtures/old_wire/`; they are
-//! protocol 1, eight protocols behind this protocol-9 build (B5 moved to 2, thread
+//! protocol 1, nine protocols behind this protocol-10 build (B5 moved to 2, thread
 //! summaries to 3, thread names to 4, recorded intent to 5, handoff fences to 6, session-keyed
-//! binding claims to 7, and message delivery priority to 8), so they exercise the decodable skew reply.
+//! binding claims to 7, message delivery priority to 8, and v10 retirement of pre-v10 shims),
+//! so they exercise the decodable skew reply.
 
 use super::sweep::{FakeHost, Scratch, pane};
 use herdr_threads::test_support::spawn::SpawnOwned;
@@ -35,15 +33,13 @@ use std::{
     process::{Command, Output, Stdio},
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, AtomicU8, Ordering},
+        atomic::{AtomicBool, Ordering},
     },
     thread::JoinHandle,
     time::{Duration, Instant},
 };
 
 const BIN: &str = env!("CARGO_BIN_EXE_herdr-threads");
-const CURRENT: u8 = 0;
-const OLD: u8 = 1;
 
 fn fixture(name: &str) -> String {
     fs::read_to_string(
@@ -77,7 +73,6 @@ struct Seen {
 
 /// The recording proxy at the daemon's socket pathname.
 struct Proxy {
-    mode: Arc<AtomicU8>,
     log: Arc<Mutex<Vec<Seen>>>,
     stop: Arc<AtomicBool>,
     worker: Option<JoinHandle<()>>,
@@ -104,17 +99,15 @@ impl Proxy {
         descriptor["socket_inode"] = json!(meta.ino());
         write_private(&descriptor_path, &serde_json::to_vec(&descriptor).unwrap());
 
-        let mode = Arc::new(AtomicU8::new(CURRENT));
         let log = Arc::new(Mutex::new(Vec::new()));
         let stop = Arc::new(AtomicBool::new(false));
-        let (mode_c, log_c, stop_c, real_c) =
-            (mode.clone(), log.clone(), stop.clone(), real.clone());
+        let (log_c, stop_c, real_c) = (log.clone(), stop.clone(), real.clone());
         let worker = std::thread::spawn(move || {
             while !stop_c.load(Ordering::SeqCst) {
                 match listener.accept() {
                     Ok((stream, _)) => {
-                        let (mode, log, real) = (mode_c.clone(), log_c.clone(), real_c.clone());
-                        std::thread::spawn(move || serve(stream, &mode, &log, &real));
+                        let (log, real) = (log_c.clone(), real_c.clone());
+                        std::thread::spawn(move || serve(stream, &log, &real));
                     }
                     Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
                         std::thread::sleep(Duration::from_millis(5));
@@ -124,7 +117,6 @@ impl Proxy {
             }
         });
         Self {
-            mode,
             log,
             stop,
             worker: Some(worker),
@@ -133,12 +125,6 @@ impl Proxy {
             descriptor_path,
             original_descriptor,
         }
-    }
-    fn set_mode(&self, mode: u8) {
-        self.mode.store(mode, Ordering::SeqCst);
-    }
-    fn clear(&self) {
-        self.log.lock().unwrap().clear();
     }
     fn seen(&self) -> Vec<Seen> {
         self.log.lock().unwrap().clone()
@@ -167,7 +153,7 @@ fn write_private(path: &Path, bytes: &[u8]) {
     fs::rename(&temporary, path).unwrap();
 }
 
-fn serve(mut client: UnixStream, mode: &AtomicU8, log: &Mutex<Vec<Seen>>, real: &Path) {
+fn serve(mut client: UnixStream, log: &Mutex<Vec<Seen>>, real: &Path) {
     client.set_nonblocking(false).unwrap();
     client
         .set_read_timeout(Some(Duration::from_secs(10)))
@@ -184,14 +170,9 @@ fn serve(mut client: UnixStream, mode: &AtomicU8, log: &Mutex<Vec<Seen>>, real: 
         .as_object()
         .is_some_and(|args| args.contains_key("full_bodies"));
     log.lock().unwrap().push(Seen {
-        kind: kind.clone(),
+        kind,
         full_bodies_field,
     });
-    let undecodable_by_old =
-        matches!(kind.as_str(), "capabilities" | "hook_parse_failure") || full_bodies_field;
-    if mode.load(Ordering::SeqCst) == OLD && undecodable_by_old {
-        return; // the old decoder cannot parse it: it closes without a reply
-    }
     let Ok(mut daemon) = UnixStream::connect(real) else {
         return;
     };
@@ -406,65 +387,12 @@ fn cli_against_this_daemon_sends_full_bodies_and_makes_one_history_call() {
     let kinds: Vec<&str> = seen.iter().map(|s| s.kind.as_str()).collect();
     assert_eq!(proxy.count("history"), 1, "{kinds:?}");
     assert_eq!(proxy.count("message"), 0, "no per-preview fetch: {kinds:?}");
-    assert_eq!(proxy.count("capabilities"), 1, "{kinds:?}");
+    assert_eq!(proxy.count("capabilities"), 0, "{kinds:?}");
     assert!(
         seen.iter()
             .any(|s| s.kind == "history" && s.full_bodies_field),
         "the capable daemon was asked for full bodies: {kinds:?}"
     );
-}
-
-/// Kills: sending `full_bodies` to a daemon that did not advertise it (its
-/// deny_unknown_fields decoder would close), skipping the per-preview fetch
-/// fallback, or the two paths rendering different bytes.
-#[test]
-fn cli_against_an_old_fixture_daemon_never_sends_full_bodies() {
-    let world = World::new();
-    let proxy = Proxy::interpose(&world.plugin.paths(), &world.plugin.root);
-    let current = world.read();
-    assert!(current.status.success(), "{}", text(&current.stderr));
-    assert_eq!(proxy.count("message"), 0);
-
-    proxy.clear();
-    proxy.set_mode(OLD);
-    let old = world.read();
-    assert!(old.status.success(), "{}", text(&old.stderr));
-    let seen = proxy.seen();
-    let kinds: Vec<&str> = seen.iter().map(|s| s.kind.as_str()).collect();
-    assert!(seen.iter().all(|s| !s.full_bodies_field), "{kinds:?}");
-    assert_eq!(proxy.count("history"), 1, "{kinds:?}");
-    assert_eq!(
-        proxy.count("message"),
-        3,
-        "one fetch per clipped preview: {kinds:?}"
-    );
-    // Priorities postdate the old daemon: it never shows `[pN]` rows, while the
-    // current daemon annotates each p0 delivery-row send exactly once and an
-    // explicit-ACK send not at all (its ACK line marks it: ht-yha.66).
-    // Everything else renders byte for byte the same.
-    let (old_out, current_out) = (text(&old.stdout), text(&current.stdout));
-    assert!(
-        !old_out.lines().any(|l| l.starts_with("[p")),
-        "no [pN] row from an old daemon: {old_out}"
-    );
-    let (p0_rows, rest): (Vec<&str>, Vec<&str>) =
-        current_out.lines().partition(|l| l.starts_with("[p0] "));
-    let p0_messages = 1; // the opener; the three long bodies are --require-ack sends
-    assert_eq!(p0_rows.len(), p0_messages, "{current_out}");
-    let mut ids: Vec<&str> = p0_rows.iter().map(|l| l["[p0] ".len()..].trim()).collect();
-    assert!(
-        ids.iter().all(|id| !id.is_empty() && !id.contains(' ')),
-        "{p0_rows:?}"
-    );
-    ids.sort_unstable();
-    ids.dedup();
-    assert_eq!(ids.len(), p0_messages, "one row per message: {p0_rows:?}");
-    assert_eq!(
-        old_out.lines().collect::<Vec<_>>(),
-        rest,
-        "remaining rendered lines identical"
-    );
-    assert_eq!(old.stderr, current.stderr);
 }
 
 /// Kills: a skewed daemon descriptor decoded or probed (a capability request,
@@ -480,9 +408,9 @@ fn skewed_protocol_version_still_yields_the_stop_then_ensure_report() {
     let software = "0.2.4";
     let mut skewed = published.clone();
     skewed["software_version"] = json!(software);
-    // Immediate previous wire contract (v1.0.x, protocol 8) against this protocol-9 CLI.
-    const OLD_PROTOCOL: u16 = 8;
-    assert_eq!(PROTOCOL_VERSION, 9);
+    // Immediate previous wire contract (protocol 9) against this protocol-10 CLI.
+    const OLD_PROTOCOL: u16 = 9;
+    assert_eq!(PROTOCOL_VERSION, 10);
     assert_eq!(OLD_PROTOCOL, PROTOCOL_VERSION - 1);
     skewed["protocol_version"] = json!(OLD_PROTOCOL);
     write_private(
@@ -614,7 +542,7 @@ fn old_protocol1_cli_gets_decodable_skew_replies() {
 /// waits out its budget on the refusal, or a decode error logged on either
 /// side. The control run proves the report is observable when advertised.
 #[test]
-fn hook_parse_failure_under_optimistic_sends_no_report_to_an_old_daemon() {
+fn hook_parse_failure_sends_one_report_to_this_daemon() {
     let world = World::new();
     let paths = world.plugin.paths();
     let proxy = Proxy::interpose(&paths, &world.plugin.root);
@@ -654,12 +582,6 @@ fn hook_parse_failure_under_optimistic_sends_no_report_to_an_old_daemon() {
     let log_path = daemon_log_path(&paths);
     let daemon_log = || fs::read_to_string(&log_path).unwrap_or_default();
 
-    proxy.set_mode(OLD);
-    let log_before = daemon_log();
-    assert!(
-        log_before.contains("harness manifest: off (HERDR_THREADS_OFFLINE=1)"),
-        "no manifest fetch can append to the compared log: {log_before}"
-    );
     let (output, elapsed) = run_hook();
     let stderr = text(&output.stderr);
     assert_eq!(output.status.code(), Some(0), "{stderr}");
@@ -672,11 +594,6 @@ fn hook_parse_failure_under_optimistic_sends_no_report_to_an_old_daemon() {
         elapsed < herdr_threads::cli::hook::TOOL_BUDGET,
         "within the normal hook time: {elapsed:?}"
     );
-    let kinds: Vec<String> = proxy.seen().into_iter().map(|s| s.kind).collect();
-    assert!(
-        !kinds.iter().any(|kind| kind == "hook_parse_failure"),
-        "{kinds:?}"
-    );
     assert!(!stderr.contains("budget expired"), "{stderr}");
     for banned in ["decode", "unknown variant", "unknown field"] {
         assert!(!stderr.contains(banned), "hook stderr: {stderr}");
@@ -686,18 +603,8 @@ fn hook_parse_failure_under_optimistic_sends_no_report_to_an_old_daemon() {
             daemon_log()
         );
     }
-    assert_eq!(
-        daemon_log(),
-        log_before,
-        "the old-daemon hook left the daemon log untouched"
-    );
-
-    // Control: the same hook against an advertising daemon does send one report.
-    proxy.clear();
-    proxy.set_mode(CURRENT);
-    let (output, _) = run_hook();
-    assert_eq!(output.status.code(), Some(0), "{}", text(&output.stderr));
     assert_eq!(proxy.count("hook_parse_failure"), 1, "{:?}", proxy.seen());
+    assert_eq!(proxy.count("capabilities"), 0, "{:?}", proxy.seen());
 }
 
 /// Fixture teardown must stop its detached daemon while routing files exist;

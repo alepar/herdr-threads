@@ -8,7 +8,10 @@ use crate::{
     protocol::{
         authority::{CallerClaim, CallerRole, Harness, PeerIdentity},
         commands::{CheckIn, CheckInMode, Command, CompleteInboxDelivery, LazyCompletionVia},
-        delivery::{DeliveryConfirm, DeliveryConfirmOutcome, DeliveryPull, DeliveryPullReply},
+        delivery::{
+            DeliveryConfirm, DeliveryConfirmOutcome, DeliveryPullReplyV2, DeliveryPullV2,
+            PresentationConsumer, PresentationRenderRequest,
+        },
         ids::*,
         results::{CommandResult, ErrorCode},
         time::{CallBudget, Clock, MonoInstant, UtcMillis},
@@ -269,15 +272,21 @@ fn complete(
 }
 
 fn offered(f: &Fixture, claim: &CallerClaim) -> Vec<MessageId> {
-    let command = Command::DeliveryPull(DeliveryPull {
+    let command = Command::DeliveryPullV2(DeliveryPullV2 {
+        defer_notice_settlement: false,
+        render: PresentationRenderRequest::Hook {
+            confirmable_selector: 0,
+            passive_selector: 0,
+        },
         claim: claim.clone(),
-        seen_attention_version: None,
+        consumer: PresentationConsumer::Hook,
+        presentation_lease: None,
         marker_prefix: vec![],
     });
     match f.service.handle(command, peer(), &budget()).unwrap() {
-        CommandResult::DeliveryPulled(DeliveryPullReply::Page(page)) => page.offered,
-        CommandResult::DeliveryPulled(
-            DeliveryPullReply::Refused { .. } | DeliveryPullReply::Unchanged { .. },
+        CommandResult::DeliveryPulledV2(DeliveryPullReplyV2::Page(page)) => page.offered,
+        CommandResult::DeliveryPulledV2(
+            DeliveryPullReplyV2::Refused { .. } | DeliveryPullReplyV2::Unchanged { .. },
         ) => vec![],
         other => panic!("unexpected {other:?}"),
     }

@@ -33,21 +33,10 @@ struct Fixture {
 }
 struct Client {
     service: DomainService,
-    supported: bool,
-    omit_creation_policy: bool,
-    /// Exact discovery reply for scoped mixed-capability peer controls.
-    capability_override: Option<Vec<String>>,
     lose: Mutex<Option<&'static str>>,
     calls: Mutex<Vec<Command>>,
 }
 impl LocalClient for Client {
-    fn supports_capability(&self, name: &str, _: &CallBudget) -> bool {
-        if let Some(capabilities) = &self.capability_override {
-            capabilities.iter().any(|candidate| candidate == name)
-        } else {
-            self.supported && herdr_threads::protocol::capabilities::ADVERTISED.contains(&name)
-        }
-    }
     fn call_with_output(
         &self,
         command: Command,
@@ -63,20 +52,10 @@ impl LocalClient for Client {
         }
         if matches!(command, Command::Capabilities) {
             return Ok(CommandResult::Capabilities(CapabilityList {
-                capabilities: if let Some(capabilities) = &self.capability_override {
-                    capabilities.clone()
-                } else if self.supported {
-                    herdr_threads::protocol::capabilities::ADVERTISED
-                        .iter()
-                        .filter(|name| {
-                            !self.omit_creation_policy
-                                || **name != "direct_threads.ensure_creation_policy_v1"
-                        })
-                        .map(|name| (*name).into())
-                        .collect()
-                } else {
-                    vec![]
-                },
+                capabilities: herdr_threads::protocol::capabilities::ADVERTISED
+                    .iter()
+                    .map(|name| (*name).into())
+                    .collect(),
             }));
         }
         let phase = match &command {
@@ -167,9 +146,6 @@ impl Fixture {
             db,
             client: Client {
                 service,
-                supported: true,
-                omit_creation_policy: false,
-                capability_override: None,
                 lose: Mutex::new(None),
                 calls: Mutex::new(vec![]),
             },
@@ -242,17 +218,9 @@ impl Write for LostOutput {
 }
 
 #[test]
-fn modern_ordinary_direct_send_with_receipt_capability_commits_exact_ordinary_body() {
-    use herdr_threads::protocol::{
-        capabilities::{DIRECT_THREADS_V1, ENSURE_CREATION_POLICY_V1, SEND_TIME_RECEIPTS_V1},
-        commands::{DeliveryMode, InvitationConfirmation},
-    };
-    let mut f = Fixture::new(false);
-    f.client.capability_override = Some(vec![
-        DIRECT_THREADS_V1.into(),
-        ENSURE_CREATION_POLICY_V1.into(),
-        SEND_TIME_RECEIPTS_V1.into(),
-    ]);
+fn modern_ordinary_direct_send_commits_exact_ordinary_body() {
+    use herdr_threads::protocol::commands::{DeliveryMode, InvitationConfirmation};
+    let f = Fixture::new(false);
     let mut output = Vec::new();
     f.run(
         &[
@@ -314,51 +282,35 @@ fn modern_ordinary_direct_send_with_receipt_capability_commits_exact_ordinary_bo
 // and freezes the priority, omitting the delivery mode.
 #[test]
 fn priority_direct_send_freezes_the_priority_and_the_selection_policy() {
-    use herdr_threads::protocol::{
-        capabilities::{
-            DIRECT_AUTO_JOIN_V1, DIRECT_THREADS_V1, ENSURE_CREATION_POLICY_V1, SEND_PRIORITY_V1,
-        },
-        commands::{DeliveryMode, InvitationConfirmation},
-    };
-    for with_auto_join in [false, true] {
-        let mut f = Fixture::new(false);
-        let mut capabilities = vec![
-            DIRECT_THREADS_V1.to_owned(),
-            ENSURE_CREATION_POLICY_V1.into(),
-            SEND_PRIORITY_V1.into(),
-        ];
-        if with_auto_join {
-            capabilities.push(DIRECT_AUTO_JOIN_V1.into());
-        }
-        f.client.capability_override = Some(capabilities);
-        *f.client.lose.lock().unwrap() = Some("before_send");
-        let result = f.run(
-            &["send", "--seat", "seat-b", "--body", "p3", "-p", "3"],
-            &mut Vec::new(),
-        );
-        assert!(
-            result.is_err(),
-            "the injected loss keeps the intent pending"
-        );
-        let calls = f.client.calls.lock().unwrap();
-        assert!(calls.iter().any(|command| matches!(command,
-            Command::EnsureDirectThread(ensure) if ensure.creation_policy.as_ref().is_some_and(|policy|
-                policy.confirmation == InvitationConfirmation::Lazy && policy.deadline_millis.is_none())
-        )));
-        let sends = calls
-            .iter()
-            .filter_map(|command| match command {
-                Command::SendMessage(send) => Some(send),
-                _ => None,
-            })
-            .collect::<Vec<_>>();
-        assert_eq!(sends.len(), 1);
-        assert_eq!(sends[0].priority.map(|p| p.get()), Some(3));
-        assert_eq!(sends[0].delivery_mode, DeliveryMode::Ordinary);
-        let json = serde_json::to_value(sends[0]).unwrap();
-        assert!(json.get("delivery_mode").is_none(), "{json}");
-        assert_eq!(json["priority"], 3);
-    }
+    use herdr_threads::protocol::commands::{DeliveryMode, InvitationConfirmation};
+    let f = Fixture::new(false);
+    *f.client.lose.lock().unwrap() = Some("before_send");
+    let result = f.run(
+        &["send", "--seat", "seat-b", "--body", "p3", "-p", "3"],
+        &mut Vec::new(),
+    );
+    assert!(
+        result.is_err(),
+        "the injected loss keeps the intent pending"
+    );
+    let calls = f.client.calls.lock().unwrap();
+    assert!(calls.iter().any(|command| matches!(command,
+        Command::EnsureDirectThread(ensure) if ensure.creation_policy.as_ref().is_some_and(|policy|
+            policy.confirmation == InvitationConfirmation::Lazy && policy.deadline_millis.is_none())
+    )));
+    let sends = calls
+        .iter()
+        .filter_map(|command| match command {
+            Command::SendMessage(send) => Some(send),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(sends.len(), 1);
+    assert_eq!(sends[0].priority.map(|p| p.get()), Some(3));
+    assert_eq!(sends[0].delivery_mode, DeliveryMode::Ordinary);
+    let json = serde_json::to_value(sends[0]).unwrap();
+    assert!(json.get("delivery_mode").is_none(), "{json}");
+    assert_eq!(json["priority"], 3);
 }
 
 fn record_historical_direct_receipt_control(
@@ -420,17 +372,10 @@ fn record_historical_direct_receipt_control(
 }
 
 #[test]
-fn pending_historical_ordinary_direct_retry_requires_receipts_without_rewriting_original() {
-    use herdr_threads::{
-        cli::journal::SemanticMutation,
-        protocol::{
-            capabilities::{DIRECT_THREADS_V1, ENSURE_CREATION_POLICY_V1},
-            commands::DeliveryMode,
-            results::ErrorCode,
-        },
-    };
+fn pending_historical_ordinary_direct_retry_preserves_original_and_executes() {
+    use herdr_threads::{cli::journal::SemanticMutation, protocol::commands::DeliveryMode};
     use sha2::{Digest, Sha256};
-    let mut f = Fixture::new(false);
+    let f = Fixture::new(false);
     let reference =
         record_historical_direct_receipt_control(&f, DeliveryMode::Ordinary, "retained ordinary");
     let original = f.journal.load(&reference).unwrap();
@@ -443,56 +388,7 @@ fn pending_historical_ordinary_direct_retry_requires_receipts_without_rewriting_
         original.header.semantic_digest,
         format!("{:x}", Sha256::digest(&original_bytes))
     );
-    let intent_path = std::fs::read_dir(f.root.join("intents"))
-        .unwrap()
-        .map(|entry| entry.unwrap().path())
-        .find(|path| path.extension().is_some_and(|ext| ext == "intent"))
-        .unwrap();
-    let stored_original = std::fs::read(&intent_path).unwrap();
-    let before = [
-        f.count("direct_threads"),
-        f.count("invitations"),
-        f.count("messages"),
-        f.count("operations"),
-        f.count("send_preparations"),
-        f.count("prepared_recipients"),
-    ];
-    f.client.capability_override = Some(vec![
-        DIRECT_THREADS_V1.into(),
-        ENSURE_CREATION_POLICY_V1.into(),
-    ]);
-    let result = f.run(&["retry", &reference.recovery_ref()], &mut Vec::new());
-    assert!(
-        matches!(result, Err(RunError::Api(ref error)) if error.code == ErrorCode::Unsupported),
-        "pending historical ordinary retry must refuse before additional effects: {result:?}"
-    );
-    assert_eq!(
-        [
-            f.count("direct_threads"),
-            f.count("invitations"),
-            f.count("messages"),
-            f.count("operations"),
-            f.count("send_preparations"),
-            f.count("prepared_recipients")
-        ],
-        before
-    );
-    assert!(matches!(
-        f.client.calls.lock().unwrap().as_slice(),
-        [Command::Capabilities]
-    ));
-    assert_eq!(std::fs::read(&intent_path).unwrap(), stored_original);
-    let retained = f.journal.load(&reference).unwrap();
-    assert_eq!(
-        serde_json::to_vec(&retained.semantic).unwrap(),
-        original_bytes
-    );
-    assert_eq!(retained.semantic, original.semantic);
-    assert_eq!(
-        retained.header.semantic_digest,
-        original.header.semantic_digest
-    );
-    let SemanticMutation::Frozen { claim, mutation } = &retained.semantic else {
+    let SemanticMutation::Frozen { claim, mutation } = &original.semantic else {
         panic!("historical frozen claim");
     };
     let SemanticMutation::DirectSend(plan) = mutation.as_ref() else {
@@ -501,8 +397,6 @@ fn pending_historical_ordinary_direct_retry_requires_receipts_without_rewriting_
     assert!(plan.creation_policy.is_none());
     assert_eq!(claim, original.semantic.frozen_claim().unwrap());
 
-    // The same immutable historical original remains executable on a capable peer.
-    f.client.capability_override = None;
     f.client.calls.lock().unwrap().clear();
     f.run(&["retry", &reference.recovery_ref()], &mut Vec::new())
         .unwrap();
@@ -533,15 +427,11 @@ fn pending_historical_ordinary_direct_retry_requires_receipts_without_rewriting_
 }
 
 #[test]
-fn historical_lazy_direct_retry_is_exempt_from_receipt_capability() {
-    use herdr_threads::protocol::{
-        capabilities::{DIRECT_THREADS_V1, LAZY_SEND},
-        commands::DeliveryMode,
-    };
-    let mut f = Fixture::new(false);
+fn historical_lazy_direct_retry_executes_with_no_creation_policy() {
+    use herdr_threads::protocol::commands::DeliveryMode;
+    let f = Fixture::new(false);
     let reference =
         record_historical_direct_receipt_control(&f, DeliveryMode::Lazy, "retained lazy");
-    f.client.capability_override = Some(vec![DIRECT_THREADS_V1.into(), LAZY_SEND.into()]);
     f.run(&["retry", &reference.recovery_ref()], &mut Vec::new())
         .unwrap();
     assert!(
@@ -561,13 +451,10 @@ fn historical_lazy_direct_retry_is_exempt_from_receipt_capability() {
 }
 
 #[test]
-fn committed_direct_ordinary_output_retry_does_not_require_receipt_capability() {
-    use herdr_threads::protocol::{
-        capabilities::{DIRECT_THREADS_V1, ENSURE_CREATION_POLICY_V1},
-        commands::DeliveryMode,
-    };
+fn committed_direct_ordinary_output_retry_replays_cleanly() {
+    use herdr_threads::protocol::commands::DeliveryMode;
     for historical in [false, true] {
-        let mut f = Fixture::new(false);
+        let f = Fixture::new(false);
         let result = if historical {
             let reference = record_historical_direct_receipt_control(
                 &f,
@@ -614,10 +501,6 @@ fn committed_direct_ordinary_output_retry_does_not_require_receipt_capability() 
                 |row| row.get(0),
             )
             .unwrap();
-        f.client.capability_override = Some(vec![
-            DIRECT_THREADS_V1.into(),
-            ENSURE_CREATION_POLICY_V1.into(),
-        ]);
         f.client.calls.lock().unwrap().clear();
         let mut output = Vec::new();
         f.run(&["retry", &recovery], &mut output).unwrap();
@@ -652,35 +535,6 @@ fn committed_direct_ordinary_output_retry_does_not_require_receipt_capability() 
             }
         }
     }
-}
-
-#[test]
-fn unsupported_daemon_refuses_before_compound_and_pair_effects() {
-    let mut f = Fixture::new(false);
-    f.client.supported = false;
-    let error = f
-        .run(
-            &["send", "--seat", "seat-b", "--body", "hello"],
-            &mut vec![],
-        )
-        .unwrap_err();
-    assert!(format!("{error:?}").contains("Unsupported"));
-    assert!(
-        f.journal
-            .page(&Default::default())
-            .unwrap()
-            .items
-            .is_empty()
-    );
-    assert_eq!(f.count("direct_threads"), 0);
-    assert!(
-        !f.client
-            .calls
-            .lock()
-            .unwrap()
-            .iter()
-            .any(|c| matches!(c, Command::EnsureDirectThread(_) | Command::SendMessage(_)))
-    );
 }
 
 #[test]
@@ -1555,38 +1409,6 @@ fn public_completed_retry_missing_endpoint_retains_files_and_one_frozen_hint() {
             );
         }
     }
-}
-
-#[test]
-fn old_direct_peer_with_lazy_support_refuses_creation_policy_before_any_effect() {
-    let mut f = Fixture::new(false);
-    f.client.omit_creation_policy = true;
-    let result = f.run(
-        &["send", "--seat", "seat-b", "--body", "hello"],
-        &mut vec![],
-    );
-    assert!(
-        matches!(result, Err(RunError::Api(ref e)) if e.code == herdr_threads::protocol::results::ErrorCode::Unsupported),
-        "old direct peer unexpectedly accepted modern creation policy: {result:?}"
-    );
-    assert!(
-        f.journal
-            .page(&Default::default())
-            .unwrap()
-            .items
-            .is_empty()
-    );
-    assert_eq!(f.count("direct_threads"), 0);
-    assert_eq!(f.count("invitations"), 0);
-    assert_eq!(f.count("messages"), 0);
-    assert!(
-        !f.client
-            .calls
-            .lock()
-            .unwrap()
-            .iter()
-            .any(|c| matches!(c, Command::EnsureDirectThread(_) | Command::SendMessage(_)))
-    );
 }
 
 // ht-yha.6: a direct send needs no invitation:

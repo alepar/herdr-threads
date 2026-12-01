@@ -4,7 +4,6 @@ use herdr_threads::{
     harness::context::ContextJournal,
     ports::LocalClient,
     protocol::{
-        capabilities::MESSAGE_DELIVERY_MODES,
         commands::{Command, DeliveryMode},
         ids::{MessageId, ThreadId},
         output::{OutputSpec, encode_selected},
@@ -56,14 +55,12 @@ fn page<T>(items: Vec<T>) -> Page<T> {
     }
 }
 struct Client {
-    advertised: bool,
     count: u64,
     calls: Mutex<Vec<Command>>,
 }
 impl Client {
-    fn new(advertised: bool, count: u64) -> Self {
+    fn new(count: u64) -> Self {
         Self {
-            advertised,
             count,
             calls: Mutex::new(vec![]),
         }
@@ -108,13 +105,9 @@ impl Client {
     }
 }
 impl LocalClient for Client {
-    fn supports_capability(&self, name: &str, _: &CallBudget) -> bool {
-        self.advertised && name == MESSAGE_DELIVERY_MODES
-    }
     fn call(&self, command: Command, _: &CallBudget) -> Result<CommandResult, ApiError> {
         self.calls.lock().unwrap().push(command.clone());
         if let Command::MessageDeliveryModes(q) = command {
-            assert!(self.advertised, "old daemon received new command");
             assert!(
                 q.with_priority,
                 "every current client asks for the priority"
@@ -205,7 +198,7 @@ fn lazy_markers_history_body_search_use_canonical_metadata() {
         vec!["body", "msg-2"],
         vec!["search", "body"],
     ] {
-        let client = Client::new(true, 2);
+        let client = Client::new(2);
         let (text, _) = run(&argv, &client);
         assert!(text.contains("[p0] msg-2"), "{text}");
         assert!(
@@ -223,7 +216,7 @@ fn priority_markers_mark_every_non_default_priority() {
         vec!["body", "msg-2"],
         vec!["search", "body"],
     ] {
-        let client = Client::new(true, 3);
+        let client = Client::new(3);
         let (text, _) = run(&argv, &client);
         assert!(text.contains("[p0] msg-2\n"), "{text}");
         assert!(
@@ -247,7 +240,7 @@ fn priority_markers_mark_every_non_default_priority() {
             "{queries:?}"
         );
     }
-    let client = Client::new(true, 3);
+    let client = Client::new(3);
     let (text, _) = run(&["read", "t"], &client);
     assert!(text.starts_with("[p0] msg-2\n[p5] msg-3\n"), "{text}");
 }
@@ -260,7 +253,7 @@ fn priority_markers_skip_recorded_ordinary_messages() {
         vec!["body", "msg-4"],
         vec!["search", "body"],
     ] {
-        let client = Client::new(true, 4);
+        let client = Client::new(4);
         let (text, _) = run(&argv, &client);
         assert!(!text.contains("] msg-4\n"), "{argv:?}: {text}");
         assert!(text.contains("canonical passive body"), "{text}");
@@ -280,7 +273,7 @@ fn priority_markers_skip_recorded_ordinary_messages() {
 }
 #[test]
 fn lazy_markers_lookup_only_selected_ids_at_most100() {
-    let client = Client::new(true, 205);
+    let client = Client::new(205);
     let (text, _) = run(&["read", "t", "--max-bytes", "32768"], &client);
     assert!(text.contains("[p5] msg-3\n"), "{text}");
     let calls = client.calls.lock().unwrap();
@@ -303,27 +296,8 @@ fn lazy_markers_lookup_only_selected_ids_at_most100() {
     );
 }
 #[test]
-fn lazy_markers_old_daemon_readonly_fallback() {
-    for argv in [
-        vec!["read", "t"],
-        vec!["body", "msg-2"],
-        vec!["search", "body"],
-    ] {
-        let client = Client::new(false, 2);
-        let parsed =
-            parse_argv(std::iter::once("herdr-threads").chain(argv.iter().copied())).unwrap();
-        let herdr_threads::cli::commands::CliAction::Wire(command) = parsed.action else {
-            panic!()
-        };
-        let expected = encode_selected(&client.result(&command), &parsed.output).unwrap();
-        let (text, _) = run(&argv, &client);
-        assert_eq!(text.as_bytes(), expected);
-        assert_eq!(client.calls.lock().unwrap().len(), 1);
-    }
-}
-#[test]
 fn lazy_markers_read_does_not_settle_or_queue_summary_work() {
-    let client = Client::new(true, 2);
+    let client = Client::new(2);
     run(&["read", "t"], &client);
     let calls = client.calls.lock().unwrap();
     assert!(
@@ -340,7 +314,7 @@ fn lazy_markers_read_does_not_settle_or_queue_summary_work() {
 }
 #[test]
 fn lazy_markers_structured_v1_unchanged() {
-    let client = Client::new(true, 2);
+    let client = Client::new(2);
     let (text, spec) = run(&["--json", "read", "t"], &client);
     let call = client.calls.lock().unwrap()[0].clone();
     assert_eq!(
@@ -355,9 +329,6 @@ struct StoreClient {
     calls: Mutex<Vec<Command>>,
 }
 impl LocalClient for StoreClient {
-    fn supports_capability(&self, name: &str, _: &CallBudget) -> bool {
-        name == MESSAGE_DELIVERY_MODES
-    }
     fn call(&self, command: Command, budget: &CallBudget) -> Result<CommandResult, ApiError> {
         self.call_with_output(command, &OutputSpec::default(), budget)
     }
@@ -580,9 +551,6 @@ struct BoundedBody {
     body: String,
 }
 impl LocalClient for BoundedBody {
-    fn supports_capability(&self, name: &str, _: &CallBudget) -> bool {
-        name == MESSAGE_DELIVERY_MODES
-    }
     fn call(&self, command: Command, budget: &CallBudget) -> Result<CommandResult, ApiError> {
         self.call_with_output(command, &OutputSpec::default(), budget)
     }
@@ -712,9 +680,6 @@ struct BoundedP0Body {
     body: String,
 }
 impl LocalClient for BoundedP0Body {
-    fn supports_capability(&self, name: &str, _: &CallBudget) -> bool {
-        name == MESSAGE_DELIVERY_MODES
-    }
     fn call(&self, command: Command, budget: &CallBudget) -> Result<CommandResult, ApiError> {
         self.call_with_output(command, &OutputSpec::default(), budget)
     }
@@ -837,9 +802,6 @@ struct BoundedP0History {
     preview: String,
 }
 impl LocalClient for BoundedP0History {
-    fn supports_capability(&self, name: &str, _: &CallBudget) -> bool {
-        name == MESSAGE_DELIVERY_MODES
-    }
     fn call(&self, command: Command, budget: &CallBudget) -> Result<CommandResult, ApiError> {
         self.call_with_output(command, &OutputSpec::default(), budget)
     }
@@ -966,7 +928,7 @@ fn lazy_markers_human_selected_body_and_search_are_canonical() {
         vec!["--human", "body", "msg-2"],
         vec!["--human", "search", "body"],
     ] {
-        let client = Client::new(true, 2);
+        let client = Client::new(2);
         let (text, _) = run(&argv, &client);
         assert!(text.starts_with("[p0] msg-2\n"));
         assert!(text.contains("canonical passive body"));
@@ -1002,7 +964,7 @@ impl LocalClient for UnavailableModes {
 fn lazy_markers_advertised_but_unsupported_readonly_fallback() {
     let client = UnavailableModes {
         error: herdr_threads::protocol::results::ErrorCode::Unsupported,
-        client: Client::new(true, 2),
+        client: Client::new(2),
         metadata_calls: Mutex::new(0),
     };
     let (text, spec) = run(&["read", "t"], &client);
@@ -1024,7 +986,7 @@ fn lazy_markers_advertised_metadata_errors_are_not_downgraded() {
     ] {
         let client = UnavailableModes {
             error: error.clone(),
-            client: Client::new(true, 2),
+            client: Client::new(2),
             metadata_calls: Mutex::new(0),
         };
         let result = execute(&["read", "t"], &client).unwrap_err();
@@ -1035,7 +997,7 @@ fn lazy_markers_advertised_metadata_errors_are_not_downgraded() {
 
 #[test]
 fn lazy_markers_advertised_ordinary_only_page_keeps_exact_bytes() {
-    let client = Client::new(true, 1);
+    let client = Client::new(1);
     let (text, spec) = run(&["read", "t"], &client);
     let calls = client.calls.lock().unwrap();
     assert_eq!(

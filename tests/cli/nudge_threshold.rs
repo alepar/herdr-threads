@@ -33,9 +33,6 @@ struct Client {
     wake: std::sync::Mutex<Option<crate::protocol::results::WakeBlock>>,
 }
 impl LocalClient for Client {
-    fn supports_capability(&self, name: &str, _: &crate::protocol::time::CallBudget) -> bool {
-        name == crate::protocol::capabilities::WAKE_STATUS_V1 && self.wake.lock().unwrap().is_some()
-    }
     fn call_with_output(
         &self,
         command: Command,
@@ -214,11 +211,11 @@ impl Fixture {
     fn commands(&self) -> Vec<Command> {
         self.client.calls.lock().unwrap().clone()
     }
-    /// Commands other than the claim-proving seat inspection.
+    /// Commands other than the claim-proving seat inspection and M12 wake-status read.
     fn mutating_or_reading(&self) -> Vec<Command> {
         self.commands()
             .into_iter()
-            .filter(|c| !matches!(c, Command::SeatInspect(_)))
+            .filter(|c| !matches!(c, Command::SeatInspect(_) | Command::WakeStatus(_)))
             .collect()
     }
 }

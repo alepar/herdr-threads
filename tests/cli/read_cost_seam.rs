@@ -319,7 +319,7 @@ impl Invocation {
         let mut out = Vec::new();
         render_history_with(
             client,
-            self.fake.capabilities().supports(HISTORY_FULL_BODIES),
+            true,
             query,
             &parsed.output,
             &mut cache,

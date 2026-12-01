@@ -637,15 +637,9 @@ impl Rig {
         let response: WireResponse =
             serde_json::from_slice(&activation_read(&mut socket).unwrap()).unwrap();
         assert!(response.correlates_to(&request, request.expected_boot.as_deref()));
-        let Ok(CommandResult::Capabilities(list)) = response.result else {
+        let Ok(CommandResult::Capabilities(_)) = response.result else {
             panic!("actual elected Capabilities route refused before activation setup");
         };
-        assert!(
-            list.capabilities.iter().any(|name| {
-                name == herdr_threads::protocol::capabilities::DELIVERY_PRESENTATION_V2
-            }),
-            "actual elected Capabilities must advertise presentation V2 before activation setup"
-        );
     }
 
     fn stop_daemon(&mut self) {
@@ -2439,22 +2433,6 @@ fn activation_owner(relay: &ActivationRelay) -> String {
 
 fn activation_owner_from(relay: &ActivationRelay, start: usize) -> String {
     let log: Vec<_> = relay.snapshot().into_iter().skip(start).collect();
-    let capabilities = log
-        .iter()
-        .find(|entry| entry.request["command"]["kind"] == "capabilities" && entry.reply.is_some())
-        .expect("the watch child must discover capabilities");
-    let response: herdr_threads::protocol::wire::WireResponse =
-        serde_json::from_value(capabilities.reply.clone().unwrap()).unwrap();
-    let Ok(herdr_threads::protocol::results::CommandResult::Capabilities(list)) = response.result
-    else {
-        panic!("real capability route refused")
-    };
-    assert!(
-        list.capabilities.iter().any(|name| {
-            name == herdr_threads::protocol::capabilities::DELIVERY_PRESENTATION_V2
-        }),
-        "elected daemon must advertise presentation V2 before activation proof"
-    );
     let accepted = log
         .iter()
         .find(|entry| entry.request.get("watch").is_some())

@@ -22,9 +22,9 @@ use crate::{
         commands::Command,
         delivery::{
             DeliveryConfirm, DeliveryConfirmOutcome, DeliveryPresentationConfirmV2,
-            DeliveryPresentationConfirmationV2, DeliveryPull, DeliveryPullReply,
-            DeliveryPullReplyV2, DeliveryPullV2, DeliveryRefusalReason, PresentationConsumer,
-            PresentationControlStampV2, PresentationRenderRequest, PresentationRenderSelection,
+            DeliveryPresentationConfirmationV2, DeliveryPullReplyV2, DeliveryPullV2,
+            DeliveryRefusalReason, PresentationConsumer, PresentationControlStampV2,
+            PresentationRenderRequest, PresentationRenderSelection,
         },
         ids::{MessageId, OperationId},
         results::CommandResult,
@@ -676,7 +676,6 @@ fn run_step_with_completion(context: &HookStepContext<'_>, runtime: &Runtime) ->
     }
 }
 
-const PRESENTATION_V2: &str = "delivery.presentation_v2";
 // State and optional probation record <=4096 each; six <=128 claim fields
 // cost <=2048 escaped bytes (five graphic IDs, one ASCII instance String).
 // Three64hex digests, optional32hex token, <=32 canonical decimal epoch stamps
@@ -803,9 +802,6 @@ fn complete_step(payload: &[u8], daemon: &dyn HookStepDaemon, state_dir: &Path, 
         return;
     }
     if let Some(token) = completion.presentation_token.as_ref() {
-        if !daemon.supports_capability(PRESENTATION_V2) {
-            return;
-        }
         let reply = daemon.call(Command::DeliveryPresentationConfirmV2(
             DeliveryPresentationConfirmV2 {
                 claim: completion.claim.clone(),
@@ -1014,13 +1010,6 @@ impl Step<'_> {
         scan
     }
 
-    /// Prune old state files when this call creates the conversation's file.
-    fn prune_if_new(&self, existed: bool) {
-        if !existed && self.in_time() {
-            prune_conversation_states(self.state_dir, &self.state_path, self.runtime.now_ms);
-        }
-    }
-
     fn pre_invocation(&self) -> Vec<u8> {
         let Some((daemon, claim)) = self.daemon() else {
             return Vec::new();
@@ -1055,133 +1044,45 @@ impl Step<'_> {
             }
             return Vec::new();
         }
-        // Capability discovery precedes every V2 progress/token operation. Old
-        // daemons retain the old pull bytes and historical local-hint semantics.
-        let modern = daemon.supports_capability(PRESENTATION_V2);
         // Freeze both preferences before the request. Replay may echo another
         // still-supported frozen selector; never reread local state to encode it.
-        let mut frozen_record = modern.then(|| self.downgrade());
-        if let Some(record) = frozen_record.as_mut()
-            && record.probation
+        let mut record = self.downgrade();
+        if record.probation
             && record
                 .probation_at
                 .is_none_or(|at| self.runtime.now_ms >= at.saturating_add(PROBATION_AFTER_MS))
         {
             let reason = record.reason.clone().unwrap_or_else(|| "misses".to_owned());
             record.downgrade(&reason, self.runtime.now_ms);
-            save_downgrade(self.state_dir, record);
+            save_downgrade(self.state_dir, &record);
         }
-        let confirmable_step = frozen_record
-            .as_ref()
-            .map(|record| record.step(self.runtime.now_ms))
-            .unwrap_or(InjectionStep::SystemMessage);
-        let passive_step = if frozen_record
-            .as_ref()
-            .is_some_and(|record| record.downgraded_at.is_some())
-        {
+        let confirmable_step = record.step(self.runtime.now_ms);
+        let passive_step = if record.downgraded_at.is_some() {
             InjectionStep::UserMessage
         } else {
             InjectionStep::SystemMessage
         };
-        let mut selected_step = None;
-        let mut expected_output_bytes = None;
-        let mut emitted_controls = Vec::new();
-        let (reply, presentation_token) = if modern {
-            match daemon.call(Command::DeliveryPullV2(DeliveryPullV2 {
-                defer_notice_settlement: false,
-                claim: claim.clone(),
-                consumer: PresentationConsumer::Hook,
-                render: PresentationRenderRequest::Hook {
-                    confirmable_selector: confirmable_step.presentation_selector(),
-                    passive_selector: passive_step.presentation_selector(),
-                },
-                presentation_lease: None,
-                marker_prefix: self.context.command_prefix.clone(),
-            })) {
-                Ok(CommandResult::DeliveryPulledV2(DeliveryPullReplyV2::Page(page))) => {
-                    let PresentationRenderSelection::Hook { selector } = page.render else {
-                        *self.diagnostic.borrow_mut() = Some("presentation codec mismatch".into());
-                        return Vec::new();
-                    };
-                    let Some(step) = InjectionStep::from_presentation_selector(selector) else {
-                        *self.diagnostic.borrow_mut() = Some("presentation codec mismatch".into());
-                        return Vec::new();
-                    };
-                    if page.items.len() > MAX_TRACKED
-                        || (page.presentation_token.is_none()
-                            && page.items.iter().any(|item| {
-                                !matches!(
-                                    item,
-                                    crate::protocol::delivery::PresentationItemV2::Message { .. }
-                                )
-                            }))
-                        || page.output_bytes > 65_536
-                        || crate::delivery::presentation::emitted_controls(&page.items)
-                            != page.emitted_controls
-                        || crate::delivery::presentation::presentation_hook_text(&page.items)
-                            != page.text
-                        || page.emitted_controls.iter().any(|stamp| match stamp {
-                            PresentationControlStampV2::Attention { epoch, .. }
-                            | PresentationControlStampV2::Cleared { epoch, .. } => {
-                                decimal_epoch(epoch).is_none()
-                            }
-                        })
-                    {
-                        *self.diagnostic.borrow_mut() = Some("presentation codec mismatch".into());
-                        return Vec::new();
-                    }
-                    if page.items.is_empty() && page.text.is_empty() && page.output_bytes == 0 {
-                        if existed && state.injected != injected_before {
-                            state.save(&self.state_path);
-                        }
-                        return Vec::new(); // obsolete-empty replay is not an emitted control
-                    }
-                    selected_step = Some(step);
-                    expected_output_bytes = Some(page.output_bytes);
-                    emitted_controls = page.emitted_controls;
-                    let token = page.presentation_token;
-                    (
-                        DeliveryPullReply::Page(crate::protocol::delivery::DeliveryPage {
-                            attention_version: page.attention_version,
-                            text: page.text,
-                            offered: page.offered,
-                            truncated: page.truncated,
-                            more: page.more,
-                        }),
-                        token,
-                    )
+        let reply = match daemon.call(Command::DeliveryPullV2(DeliveryPullV2 {
+            defer_notice_settlement: false,
+            claim: claim.clone(),
+            consumer: PresentationConsumer::Hook,
+            render: PresentationRenderRequest::Hook {
+                confirmable_selector: confirmable_step.presentation_selector(),
+                passive_selector: passive_step.presentation_selector(),
+            },
+            presentation_lease: None,
+            marker_prefix: self.context.command_prefix.clone(),
+        })) {
+            Ok(CommandResult::DeliveryPulledV2(reply)) => reply,
+            _ => {
+                if existed && state.injected != injected_before {
+                    state.save(&self.state_path);
                 }
-                Ok(CommandResult::DeliveryPulledV2(DeliveryPullReplyV2::Unchanged {
-                    attention_version,
-                })) => (DeliveryPullReply::Unchanged { attention_version }, None),
-                Ok(CommandResult::DeliveryPulledV2(DeliveryPullReplyV2::Refused { reason })) => {
-                    (DeliveryPullReply::Refused { reason }, None)
-                }
-                _ => {
-                    if existed && state.injected != injected_before {
-                        state.save(&self.state_path);
-                    }
-                    return Vec::new();
-                }
-            }
-        } else {
-            let reply = daemon.call(Command::DeliveryPull(DeliveryPull {
-                claim: claim.clone(),
-                seen_attention_version: state.seen_attention_version,
-                marker_prefix: self.context.command_prefix.clone(),
-            }));
-            match reply {
-                Ok(CommandResult::DeliveryPulled(reply)) => (reply, None),
-                _ => {
-                    if existed {
-                        state.save(&self.state_path);
-                    }
-                    return Vec::new();
-                }
+                return Vec::new();
             }
         };
         match reply {
-            DeliveryPullReply::Refused { reason } => {
+            DeliveryPullReplyV2::Refused { reason } => {
                 if reason == DeliveryRefusalReason::SessionMismatch {
                     let _ = std::fs::remove_file(&self.state_path);
                 } else if existed {
@@ -1189,25 +1090,54 @@ impl Step<'_> {
                 }
                 Vec::new()
             }
-            DeliveryPullReply::Unchanged { attention_version } => {
-                if modern {
+            DeliveryPullReplyV2::Unchanged { .. } => {
+                if existed && state.injected != injected_before {
+                    state.save(&self.state_path);
+                }
+                Vec::new()
+            }
+            DeliveryPullReplyV2::Page(page) => {
+                let PresentationRenderSelection::Hook { selector } = page.render else {
+                    *self.diagnostic.borrow_mut() = Some("presentation codec mismatch".into());
+                    return Vec::new();
+                };
+                let Some(step) = InjectionStep::from_presentation_selector(selector) else {
+                    *self.diagnostic.borrow_mut() = Some("presentation codec mismatch".into());
+                    return Vec::new();
+                };
+                if page.items.len() > MAX_TRACKED
+                    || (page.presentation_token.is_none()
+                        && page.items.iter().any(|item| {
+                            !matches!(
+                                item,
+                                crate::protocol::delivery::PresentationItemV2::Message { .. }
+                            )
+                        }))
+                    || page.output_bytes > 65_536
+                    || crate::delivery::presentation::emitted_controls(&page.items)
+                        != page.emitted_controls
+                    || crate::delivery::presentation::presentation_hook_text(&page.items)
+                        != page.text
+                    || page.emitted_controls.iter().any(|stamp| match stamp {
+                        PresentationControlStampV2::Attention { epoch, .. }
+                        | PresentationControlStampV2::Cleared { epoch, .. } => {
+                            decimal_epoch(epoch).is_none()
+                        }
+                    })
+                {
+                    *self.diagnostic.borrow_mut() = Some("presentation codec mismatch".into());
+                    return Vec::new();
+                }
+                if page.items.is_empty() && page.text.is_empty() && page.output_bytes == 0 {
                     if existed && state.injected != injected_before {
                         state.save(&self.state_path);
                     }
-                    return Vec::new();
+                    return Vec::new(); // obsolete-empty replay is not an emitted control
                 }
-                state.seen_attention_version = Some(attention_version);
+                let expected_output_bytes = page.output_bytes;
+                let emitted_controls = page.emitted_controls;
+                let presentation_token = page.presentation_token;
                 state.generation = Some(claim.binding_generation);
-                self.prune_if_new(existed);
-                state.save(&self.state_path);
-                Vec::new()
-            }
-            DeliveryPullReply::Page(page) => {
-                if !modern {
-                    state.seen_attention_version = Some(page.attention_version);
-                }
-                state.generation = Some(claim.binding_generation);
-                let mut record = frozen_record.unwrap_or_else(|| self.downgrade());
                 let now = self.runtime.now_ms;
                 // A probation turn that never reached a `Stop` (agy killed) ends after 24 h.
                 if record.probation
@@ -1224,15 +1154,6 @@ impl Step<'_> {
                 // spends a probation turn, and a downgraded harness gets the step
                 // known to work.
                 let confirmable = !page.offered.is_empty();
-                let step = selected_step.unwrap_or_else(|| {
-                    if confirmable {
-                        record.step(now)
-                    } else if record.downgraded_at.is_some() {
-                        InjectionStep::UserMessage
-                    } else {
-                        InjectionStep::SystemMessage
-                    }
-                });
                 let previous_probation_digest =
                     read_capped(&downgrade_path(self.state_dir), MAX_STATE_BYTES)
                         .map(|bytes| hex_digest(&bytes));
@@ -1241,7 +1162,7 @@ impl Step<'_> {
                     && record.downgraded_at.is_some()
                     && !record.probation
                     && step == InjectionStep::SystemMessage
-                    && (!modern || confirmable_step == InjectionStep::SystemMessage)
+                    && confirmable_step == InjectionStep::SystemMessage
                 {
                     // Opening the retry is output-coupled. An un-emitted or
                     // unconfirmed page cannot spend this one probation turn.
@@ -1250,23 +1171,14 @@ impl Step<'_> {
                     probation = Some(record);
                 }
                 let user = step == InjectionStep::UserMessage;
-                let stdout = if modern {
-                    let Some(bytes) = step.encode_presentation(&page.text) else {
-                        *self.diagnostic.borrow_mut() = Some("presentation codec mismatch".into());
-                        return Vec::new();
-                    };
-                    if Some(bytes.len() as u32) != expected_output_bytes {
-                        *self.diagnostic.borrow_mut() = Some("presentation codec mismatch".into());
-                        return Vec::new();
-                    }
-                    bytes
-                } else {
-                    // Historical V1 wire bytes and hint semantics are unchanged.
-                    let Ok(bytes) = serde_json::to_vec(&step.render(&page.text)) else {
-                        return Vec::new();
-                    };
-                    bytes
+                let Some(stdout) = step.encode_presentation(&page.text) else {
+                    *self.diagnostic.borrow_mut() = Some("presentation codec mismatch".into());
+                    return Vec::new();
                 };
+                if stdout.len() as u32 != expected_output_bytes {
+                    *self.diagnostic.borrow_mut() = Some("presentation codec mismatch".into());
+                    return Vec::new();
+                }
                 let offset = self.transcript_len();
                 state.record_injection(&page.offered, offset, user);
                 // Apply the existing bounded-state pruning policy before deriving

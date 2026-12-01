@@ -371,6 +371,7 @@ impl<'a> CallerSite<'a> {
     /// a named seat is its name at the reserved named-host locator, a terminal its id at the
     /// core's socket. A Pane site sends neither (its request bytes are unchanged). A terminal
     /// whose socket is not a canonical absolute path sends none: the daemon cannot place it.
+    /// (`cli::site_capability`); `None` for a Pane site, which sends no scope.
     pub fn sent_scope(self) -> Option<(HostLocator, HostTargetId)> {
         match self.0 {
             CallerLocator::Named(name) => Some((
@@ -380,18 +381,6 @@ impl<'a> CallerSite<'a> {
             CallerLocator::Terminal { socket, id } => HostLocator::parse(socket.as_str())
                 .ok()
                 .map(|host| (host, HostTargetId::new(id.as_str()))),
-            CallerLocator::Pane { .. } => None,
-        }
-    }
-
-    /// The local capability a daemon must advertise before this site's scope is sent
-    /// (`cli::site_capability`, M13); `None` for a Pane site, which sends no scope.
-    pub fn required_capability(self) -> Option<&'static str> {
-        match self.0 {
-            CallerLocator::Named(_) => Some(crate::protocol::capabilities::HOST_SITES_V1),
-            CallerLocator::Terminal { .. } => {
-                Some(crate::protocol::capabilities::TERMINAL_SITES_V1)
-            }
             CallerLocator::Pane { .. } => None,
         }
     }

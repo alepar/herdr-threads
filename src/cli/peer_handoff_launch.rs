@@ -23,7 +23,6 @@ use super::{
 use crate::{
     ports::LocalClient,
     protocol::{
-        capabilities::PEER_HANDOFF_STAGE_V1,
         commands::Command,
         ids::{HostTargetId, OperationId},
         output::OutputFormat,
@@ -56,7 +55,7 @@ fn launch_request(
     })
 }
 
-/// Runs request `request` on `target`: capability, view, preflight, stage, launch, report.
+/// Runs request `request` on `target`: view, preflight, stage, launch, report.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn run_with<C: LocalClient + ?Sized, W: Write>(
     request: &str,
@@ -68,13 +67,6 @@ pub(super) fn run_with<C: LocalClient + ?Sized, W: Write>(
     format: OutputFormat,
     writer: &mut W,
 ) -> Result<(), RunError> {
-    if !client.supports_capability(PEER_HANDOFF_STAGE_V1, &super::cooperative_budget(clock)) {
-        return Err(super::invalid_request(&super::older_daemon_refusal(
-            client,
-            "peer handoff staging",
-            &|| super::cooperative_budget(clock),
-        )));
-    }
     let CommandResult::PeerRequestView(view) = client.call(
         Command::PeerRequestView {
             request: request.to_owned(),
@@ -335,13 +327,9 @@ mod tests {
 
     struct FakeDaemon {
         log: Log,
-        stage_cap: bool,
         plan: LaunchPlan,
     }
     impl LocalClient for FakeDaemon {
-        fn supports_capability(&self, name: &str, _: &CallBudget) -> bool {
-            self.stage_cap && name == PEER_HANDOFF_STAGE_V1
-        }
         fn call_with_output(
             &self,
             command: Command,
@@ -429,11 +417,10 @@ mod tests {
         stdout: String,
     }
 
-    fn run_child(stage_cap: bool, fail_launch: bool) -> Run {
+    fn run_child(fail_launch: bool) -> Run {
         let log = Log::default();
         let daemon = FakeDaemon {
             log: Arc::clone(&log),
-            stage_cap,
             plan: plan(),
         };
         let mut launcher = StubLauncher {
@@ -466,7 +453,7 @@ mod tests {
     // order of the three.
     #[test]
     fn child_stages_before_launch() {
-        let run = run_child(true, false);
+        let run = run_child(false);
         run.result.unwrap();
         assert_eq!(
             run.log,
@@ -484,7 +471,7 @@ mod tests {
     // directory projected by a second policy rather than the one `decide` validated.
     #[test]
     fn child_argv_carries_frozen_prompt_and_profile_env() {
-        let run = run_child(true, false);
+        let run = run_child(false);
         run.result.unwrap();
         let launched = run.launched.unwrap();
         assert_eq!(&launched.argv[..2], ["--model", "x"]);
@@ -501,22 +488,11 @@ mod tests {
         assert_eq!(launched.directory_context, Some(expected));
     }
 
-    // Kills: a daemon without the capability reaching the stage call (an older daemon drops the
-    // command with no reply), and a failure that is silent.
-    #[test]
-    fn missing_stage_cap_fails_without_fact() {
-        let run = run_child(false, false);
-        let error = run.result.unwrap_err().to_string();
-        assert!(error.contains("peer handoff staging"), "{error}");
-        assert!(run.log.is_empty(), "{:?}", run.log);
-        assert!(run.stdout.is_empty());
-    }
-
     // Kills: a launch failure that reports success, one that undoes the staged facts, and a
     // child that prints a `staged` field itself (the recorded-answer builder derives it).
     #[test]
     fn failure_after_staging_reports_failed() {
-        let run = run_child(true, true);
+        let run = run_child(true);
         assert!(run.result.is_err());
         assert_eq!(
             run.log,

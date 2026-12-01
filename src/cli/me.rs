@@ -59,15 +59,7 @@ fn resolve_seat(
     let env = super::caller_location::CallerEnv::for_site(parsed.caller_site.as_ref());
     // `me init` runs before the caller guard is entered; an unread key capability refuses here,
     // before the intent is journaled.
-    let continuity_key = super::plain_resolve_key(
-        parsed,
-        &env,
-        &parsed.herdr_output(),
-        host,
-        pane,
-        client,
-        &budget(clock, 5_000),
-    )?;
+    let continuity_key = super::plain_resolve_key(parsed, &env, &parsed.herdr_output(), host, pane);
     let journal = journal::Journal::open(paths.node_dir.join("intents"))?;
     let (_, result) = retry::run_new_api_to_writer_discarding_rejection(
         &journal,
@@ -218,10 +210,7 @@ pub(crate) fn run_me_init<W: Write>(
             .caller_site
             .as_ref()
             .map(super::caller_location::CallerLocator::site),
-        &client,
-        &budget(clock.as_ref(), 5_000),
-    )
-    .map_err(RunError::from)?;
+    );
     let seat = match pane_seat_on(&client, &parsed.output, &pane, lookup_host, clock.as_ref())? {
         Some(seat) => seat,
         None => resolve_seat(

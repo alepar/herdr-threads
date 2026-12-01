@@ -230,6 +230,10 @@ fn order_deliveries_uses_the_same_key() {
             warning: MessageId::new("w"),
             thread: ThreadId::new("t1"),
             body: "n".into(),
+            thread_name: None,
+            sender: None,
+            sender_name: None,
+            sender_label: None,
         },
         message("plain", false, None),
         Item::Invitation {

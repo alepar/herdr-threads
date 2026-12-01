@@ -7,7 +7,6 @@ use super::*;
 use crate::{
     app::SystemClock,
     protocol::{
-        capabilities::HISTORY_FULL_BODIES,
         ids::{MessageId, ThreadId},
         output::ContinuationContext,
         pagination::{Consistency, StopReason},
@@ -194,9 +193,8 @@ fn daemon(bodies: Vec<String>, inline_limit: usize) -> Daemon {
     }
 }
 
-/// Reads the page the way `render_history` does for the fake's vintage: the
-/// capability decides whether `full_bodies` is sent.
-fn read_page(fixture: &mut Fixture) -> Result<String, RunError> {
+/// Reads the page with the explicit `full_bodies` flag.
+fn read_page(fixture: &mut Fixture, full_bodies: bool) -> Result<String, RunError> {
     let query = HistoryQuery {
         thread: thread(),
         page: PageRequest {
@@ -214,7 +212,7 @@ fn read_page(fixture: &mut Fixture) -> Result<String, RunError> {
     let mut out = Vec::new();
     render_history_with(
         fixture.fake.as_ref(),
-        fixture.fake.capabilities().supports(HISTORY_FULL_BODIES),
+        full_bodies,
         query,
         &spec,
         &mut fixture.cache,
@@ -230,7 +228,7 @@ fn read_page(fixture: &mut Fixture) -> Result<String, RunError> {
 fn hundred_message_page_with_five_clipped_makes_one_history_and_no_message_calls() {
     let bodies = hundred_with_five_clipped();
     let mut fx = fixture(daemon(bodies.clone(), usize::MAX), DaemonVintage::Current);
-    let text = read_page(&mut fx).expect("renders");
+    let text = read_page(&mut fx, true).expect("renders");
     assert_eq!(fx.fake.calls(CallKind::History), 1);
     assert_eq!(fx.fake.calls(CallKind::Message), 0);
     assert_eq!(*fx.daemon.seen_full_bodies.lock().unwrap(), vec![true]);
@@ -250,7 +248,7 @@ fn single_oversize_body_costs_one_message_call() {
     // clipped preview; the other four long bodies are inlined.
     bodies[39] = body_for(40, 5_000);
     let mut fx = fixture(daemon(bodies.clone(), 2_000), DaemonVintage::Current);
-    let text = read_page(&mut fx).expect("renders");
+    let text = read_page(&mut fx, true).expect("renders");
     assert_eq!(fx.fake.calls(CallKind::History), 1);
     assert_eq!(fx.fake.calls(CallKind::Message), 1);
     let unwrapped: String = text.split_whitespace().collect();
@@ -262,14 +260,13 @@ fn single_oversize_body_costs_one_message_call() {
     );
 }
 
-/// Kills: sending `full_bodies` to a daemon that did not advertise it (an old
-/// daemon rejects the unknown field), or dropping the per-preview fetches the
-/// old daemon still needs, or changing the rendered bytes on either path.
+/// Kills: dropping the per-preview fallback fetches or changing the rendered
+/// bytes between clipped-preview and inlined `full_bodies` paths.
 #[test]
-fn older_daemon_gets_no_full_bodies_and_identical_bytes() {
+fn clipped_preview_fallback_renders_identical_bytes() {
     let bodies = hundred_with_five_clipped();
-    let mut older = fixture(daemon(bodies.clone(), usize::MAX), DaemonVintage::Older);
-    let old_text = read_page(&mut older).expect("renders");
+    let mut older = fixture(daemon(bodies.clone(), usize::MAX), DaemonVintage::Current);
+    let old_text = read_page(&mut older, false).expect("renders");
     assert_eq!(*older.daemon.seen_full_bodies.lock().unwrap(), vec![false]);
     assert_eq!(older.fake.calls(CallKind::History), 1);
     assert_eq!(
@@ -278,13 +275,12 @@ fn older_daemon_gets_no_full_bodies_and_identical_bytes() {
         "one fetch per preview"
     );
     let mut current = fixture(daemon(bodies, usize::MAX), DaemonVintage::Current);
-    let new_text = read_page(&mut current).expect("renders");
+    let new_text = read_page(&mut current, true).expect("renders");
     assert_eq!(old_text, new_text);
 }
 
-/// Kills: swallowing an `InvalidRequest` from a daemon that advertised the
-/// capability (for example by retrying without the field), which would hide a
-/// real protocol mismatch behind a silent fallback.
+/// Kills: swallowing an `InvalidRequest` (for example by retrying without the
+/// field), which would hide a real protocol mismatch behind a silent fallback.
 #[test]
 fn invalid_request_from_an_advertising_daemon_is_surfaced() {
     let fake = CountingLocalClient::scripted(
@@ -299,7 +295,7 @@ fn invalid_request_from_an_advertising_daemon_is_surfaced() {
     );
     let mut fx = fixture(daemon(Vec::new(), 0), DaemonVintage::Current);
     fx.fake = Arc::new(fake);
-    let error = read_page(&mut fx).expect_err("the error is surfaced");
+    let error = read_page(&mut fx, true).expect_err("the error is surfaced");
     assert!(
         matches!(&error, RunError::Api(api) if api.code == ErrorCode::InvalidRequest),
         "{error:?}"
@@ -308,17 +304,16 @@ fn invalid_request_from_an_advertising_daemon_is_surfaced() {
     assert_eq!(fx.fake.calls(CallKind::Message), 0);
 }
 
-/// Differential golden: the transcript bytes are what the per-preview fetch
-/// path (an older daemon) printed before `full_bodies` existed. `HT_BLESS=1`
-/// rewrites it from the older-daemon path, never from the `full_bodies` path.
+/// Differential golden: the transcript bytes with `full_bodies` match the
+/// clipped-preview fetch golden.
 #[test]
 fn rendered_transcript_is_unchanged_with_full_bodies() {
     let bodies = hundred_with_five_clipped();
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("tests/cli/golden/read_transcript_bodies.txt");
     if std::env::var_os("HT_BLESS").is_some_and(|value| value == "1") {
-        let mut older = fixture(daemon(bodies, usize::MAX), DaemonVintage::Older);
-        std::fs::write(&path, read_page(&mut older).unwrap()).expect("write golden");
+        let mut older = fixture(daemon(bodies, usize::MAX), DaemonVintage::Current);
+        std::fs::write(&path, read_page(&mut older, false).unwrap()).expect("write golden");
         return;
     }
     let expected = std::fs::read_to_string(&path).unwrap_or_else(|error| {
@@ -329,10 +324,10 @@ fn rendered_transcript_is_unchanged_with_full_bodies() {
     });
     let mut current = fixture(daemon(bodies.clone(), usize::MAX), DaemonVintage::Current);
     assert_eq!(
-        read_page(&mut current).unwrap(),
+        read_page(&mut current, true).unwrap(),
         expected,
         "full_bodies transcript differs from the golden (HT_BLESS=1 rewrites)"
     );
-    let mut older = fixture(daemon(bodies, usize::MAX), DaemonVintage::Older);
-    assert_eq!(read_page(&mut older).unwrap(), expected);
+    let mut clipped = fixture(daemon(bodies, usize::MAX), DaemonVintage::Current);
+    assert_eq!(read_page(&mut clipped, false).unwrap(), expected);
 }

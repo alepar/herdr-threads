@@ -4,7 +4,6 @@ use super::{RunError, normalize_read_continuation_budget, output::ReadModes, run
 use crate::{
     ports::{LocalClient, ReadContext, StorePort},
     protocol::{
-        capabilities::MESSAGE_DELIVERY_MODES,
         commands::{Command, HistoryQuery, HistoryRange, MAX_SEARCH_CANDIDATES, SearchQuery},
         ids::ThreadId,
         output::{ContinuationContext, OutputFormat, OutputSpec, encode_selected, with_render_now},
@@ -258,9 +257,6 @@ impl Fixture {
     }
 }
 impl LocalClient for Fixture {
-    fn supports_capability(&self, name: &str, _: &CallBudget) -> bool {
-        name == MESSAGE_DELIVERY_MODES
-    }
     fn call(&self, command: Command, budget: &CallBudget) -> Result<CommandResult, ApiError> {
         self.call_with_output(command, &OutputSpec::default(), budget)
     }

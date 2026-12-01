@@ -106,7 +106,6 @@ impl LocalClient for Client {
                     capabilities: crate::protocol::capabilities::ADVERTISED
                         .iter()
                         .copied()
-                        .chain([crate::protocol::capabilities::INVITATION_CONFIRMATION_V1])
                         .map(str::to_owned)
                         .collect(),
                 },
@@ -125,6 +124,9 @@ impl LocalClient for Client {
                 ));
             }
             Command::SeatInspect(q) => {
+                if q.seat.as_str() == "sender" {
+                    return Err(ApiError::new(ErrorCode::NotFound, "seat not found"));
+                }
                 assert_eq!(q.seat.as_str(), "recipient");
                 return Ok(CommandResult::SeatInspect(self.inspection.clone()));
             }
@@ -3382,88 +3384,6 @@ fn handoff_policy_already_joined_unavailable_recipient_warns_without_new_invitat
     assert_eq!(origin, ("sender".into(), receipt.message_id));
 }
 
-#[test]
-fn handoff_policy_completed_canonical_status_bypasses_missing_capabilities_but_pending_refuses() {
-    struct MissingCapabilities<'a>(&'a GuardedCanonical, std::sync::atomic::AtomicUsize);
-    impl LocalClient for MissingCapabilities<'_> {
-        fn call_with_output(
-            &self,
-            c: Command,
-            _: &OutputSpec,
-            b: &CallBudget,
-        ) -> Result<CommandResult, ApiError> {
-            self.call(c, b)
-        }
-        fn call(&self, c: Command, b: &CallBudget) -> Result<CommandResult, ApiError> {
-            if matches!(c, Command::Capabilities) {
-                self.1.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                return Ok(CommandResult::Capabilities(
-                    crate::protocol::results::CapabilityList {
-                        capabilities: vec![],
-                    },
-                ));
-            }
-            assert!(
-                matches!(&c, Command::HandoffDelivery(q) if matches!(q.action, crate::protocol::handoff::DeliveryAction::Status(_))),
-                "only actual canonical read is permitted: {c:?}"
-            );
-            self.0.call(c, b)
-        }
-    }
-    let tmp = TempRoot::new();
-    let journal = Journal::open(tmp.0.join("intents")).unwrap();
-    let mut p = plan();
-    p.payload.channel = HandoffChannel::New {
-        name: None,
-        topic: "review".into(),
-        goal: "review".into(),
-    };
-    p.payload.policy = Some(crate::protocol::handoff::HandoffPolicy {
-        deadline_millis: Some(7000),
-        invitation_confirmation: crate::protocol::commands::InvitationConfirmation::Lazy,
-        invite_deadline_millis: None,
-    });
-    let reference = record(&journal, p.clone());
-    let base = GuardedCanonical::new(&tmp.0);
-    let missing = MissingCapabilities(&base, std::sync::atomic::AtomicUsize::new(0));
-    let attempt = || {
-        let pending = load_original(&journal, &reference).unwrap();
-        let frozen = FrozenDeliveryClient::new(&missing, &pending).unwrap();
-        retry_to_writer(
-            &journal,
-            &reference,
-            &p.payload.namespace,
-            &frozen,
-            &TestClock,
-            &OutputSpec::default(),
-            &mut vec![],
-        )
-    };
-    assert!(
-        attempt().is_err(),
-        "pending operation needs current semantic capability"
-    );
-    assert_eq!(missing.1.load(std::sync::atomic::Ordering::SeqCst), 1);
-    assert!(base.actions.lock().unwrap().is_empty());
-    assert_eq!(base.counts(), (0, 0, 0));
-    *base.lose_reply.lock().unwrap() = Some("complete");
-    assert!(guarded_retry(&journal, &reference, &p, &base, true, &mut vec![]).is_err());
-    assert_eq!(base.fence(), "completed");
-    base.actions.lock().unwrap().clear();
-    let before = base.counts();
-    assert_eq!(attempt().unwrap()["outcome"], "staged");
-    assert_eq!(
-        missing.1.load(std::sync::atomic::Ordering::SeqCst),
-        1,
-        "completed presentation performs no capabilities read"
-    );
-    assert!(
-        base.actions.lock().unwrap().is_empty(),
-        "no Begin or child operation after completion"
-    );
-    assert_eq!(base.counts(), before);
-}
-
 // Catches conflating acceptance with ACK, or clearing both origin warnings when
 // only one of a timed handoff's independent obligations has been settled.
 #[test]
@@ -4221,12 +4141,7 @@ impl LocalClient for AutomaticPeerClient {
             Command::Capabilities => Ok(CommandResult::Capabilities(
                 crate::protocol::results::CapabilityList {
                     capabilities: if self.supported {
-                        vec![
-                            crate::protocol::capabilities::AUTOMATIC_HANDOFF_V1.into(),
-                            crate::protocol::capabilities::ENSURE_CREATION_POLICY_V1.into(),
-                            crate::protocol::capabilities::SEND_TIME_RECEIPTS_V1.into(),
-                            crate::protocol::capabilities::INVITATION_CONFIRMATION_V1.into(),
-                        ]
+                        vec![crate::protocol::capabilities::AUTOMATIC_HANDOFF_V1.into()]
                     } else {
                         vec![]
                     },
@@ -4395,40 +4310,8 @@ fn automatic_existing_max_escaped_body_and_independent_frozen_deadlines() {
     assert_eq!(send.deadline_millis, Some(7000));
 }
 
-// Kills: skipping the receipt negotiation for a retained policy=None original.
-// Discovery is overridden; every execution call uses the existing producer fixture.
-struct ReceiptCapabilityPeer<'a> {
-    inner: &'a AutomaticPeerClient,
-    receipts: bool,
-    calls: Mutex<Vec<Command>>,
-}
-impl LocalClient for ReceiptCapabilityPeer<'_> {
-    fn call_with_output(
-        &self,
-        command: Command,
-        _: &OutputSpec,
-        budget: &CallBudget,
-    ) -> Result<CommandResult, ApiError> {
-        self.call(command, budget)
-    }
-    fn call(&self, command: Command, budget: &CallBudget) -> Result<CommandResult, ApiError> {
-        self.calls.lock().unwrap().push(command.clone());
-        if matches!(command, Command::Capabilities) {
-            let mut capabilities = vec![crate::protocol::capabilities::AUTOMATIC_HANDOFF_V1.into()];
-            if self.receipts {
-                capabilities.push(crate::protocol::capabilities::SEND_TIME_RECEIPTS_V1.into());
-            }
-            return Ok(CommandResult::Capabilities(
-                crate::protocol::results::CapabilityList { capabilities },
-            ));
-        }
-        self.inner.call(command, budget)
-    }
-}
-
 #[test]
-fn historical_none_automatic_existing_retry_requires_receipts_before_effects_and_preserves_origin()
-{
+fn historical_none_automatic_existing_retry_preserves_origin() {
     use crate::protocol::handoff::{
         AutomaticDeliveryAction, AutomaticDeliveryPlan, AutomaticHandoffPayload, AutomaticOriginal,
     };
@@ -4466,11 +4349,6 @@ fn historical_none_automatic_existing_retry_requires_receipts_before_effects_and
         original.header.semantic_digest,
         format!("{:x}", Sha256::digest(&semantic))
     );
-    let peer = ReceiptCapabilityPeer {
-        inner: &inner,
-        receipts: false,
-        calls: Mutex::new(vec![]),
-    };
     let mut parsed =
         super::super::commands::parse_argv_exact_seats(["ht", "retry", &reference.recovery_ref()])
             .unwrap();
@@ -4481,64 +4359,20 @@ fn historical_none_automatic_existing_retry_requires_receipts_before_effects_and
             &parsed,
             &journal,
             &namespace,
-            &peer,
+            &inner,
             &TestClock,
             &mut output
         )
         .unwrap()
     );
     assert!(output.is_empty());
-    let result = retry_automatic_to_writer(
-        &journal,
-        &reference,
-        super::super::actor_route::InvocationActor::Agent,
-        &namespace,
-        &peer,
-        None,
-        &TestClock,
-        &OutputSpec::default(),
-        &mut output,
-    );
-    assert!(
-        matches!(result, Err(RunError::Api(ref error)) if error.code == ErrorCode::Unsupported),
-        "pending None original must negotiate receipts: {result:?}"
-    );
-    assert_eq!(
-        journal.snapshot_automatic_origin(&reference).unwrap(),
-        bytes
-    );
-    assert_eq!(
-        load_automatic_original(&journal, &reference)
-            .unwrap()
-            .semantic,
-        original.semantic
-    );
-    assert_eq!(*inner.invitations.lock().unwrap(), 0);
-    assert!(!*inner.sent.lock().unwrap());
-    assert!(!*inner.completed.lock().unwrap());
-    assert!(inner.thread.lock().unwrap().is_none());
-    assert!(
-        peer.calls
-            .lock()
-            .unwrap()
-            .iter()
-            .any(|c| matches!(c, Command::Capabilities))
-    );
-    assert!(peer.calls.lock().unwrap().iter().all(|c| matches!(c,
-        Command::Capabilities | Command::SeatInspect(_) | Command::Seats(_)) || matches!(c,
-        Command::AutomaticHandoffDelivery(q) if matches!(q.action, AutomaticDeliveryAction::Status))), "refusal permits only discovery/read/status");
-    let capable = ReceiptCapabilityPeer {
-        inner: &inner,
-        receipts: true,
-        calls: Mutex::new(vec![]),
-    };
     let mut first = Vec::new();
     retry_automatic_to_writer(
         &journal,
         &reference,
         super::super::actor_route::InvocationActor::Agent,
         &namespace,
-        &capable,
+        &inner,
         None,
         &TestClock,
         &OutputSpec::default(),
@@ -4547,7 +4381,7 @@ fn historical_none_automatic_existing_retry_requires_receipts_before_effects_and
     .unwrap();
     assert_eq!(*inner.invitations.lock().unwrap(), 1);
     assert!(*inner.completed.lock().unwrap());
-    for c in capable.calls.lock().unwrap().iter() {
+    for c in inner.calls.lock().unwrap().iter() {
         if let Command::AutomaticHandoffDelivery(q) = c {
             assert_eq!(q.plan(), &plan);
             assert_eq!(q.plan().payload.keys, keys);
@@ -4574,26 +4408,21 @@ fn historical_none_automatic_existing_retry_requires_receipts_before_effects_and
         retained.header.semantic_digest,
         original.header.semantic_digest
     );
-    // Actual parsed public completed classifier stays exempt on an old peer.
-    let mut parsed =
-        super::super::commands::parse_argv_exact_seats(["ht", "retry", &reference.recovery_ref()])
-            .unwrap();
-    parsed.output = OutputSpec::default();
-    peer.calls.lock().unwrap().clear();
+    inner.calls.lock().unwrap().clear();
     let mut replay = Vec::new();
     assert!(
         super::super::topology_runtime::try_completed_with_namespace(
             &parsed,
             &journal,
             &namespace,
-            &peer,
+            &inner,
             &TestClock,
             &mut replay
         )
         .unwrap()
     );
     assert_eq!(replay, first);
-    assert!(peer.calls.lock().unwrap().iter().all(|c| matches!(c, Command::Capabilities) || matches!(c,
+    assert!(inner.calls.lock().unwrap().iter().all(|c| matches!(c, Command::Capabilities) || matches!(c,
         Command::AutomaticHandoffDelivery(q) if matches!(q.action, AutomaticDeliveryAction::Status))));
     assert_eq!(*inner.invitations.lock().unwrap(), 1);
 }

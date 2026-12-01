@@ -209,6 +209,10 @@ fn dn1_canonical_integer_boundaries_and_kind_separation() {
             warning: MessageId::new("n"),
             thread: ThreadId::new("t"),
             body: String::new(),
+            thread_name: None,
+            sender: None,
+            sender_name: None,
+            sender_label: None,
         },
         context_key: Some(key.into()),
     };
@@ -285,6 +289,10 @@ fn lw1_canonical_bounds_kind_separation_and_historical_decode() {
             warning: MessageId::new("n"),
             thread: ThreadId::new("t"),
             body: String::new(),
+            thread_name: None,
+            sender: None,
+            sender_name: None,
+            sender_label: None,
         },
     ] {
         assert!(

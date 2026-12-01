@@ -656,9 +656,6 @@ pub(crate) fn resolve_automatic_new_selectors<C: LocalClient + ?Sized>(
     caller: impl FnOnce() -> Result<Option<crate::protocol::ids::HostTargetId>, ApiError>,
 ) -> Result<(), RunError> {
     topology_runtime::require_automatic_capability(client, clock)?;
-    if let CliAction::TopologyHandoff(request) = &parsed.action {
-        handoff_delivery::require_policy_capabilities(client, clock, request.policy.as_ref())?;
-    }
     panes::resolve_cli_targets(parsed, topology, caller)?;
     Ok(())
 }
@@ -1123,10 +1120,7 @@ fn run_parsed_in_pane<W: Write>(
             selector,
             thread_caller.clone(),
             thread_caller_target.clone(),
-            client,
-            &budget(),
-        )
-        .map_err(|error| threads::selector_error(error, selector))?;
+        );
         let result = client
             .call(Command::ResolveThread(query), &budget())
             .map_err(|error| threads::selector_error(error, selector))?;
@@ -1203,14 +1197,6 @@ fn run_parsed_in_pane<W: Write>(
                 })),
                 cancellation,
             };
-            if !client
-                .capabilities(&request_budget)
-                .supports(crate::protocol::capabilities::PICKER_DIRECTORY_V1)
-            {
-                return Err(ApiError::invalid_request(
-                    "channel picker capability unavailable; ensure the daemon is responding and supports picker.directory_v1 (upgrade if needed), or use read THREAD / follow THREAD with an exact thread ID",
-                ));
-            }
             let result = client.call(
                 Command::PickerDirectory(crate::protocol::commands::PickerDirectoryQuery { page }),
                 &request_budget,
@@ -1400,15 +1386,7 @@ fn run_parsed_in_pane<W: Write>(
             let site = parsed.caller_site.as_ref();
             let host = recipient_host(&context, &herdr_output, site, target)?;
             let env = caller_location::CallerEnv::for_site(site);
-            let continuity_key = plain_resolve_key(
-                &parsed,
-                &env,
-                &herdr_output,
-                &host,
-                target,
-                &client,
-                &budget(),
-            )?;
+            let continuity_key = plain_resolve_key(&parsed, &env, &herdr_output, &host, target);
             let journal = journal::Journal::open(paths.node_dir.join("intents"))?;
             retry::run_new_api_to_writer_discarding_rejection(
                 &journal,
@@ -1601,7 +1579,7 @@ fn write_update_notice<W: Write>(
         || parsed.presentation == output::Presentation::Machine
         || matches!(
             &parsed.action,
-            CliAction::Wire(Command::Inbox(_) | Command::InboxBatch(_) | Command::InboxBatchV2(_))
+            CliAction::Wire(Command::Inbox(_) | Command::InboxBatchV2(_))
                 | CliAction::CachedCheckIn(_)
                 | CliAction::Mutation(
                     MutationSpec::CheckIn
@@ -1764,7 +1742,7 @@ where
     } = *deps;
     if matches!(
         &parsed.action,
-        CliAction::Wire(Command::Inbox(_) | Command::InboxBatch(_) | Command::InboxBatchV2(_))
+        CliAction::Wire(Command::Inbox(_) | Command::InboxBatchV2(_))
     ) {
         // Pin effective routing even when it came from environment/defaults.
         parsed
@@ -1783,30 +1761,11 @@ where
     let origin = derive_refusing_origin(&parsed)?;
     let _origin = caller::ActiveGuard::enter(origin);
     write_update_notice(&parsed, caller_pane, &context.state_dir, writer);
-    match &parsed.action {
-        CliAction::Handoff(request) => {
-            let (_, client) = connection.get()?;
-            require_handoff_capabilities(client, clock.as_ref(), request.policy.as_ref())?;
-            if request.automatic {
-                handoff_delivery::require_policy_capabilities(
-                    client,
-                    clock.as_ref(),
-                    request.policy.as_ref(),
-                )?;
-            }
-        }
-        CliAction::TopologyHandoff(request) => {
-            let (_, client) = connection.get()?;
-            require_handoff_capabilities(client, clock.as_ref(), request.policy.as_ref())?;
-            if request.automatic {
-                handoff_delivery::require_policy_capabilities(
-                    client,
-                    clock.as_ref(),
-                    request.policy.as_ref(),
-                )?;
-            }
-        }
-        _ => {}
+    if matches!(
+        &parsed.action,
+        CliAction::Handoff(_) | CliAction::TopologyHandoff(_)
+    ) {
+        let _ = connection.get()?;
     }
     // Capture omission before default_seat resolves the caller read. The second
     // guard below adds the canonical selected seat while retaining that choice.
@@ -1879,13 +1838,11 @@ where
             // An agent's text read: its claim serves a full body read's cursor advance and, for a
             // harness that may lack turn delivery, the pending-count line (ht-piggyback). Other
             // reads resolve no claim.
-            let hinted = !matches!(
-                &command,
-                Command::Inbox(_) | Command::InboxBatch(_) | Command::InboxBatchV2(_)
-            ) && matches!(
-                caller::active(),
-                Some(caller::CallerOrigin::Agent(env)) if pending_hint::may_apply(env.harness)
-            );
+            let hinted = !matches!(&command, Command::Inbox(_) | Command::InboxBatchV2(_))
+                && matches!(
+                    caller::active(),
+                    Some(caller::CallerOrigin::Agent(env)) if pending_hint::may_apply(env.harness)
+                );
             let reader = if text_read && (hinted || matches!(&command, Command::Message(_))) {
                 body_reader_claim(
                     &parsed.output,
@@ -1944,25 +1901,6 @@ pub(crate) fn run_wire<C: LocalClient + ?Sized, W: Write>(
     run_wire_result(command, output_spec, client, budget, writer).map(|_| ())
 }
 
-/// The one line an older daemon's missing peer-hygiene command gets: 129
-/// (events) or 137 (prune/unforget) bytes plus the version, `the running daemon (vX) does not support WHAT;
-/// after upgrading run: herdr-threads daemon stop && herdr-threads daemon
-/// ensure`. The version comes from one health read, only on this path.
-fn older_daemon_refusal<C: LocalClient + ?Sized>(
-    client: &C,
-    what: &str,
-    budget: &dyn Fn() -> CallBudget,
-) -> String {
-    let version = match client.call(Command::Health, &budget()) {
-        Ok(CommandResult::Health(health)) => format!("v{}", health.software_version),
-        _ => "an older version".to_owned(),
-    };
-    format!(
-        "the running daemon ({version}) does not support {what}; after upgrading run: \
-         herdr-threads daemon stop && herdr-threads daemon ensure"
-    )
-}
-
 /// [`run_wire`], returning the result exactly as it was written.
 fn run_wire_result<C: LocalClient + ?Sized, W: Write>(
     command: Command,
@@ -1971,49 +1909,12 @@ fn run_wire_result<C: LocalClient + ?Sized, W: Write>(
     budget: &dyn Fn() -> CallBudget,
     writer: &mut W,
 ) -> Result<CommandResult, RunError> {
-    if matches!(&command, Command::SeatInspectBindings(_))
-        && !client.supports_capability(
-            crate::protocol::capabilities::SEAT_BINDING_DETAILS_V1,
-            &budget(),
-        )
-    {
-        return Err(invalid_request(
-            "seat binding details unavailable; daemon requires seat.binding_details_v1",
-        ));
-    }
-    if matches!(&command, Command::AuthorizeLaunchGate(_))
-        && !client.supports_capability(crate::protocol::capabilities::LAUNCH_GATE_V1, &budget())
-    {
-        return Err(invalid_request(&older_daemon_refusal(
-            client,
-            "launch gate authorization",
-            budget,
-        )));
-    }
-    // Peer hygiene (2.8.0): an older daemon cannot decode these, so they go
-    // only to one that advertises them.
-    if let Command::Sync(sync) = &command {
-        use crate::protocol::{capabilities, sync_admin::SyncCommand};
-        let needed = match sync {
-            SyncCommand::PeerPrune { .. } | SyncCommand::PeerUnforget { .. } => {
-                Some((capabilities::PEER_PRUNE_V1, "peer prune/unforget"))
-            }
-            SyncCommand::PeerEvents { .. } => Some((capabilities::PEER_EVENTS_V1, "peer events")),
-            _ => None,
-        };
-        if let Some((name, what)) = needed
-            && !client.supports_capability(name, &budget())
-        {
-            return Err(invalid_request(&older_daemon_refusal(client, what, budget)));
-        }
-    }
     let command = match command {
         Command::Inbox(query)
             // A continuation must stay in the protocol that captured it.
             if query.page.cursor.as_deref().is_none_or(|cursor| {
                 cursor.starts_with(crate::protocol::pagination::INBOX_V2_PREFIX)
-            }) && client
-                .supports_capability(crate::protocol::capabilities::INBOX_BATCH_V2, &budget()) =>
+            }) =>
         {
             Command::InboxBatchV2(query)
         }
@@ -2029,17 +1930,6 @@ fn run_wire_result<C: LocalClient + ?Sized, W: Write>(
         Command::Inbox(query) | Command::InboxBatchV2(query) => query.seat.clone(),
         _ => None,
     };
-    // Directory filters (ht-xg88): an older daemon refuses the unknown
-    // field at decode and never answers, so they go only to one that has
-    // them.
-    if let Command::Seats(query) = &command
-        && !query.filter.is_empty()
-        && !client.supports_capability(crate::protocol::capabilities::SEATS_DIRECTORY_V1, &budget())
-    {
-        return Err(invalid_request(
-            "seat list filters unavailable; daemon requires seats.directory_v1",
-        ));
-    }
     // Service recovery deliberately accepts only the default wire output.
     // Its result has no server-generated continuations, so render the user's
     // selected text or JSON locally after the ordinary typed request returns.
@@ -2139,12 +2029,7 @@ fn advance_over_body_read<C: LocalClient + ?Sized>(
     claim: crate::protocol::authority::CallerClaim,
     message: crate::protocol::ids::MessageId,
 ) {
-    if claim.harness == crate::protocol::authority::Harness::Human
-        || !client.supports_capability(
-            crate::protocol::capabilities::BINDING_CURSORS,
-            &cooperative_budget(clock),
-        )
-    {
+    if claim.harness == crate::protocol::authority::Harness::Human {
         return;
     }
     let _ = client.call(
@@ -2180,12 +2065,7 @@ where
     };
     let pane = parse_pane(caller_pane.filter(|pane| !pane.is_empty())?).ok()?;
     let (_, client) = connection.get().ok()?;
-    let host = site_capability::seats_host(
-        site.map(caller_location::CallerLocator::site),
-        client,
-        &cooperative_budget(clock),
-    )
-    .ok()?;
+    let host = site_capability::seats_host(site.map(caller_location::CallerLocator::site));
     let seat = pane_seat_on(client, output, &pane, host, clock)
         .ok()
         .flatten()?;
@@ -2228,10 +2108,7 @@ fn fit_inbox_read<C: LocalClient + ?Sized>(
     client: &C,
     budget: &dyn Fn() -> CallBudget,
 ) -> Result<CommandResult, RunError> {
-    if !matches!(
-        command,
-        Command::Inbox(_) | Command::InboxBatch(_) | Command::InboxBatchV2(_)
-    ) {
+    if !matches!(command, Command::Inbox(_) | Command::InboxBatchV2(_)) {
         return Ok(result);
     }
     let max = read_byte_bound(&command);
@@ -2272,9 +2149,7 @@ fn fit_inbox_read<C: LocalClient + ?Sized>(
             .into());
         }
         match &mut command {
-            Command::Inbox(q) | Command::InboxBatch(q) | Command::InboxBatchV2(q) => {
-                q.page.max_bytes = next
-            }
+            Command::Inbox(q) | Command::InboxBatchV2(q) => q.page.max_bytes = next,
             _ => unreachable!(),
         }
         let retry = client.call_with_output(command.clone(), spec, &budget())?;
@@ -2628,12 +2503,6 @@ fn select_display_inbox_page<C: LocalClient + ?Sized>(
     // one bounded selection window, then present its actual continuation.
     for _ in 1..INBOX_DISPLAY_PAGE_READ_LIMIT {
         let (empty, stop_reason, has_more, next_cursor) = match &result {
-            CommandResult::InboxBatch(page) => (
-                page.items.is_empty(),
-                page.stop_reason,
-                page.has_more,
-                &page.next_cursor,
-            ),
             CommandResult::InboxBatchV2(page) => (
                 page.items.is_empty(),
                 page.stop_reason,
@@ -2655,7 +2524,7 @@ fn select_display_inbox_page<C: LocalClient + ?Sized>(
             ))
         })?;
         let request = match &mut command {
-            Command::InboxBatch(request) | Command::InboxBatchV2(request) => request,
+            Command::InboxBatchV2(request) => request,
             _ => unreachable!("display selection only reads compact inbox batches"),
         };
         if request.page.cursor.as_ref() == Some(next) {
@@ -2735,7 +2604,7 @@ fn run_display_inbox<C: LocalClient + ?Sized, W: Write>(
         role,
         ..
     } = *coop;
-    use crate::protocol::{ids::MessageId, results::InboxBatchItem};
+    use crate::protocol::ids::MessageId;
     let context = contexts
         .current()
         .map_err(context_run_error)?
@@ -2743,8 +2612,8 @@ fn run_display_inbox<C: LocalClient + ?Sized, W: Write>(
             caller_not_located("context missing; explicit lifecycle check-in required")
         })?;
     let subagent = role != crate::harness::context::Role::TopLevel;
-    // A subagent without its own stream (no agent identity, or a daemon without per-binding
-    // cursors) reads read-only: no claim, no cursor, nothing settled.
+    // A subagent without its own stream (no agent identity) reads read-only: no claim, no cursor,
+    // nothing settled.
     if subagent && subagent_identity(&context).is_none() {
         return run_wire(
             Command::Inbox(query.clone()),
@@ -2757,37 +2626,13 @@ fn run_display_inbox<C: LocalClient + ?Sized, W: Write>(
     let claim = role_claim(contexts, &context, role)?;
     let mut request = query.clone();
     request.seat = Some(claim.seat.clone());
-    let capabilities = match client.call(Command::Capabilities, &cooperative_budget(clock)) {
-        Ok(CommandResult::Capabilities(list)) => list.capabilities,
-        Ok(_) => Vec::new(),
-        Err(error)
-            if matches!(
-                error.code,
-                crate::protocol::results::ErrorCode::Unsupported
-                    | crate::protocol::results::ErrorCode::InvalidRequest
-            ) =>
-        {
-            Vec::new()
-        }
-        Err(error) => return Err(RunError::Api(error)),
-    };
+    // A continuation must stay in the protocol that captured it.
     let v2 = request
         .page
         .cursor
         .as_deref()
-        .is_none_or(|cursor| cursor.starts_with(crate::protocol::pagination::INBOX_V2_PREFIX))
-        && capabilities
-            .iter()
-            .any(|name| name == crate::protocol::capabilities::INBOX_BATCH_V2);
-    // Spec §2: an agent reads its own binding's stream and advances only its own cursors.
-    let binding_cursors = v2
-        && claim.harness != crate::protocol::authority::Harness::Human
-        && capabilities
-            .iter()
-            .any(|name| name == crate::protocol::capabilities::BINDING_CURSORS);
-    if subagent && !binding_cursors {
-        // A subagent without its own stream (no agent identity, or a daemon without per-binding
-        // cursors) reads read-only: no claim, no cursor, nothing settled.
+        .is_none_or(|cursor| cursor.starts_with(crate::protocol::pagination::INBOX_V2_PREFIX));
+    if !v2 {
         return run_wire(
             Command::Inbox(query.clone()),
             output_spec,
@@ -2796,219 +2641,104 @@ fn run_display_inbox<C: LocalClient + ?Sized, W: Write>(
             writer,
         );
     }
+    // Spec §2: an agent reads its own binding's stream and advances only its own cursors.
+    let binding_cursors = claim.harness != crate::protocol::authority::Harness::Human;
     if binding_cursors {
         request.claim = Some(claim.clone());
     }
-    // Seat-addressed alerts ride the text display's first page, only under the capability.
-    request.seat_alerts = v2
-        && binding_cursors
+    // Seat-addressed alerts ride the text display's first page.
+    request.seat_alerts = binding_cursors
         && !subagent
         && output_spec.format == crate::protocol::output::OutputFormat::Text
         && request.page.cursor.is_none()
-        && request.thread.is_none()
-        && capabilities
-            .iter()
-            .any(|name| name == crate::protocol::capabilities::INBOX_SEAT_ALERTS_V1);
+        && request.thread.is_none();
     let request_seat_alerts = request.seat_alerts;
-    let supported = capabilities
-        .iter()
-        .any(|name| name == crate::protocol::capabilities::INBOX_BATCH);
-    if v2 {
-        let (command, result) =
-            select_display_inbox_page(Command::InboxBatchV2(request), output_spec, client, clock)?;
-        let result = fit_inbox_read(command, result, output_spec, client, &|| {
-            cooperative_budget(clock)
-        })?;
-        if !matches!(result, CommandResult::InboxBatchV2(_)) {
-            return Err(RunError::Api(ApiError::store_corrupt(
-                "daemon returned no v2 inbox batch",
-            )));
-        }
-        let candidates = lazy_display::write_page(
-            &result,
-            output_spec,
-            query.page.max_bytes,
-            writer,
-            journal,
-            &claim,
-            lazy_display::DisplaySelection::OwnDefaultText,
-        )?;
-        // After the whole page was flushed: this binding's cursors move over what it displayed
-        // (every role, subagents included), before any top-level settlement. A failure only means
-        // the messages are offered again.
-        if binding_cursors {
-            // A page that showed first-contact history for a session the daemon had not
-            // enrolled yet still sends the (possibly empty) advance: it enrolls the binding, so
-            // the history is shown once (ht-54r.8).
-            let showed_history = output_spec.format == crate::protocol::output::OutputFormat::Text
-                && matches!(
-                    &result,
-                    CommandResult::InboxBatchV2(page) if page.items.iter().any(|item| matches!(
-                        item,
-                        crate::protocol::results::InboxBatchV2Item::FirstContact(_)
-                    ))
-                );
-            // The alerts the page showed: the first advance clears them (a request made
-            // without `seat_alerts` carries none).
-            let mut alerts: Vec<String> = match &result {
-                CommandResult::InboxBatchV2(page) if request_seat_alerts => page
-                    .items
-                    .iter()
-                    .filter_map(|item| match item {
-                        crate::protocol::results::InboxBatchV2Item::HandoffOverdue(alert) => {
-                            Some(alert.request.clone())
-                        }
-                        _ => None,
-                    })
-                    .collect(),
-                _ => Vec::new(),
-            };
-            let empty: [MessageId; 0] = [];
-            let batches: Vec<&[MessageId]> =
-                if candidates.displayed.is_empty() && (showed_history || !alerts.is_empty()) {
-                    vec![&empty[..]]
-                } else {
-                    candidates
-                        .displayed
-                        .chunks(crate::protocol::commands::MAX_BATCH_ITEMS)
-                        .collect()
-                };
-            for batch in batches {
-                let _ = client.call(
-                    Command::AdvanceCursors(crate::protocol::commands::AdvanceCursors {
-                        claim: claim.clone(),
-                        operation: crate::protocol::ids::OperationId::new(
-                            uuid::Uuid::new_v4().to_string(),
-                        ),
-                        displayed: batch.to_vec(),
-                        in_turn: false,
-                        invitations: Vec::new(),
-                        alerts: std::mem::take(&mut alerts),
-                    }),
-                    &cooperative_budget(clock),
-                );
-            }
-        }
-        if subagent {
-            // A subagent's display settles nothing: no display ACK, no delivery completion.
-            return Ok(());
-        }
-        return lazy_display::settle(
-            candidates,
-            journal,
-            clock.utc_now().0,
-            |command| client.call(command, &cooperative_budget(clock)),
-            output_spec,
-        );
-    }
-    if !supported {
-        return Err(unsupported(
-            "this daemon does not support compact inbox display ACK; upgrade the daemon or use inbox --machine for a read-only view",
-        ));
-    }
     let (command, result) =
-        select_display_inbox_page(Command::InboxBatch(request), output_spec, client, clock)?;
+        select_display_inbox_page(Command::InboxBatchV2(request), output_spec, client, clock)?;
     let result = fit_inbox_read(command, result, output_spec, client, &|| {
         cooperative_budget(clock)
     })?;
-    let CommandResult::InboxBatch(page) = &result else {
+    if !matches!(result, CommandResult::InboxBatchV2(_)) {
         return Err(RunError::Api(ApiError::store_corrupt(
-            "daemon returned no inbox batch",
+            "daemon returned no v2 inbox batch",
         )));
-    };
-    // A complete selected page must reach and flush the caller's output before
-    // any claim that its messages were displayed can be submitted.
-    output::write_selected(&result, output_spec, query.page.max_bytes, writer)?;
-    if claim.harness == crate::protocol::authority::Harness::Human {
-        return Ok(());
     }
-    let mut candidates: Vec<MessageId> = Vec::new();
-    for item in &page.items {
-        if let InboxBatchItem::Message {
-            message,
-            body_start,
-            body_end,
-            body_len,
-            ack_candidate,
-            ..
-        } = item
-        {
-            let complete_chain = journal.record_displayed_chunk(
-                &claim,
-                message,
-                *body_start,
-                *body_end,
-                *body_len,
-            )?;
-            if complete_chain && ack_candidate.as_ref() == Some(message) {
-                candidates.push(message.clone());
-            }
+    let candidates = lazy_display::write_page(
+        &result,
+        output_spec,
+        query.page.max_bytes,
+        writer,
+        journal,
+        &claim,
+        lazy_display::DisplaySelection::OwnDefaultText,
+    )?;
+    // After the whole page was flushed: this binding's cursors move over what it displayed
+    // (every role, subagents included), before any top-level settlement. A failure only means
+    // the messages are offered again.
+    if binding_cursors {
+        // A page that showed first-contact history for a session the daemon had not
+        // enrolled yet still sends the (possibly empty) advance: it enrolls the binding, so
+        // the history is shown once (ht-54r.8).
+        let showed_history = output_spec.format == crate::protocol::output::OutputFormat::Text
+            && matches!(
+                &result,
+                CommandResult::InboxBatchV2(page) if page.items.iter().any(|item| matches!(
+                    item,
+                    crate::protocol::results::InboxBatchV2Item::FirstContact(_)
+                ))
+            );
+        // The alerts the page showed: the first advance clears them (a request made
+        // without `seat_alerts` carries none).
+        let mut alerts: Vec<String> = match &result {
+            CommandResult::InboxBatchV2(page) if request_seat_alerts => page
+                .items
+                .iter()
+                .filter_map(|item| match item {
+                    crate::protocol::results::InboxBatchV2Item::HandoffOverdue(alert) => {
+                        Some(alert.request.clone())
+                    }
+                    _ => None,
+                })
+                .collect(),
+            _ => Vec::new(),
+        };
+        let empty: [MessageId; 0] = [];
+        let batches: Vec<&[MessageId]> =
+            if candidates.displayed.is_empty() && (showed_history || !alerts.is_empty()) {
+                vec![&empty[..]]
+            } else {
+                candidates
+                    .displayed
+                    .chunks(crate::protocol::commands::MAX_BATCH_ITEMS)
+                    .collect()
+            };
+        for batch in batches {
+            let _ = client.call(
+                Command::AdvanceCursors(crate::protocol::commands::AdvanceCursors {
+                    claim: claim.clone(),
+                    operation: crate::protocol::ids::OperationId::new(
+                        uuid::Uuid::new_v4().to_string(),
+                    ),
+                    displayed: batch.to_vec(),
+                    in_turn: false,
+                    invitations: Vec::new(),
+                    alerts: std::mem::take(&mut alerts),
+                }),
+                &cooperative_budget(clock),
+            );
         }
     }
-    settle_displayed_ack(candidates, claim, output_spec, journal, client, clock)
-}
-
-fn settle_displayed_ack<C: LocalClient + ?Sized>(
-    candidates: Vec<crate::protocol::ids::MessageId>,
-    claim: crate::protocol::authority::CallerClaim,
-    output_spec: &OutputSpec,
-    journal: &journal::Journal,
-    client: &C,
-    clock: &dyn Clock,
-) -> Result<(), RunError> {
-    if candidates.is_empty() {
+    if subagent {
+        // A subagent's display settles nothing: no display ACK, no delivery completion.
         return Ok(());
     }
-    let scope = IntentScope::Cooperative {
-        instance: claim.instance.clone(),
-        host: claim.host.clone(),
-        seat: claim.seat.clone(),
-    };
-    let displayed_claim = claim.clone();
-    let settled_ids = candidates.clone();
-    let semantic = SemanticMutation::freeze(
-        SemanticMutation::AckDisplayed {
-            messages: candidates,
-        },
-        claim,
-    )?;
-    let reference = journal.record(scope.clone(), semantic, clock.utc_now().0)?;
-    let ack = retry::run_retry_api_to_writer(
+    lazy_display::settle(
+        candidates,
         journal,
-        &reference,
-        &scope,
-        || unreachable!("frozen inbox display claim"),
+        clock.utc_now().0,
         |command| client.call(command, &cooperative_budget(clock)),
         output_spec,
-        &mut io::sink(),
-    );
-    match ack {
-        Ok(CommandResult::Acknowledged(_)) => {
-            for message in &settled_ids {
-                let _ = journal.clear_displayed_chunk(&displayed_claim, message);
-            }
-            Ok(())
-        }
-        Ok(_) => Err(RunError::Api(ApiError::store_corrupt(format!(
-            "inbox page displayed; ACK result was unexpected; retry herdr-threads retry {}",
-            reference.recovery_ref()
-        )))),
-        Err(retry::RetryFailure::Local(error)) => Err(RunError::Io(io::Error::new(
-            error.kind(),
-            format!(
-                "inbox page displayed; ACK outcome pending: {error}; retry herdr-threads retry {}",
-                reference.recovery_ref()
-            ),
-        ))),
-        Err(retry::RetryFailure::Submit(mut error)) => {
-            error.detail = format!(
-                "inbox page displayed; ACK outcome pending: {}; retry herdr-threads retry {}",
-                error.detail,
-                reference.recovery_ref()
-            );
-            Err(RunError::Api(error))
-        }
-    }
+    )
 }
 
 /// `thread -> (topic, clipped)` for the seat's first directory page, or
@@ -3825,177 +3555,6 @@ fn own_server_under(
 }
 
 #[cfg(test)]
-mod unread_key_capability_tests {
-    use super::*;
-    use crate::protocol::{
-        ids::{HostLocator, HostTargetId},
-        results::{ApiError, ErrorCode},
-        time::{CallBudget, MonoInstant, UtcMillis},
-    };
-    use site_capability::KEY_CAPABILITY_UNREAD;
-    use std::sync::Mutex;
-
-    /// Advertises nothing and fails every fresh capability read in transport; records every command.
-    #[derive(Default)]
-    struct Unread(Mutex<Vec<Command>>);
-    impl Unread {
-        fn sent_resolve(&self) -> bool {
-            self.0
-                .lock()
-                .unwrap()
-                .iter()
-                .any(|command| matches!(command, Command::ResolveSeat(_)))
-        }
-    }
-    impl LocalClient for Unread {
-        fn call(&self, command: Command, _: &CallBudget) -> Result<CommandResult, ApiError> {
-            self.0.lock().unwrap().push(command);
-            Err(ApiError::new(ErrorCode::HostUnavailable, "lost"))
-        }
-        fn call_with_output(
-            &self,
-            command: Command,
-            _: &OutputSpec,
-            budget: &CallBudget,
-        ) -> Result<CommandResult, ApiError> {
-            self.call(command, budget)
-        }
-        fn call_definitive(
-            &self,
-            command: Command,
-            budget: &CallBudget,
-        ) -> Result<Result<CommandResult, ApiError>, ApiError> {
-            self.call(command, budget).map(Ok)
-        }
-    }
-
-    struct Zero;
-    impl Clock for Zero {
-        fn utc_now(&self) -> UtcMillis {
-            UtcMillis(0)
-        }
-        fn monotonic_now(&self) -> MonoInstant {
-            MonoInstant(0)
-        }
-    }
-
-    fn keyed() -> caller_location::CallerEnv {
-        caller_location::CallerEnv::from_lookup(|name| match name {
-            caller_location::CONTINUITY_KEY_ENV => Some("clone-1".into()),
-            crate::host::native::ENV_PANE_ID => Some("w1:p1".into()),
-            _ => None,
-        })
-    }
-
-    fn is_unread_refusal(error: &RunError) -> bool {
-        matches!(error, RunError::Api(error)
-            if error.code == ErrorCode::ServiceBusy && error.detail == KEY_CAPABILITY_UNREAD)
-    }
-
-    /// No journal can open here: an intent journaled before the refusal fails differently.
-    fn nowhere() -> NodePaths {
-        let dir = std::path::PathBuf::from("/nonexistent/unread-key-capability");
-        NodePaths {
-            state_dir: dir.clone(),
-            node_dir: dir.clone(),
-            key_path: dir.clone(),
-            node_json_path: dir.clone(),
-            database_path: dir.clone(),
-            lock_path: dir.clone(),
-            descriptor_path: dir.clone(),
-            socket_path: dir,
-        }
-    }
-
-    fn allocate(
-        env: &caller_location::CallerEnv,
-        client: &Unread,
-    ) -> Result<crate::protocol::ids::SeatId, RunError> {
-        // Unread with a host given: the context only has to exist.
-        let root = crate::test_support::scratch::temp_path("unread-key-capability");
-        std::fs::create_dir_all(&root).unwrap();
-        let context =
-            RuntimeContext::explicit(root.join("state"), root.join("host.sock"), None).unwrap();
-        let result = allocate_recipient_seat_as(
-            env,
-            &RecipientNode {
-                context: &context,
-                paths: &nowhere(),
-                instance: &crate::node::NodeUuid::new_v4(),
-                client,
-                clock: &Zero,
-            },
-            RecipientAllocation {
-                output: &OutputSpec::default(),
-                site: None,
-                target: HostTargetId::new("w1:p1"),
-                host: Some(HostLocator::parse("/h.sock").unwrap()),
-            },
-        );
-        let _ = std::fs::remove_dir_all(&root);
-        result
-    }
-
-    // Kills: a keyed recipient allocation that reads an unread capability as no key and sends a
-    // keyless `ResolveSeat`, minting the clone a second seat.
-    #[test]
-    fn recipient_allocation_refuses_before_anything_is_sent_or_journaled() {
-        let client = Unread::default();
-        let error = allocate(&keyed(), &client).unwrap_err();
-        assert!(is_unread_refusal(&error), "{error:?}");
-        assert!(!client.sent_resolve());
-        // A keyless caller asks nothing and goes on to the journal (which cannot open here).
-        let keyless = Unread::default();
-        let error =
-            allocate(&caller_location::CallerEnv::from_lookup(|_| None), &keyless).unwrap_err();
-        assert!(!is_unread_refusal(&error), "{error:?}");
-        assert!(keyless.0.lock().unwrap().is_empty());
-    }
-
-    // `seat resolve` and `me init` read their key through `plain_resolve_key` before they open
-    // the journal or send `ResolveSeat`.
-    #[test]
-    fn seat_resolve_and_me_init_refuse_on_an_unread_capability() {
-        let host = HostLocator::parse("/h.sock").unwrap();
-        let target = HostTargetId::new("w1:p1");
-        for argv in [
-            &["herdr-threads", "seat", "resolve", "--pane", "w1:p1"][..],
-            &["herdr-threads", "human", "me", "init"][..],
-        ] {
-            let parsed = commands::parse_argv(argv.iter().copied()).unwrap();
-            let client = Unread::default();
-            let budget = cooperative_budget(&Zero);
-            let error = plain_resolve_key(
-                &parsed,
-                &keyed(),
-                &OutputSpec::default(),
-                &host,
-                &target,
-                &client,
-                &budget,
-            )
-            .unwrap_err();
-            assert!(is_unread_refusal(&error), "{argv:?}: {error:?}");
-            assert!(!client.sent_resolve());
-            let keyless = Unread::default();
-            assert!(matches!(
-                plain_resolve_key(
-                    &parsed,
-                    &caller_location::CallerEnv::from_lookup(|_| None),
-                    &OutputSpec::default(),
-                    &host,
-                    &target,
-                    &keyless,
-                    &budget,
-                ),
-                Ok(None)
-            ));
-            assert!(keyless.0.lock().unwrap().is_empty());
-        }
-    }
-}
-
-#[cfg(test)]
 mod on_own_server_tests {
     use super::*;
     use crate::protocol::ids::HostLocator;
@@ -4366,44 +3925,22 @@ fn default_seat(action: &mut CliAction, seat: crate::protocol::ids::SeatId) {
     }
 }
 
-/// Refuse before allocating caller/recipient seats, publishing work or launching.
-pub(crate) fn require_handoff_capabilities<C: LocalClient + ?Sized>(
-    client: &C,
-    clock: &dyn Clock,
-    policy: Option<&crate::protocol::handoff::HandoffPolicy>,
-) -> Result<(), RunError> {
-    require_send_time_receipts_capability(client, clock)?;
-    if policy.is_some() {
-        require_mutation_capability(
-            client,
-            clock,
-            crate::protocol::capabilities::INVITATION_CONFIRMATION_V1,
-            "freezing handoff invitation confirmation",
-        )?;
-    }
-    Ok(())
-}
-
 /// The key a plain resolve of `target` presents (`seat resolve`, `me init`), read before
-/// anything is journaled or sent: an unread key capability refuses, never a keyless resolve.
-pub(crate) fn plain_resolve_key<C: LocalClient + ?Sized>(
+/// anything is journaled or sent.
+pub(crate) fn plain_resolve_key(
     parsed: &commands::ParsedCli,
     env: &caller_location::CallerEnv,
     output: &OutputSpec,
     host: &crate::protocol::ids::HostLocator,
     target: &crate::protocol::ids::HostTargetId,
-    client: &C,
-    budget: &CallBudget,
-) -> Result<Option<crate::protocol::ids::ContinuityKey>, RunError> {
+) -> Option<crate::protocol::ids::ContinuityKey> {
     let site = parsed.caller_site.as_ref();
-    Ok(site_capability::resolve_arm_key(
+    site_capability::resolve_arm_key(
         parsed,
         env,
         target,
         env.may_present_key(true) && on_own_server(output, site, host),
-        client,
-        budget,
-    )?)
+    )
 }
 
 /// Node endpoint and client dependencies for allocating a recipient seat.
@@ -4424,8 +3961,7 @@ pub(crate) struct RecipientAllocation<'a> {
 }
 
 /// Guarded recipient-seat allocation: one journaled `ResolveSeat` under the
-/// `ServiceAllocation` scope. Gates (session refusal, p0 receipts capability, invitation
-/// confirmation capability) are the caller's job and must run before this.
+/// `ServiceAllocation` scope. Gates are the caller's job and must run before this.
 pub(crate) fn allocate_recipient_seat<C: LocalClient + ?Sized>(
     node: &RecipientNode<'_, C>,
     alloc: RecipientAllocation<'_>,
@@ -4434,8 +3970,7 @@ pub(crate) fn allocate_recipient_seat<C: LocalClient + ?Sized>(
     allocate_recipient_seat_as(&caller_location::CallerEnv::for_site(site), node, alloc)
 }
 
-/// [`allocate_recipient_seat`] for the caller environment `env`. The key is read before the
-/// intent is journaled: an unread key capability refuses and sends nothing.
+/// [`allocate_recipient_seat`] for the caller environment `env`.
 fn allocate_recipient_seat_as<C: LocalClient + ?Sized>(
     env: &caller_location::CallerEnv,
     node: &RecipientNode<'_, C>,
@@ -4463,9 +3998,7 @@ fn allocate_recipient_seat_as<C: LocalClient + ?Sized>(
         &target,
         caller::active_is_top_level(),
         env.may_present_key(true) && on_own_server(output, site, &host),
-        client,
-        &cooperative_budget(clock),
-    )?;
+    );
     let journal = journal::Journal::open(paths.node_dir.join("intents"))?;
     let (_, result) = retry::run_new_api_to_writer_discarding_rejection(
         &journal,
@@ -4517,29 +4050,6 @@ where
         return Ok(());
     }
     let (instance, client) = connection.get()?;
-    if matches!(
-        &parsed.action,
-        CliAction::Mutation(MutationSpec::Send { priority, .. }) if priority.get() == 0
-    ) {
-        require_send_time_receipts_capability(client, clock.as_ref())?;
-    }
-    if matches!(
-        &parsed.action,
-        CliAction::Mutation(MutationSpec::Invite {
-            confirmation: Some(_),
-            operator: false,
-            ..
-        })
-    ) {
-        // Pane resolution is itself journaled: refuse unsupported policy before
-        // allocating a recipient, not only before the later invitation intent.
-        require_mutation_capability(
-            client,
-            clock.as_ref(),
-            crate::protocol::capabilities::INVITATION_CONFIRMATION_V1,
-            "requesting invitation confirmation policy",
-        )?;
-    }
     let herdr_output = parsed.herdr_output();
     let allocate = |target: crate::protocol::ids::HostTargetId| {
         allocate_recipient_seat(
@@ -4878,11 +4388,7 @@ fn located_pane_seat<C: LocalClient>(
     clock: &Arc<dyn Clock>,
 ) -> Result<Option<LocatedSeat>, RunError> {
     // A non-pane site (a terminal) looks its seat up on its own core: two cores may each seat `t1`.
-    let host = site_capability::seats_host(
-        site.map(caller_location::CallerLocator::site),
-        client,
-        &cooperative_budget(clock.as_ref()),
-    )?;
+    let host = site_capability::seats_host(site.map(caller_location::CallerLocator::site));
     if let Some(seat) = pane_seat_on(client, output, pane, host, clock.as_ref())? {
         return Ok(Some(LocatedSeat {
             seat,
@@ -4929,11 +4435,7 @@ where
         return Ok(None);
     };
     let (_, client) = connection.get()?;
-    let host = site_capability::seats_host(
-        Some(site.site()),
-        client,
-        &cooperative_budget(clock.as_ref()),
-    )?;
+    let host = site_capability::seats_host(Some(site.site()));
     pane_seat_on(
         client,
         output,
@@ -4955,8 +4457,6 @@ fn named_located_seat<C: LocalClient>(
     client: &C,
     clock: &Arc<dyn Clock>,
 ) -> Result<LocatedSeat, RunError> {
-    let locator = caller_location::CallerLocator::Named(name.clone());
-    site_capability::require_site(locator.site(), client, &cooperative_budget(clock.as_ref()))?;
     let instance = read_node_uuid_hint(paths)?.ok_or_else(daemon_unavailable)?;
     let host = runtime.claim_host().map_err(context_error)?;
     let target = crate::protocol::ids::HostTargetId::new(name.as_str());
@@ -5367,7 +4867,7 @@ pub fn run_cooperative<C: LocalClient + ?Sized, W: Write>(
     };
     let seat = if matches!(
         &parsed.action,
-        CliAction::Wire(Command::Inbox(_) | Command::InboxBatch(_) | Command::InboxBatchV2(_))
+        CliAction::Wire(Command::Inbox(_) | Command::InboxBatchV2(_))
     ) {
         contexts
             .current()
@@ -5401,7 +4901,7 @@ pub fn run_cooperative<C: LocalClient + ?Sized, W: Write>(
     // command but those that display mail or check in themselves.
     if !matches!(
         &parsed.action,
-        CliAction::Wire(Command::Inbox(_) | Command::InboxBatch(_) | Command::InboxBatchV2(_))
+        CliAction::Wire(Command::Inbox(_) | Command::InboxBatchV2(_))
             | CliAction::CachedCheckIn(_)
             | CliAction::Mutation(
                 MutationSpec::CheckIn
@@ -5430,10 +4930,6 @@ pub fn run_cooperative<C: LocalClient + ?Sized, W: Write>(
             && parsed.caller_read_default
             && query.claim.is_none()
             && contexts.is_agent_caller()
-            && client.supports_capability(
-                crate::protocol::capabilities::BINDING_CURSORS,
-                &cooperative_budget(clock),
-            )
             && let Some(context) = contexts.current().map_err(context_run_error)?
         {
             let claim = role_claim(contexts, &context, role)?;
@@ -5589,12 +5085,6 @@ pub fn run_cooperative<C: LocalClient + ?Sized, W: Write>(
                 host: claim.host.clone(),
                 seat: claim.seat.clone(),
             };
-            if matches!(&mutation, MutationSpec::Join(_)) {
-                require_join_capability(client, clock)?;
-            }
-            if matches!(&mutation, MutationSpec::Reject { .. }) {
-                require_rejection_capability(client, clock)?;
-            }
             // ht-br0: an accept's own text output also shows the joined thread's opening lazy
             // mail (the caller's text-inbox display, thread-scoped).
             let accepted_thread = match &mutation {
@@ -5617,7 +5107,6 @@ pub fn run_cooperative<C: LocalClient + ?Sized, W: Write>(
             let wake_claim = claim.clone();
             // The wire shape of a send is decided once, here, and recorded: a retry replays it.
             let semantic = SemanticMutation::freeze(cooperative_semantic(mutation)?, claim)?;
-            require_invitation_confirmation_capability(client, clock, &semantic)?;
             let (_, result) = retry::run_new_api_to_writer_discarding_rejection(
                 journal,
                 scope,
@@ -5758,22 +5247,6 @@ pub fn run_cooperative<C: LocalClient + ?Sized, W: Write>(
                 )
                 .map_err(bridge_run_error)?;
             } else {
-                if pending.semantic.kind() == crate::protocol::results::IntentKind::Join {
-                    require_join_capability(client, clock)?;
-                }
-                if pending.semantic.kind() == crate::protocol::results::IntentKind::Reject {
-                    require_rejection_capability(client, clock)?;
-                }
-                require_invitation_confirmation_capability(client, clock, &pending.semantic)?;
-                if pending.semantic.is_lazy_send() {
-                    require_lazy_send_capability(client, clock)?;
-                }
-                if pending.semantic.kind() == crate::protocol::results::IntentKind::SendMessage
-                    && !pending.semantic.is_lazy_send()
-                    && !pending.semantic.is_priority_send()
-                {
-                    require_send_time_receipts_capability(client, clock)?;
-                }
                 retry::run_retry_api_to_writer(
                     journal,
                     &reference,
@@ -5930,96 +5403,6 @@ impl LocalClient for SelectedSocketClient<'_> {
     }
 }
 
-/// Explicit invitation policies must be understood before intent creation/replay.
-fn require_invitation_confirmation_capability<C: LocalClient + ?Sized>(
-    client: &C,
-    clock: &dyn Clock,
-    semantic: &SemanticMutation,
-) -> Result<(), RunError> {
-    if semantic.has_invitation_confirmation() {
-        require_mutation_capability(
-            client,
-            clock,
-            crate::protocol::capabilities::INVITATION_CONFIRMATION_V1,
-            "requesting invitation confirmation policy",
-        )?;
-    }
-    Ok(())
-}
-
-/// Older daemons are refused before any rejection intent is submitted.
-fn require_rejection_capability<C: LocalClient + ?Sized>(
-    client: &C,
-    clock: &dyn Clock,
-) -> Result<(), RunError> {
-    require_mutation_capability(
-        client,
-        clock,
-        crate::protocol::capabilities::INVITATION_REJECT,
-        "rejecting invitations",
-    )
-}
-
-fn require_join_capability<C: LocalClient + ?Sized>(
-    client: &C,
-    clock: &dyn Clock,
-) -> Result<(), RunError> {
-    require_mutation_capability(
-        client,
-        clock,
-        crate::protocol::capabilities::THREAD_JOIN,
-        "joining threads",
-    )
-}
-
-/// Shared preflight for ordinary sends and future handoff delivery consumers.
-/// Discovery failure is unsupported; no mutation may silently use legacy timing.
-pub(crate) fn require_send_time_receipts_capability<C: LocalClient + ?Sized>(
-    client: &C,
-    clock: &dyn Clock,
-) -> Result<(), RunError> {
-    match client.call(Command::Capabilities, &cooperative_budget(clock)) {
-        Ok(CommandResult::Capabilities(list))
-            if list
-                .capabilities
-                .iter()
-                .any(|name| name == crate::protocol::capabilities::SEND_TIME_RECEIPTS_V1) =>
-        {
-            Ok(())
-        }
-        _ => Err(unsupported(
-            "daemon lacks messages.send_time_receipts_v1; use a compatible daemon before sending ACK-required messages",
-        )),
-    }
-}
-
-fn require_mutation_capability<C: LocalClient + ?Sized>(
-    client: &C,
-    clock: &dyn Clock,
-    capability: &str,
-    action: &str,
-) -> Result<(), RunError> {
-    match client.call(Command::Capabilities, &cooperative_budget(clock)) {
-        Ok(CommandResult::Capabilities(list))
-            if list.capabilities.iter().any(|name| name == capability) =>
-        {
-            Ok(())
-        }
-        Err(error)
-            if !matches!(
-                error.code,
-                crate::protocol::results::ErrorCode::Unsupported
-                    | crate::protocol::results::ErrorCode::InvalidRequest
-            ) =>
-        {
-            Err(RunError::Api(error))
-        }
-        _ => Err(unsupported(&format!(
-            "daemon lacks {capability}; use a compatible daemon before {action}"
-        ))),
-    }
-}
-
 fn reject_inert_retry(journal: &journal::Journal, recovery: &str) -> Result<(), RunError> {
     let pending = match journal.new_handoff_retry(recovery)? {
         Some(pending) => pending,
@@ -6029,35 +5412,6 @@ fn reject_inert_retry(journal: &journal::Journal, recovery: &str) -> Result<(), 
     };
     commands::reject_inert_handoff(&pending.semantic)?;
     Ok(())
-}
-
-/// Refuse unsupported lazy delivery before publishing an intent or replaying it.
-fn require_lazy_send_capability<C: LocalClient + ?Sized>(
-    client: &C,
-    clock: &dyn Clock,
-) -> Result<(), RunError> {
-    match client.call(Command::Capabilities, &cooperative_budget(clock)) {
-        Ok(CommandResult::Capabilities(list))
-            if list
-                .capabilities
-                .iter()
-                .any(|name| name == crate::protocol::capabilities::LAZY_SEND) =>
-        {
-            Ok(())
-        }
-        Err(error)
-            if !matches!(
-                error.code,
-                crate::protocol::results::ErrorCode::Unsupported
-                    | crate::protocol::results::ErrorCode::InvalidRequest
-            ) =>
-        {
-            Err(RunError::Api(error))
-        }
-        _ => Err(unsupported(
-            "daemon lacks send.lazy_v1; upgrade the daemon before sending lazy messages",
-        )),
-    }
 }
 
 #[cfg(test)]

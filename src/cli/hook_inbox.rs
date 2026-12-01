@@ -9,10 +9,6 @@ use crate::{
     ports::LocalClient,
     protocol::{
         authority::{CallerClaim, CallerRole},
-        capabilities::{
-            BINDING_CURSORS, HOOK_CONTEXT_RECEIPTS_V1, IN_TURN_OFFER, INBOX_BATCH_V2,
-            INBOX_PUSHED_HOLD, LAZY_HOOK_DELIVERY,
-        },
         commands::{AdvanceCursors, Command, CompleteInboxDelivery, InboxQuery, LazyCompletionVia},
         ids::{InvitationId, MessageId, OperationId},
         output::{ContinuationContext, OutputFormat, OutputSpec, encode_selected},
@@ -96,29 +92,23 @@ pub fn read_page<C: LocalClient + ?Sized>(
     claim: CallerClaim,
     budget: &CallBudget,
 ) -> Result<Option<InboxOffer>, String> {
-    if claim.role != CallerRole::TopLevel
-        || !client.supports_capability(INBOX_BATCH_V2, budget)
-        || !client.supports_capability(LAZY_HOOK_DELIVERY, budget)
-    {
+    if claim.role != CallerRole::TopLevel {
         return Ok(None);
     }
     let output = OutputSpec {
         format: OutputFormat::Text,
         context: ContinuationContext::default(),
     };
-    let cursors = client.supports_capability(BINDING_CURSORS, budget);
-    // This page is a push: the catch-up hold applies to it as to the digest (spec section 7).
-    let pushed = client.supports_capability(INBOX_PUSHED_HOLD, budget);
     let mut query = InboxQuery {
         thread: None,
-        claim: cursors.then(|| claim.clone()),
+        claim: Some(claim.clone()),
         seat: Some(claim.seat.clone()),
         page: PageRequest {
             cursor: None,
             limit: PAGE_ROWS,
             max_bytes: PAGE_READ_BYTES,
         },
-        pushed,
+        pushed: true,
         seat_alerts: false,
     };
     let fmt_err = |error: ApiError| format!("{:?}: {}", error.code, error.detail);
@@ -154,13 +144,12 @@ pub fn read_page<C: LocalClient + ?Sized>(
             Err(error) => return Err(fmt_err(error)),
         }
     }
-    let in_turn_offer = cursors && client.supports_capability(IN_TURN_OFFER, budget);
     Ok(Some(InboxOffer {
-        receipt_completion: client.supports_capability(HOOK_CONTEXT_RECEIPTS_V1, budget),
+        receipt_completion: true,
         page,
         claim,
-        cursors,
-        in_turn_offer,
+        cursors: true,
+        in_turn_offer: true,
     }))
 }
 

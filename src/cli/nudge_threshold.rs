@@ -11,7 +11,6 @@ use crate::ports::LocalClient;
 use crate::{
     harness::context::Role,
     protocol::{
-        capabilities::WAKE_STATUS_V1,
         commands::{Command, NudgeThresholdQuery, SetNudgeThreshold, WakeStatusQuery},
         ids::{OperationId, SeatId},
         output::OutputFormat,
@@ -52,9 +51,6 @@ pub(crate) fn has_no_idle_wake<C: LocalClient + ?Sized>(
     seat: &SeatId,
     budget: &crate::protocol::time::CallBudget,
 ) -> bool {
-    if !client.supports_capability(WAKE_STATUS_V1, budget) {
-        return false;
-    }
     let query = WakeStatusQuery {
         all: false,
         seats: vec![seat.clone()],

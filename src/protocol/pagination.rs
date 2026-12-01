@@ -771,7 +771,6 @@ pub enum CursorScope {
     SeatInspect,
     DeliveryInspect,
     Inbox,
-    InboxBatch,
     ActiveWarnings,
     Warnings,
     History,
@@ -934,9 +933,7 @@ impl Cursor {
             || cursor.attention.as_ref().is_some_and(|attention| {
                 !matches!(
                     cursor.scope,
-                    CursorScope::WakeCandidates
-                        | CursorScope::InboxBatch
-                        | CursorScope::ActiveWarnings
+                    CursorScope::WakeCandidates | CursorScope::ActiveWarnings
                 ) || cursor.search.is_some()
                     || attention.invitation_after_seq < 0
                     || attention.invitation_after_ordinal < 0
@@ -1335,7 +1332,7 @@ fn key_check(scope_key: &str) -> [u8; KEY_CHECK_BYTES] {
 
 /// Wire codes of `CursorScope` in a `c3:` cursor. Append only: a code is
 /// never reused or reordered.
-const SCOPE_CODES: [CursorScope; 24] = [
+const SCOPE_CODES: [CursorScope; 23] = [
     CursorScope::Directory,
     CursorScope::Seats,
     CursorScope::SeatInspect,
@@ -1356,7 +1353,6 @@ const SCOPE_CODES: [CursorScope; 24] = [
     CursorScope::WakeRecovery,
     CursorScope::WorkJobs,
     CursorScope::SearchCandidates,
-    CursorScope::InboxBatch,
     CursorScope::ActiveWarnings,
     CursorScope::PickerDirectory,
     CursorScope::ContinuityAlerts,

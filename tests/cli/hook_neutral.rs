@@ -140,13 +140,7 @@ fn parse_failure_report_follows_the_legacy_contract_predicate() {
             DaemonVintage::Current,
         );
         assert_eq!(
-            report_parse_failure(
-                &client,
-                &client.capabilities(),
-                harness,
-                &ContextError::Invalid,
-                &budget
-            ),
+            report_parse_failure(&client, harness, &ContextError::Invalid, &budget),
             sent,
             "{id}"
         );

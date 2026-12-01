@@ -29,7 +29,6 @@ impl LocalClient for ReadOnly {
                         .copied()
                         .chain([
                             crate::protocol::capabilities::HANDOFF_LAUNCH_DIRECTORIES_V1,
-                            crate::protocol::capabilities::INVITATION_CONFIRMATION_V1,
                             crate::protocol::capabilities::BOOTSTRAP_GUARDED_RESOLUTION_V1,
                         ])
                         .map(str::to_owned)
@@ -46,6 +45,7 @@ impl LocalClient for ReadOnly {
                 )))
             }
             Command::ResolveThread(_) => Err(ApiError::invalid_request("ambiguous thread")),
+            Command::SeatInspect(_) => Err(ApiError::invalid_request("no seat")),
             _ => panic!("preparation must never mutate: {command:?}"),
         }
     }
@@ -1109,7 +1109,6 @@ mod live {
                                 .copied()
                                 .chain([
                                     crate::protocol::capabilities::HANDOFF_LAUNCH_DIRECTORIES_V1,
-                                    crate::protocol::capabilities::INVITATION_CONFIRMATION_V1,
                                     crate::protocol::capabilities::BOOTSTRAP_GUARDED_RESOLUTION_V1,
                                 ])
                                 .map(str::to_owned)
@@ -6378,15 +6377,9 @@ mod live {
         );
         assert_eq!(plan.request.launch.argv, ["--tools", ""]);
         assert_eq!(plan.request.body, "literal '$HOME' body");
-        let ns = &f.peer.identity.payload.handoff.namespace;
-        // Literal historical Root template from immutable2ae; never use current bootstrap/composer as expected output.
-        let fallback = format!(
-            "herdr-threads --state-dir '{}' --host-endpoint {} inbox",
-            ns.state_dir.display(),
-            ns.host_endpoint.display()
-        );
-        let prompt = format!(
-            "Expected handoff command routing (JSON data): null Prefer a startup hook command group only when its instance UUID, canonical state directory and canonical host endpoint exactly match every expected routing field above. Missing (null), different or ambiguous routing cannot supersede this handoff's target. Open your durable inbox using that matching group. Otherwise use the exact fallback: `{fallback}`. The task for thread canonical-thread is stored in inbox; follow its printed next: commands for complete bodies. Do not reread it with read/body. When waiting for replies, finish your turn and let hooks notify you of new mail; do not poll or run follow. Launch does not accept invitations or ACK messages. Accept invitations separately; default text inbox ACKs fully displayed messages."
+        let prompt = super::super::super::handoff::summary_prompt::render_v2_from(
+            None,
+            f.peer.identity.claim.seat.as_str(),
         );
         struct LiteralLauncher {
             expected: Vec<String>,
@@ -6513,11 +6506,12 @@ mod live {
             .position(|arg| arg == "--prompt-interactive")
             .unwrap_or_else(|| panic!("no --prompt-interactive in {argv:?}"));
         assert_eq!(flag + 2, argv.len(), "the prompt is the flag's value, last");
-        assert!(
-            argv[flag + 1]
-                .as_str()
-                .unwrap()
-                .starts_with("Expected handoff command routing")
+        assert_eq!(
+            argv[flag + 1].as_str().unwrap(),
+            crate::cli::handoff::summary_prompt::render_v2_from(
+                None,
+                f.peer.identity.claim.seat.as_str(),
+            )
         );
         assert_eq!(launcher.starts, 1);
     }
@@ -6679,7 +6673,9 @@ mod live {
         let thread = child.progress.thread.as_ref().unwrap();
         assert_eq!(
             manual.last().unwrap(),
-            &serde_json::json!(super::super::super::handoff::bootstrap_v1::prompt(
+            &serde_json::json!(super::super::super::handoff::launch_prompt(
+                f.peer.identity.payload.launch.summary_prompt.as_ref(),
+                f.peer.identity.payload.launch.sender_prompt.as_deref(),
                 thread.as_str(),
                 &context,
                 &f.peer.identity.claim.instance,
@@ -6879,65 +6875,6 @@ mod live {
                     .extension()
                     .is_some_and(|extension| extension == "intent")
             }));
-        }
-
-        struct NoCreationPolicy;
-        impl LocalClient for NoCreationPolicy {
-            fn call_with_output(
-                &self,
-                command: Command,
-                _: &crate::protocol::output::OutputSpec,
-                budget: &CallBudget,
-            ) -> Result<CommandResult, ApiError> {
-                self.call(command, budget)
-            }
-            fn call(&self, command: Command, _: &CallBudget) -> Result<CommandResult, ApiError> {
-                assert!(
-                    matches!(command, Command::Capabilities),
-                    "old peer was called for an effect or selection"
-                );
-                Ok(CommandResult::Capabilities(
-                    crate::protocol::results::CapabilityList {
-                        capabilities: crate::protocol::capabilities::ADVERTISED
-                            .iter()
-                            .filter(|name| {
-                                **name != crate::protocol::capabilities::ENSURE_CREATION_POLICY_V1
-                            })
-                            .map(|name| (*name).to_owned())
-                            .collect(),
-                    },
-                ))
-            }
-        }
-        #[test]
-        fn automatic_old_peer_with_all_other_caps_refuses_before_selector_or_caller_allocation() {
-            let mut parsed = super::super::super::super::commands::parse_argv([
-                "ht",
-                "handoff",
-                "--new-tab",
-                "peer",
-                "--kind",
-                "codex",
-                "--",
-                "work",
-            ])
-            .unwrap();
-            let result = super::super::super::super::resolve_automatic_new_selectors(
-                &mut parsed,
-                &NoCreationPolicy,
-                &crate::app::SystemClock::new(),
-                || -> Result<HostTopology, ApiError> { panic!("old peer selected topology") },
-                || -> Result<Option<HostTargetId>, ApiError> {
-                    panic!("old peer allocated caller")
-                },
-            );
-            assert!(matches!(
-                result,
-                Err(RunError::Api(ApiError {
-                    code: crate::protocol::results::ErrorCode::Unsupported,
-                    ..
-                }))
-            ));
         }
 
         #[derive(Default, Clone, Copy)]
@@ -7630,10 +7567,6 @@ mod live {
                             capabilities: vec![
                                 crate::protocol::capabilities::HANDOFF_LAUNCH_DIRECTORIES_V1.into(),
                                 crate::protocol::capabilities::AUTOMATIC_HANDOFF_V1.into(),
-                                crate::protocol::capabilities::AUTOMATIC_TARGET_V1.into(),
-                                crate::protocol::capabilities::ENSURE_CREATION_POLICY_V1.into(),
-                                crate::protocol::capabilities::SEND_TIME_RECEIPTS_V1.into(),
-                                crate::protocol::capabilities::INVITATION_CONFIRMATION_V1.into(),
                             ],
                         },
                     )),
@@ -7862,6 +7795,7 @@ mod live {
                         }
                         Ok(result)
                     }
+                    Command::SeatInspect(_) => Err(ApiError::new(ErrorCode::NotFound, "no seat")),
                     _ => panic!(
                         "new-tab automatic route must not use legacy or unrelated command: {command:?}"
                     ),
@@ -8219,16 +8153,15 @@ mod live {
                     format!("{}:1", peer.identity.plan.payload.keys.compound.as_str())
                 );
                 assert!(roots.is_empty());
-                let context = crate::protocol::output::ContinuationContext {
-                    state_dir: peer.ns().state_dir.to_str().map(str::to_owned),
-                    host: peer.ns().host_endpoint.to_str().map(str::to_owned),
-                };
                 assert_eq!(
                     harness,
                     vec![
                         world.exe.to_string_lossy().into_owned(),
                         "--no-daemon".to_owned(),
-                        crate::cli::handoff::summary_prompt::render_thread_free(None, &context),
+                        crate::cli::handoff::summary_prompt::render_v2_from(
+                            None,
+                            peer.identity.claim.seat.as_str()
+                        ),
                     ]
                 );
                 // The frozen plan carries exactly the harness words after the executable.
@@ -8425,74 +8358,6 @@ mod live {
                 assert_eq!(peer.status().state, BootstrapState::PossibleCreation);
             }
 
-            struct NoTarget<'a>(&'a AutoPeer);
-            impl LocalClient for NoTarget<'_> {
-                fn call_with_output(
-                    &self,
-                    command: Command,
-                    _: &crate::protocol::output::OutputSpec,
-                    budget: &CallBudget,
-                ) -> Result<CommandResult, ApiError> {
-                    self.call(command, budget)
-                }
-                fn call(
-                    &self,
-                    command: Command,
-                    budget: &CallBudget,
-                ) -> Result<CommandResult, ApiError> {
-                    match self.0.call(command, budget)? {
-                        CommandResult::Capabilities(mut list) => {
-                            list.capabilities.retain(|c| {
-                                c != crate::protocol::capabilities::AUTOMATIC_TARGET_V1
-                            });
-                            Ok(CommandResult::Capabilities(list))
-                        }
-                        other => Ok(other),
-                    }
-                }
-            }
-
-            #[test]
-            fn v3_without_target_capability_refuses_before_reservation() {
-                for placement in placements() {
-                    let world = world(&placement);
-                    let peer = peer_for(&world, &placement);
-                    let parsed = parsed_for(&world, &placement);
-                    let mut launcher = DownstreamLauncher::default();
-                    let before = std::fs::read_dir(peer.base.journal.root()).unwrap().count();
-                    let result = crate::cli::topology_runtime::try_run_automatic_new_with_ports(
-                        &parsed,
-                        &peer.base.peer.identity.claim,
-                        &peer.base.journal,
-                        peer.ns(),
-                        &NoTarget(&peer),
-                        world.handle.create_port(),
-                        &mut launcher,
-                        &peer.base.clock,
-                        peer.base._temp.path(),
-                        None,
-                        &mut || panic!("no topology before the capability"),
-                        &mut |_| panic!("no preflight before the capability"),
-                        &Default::default(),
-                        &mut Vec::new(),
-                    );
-                    assert!(matches!(
-                        result,
-                        Err(RunError::Api(ApiError {
-                            code: crate::protocol::results::ErrorCode::Unsupported,
-                            ..
-                        }))
-                    ));
-                    assert!(calls(&peer).is_empty());
-                    assert_eq!(runs(&world).len(), 0);
-                    assert_eq!(
-                        std::fs::read_dir(peer.base.journal.root()).unwrap().count(),
-                        before,
-                        "nothing published"
-                    );
-                }
-            }
-
             #[test]
             fn herdr_new_tab_still_reaches_the_native_delegate() {
                 let peer = AutoPeer::new();
@@ -8542,41 +8407,6 @@ mod live {
                     Some(crate::ports::HostWitness::HcCore { .. })
                 ));
                 assert!(world.handle.host().is_err());
-            }
-
-            #[test]
-            fn thread_free_prompt_names_no_thread_and_fits_v1() {
-                let context = crate::protocol::output::ContinuationContext {
-                    state_dir: Some("/state".into()),
-                    host: Some("/host.sock".into()),
-                };
-                let v1 =
-                    crate::cli::handoff::summary_prompt::render(Some("one line"), "t", &context);
-                for summary in [Some("one line"), None] {
-                    let free =
-                        crate::cli::handoff::summary_prompt::render_thread_free(summary, &context);
-                    assert!(!free.contains("thread t"), "{free}");
-                    assert!(
-                        free.len() <= v1.len() + 64,
-                        "{} vs {}",
-                        free.len(),
-                        v1.len()
-                    );
-                }
-                let inbox_len =
-                    "herdr-threads --state-dir /state --host-endpoint /host.sock inbox".len();
-                assert_eq!(
-                    crate::cli::handoff::summary_prompt::render_thread_free(
-                        Some("one line"),
-                        &context
-                    )
-                    .len(),
-                    79 + "one line".len() + inbox_len
-                );
-                assert_eq!(
-                    crate::cli::handoff::summary_prompt::render_thread_free(None, &context).len(),
-                    76 + inbox_len
-                );
             }
         }
 
@@ -9355,42 +9185,6 @@ mod live {
             assert_eq!(peer.identity.plan.payload.handoff.body, "\0".repeat(65536));
         }
 
-        // Kills: admitting historical None bootstrap without send-time semantics,
-        // before any parent Begin/Reserve or native creation/launch submission.
-        struct BootstrapReceiptPeer<'a> {
-            inner: &'a AutoPeer,
-            receipts: bool,
-            calls: std::sync::Mutex<Vec<Command>>,
-        }
-        impl LocalClient for BootstrapReceiptPeer<'_> {
-            fn call_with_output(
-                &self,
-                command: Command,
-                _: &crate::protocol::output::OutputSpec,
-                budget: &CallBudget,
-            ) -> Result<CommandResult, ApiError> {
-                self.call(command, budget)
-            }
-            fn call(
-                &self,
-                command: Command,
-                budget: &CallBudget,
-            ) -> Result<CommandResult, ApiError> {
-                self.calls.lock().unwrap().push(command.clone());
-                if matches!(command, Command::Capabilities) {
-                    let mut capabilities =
-                        vec![crate::protocol::capabilities::AUTOMATIC_HANDOFF_V1.into()];
-                    if self.receipts {
-                        capabilities
-                            .push(crate::protocol::capabilities::SEND_TIME_RECEIPTS_V1.into());
-                    }
-                    return Ok(CommandResult::Capabilities(
-                        crate::protocol::results::CapabilityList { capabilities },
-                    ));
-                }
-                self.inner.call(command, budget)
-            }
-        }
         fn receipt_bootstrap_counts(peer: &AutoPeer) -> Vec<i64> {
             let state = peer.base.peer.state.lock().unwrap();
             [
@@ -9421,10 +9215,35 @@ mod live {
             .collect()
         }
         #[test]
-        fn public_historical_none_new_tab_retry_requires_receipts_before_any_effect_and_preserves_origin()
-         {
+        fn public_historical_none_new_tab_retry_preserves_origin() {
             use super::super::super::super::{actor_route::InvocationActor, retry};
             use sha2::{Digest, Sha256};
+            struct RecordingPeer<'a> {
+                inner: &'a AutoPeer,
+                calls: std::sync::Mutex<Vec<Command>>,
+            }
+            impl LocalClient for RecordingPeer<'_> {
+                fn call_with_output(
+                    &self,
+                    command: Command,
+                    output: &crate::protocol::output::OutputSpec,
+                    budget: &CallBudget,
+                ) -> Result<CommandResult, ApiError> {
+                    self.calls.lock().unwrap().push(command.clone());
+                    self.inner.call_with_output(command, output, budget)
+                }
+                fn call(
+                    &self,
+                    command: Command,
+                    budget: &CallBudget,
+                ) -> Result<CommandResult, ApiError> {
+                    self.calls.lock().unwrap().push(command.clone());
+                    self.inner.call(command, budget)
+                }
+                fn supports_capability(&self, name: &str, budget: &CallBudget) -> bool {
+                    self.inner.supports_capability(name, budget)
+                }
+            }
             // Original producer fixture parses actual --new-tab and then records the
             // historical omitted policy; no runtime-dependent reconstruction occurs.
             let peer = AutoPeer::with_body_policy("codex", "literal work", true);
@@ -9447,70 +9266,18 @@ mod live {
                 retained.header.semantic_digest,
                 format!("{:x}", Sha256::digest(&semantic))
             );
-            let counts = receipt_bootstrap_counts(&peer);
-            let old = BootstrapReceiptPeer {
+            let recording = RecordingPeer {
                 inner: &peer,
-                receipts: false,
                 calls: std::sync::Mutex::new(vec![]),
             };
             let mut launcher = DownstreamLauncher::default();
-            let mut output = Vec::new();
-            let result = retry::run_automatic_bootstrap_retry_to_writer(
-                &peer.base.journal,
-                &peer.reference,
-                InvocationActor::Agent,
-                peer.ns(),
-                &old,
-                &peer,
-                &mut launcher,
-                &peer.base.clock,
-                BootstrapSubmissionInputs {
-                    witness: &crate::ports::HostWitness::HerdrSocket(peer.base.witness.clone()),
-                    context: &peer.base.context,
-                },
-                &crate::protocol::output::OutputSpec::default(),
-                &mut output,
-            );
-            assert!(
-                matches!(result, Err(RunError::Api(ref error)) if error.code == crate::protocol::results::ErrorCode::Unsupported),
-                "historical pending None bootstrap must negotiate receipts: {result:?}"
-            );
-            assert_eq!(receipt_bootstrap_counts(&peer), counts);
-            assert_eq!(launcher.starts, 0);
-            assert_eq!(peer.base.peer.state.lock().unwrap().native_calls, 0);
-            assert_eq!(
-                peer.base
-                    .journal
-                    .snapshot_bootstrap_origin(&peer.reference)
-                    .unwrap(),
-                original
-            );
-            let after =
-                retry::load_original_for_actor(&peer.base.journal, &peer.reference.recovery_ref())
-                    .unwrap();
-            assert_eq!(after.semantic, retained.semantic);
-            assert_eq!(
-                after.header.semantic_digest,
-                retained.header.semantic_digest
-            );
-            let calls = old.calls.lock().unwrap();
-            assert!(calls.iter().any(|c| matches!(c, Command::Capabilities)));
-            assert!(calls.iter().all(|c| matches!(c, Command::Capabilities | Command::SeatInspect(_) | Command::Seats(_)) || matches!(c,
-                Command::AutomaticBootstrap(q) if matches!(q.action, AutomaticBootstrapAction::Status)) || matches!(c,
-                Command::AutomaticHandoffDelivery(q) if matches!(q.action, AutomaticDeliveryAction::Status))), "only discovery/read/status before refusal");
-            drop(calls);
-            let capable = BootstrapReceiptPeer {
-                inner: &peer,
-                receipts: true,
-                calls: std::sync::Mutex::new(vec![]),
-            };
             let mut first = Vec::new();
             let completed = retry::run_automatic_bootstrap_retry_to_writer(
                 &peer.base.journal,
                 &peer.reference,
                 InvocationActor::Agent,
                 peer.ns(),
-                &capable,
+                &recording,
                 &peer,
                 &mut launcher,
                 &peer.base.clock,
@@ -9528,7 +9295,7 @@ mod live {
             let attachment = completed.attachment.as_ref().unwrap();
             assert!(attachment.child.plan().payload.policy.is_none());
             let child = attachment.child.clone();
-            for command in capable.calls.lock().unwrap().iter() {
+            for command in recording.calls.lock().unwrap().iter() {
                 match command {
                     Command::AutomaticBootstrap(q) => assert_eq!(q.identity, peer.identity),
                     Command::AutomaticHandoffDelivery(q) => {
@@ -9571,14 +9338,14 @@ mod live {
             .unwrap();
             parsed.output = crate::protocol::output::OutputSpec::default();
             let before_replay = receipt_bootstrap_counts(&peer);
-            old.calls.lock().unwrap().clear();
+            recording.calls.lock().unwrap().clear();
             let mut replay = Vec::new();
             assert!(
                 super::super::super::super::topology_runtime::try_completed_with_namespace(
                     &parsed,
                     &peer.base.journal,
                     peer.ns(),
-                    &old,
+                    &recording,
                     &peer.base.clock,
                     &mut replay
                 )
@@ -9588,7 +9355,7 @@ mod live {
             assert_eq!(receipt_bootstrap_counts(&peer), before_replay);
             assert_eq!(peer.base.peer.state.lock().unwrap().native_calls, 1);
             assert_eq!(launcher.starts, 1);
-            assert!(old.calls.lock().unwrap().iter().all(|c| matches!(c, Command::Capabilities) || matches!(c,
+            assert!(recording.calls.lock().unwrap().iter().all(|c| matches!(c, Command::Capabilities) || matches!(c,
                 Command::AutomaticBootstrap(q) if matches!(q.action, AutomaticBootstrapAction::Status)) || matches!(c,
                 Command::AutomaticHandoffDelivery(q) if matches!(q.action, AutomaticDeliveryAction::Status))));
         }
@@ -10557,11 +10324,12 @@ mod live {
                 argv.len(),
                 "the prompt is the flag's value, last"
             );
-            assert!(
-                argv[query + 1]
-                    .as_str()
-                    .unwrap()
-                    .starts_with("Expected handoff command routing")
+            assert_eq!(
+                argv[query + 1].as_str().unwrap(),
+                crate::cli::handoff::summary_prompt::render_v2_from(
+                    None,
+                    peer.identity.claim.seat.as_str(),
+                )
             );
             // The launcher got the applied caller argv; the report carries its composition.
             assert_ne!(serde_json::json!(launcher.requests[0].argv), report["argv"]);
@@ -10648,11 +10416,12 @@ mod live {
                 .position(|arg| arg == "--prompt-interactive")
                 .unwrap_or_else(|| panic!("no --prompt-interactive in {argv:?}"));
             assert_eq!(flag + 2, argv.len(), "the prompt is the flag's value, last");
-            assert!(
-                argv[flag + 1]
-                    .as_str()
-                    .unwrap()
-                    .starts_with("Expected handoff command routing")
+            assert_eq!(
+                argv[flag + 1].as_str().unwrap(),
+                crate::cli::handoff::summary_prompt::render_v2_from(
+                    None,
+                    peer.identity.claim.seat.as_str(),
+                )
             );
         }
 
@@ -11749,7 +11518,13 @@ fn v2_retained_argv_validation_accepts_frozen_and_refuses_changed() {
         host: Some(ns.host_endpoint.to_string_lossy().into_owned()),
     };
     let instance = &identity.claim.instance;
-    let prompt = super::super::handoff::bootstrap_v1::prompt("t1", &context, instance);
+    let prompt = super::super::handoff::launch_prompt(
+        launch.summary_prompt.as_ref(),
+        launch.sender_prompt.as_deref(),
+        "t1",
+        &context,
+        instance,
+    );
     let mut caller = launch.argv.clone();
     caller.push(prompt);
     let frozen = serde_json::json!(
@@ -11844,7 +11619,9 @@ fn v2_new_tab_agy_places_the_prompt_with_prompt_interactive() {
     else {
         panic!("fixture uses an existing thread")
     };
-    let prompt = super::super::handoff::bootstrap_v1::prompt(
+    let prompt = super::super::handoff::launch_prompt(
+        identity.payload.launch.summary_prompt.as_ref(),
+        identity.payload.launch.sender_prompt.as_deref(),
         thread.as_str(),
         &identity_context(&identity),
         &identity.claim.instance,
@@ -11882,7 +11659,7 @@ fn v2_new_tab_hermes_places_the_prompt_with_query() {
     let fresh = preflight_launch_request(&identity).unwrap();
     assert_eq!(&fresh.argv[..3], ["--model", "m", "--query"]);
     assert_eq!(fresh.argv.len(), 4);
-    assert!(fresh.argv[3].starts_with("Expected handoff command routing"));
+    assert_eq!(fresh.argv[3], "Handoff \u{2014} from: sender");
     let (expected, _) = template
         .apply(&identity.payload.launch.argv, &fresh.argv[3])
         .unwrap();
@@ -11902,7 +11679,13 @@ fn v2_retained_argv_validation_uses_the_frozen_template() {
     let launch = &identity.payload.launch;
     let context = identity_context(&identity);
     let instance = &identity.claim.instance;
-    let prompt = super::super::handoff::bootstrap_v1::prompt("t1", &context, instance);
+    let prompt = super::super::handoff::launch_prompt(
+        launch.summary_prompt.as_ref(),
+        launch.sender_prompt.as_deref(),
+        "t1",
+        &context,
+        instance,
+    );
     let placed = launch
         .startup_input
         .as_ref()
@@ -11998,6 +11781,7 @@ fn generated_prompt_over_retained_report_cap_is_refused_for_v1_and_summary_promp
     let mut identity = prepared(&request(), temp.path()).unwrap();
     identity.payload.handoff.namespace.state_dir =
         std::path::PathBuf::from(format!("/{}", "\u{1}".repeat(1100)));
+    identity.payload.launch.sender_prompt = None;
     for prompt in [
         None,
         Some(crate::protocol::handoff::SummaryPrompt {
@@ -12027,7 +11811,9 @@ fn fresh_root_preparation_uses_current_admission_and_v1_generated_input() {
     };
     assert_eq!(
         fresh.argv.last().unwrap(),
-        &super::super::handoff::bootstrap_v1::prompt(
+        &super::super::handoff::launch_prompt(
+            identity.payload.launch.summary_prompt.as_ref(),
+            identity.payload.launch.sender_prompt.as_deref(),
             "canonical-thread",
             &context,
             &identity.claim.instance

@@ -652,15 +652,8 @@ fn cached_event<C: LocalClient + ?Sized>(
     }
     let mut api_error = None;
     let response = contexts.dispatch(&event.event_id, &mut |pending: &PendingCheckIn| {
-        let mut command = decode_request(pending)?;
+        let command = decode_request(pending)?;
         let budget = observed_budget(turn, pending.mode, clock)?;
-        crate::cli::site_capability::drop_unadvertised_auxiliary(&mut command, client, &budget);
-        if let Err(error) = crate::cli::site_capability::require_readonly(&command, client, &budget)
-        {
-            let detail = error.detail.clone();
-            api_error = Some(error);
-            return Err(ContextError::Dispatch(detail));
-        }
         let result = client
             .call_with_output(command, output, &budget)
             .map_err(|error| {
@@ -1137,10 +1130,6 @@ fn run_hook_event_reporting_inner<C: LocalClient + ?Sized, W: Write>(
     Ok(())
 }
 
-/// Lazy rows join the digest whenever the daemon can report them; the token's
-/// lazy key moves the hook marker only (never a wake).
-use crate::protocol::capabilities::{BINDING_DIGEST, LAZY_HOOK_DELIVERY};
-
 /// Read the seat's server-side attention digest (root adoption, wave-1 fix2
 /// (a)): one read-only, seat-scoped query whose token is complete by
 /// construction. The hook compares only that token with its per-execution
@@ -1153,9 +1142,9 @@ pub fn read_digest<C: LocalClient + ?Sized>(
     read_digest_as(client, seat, None, budget)
 }
 
-/// `read_digest` for one binding: with a claim, a daemon advertising `BINDING_DIGEST` computes
-/// the digest for the claim's binding (its own unread mail and notice frontier, and a token that
-/// carries the binding); otherwise the seat-level digest.
+/// `read_digest` for one binding: with a claim, the daemon computes the digest
+/// for the claim's binding (its own unread mail and notice frontier, and a token
+/// that carries the binding); otherwise the seat-level digest.
 pub fn read_digest_as<C: LocalClient + ?Sized>(
     client: &C,
     seat: &SeatId,
@@ -1165,8 +1154,8 @@ pub fn read_digest_as<C: LocalClient + ?Sized>(
     let result = client.call(
         Command::AttentionDigest(crate::protocol::commands::AttentionDigestQuery {
             seat: seat.clone(),
-            lazy: client.supports_capability(LAZY_HOOK_DELIVERY, budget),
-            claim: binding_digest_claim(client, claim, budget),
+            lazy: true,
+            claim: claim.cloned(),
             cli_hint: false,
         }),
         budget,
@@ -1180,17 +1169,6 @@ pub fn read_digest_as<C: LocalClient + ?Sized>(
         return Err(invalid("attention digest for another seat"));
     }
     Ok(digest)
-}
-
-/// The claim to send with a digest query: only to a daemon that serves per-binding digests.
-fn binding_digest_claim<C: LocalClient + ?Sized>(
-    client: &C,
-    claim: Option<&CallerClaim>,
-    budget: &CallBudget,
-) -> Option<CallerClaim> {
-    claim
-        .filter(|_| client.supports_capability(BINDING_DIGEST, budget))
-        .cloned()
 }
 
 /// Read the seat's hot threads for the recovery hook text (spec §9): one
@@ -1304,67 +1282,49 @@ pub fn tool_boundary_check_in<C: LocalClient + ?Sized>(
     let claim = event_claim(contexts, &saved, event)?;
     // The CheckIn is built before the digest read so one capability gate covers the bit on both
     // the CheckIn and the digest claim (an older daemon refuses unknown claim fields).
-    let mut command = Command::CheckIn(crate::protocol::commands::CheckIn {
+    let command = Command::CheckIn(crate::protocol::commands::CheckIn {
         lineage_parent: None,
         readonly: crate::cli::caller_location::CallerEnv::from_process().readonly(),
         mode: WireMode::Current,
-        claim,
+        claim: claim.clone(),
         operation: OperationId::new(Uuid::new_v4().to_string()),
         continuity_key: contexts.continuity_key().cloned(),
     });
-    crate::cli::site_capability::drop_unadvertised_auxiliary(&mut command, client, budget);
-    let Command::CheckIn(gated) = &command else {
-        return Err(ContextError::Invalid.into());
-    };
-    let claim = gated.claim.clone();
     let mark_key = saved.mark_key();
     let stored = contexts.attention_mark(&mark_key);
     let last = if coalesce { stored } else { None };
-    // Delivery readiness can advance when attribution finishes or a bounded
-    // page remains, independently of the immutable logical publication token.
-    // The separate advertised envelope leaves legacy digest wire shapes intact.
-    let (digest, notices_pending) = if client.supports_capability(
-        crate::protocol::capabilities::ATTENTION_NOTICE_DELIVERY,
+    let (digest, notices_pending) = match client.call(
+        Command::AttentionDigestDelivery(crate::protocol::commands::AttentionDigestQuery {
+            seat: claim.seat.clone(),
+            lazy: true,
+            claim: Some(claim.clone()),
+            cli_hint: false,
+        }),
         budget,
     ) {
-        match client.call(
-            Command::AttentionDigestDelivery(crate::protocol::commands::AttentionDigestQuery {
-                seat: claim.seat.clone(),
-                lazy: client.supports_capability(LAZY_HOOK_DELIVERY, budget),
-                claim: binding_digest_claim(client, Some(&claim), budget),
-                cli_hint: false,
-            }),
-            budget,
-        ) {
-            Ok(CommandResult::AttentionDigestDelivery {
-                digest,
-                notices_pending,
-            }) => {
-                let valid = digest
-                    .validate()
-                    .map_err(ApiError::store_corrupt)
-                    .and_then(|()| {
-                        if digest.seat == claim.seat {
-                            Ok(digest)
-                        } else {
-                            Err(ApiError::store_corrupt("attention digest for another seat"))
-                        }
-                    });
-                (valid, notices_pending)
-            }
-            Ok(_) => (
-                Err(ApiError::store_corrupt(
-                    "service returned no delivery digest",
-                )),
-                false,
-            ),
-            Err(error) => (Err(error), false),
+        Ok(CommandResult::AttentionDigestDelivery {
+            digest,
+            notices_pending,
+        }) => {
+            let valid = digest
+                .validate()
+                .map_err(ApiError::store_corrupt)
+                .and_then(|()| {
+                    if digest.seat == claim.seat {
+                        Ok(digest)
+                    } else {
+                        Err(ApiError::store_corrupt("attention digest for another seat"))
+                    }
+                });
+            (valid, notices_pending)
         }
-    } else {
-        (
-            read_digest_as(client, &claim.seat, Some(&claim), budget),
+        Ok(_) => (
+            Err(ApiError::store_corrupt(
+                "service returned no delivery digest",
+            )),
             false,
-        )
+        ),
+        Err(error) => (Err(error), false),
     };
     let mut mark = None;
     // Spec D7: a live mod channel delivers attention itself, so the digest,
@@ -1405,8 +1365,6 @@ pub fn tool_boundary_check_in<C: LocalClient + ?Sized>(
         }
         mark = Some((mark_key, next));
     }
-    crate::cli::site_capability::require_readonly(&command, client, budget)
-        .map_err(BridgeError::Api)?;
     let result = client
         .call_with_output(command, output, budget)
         .map_err(BridgeError::Api)?;
@@ -1477,14 +1435,11 @@ pub fn subagent_boundary<C: LocalClient + ?Sized>(
     budget: &CallBudget,
     coalesce: bool,
 ) -> Result<SubagentBoundary, BridgeError> {
-    if !client.supports_capability(BINDING_DIGEST, budget) {
-        return Ok(SubagentBoundary::default());
-    }
     let result = client
         .call(
             Command::AttentionDigest(crate::protocol::commands::AttentionDigestQuery {
                 seat: claim.seat.clone(),
-                lazy: client.supports_capability(LAZY_HOOK_DELIVERY, budget),
+                lazy: true,
                 claim: Some(claim.clone()),
                 cli_hint: false,
             }),

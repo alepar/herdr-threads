@@ -328,12 +328,6 @@ where
                                         .is_some_and(|p| p.has_observations()))
                         })
                         .copied()
-                        .chain([
-                            crate::protocol::capabilities::INVITATION_CONFIRMATION_V1,
-                            crate::protocol::capabilities::HANDOFF_SUMMARY_PROMPT_V1,
-                            crate::protocol::capabilities::HANDOFF_SENDER_PROMPT_V2,
-                            crate::protocol::capabilities::HANDOFF_ATOMIC_REMOTE_V1,
-                        ])
                         .chain(bootstrap.then_some(
                             crate::protocol::capabilities::BOOTSTRAP_GUARDED_RESOLUTION_V1,
                         ))

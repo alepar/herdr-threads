@@ -1,9 +1,8 @@
 //! Delivery seam wire (delivery-policy spec DP4): round-trips, validation,
-//! the `Command` envelope, and the inert (unserved) dispatch answer.
+//! the `Command` envelope, and V2 presentation commands.
 use super::*;
 use crate::protocol::{
     authority::{CallerClaim, CallerRole, Harness},
-    capabilities,
     commands::{Command, MAX_BATCH_ITEMS, PermitMutation},
     ids::{ExecutionId, HostTargetId, MessageId, NativeSessionId, OperationId, SeatId},
 };
@@ -26,11 +25,17 @@ fn claim(role: CallerRole) -> CallerClaim {
     }
 }
 
-fn pull() -> DeliveryPull {
-    DeliveryPull {
+fn pull_v2() -> DeliveryPullV2 {
+    DeliveryPullV2 {
         claim: claim(CallerRole::TopLevel),
-        seen_attention_version: None,
+        consumer: PresentationConsumer::Hook,
+        render: PresentationRenderRequest::Hook {
+            confirmable_selector: 0,
+            passive_selector: 0,
+        },
+        presentation_lease: None,
         marker_prefix: vec![],
+        defer_notice_settlement: false,
     }
 }
 
@@ -48,74 +53,6 @@ where
 {
     let text = serde_json::to_string(value).unwrap();
     assert_eq!(&serde_json::from_str::<T>(&text).unwrap(), value);
-}
-
-#[test]
-fn pull_round_trips_and_omits_absent_optional_fields() {
-    let bare = pull();
-    let value = serde_json::to_value(&bare).unwrap();
-    assert!(value.get("seen_attention_version").is_none());
-    assert!(value.get("marker_prefix").is_none());
-    round_trip(&bare);
-
-    let full = DeliveryPull {
-        seen_attention_version: Some(77),
-        marker_prefix: vec!["ht".into(), "--state-dir".into(), "/s".into()],
-        ..pull()
-    };
-    let value = serde_json::to_value(&full).unwrap();
-    assert_eq!(value["seen_attention_version"], 77);
-    assert_eq!(value["marker_prefix"], json!(["ht", "--state-dir", "/s"]));
-    round_trip(&full);
-    // The two optional fields may be absent on the wire.
-    let mut minimal = serde_json::to_value(&bare).unwrap();
-    minimal.as_object_mut().unwrap().retain(|k, _| k == "claim");
-    assert_eq!(
-        serde_json::from_value::<DeliveryPull>(minimal).unwrap(),
-        bare
-    );
-}
-
-#[test]
-fn pull_reply_variants_use_kind_args_snake_case() {
-    let unchanged = DeliveryPullReply::Unchanged {
-        attention_version: 5,
-    };
-    assert_eq!(
-        serde_json::to_value(&unchanged).unwrap(),
-        json!({"kind":"unchanged","args":{"attention_version":5}})
-    );
-    round_trip(&unchanged);
-
-    let page = DeliveryPullReply::Page(DeliveryPage {
-        attention_version: 6,
-        text: "HEADER".into(),
-        offered: vec![MessageId::new("m1")],
-        truncated: vec![MessageId::new("m2")],
-        more: true,
-    });
-    let value = serde_json::to_value(&page).unwrap();
-    assert_eq!(value["kind"], "page");
-    assert_eq!(value["args"]["offered"], json!(["m1"]));
-    assert_eq!(value["args"]["truncated"], json!(["m2"]));
-    assert_eq!(value["args"]["more"], true);
-    round_trip(&page);
-
-    for (reason, name) in [
-        (DeliveryRefusalReason::NoBinding, "no_binding"),
-        (DeliveryRefusalReason::SessionMismatch, "session_mismatch"),
-        (DeliveryRefusalReason::Held, "held"),
-        (DeliveryRefusalReason::Unresolved, "unresolved"),
-        (DeliveryRefusalReason::NoHookPull, "no_hook_pull"),
-        (DeliveryRefusalReason::Busy, "busy"),
-    ] {
-        let refused = DeliveryPullReply::Refused { reason };
-        assert_eq!(
-            serde_json::to_value(&refused).unwrap(),
-            json!({"kind":"refused","args":{"reason":name}})
-        );
-        round_trip(&refused);
-    }
 }
 
 #[test]
@@ -166,33 +103,33 @@ fn confirm_and_report_round_trip_with_every_outcome() {
 
 #[test]
 fn unknown_fields_are_rejected() {
-    let mut value = serde_json::to_value(pull()).unwrap();
+    let mut value = serde_json::to_value(pull_v2()).unwrap();
     value["extra"] = json!(1);
-    assert!(serde_json::from_value::<DeliveryPull>(value).is_err());
+    assert!(serde_json::from_value::<DeliveryPullV2>(value).is_err());
     let mut value = serde_json::to_value(confirm(1)).unwrap();
     value["extra"] = json!(1);
     assert!(serde_json::from_value::<DeliveryConfirm>(value).is_err());
 }
 
 #[test]
-fn pull_validation_bounds_marker_prefix() {
-    let with = |prefix: Vec<String>| DeliveryPull {
+fn pull_v2_validation_bounds_marker_prefix() {
+    let with = |prefix: Vec<String>| DeliveryPullV2 {
         marker_prefix: prefix,
-        ..pull()
+        ..pull_v2()
     };
-    assert!(Command::DeliveryPull(pull()).validate().is_ok());
+    assert!(Command::DeliveryPullV2(pull_v2()).validate().is_ok());
     let eight = vec!["a".to_string(); 8];
-    assert!(Command::DeliveryPull(with(eight)).validate().is_ok());
+    assert!(Command::DeliveryPullV2(with(eight)).validate().is_ok());
     let nine = vec!["a".to_string(); 9];
-    assert!(Command::DeliveryPull(with(nine)).validate().is_err());
+    assert!(Command::DeliveryPullV2(with(nine)).validate().is_err());
     // Exactly 4096 bytes in total is valid; 4097 is not.
     let exact = vec!["x".repeat(2048), "y".repeat(2048)];
-    assert!(Command::DeliveryPull(with(exact)).validate().is_ok());
+    assert!(Command::DeliveryPullV2(with(exact)).validate().is_ok());
     let over = vec!["x".repeat(2048), "y".repeat(2049)];
-    assert!(Command::DeliveryPull(with(over)).validate().is_err());
+    assert!(Command::DeliveryPullV2(with(over)).validate().is_err());
     // Bytes, not chars: 2049 two-byte chars alone exceed the bound.
     let wide = vec!["é".repeat(2049)];
-    assert!(Command::DeliveryPull(with(wide)).validate().is_err());
+    assert!(Command::DeliveryPullV2(with(wide)).validate().is_err());
 }
 
 #[test]
@@ -216,9 +153,9 @@ fn confirm_validation_bounds_ids() {
 
 #[test]
 fn declared_subagent_claims_are_refused_by_the_claim_arm() {
-    let mut subagent_pull = pull();
+    let mut subagent_pull = pull_v2();
     subagent_pull.claim = claim(CallerRole::Subagent);
-    assert!(Command::DeliveryPull(subagent_pull).validate().is_err());
+    assert!(Command::DeliveryPullV2(subagent_pull).validate().is_err());
     let mut subagent_confirm = confirm(1);
     subagent_confirm.claim = claim(CallerRole::Subagent);
     assert!(
@@ -230,13 +167,12 @@ fn declared_subagent_claims_are_refused_by_the_claim_arm() {
 
 #[test]
 fn commands_round_trip_through_the_envelope_and_confirm_is_a_permit_mutation() {
-    let command = Command::DeliveryPull(DeliveryPull {
-        seen_attention_version: Some(3),
+    let command = Command::DeliveryPullV2(DeliveryPullV2 {
         marker_prefix: vec!["ht".into()],
-        ..pull()
+        ..pull_v2()
     });
     let value = serde_json::to_value(&command).unwrap();
-    assert_eq!(value["kind"], "delivery_pull");
+    assert_eq!(value["kind"], "delivery_pull_v2");
     assert_eq!(value["args"]["claim"]["seat"], "s1");
     round_trip(&command);
     // A pull is a read: it is not an accountable mutation.
@@ -256,12 +192,12 @@ fn commands_round_trip_through_the_envelope_and_confirm_is_a_permit_mutation() {
 #[test]
 fn results_round_trip_through_the_result_envelope() {
     use crate::protocol::results::CommandResult;
-    let pulled = CommandResult::DeliveryPulled(DeliveryPullReply::Unchanged {
+    let pulled = CommandResult::DeliveryPulledV2(DeliveryPullReplyV2::Unchanged {
         attention_version: 9,
     });
     assert_eq!(
         serde_json::to_value(&pulled).unwrap()["kind"],
-        "delivery_pulled"
+        "delivery_pulled_v2"
     );
     round_trip(&pulled);
     let confirmed = CommandResult::DeliveryConfirmed(DeliveryConfirmReport { results: vec![] });
@@ -272,16 +208,10 @@ fn results_round_trip_through_the_result_envelope() {
     round_trip(&confirmed);
 }
 
-#[test]
-fn capability_is_defined_and_advertised() {
-    assert_eq!(capabilities::DELIVERY_PULL, "delivery.pull_v1");
-    assert!(capabilities::ADVERTISED.contains(&capabilities::DELIVERY_PULL));
-}
-
 // Missing/overpermissive V2 decoding would let a token acknowledge the wrong
 // presentation scope; these exercise the actual public command decoder.
 #[test]
-fn presentation_v2_decodes_scoped_commands_without_changing_v1() {
+fn presentation_v2_decodes_scoped_commands() {
     let caller = serde_json::to_value(claim(CallerRole::TopLevel)).unwrap();
     let request = json!({"kind":"delivery_pull_v2","args":{
         "render":{"kind":"hook","confirmable_selector":0,"passive_selector":0},"claim":caller,"consumer":"hook","marker_prefix":["ht"]
@@ -302,14 +232,6 @@ fn presentation_v2_decodes_scoped_commands_without_changing_v1() {
     assert_eq!(serde_json::to_value(&parsed).unwrap(), confirmation);
     // Presentation completion must not become a message ACK permit.
     assert!(PermitMutation::try_from(parsed).is_err());
-
-    let historical = serde_json::to_string(&Command::DeliveryPull(pull())).unwrap();
-    assert!(!historical.contains("consumer"));
-    assert!(!historical.contains("token"));
-    assert_eq!(
-        serde_json::from_str::<Command>(&historical).unwrap(),
-        Command::DeliveryPull(pull())
-    );
 }
 
 #[test]

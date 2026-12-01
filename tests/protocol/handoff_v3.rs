@@ -10,7 +10,6 @@ use herdr_threads::{
         HostCallContext, HostWitness, Placement,
     },
     protocol::{
-        capabilities::{ADVERTISED, LAUNCH_GATE_V1},
         commands::Command,
         handoff::{
             AUTOMATIC_PLAN_VERSION, AUTOMATIC_TARGET_PLAN_VERSION, AuthorizeLaunchGate,
@@ -558,8 +557,6 @@ fn launch_gate_command_reply_round_trip() {
         bad.timeout_ms = timeout_ms;
         assert!(bad.validate().is_err());
     }
-    // The daemon serves it since ht-kqrt.57 (`service::launch_gate`).
-    assert!(ADVERTISED.contains(&LAUNCH_GATE_V1));
 }
 
 /// Kills: a `gate_argv` that is always serialized (every released request record would change

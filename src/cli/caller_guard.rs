@@ -13,7 +13,6 @@ use super::caller_location::{CallerEnv, CallerLocator, EnvMode, Located};
 use crate::{
     ports::LocalClient,
     protocol::{
-        capabilities::LOCATE_CALLER_V1,
         commands::Command,
         locate::{LocateCaller, LocateReply},
         results::CommandResult,
@@ -59,9 +58,6 @@ pub fn verify(
     budget: &CallBudget,
 ) -> Guard {
     let refused = || refusal(candidates);
-    if !client.supports_capability(LOCATE_CALLER_V1, budget) {
-        return refused();
-    }
     let request = LocateCaller {
         candidates: candidates
             .iter()

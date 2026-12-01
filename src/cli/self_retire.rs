@@ -5,18 +5,16 @@
 use super::{
     RunError,
     commands::{CooperativeSelection, ParsedCli},
-    site_capability,
 };
 use crate::daemon::paths::NodePaths;
 use crate::ports::LocalClient;
 use crate::{
     harness::context::Role,
     protocol::{
-        capabilities::HOST_SITES_V1,
         commands::{Command, SelfRetire},
         ids::OperationId,
         output::OutputFormat,
-        results::{AbandonedKind, ApiError, CommandResult, ErrorCode, SelfRetired},
+        results::{AbandonedKind, CommandResult, SelfRetired},
         time::Clock,
     },
 };
@@ -70,13 +68,6 @@ pub(crate) fn run<C: LocalClient + ?Sized, W: Write>(
         return Err(super::unsupported(
             "subagents cannot retire a seat; only the top-level agent does",
         ));
-    }
-    // A daemon without the named-site capability predates the command: the existing upgrade line.
-    if !client.supports_capability(HOST_SITES_V1, &budget) {
-        return Err(as_line(RunError::Api(ApiError::new(
-            ErrorCode::Unsupported,
-            site_capability::M13,
-        ))));
     }
     let claim =
         super::wake_on::current_claim(selection, paths, instance, host, client, parsed, clock)?;

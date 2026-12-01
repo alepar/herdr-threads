@@ -468,19 +468,6 @@ fn nudge_threshold_commands_serialize_with_deny_unknown_fields() {
     assert_eq!(serde_json::from_str::<CommandResult>(&text).unwrap(), state);
 }
 
-#[test]
-fn new_capabilities_are_defined_and_advertised() {
-    use crate::protocol::capabilities::*;
-    // `send.priority_v1` and `seat.nudge_threshold_v1` are advertised with their handlers
-    // (ht-yha.3, ht-yha.4).
-    assert!(ADVERTISED.contains(&SEND_PRIORITY_V1));
-    assert!(ADVERTISED.contains(&SEAT_NUDGE_THRESHOLD_V1));
-    assert!(ADVERTISED.contains(&DIRECT_AUTO_JOIN_V1));
-    assert_eq!(SEND_PRIORITY_V1, "send.priority_v1");
-    assert_eq!(SEAT_NUDGE_THRESHOLD_V1, "seat.nudge_threshold_v1");
-    assert_eq!(DIRECT_AUTO_JOIN_V1, "direct.auto_join_v1");
-}
-
 /// The inbox v2 message variants exactly as the last pre-priority client declared them
 /// (`git show 864e67dc~1:src/protocol/results.rs`), kept here to prove an old client ignores
 /// the new `priority` key: no `deny_unknown_fields`, the same tags and required fields.

@@ -174,7 +174,7 @@ fn mixed_fixture() -> (Fixture, CallerClaim, Mixed) {
 #[test]
 fn the_hook_page_frames_the_mixed_messages_in_key_order() {
     let (f, recipient, mixed) = mixed_fixture();
-    let page = page(pull(&f, &recipient, None));
+    let page = page(pull(&f, &recipient));
     let ids = text_ids(&page.text);
     assert!(
         ids.iter().any(|id| id == mixed.id("invitation")),
@@ -217,7 +217,7 @@ fn the_hook_presentation_page_lists_the_mixed_messages_in_key_order() {
 #[test]
 fn the_hook_page_places_the_invitation_by_its_deadline() {
     let (f, recipient, mixed) = mixed_fixture();
-    let page = page(pull(&f, &recipient, None));
+    let page = page(pull(&f, &recipient));
     assert_eq!(text_ids(&page.text), mixed.expected(), "{}", page.text);
 }
 

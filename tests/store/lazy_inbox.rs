@@ -1562,45 +1562,34 @@ fn invitation_confirmation_inbox_metadata_distinguishes_lazy_timed_and_legacy() 
     {
         conn.execute("INSERT INTO invitations(id,thread_id,seat_id,episode,state,created_at,created_decision_seq,frozen_duration_ms,deadline_at,confirmation,inviter_seat_id,origin_node) VALUES (?1,'t','b',?2,'pending',0,1,300,300,?3,CASE WHEN ?3 IS NOT NULL THEN 'a' END,(SELECT id FROM local_node))",rusqlite::params![format!("policy-{index}"),index as i64+1,mode]).unwrap();
     }
-    for command in [
-        Command::InboxBatch(InboxQuery {
-            pushed: false,
-            thread: None,
-            seat: Some(SeatId::new("b")),
-            page: PageRequest::default(),
-            claim: Some(claim()),
-            seat_alerts: false,
-        }),
-        Command::InboxBatchV2(InboxQuery {
-            pushed: false,
-            thread: None,
-            seat: Some(SeatId::new("b")),
-            page: PageRequest::default(),
-            claim: Some(claim()),
-            seat_alerts: false,
-        }),
-    ] {
-        let result = herdr_threads::store::queries::query_with_output(
-            &context,
-            "34750f98bd59fcfc946da45aaabe933b",
-            &command,
-            &OutputSpec::default(),
-            &budget(),
-        )
-        .unwrap();
-        let value = serde_json::to_value(&result).unwrap();
-        let items = value["data"]["items"].as_array().unwrap();
-        let find = |id: &str| items.iter().find(|v| v["invitation"] == id).unwrap();
-        assert_eq!(find("policy-0")["confirmation"], "lazy");
-        assert!(find("policy-0").get("deadline_at").is_none());
-        assert_eq!(find("policy-1")["confirmation"], "require_ack");
-        assert_eq!(find("policy-1")["deadline_at"], 300);
-        assert!(find("policy-2").get("confirmation").is_none());
-        assert!(
-            find("policy-2").get("deadline_at").is_none(),
-            "legacy item bytes stay unchanged"
-        );
-    }
+    let command = Command::InboxBatchV2(InboxQuery {
+        pushed: false,
+        thread: None,
+        seat: Some(SeatId::new("b")),
+        page: PageRequest::default(),
+        claim: Some(claim()),
+        seat_alerts: false,
+    });
+    let result = herdr_threads::store::queries::query_with_output(
+        &context,
+        "34750f98bd59fcfc946da45aaabe933b",
+        &command,
+        &OutputSpec::default(),
+        &budget(),
+    )
+    .unwrap();
+    let value = serde_json::to_value(&result).unwrap();
+    let items = value["data"]["items"].as_array().unwrap();
+    let find = |id: &str| items.iter().find(|v| v["invitation"] == id).unwrap();
+    assert_eq!(find("policy-0")["confirmation"], "lazy");
+    assert!(find("policy-0").get("deadline_at").is_none());
+    assert_eq!(find("policy-1")["confirmation"], "require_ack");
+    assert_eq!(find("policy-1")["deadline_at"], 300);
+    assert!(find("policy-2").get("confirmation").is_none());
+    assert!(
+        find("policy-2").get("deadline_at").is_none(),
+        "legacy item bytes stay unchanged"
+    );
 }
 
 /// ht-yha.65 (main review M1): a stored pre-upgrade lazy invitation keeps its no-wake shape. It is
@@ -2212,7 +2201,7 @@ fn v1_cursor_is_invalid_cursor_with_the_older_daemon_detail() {
 fn unrelated_global_warnings_do_not_black_out_inbox_v2_or_hook_inbox() {
     use herdr_threads::cli::hook_inbox::{DeliveryCoverage, read_page, render};
     use herdr_threads::ports::LocalClient;
-    use herdr_threads::protocol::{capabilities, pagination::StopReason};
+    use herdr_threads::protocol::pagination::StopReason;
     use rusqlite::params;
 
     let (iso, context, mut conn) = fixture("xe2x-unrelated-warnings");
@@ -2338,16 +2327,6 @@ fn unrelated_global_warnings_do_not_black_out_inbox_v2_or_hook_inbox() {
 
     struct StoreClient<'a>(&'a StoreContext);
     impl LocalClient for StoreClient<'_> {
-        fn supports_capability(&self, name: &str, _: &CallBudget) -> bool {
-            matches!(
-                name,
-                capabilities::INBOX_BATCH_V2
-                    | capabilities::LAZY_HOOK_DELIVERY
-                    | capabilities::BINDING_CURSORS
-                    | capabilities::INBOX_PUSHED_HOLD
-                    | capabilities::HOOK_CONTEXT_RECEIPTS_V1
-            )
-        }
         fn call(
             &self,
             _: Command,

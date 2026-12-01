@@ -1,36 +1,28 @@
-//! Hook-pull delivery handlers (delivery-policy DP4-DP6): `DeliveryPull` pages
-//! a seat's pending items into one framed text and records them in the offered
-//! ledger; `DeliveryConfirm` settles the ids the hook found in the session's
-//! transcript. Both decide against the canonical A2 view of the seat, never the
-//! claim; the ledger is process-local (a restart re-offers).
+//! Hook-pull and presentation delivery helpers: `attention_version`,
+//! `DeliveryPullState`, and `DeliveryConfirm` (delivery-policy DP6). Both
+//! `DeliveryPullV2` (`service::delivery_presentation`) and `DeliveryConfirm`
+//! decide against the canonical A2 view of the seat, never the claim; the
+//! offered ledger is process-local (a restart re-offers).
 
 use super::dispatch::{DomainService, error};
 use crate::{
-    delivery::{
-        self, Assembler, DeliveryItem, DrainEvent, FrameItem, MAX_DRAIN_PAGES, PAGE_MAX_BYTES,
-        PAGE_MAX_ITEMS, PageError, PageSource, Stop, drain_pages, frame,
-        ledger::{
-            MAX_INVITATION_DISPLAYS_PER_BINDING, MAX_OFFERS_PER_BINDING, Offer, OfferedLedger,
-        },
-    },
+    delivery::{self, ledger::OfferedLedger},
     harness::adapter::DeliveryMechanism,
-    ports::{ModBindingView, ModFingerprint, ModSeatView, PulledNotice, ReadContext, StorePort},
+    ports::{ModBindingView, ModFingerprint, ModSeatView, ReadContext},
     protocol::{
         authority::{CallerClaim, CallerRole, Harness, PeerIdentity},
-        commands::{Command, InboxQuery, PermitMutation},
+        commands::PermitMutation,
         delivery::{
             DeliveryConfirm, DeliveryConfirmItem, DeliveryConfirmOutcome, DeliveryConfirmReason,
-            DeliveryConfirmReport, DeliveryPage, DeliveryPull, DeliveryPullReply,
-            DeliveryRefusalReason,
+            DeliveryConfirmReport, DeliveryRefusalReason,
         },
-        ids::{InvitationId, MessageId},
-        pagination::{Page, PageRequest},
-        results::{ApiError, CommandResult, ErrorCode, InboxBatchV2Item, MAX_NOTICE_PAGE_ITEMS},
+        ids::MessageId,
+        results::{ApiError, CommandResult, ErrorCode},
         time::CallBudget,
     },
     store::bindings::DisconnectReason,
 };
-use std::collections::{BTreeSet, HashMap};
+use std::collections::HashMap;
 use std::sync::Mutex;
 
 /// A page stops after this many blocks (delivery-policy DP5 step 6).
@@ -84,19 +76,6 @@ pub fn attention_version(fingerprint: &ModFingerprint, newest_notice: Option<i64
     hash
 }
 
-/// Passive invitation content participates in pull caching, never the wake fingerprint.
-fn content_version(fingerprint: &ModFingerprint, notice: Option<i64>, invitations: u64) -> u64 {
-    let mut version = attention_version(fingerprint, notice);
-    if invitations == 0 {
-        return version;
-    }
-    for byte in invitations.to_le_bytes() {
-        version ^= u64::from(byte);
-        version = version.wrapping_mul(0x0000_0100_0000_01b3);
-    }
-    version
-}
-
 /// The process-local offered ledger behind its lock. The lock is taken only
 /// for short in-memory steps, never across a store read.
 #[derive(Default)]
@@ -107,8 +86,6 @@ pub struct DeliveryPullState {
     /// The same, per (seat, native session): a queued wake is received only by its root session,
     /// and a native session UUID survives a binding re-registration (a binding id does not).
     session_contacts: Mutex<SessionContacts>,
-    #[cfg(any(test, feature = "test-support"))]
-    probe: PullProbe,
 }
 
 type SessionContacts = HashMap<
@@ -118,19 +95,6 @@ type SessionContacts = HashMap<
     ),
     crate::protocol::time::UtcMillis,
 >;
-
-/// Runs once on the ledger just before a pull records its page (a rotation racing the pull).
-#[cfg(any(test, feature = "test-support"))]
-type LedgerRace = Box<dyn FnOnce(&mut OfferedLedger) + Send>;
-
-/// Test-only probes of the pull (never compiled into ordinary builds).
-#[cfg(any(test, feature = "test-support"))]
-#[derive(Default)]
-struct PullProbe {
-    /// Inbox page items the drains read from the store, summed over pulls.
-    rows_read: std::sync::atomic::AtomicUsize,
-    before_record: Mutex<Option<LedgerRace>>,
-}
 
 impl DeliveryPullState {
     pub(super) fn lock(&self) -> std::sync::MutexGuard<'_, OfferedLedger> {
@@ -228,94 +192,6 @@ impl crate::ports::HookPullOutlook for DeliveryPullState {
                 .is_some_and(|last| last.0 >= since.0),
         )
     }
-}
-
-/// `InboxBatchV2` pages read straight from the store.
-struct StorePageSource<'a> {
-    store: &'a dyn StorePort,
-    read: &'a ReadContext,
-    budget: &'a CallBudget,
-    seat: &'a crate::protocol::ids::SeatId,
-    /// The pulling binding's claim: every page is that binding's own stream.
-    claim: &'a CallerClaim,
-    #[cfg(any(test, feature = "test-support"))]
-    rows_read: &'a std::sync::atomic::AtomicUsize,
-}
-
-impl PageSource for StorePageSource<'_> {
-    fn page(&mut self, cursor: Option<String>) -> Result<Page<InboxBatchV2Item>, PageError> {
-        let command = Command::InboxBatchV2(InboxQuery {
-            pushed: false,
-            thread: None,
-            claim: Some(self.claim.clone()),
-            seat: Some(self.seat.clone()),
-            page: PageRequest {
-                cursor,
-                limit: PAGE_MAX_ITEMS as u16,
-                max_bytes: PAGE_MAX_BYTES as u32,
-            },
-            seat_alerts: false,
-        });
-        match self.store.query(&command, self.read, self.budget) {
-            Ok(CommandResult::InboxBatchV2(page)) => {
-                #[cfg(any(test, feature = "test-support"))]
-                self.rows_read
-                    .fetch_add(page.items.len(), std::sync::atomic::Ordering::SeqCst);
-                Ok(page)
-            }
-            Ok(_) => Err(PageError::Protocol),
-            Err(_) => Err(PageError::Api),
-        }
-    }
-}
-
-fn frame_item(item: &DeliveryItem) -> FrameItem {
-    let message = &item.message;
-    FrameItem {
-        kind: "message".to_owned(),
-        priority: message.priority.map(|p| p.get()),
-        id: item.id.as_str().to_owned(),
-        thread: Some(message.thread.as_str().to_owned()),
-        thread_name: message.thread_name.clone(),
-        sender: message.sender.as_ref().map(|seat| seat.as_str().to_owned()),
-        sender_name: message.sender_name.clone(),
-        sender_label: message.sender_label.clone(),
-        author_role: message.author_role.map(|role| role.as_str().to_owned()),
-        relays_user: message.relays_user,
-        user_intent: message.user_intent.map(|intent| intent.as_str().to_owned()),
-        body: message.body.clone(),
-    }
-}
-
-/// An informational notice block: the warning reference and its pinned read-only body command.
-fn notice_block(pulled: &PulledNotice, marker_prefix: &[String]) -> FrameItem {
-    FrameItem {
-        kind: "notice".to_owned(),
-        id: pulled.notice.warning.as_str().to_owned(),
-        thread: Some(pulled.notice.thread.as_str().to_owned()),
-        thread_name: delivery::assemble::label(&pulled.topic),
-        sender: pulled.author.as_ref().map(|a| a.as_str().to_owned()),
-        sender_name: Some(
-            pulled
-                .author
-                .as_ref()
-                .map_or_else(|| "service".to_owned(), |a| a.as_str().to_owned()),
-        ),
-        sender_label: pulled.author_label.clone(),
-        body: crate::protocol::watch::notice_marker_for(marker_prefix, &pulled.notice.warning),
-        ..FrameItem::default()
-    }
-}
-
-/// Bytes a block adds to a framed text (the block and its blank-line separator).
-fn block_bytes(item: &FrameItem) -> usize {
-    delivery::invitation::block_bytes(item)
-}
-
-fn refused(reason: DeliveryRefusalReason) -> Result<CommandResult, ApiError> {
-    Ok(CommandResult::DeliveryPulled(DeliveryPullReply::Refused {
-        reason,
-    }))
 }
 
 impl DomainService {
@@ -450,435 +326,6 @@ impl DomainService {
             return Err(Refusal::NoBinding);
         }
         Ok((view, binding))
-    }
-
-    /// `DeliveryPull` (delivery-policy DP5): the seat's next page of pending
-    /// items, or `Unchanged` when nothing new needs showing.
-    pub(super) fn delivery_pull(
-        &self,
-        pull: DeliveryPull,
-        peer: PeerIdentity,
-        budget: &CallBudget,
-        read: &ReadContext,
-    ) -> Result<CommandResult, ApiError> {
-        pull.validate()
-            .map_err(|why| error(ErrorCode::InvalidRequest, why))?;
-        let (view, binding) = match self.hook_pull_view(&pull.claim, peer, budget) {
-            Ok(decided) => decided,
-            Err(reason) => return refused(reason),
-        };
-        let seat = &pull.claim.seat;
-        let now = self.clock.utc_now();
-        let version = content_version(
-            &view.fingerprint,
-            view.newest_pending_notice,
-            view.pending_invitation_version,
-        );
-        let seen_current = pull.seen_attention_version == Some(version);
-        // The pending set this pull reads; notices are read on their own and are not part of it.
-        let pending_version =
-            content_version(&view.fingerprint, None, view.pending_invitation_version);
-        let (known, whole_invitations, truncated_invitations, whole_read_current) = {
-            let mut ledger = self.delivery_pull.lock();
-            // A newer generation's entry: this request read the binding before a rotation.
-            let Some(entry) = ledger.binding_mut(seat, &binding.binding_id, binding.generation)
-            else {
-                return refused(DeliveryRefusalReason::Busy);
-            };
-            if seen_current
-                && entry.read_attention.is_some()
-                && !entry.more_pending
-                && !entry.notices_pending
-                && !entry.invitations_pending
-                && !entry
-                    .truncated_invitations
-                    .values()
-                    .any(|(_, offer)| offer.is_due(now))
-                && !entry.any_due(now)
-            {
-                return Ok(CommandResult::DeliveryPulled(
-                    DeliveryPullReply::Unchanged {
-                        attention_version: version,
-                    },
-                ));
-            }
-            (
-                entry
-                    .offers
-                    .iter()
-                    .map(|(id, offer)| (id.clone(), *offer))
-                    .collect::<HashMap<MessageId, Offer>>(),
-                entry.whole_invitations.clone(),
-                entry.truncated_invitations.clone(),
-                entry.whole_read == Some(pending_version),
-            )
-        };
-
-        let mut source = StorePageSource {
-            store: self.store.as_ref(),
-            read,
-            budget,
-            seat,
-            claim: &pull.claim,
-            #[cfg(any(test, feature = "test-support"))]
-            rows_read: &self.delivery_pull.probe.rows_read,
-        };
-        let mut assembler = Assembler::new(None).with_command_prefix(pull.marker_prefix.clone());
-        let mut blocks: Vec<FrameItem> = Vec::new();
-        let mut shown: Vec<(MessageId, bool)> = Vec::new();
-        let mut pending: BTreeSet<MessageId> = BTreeSet::new();
-        let mut pending_invitations = BTreeSet::new();
-        let mut shown_invitations: Vec<(InvitationId, Option<u64>, bool)> = Vec::new();
-        let mut invitation_capacity = MAX_INVITATION_DISPLAYS_PER_BINDING
-            .saturating_sub(whole_invitations.len() + truncated_invitations.len());
-        let mut text_bytes = delivery::HEADER.len();
-        let mut more = false;
-        // Step 5: one attention block when the version moved and something that
-        // wakes the seat (an invitation or a waking warning) is pending.
-        let with_attention = !seen_current && view.fingerprint.other_pending > 0;
-        // Informational notices (never wake, shown once) ride every page, a message backlog included: the first
-        // notice page is read before the drain, which holds back one block slot (two with the attention block) and
-        // the first notice block's bytes. Carried after the message blocks, settled before the reply by the
-        // frontier rule.
-        let mut notice_page: Vec<PulledNotice> = if view.newest_pending_notice.is_some() {
-            match self.store.pull_notice_page(
-                seat,
-                Some(&binding.binding_id),
-                MAX_NOTICE_PAGE_ITEMS + 1,
-                budget,
-            ) {
-                Ok(page) => page,
-                Err(error) => {
-                    eprintln!(
-                        "herdr-threads: debug: delivery pull: notice page for seat {} unavailable ({:?}: {}); retried on the next pull",
-                        seat.as_str(),
-                        error.code,
-                        error.detail
-                    );
-                    Vec::new()
-                }
-            }
-        } else {
-            Vec::new()
-        };
-        let mut notice_blocks: Vec<FrameItem> = notice_page
-            .iter()
-            .map(|pulled| notice_block(pulled, &pull.marker_prefix))
-            .collect();
-        let (reserved_blocks, reserved_bytes) = notice_blocks.first().map_or((0, 0), |first| {
-            (1 + usize::from(with_attention), block_bytes(first))
-        });
-        let mut room_for_new = MAX_OFFERS_PER_BINDING.saturating_sub(known.len());
-        let mut withheld = false;
-        // A full table whose last whole read saw this same pending set can show only its due offers: the drain stops
-        // once it has met them all (or never starts), so it does not walk the backlog. A moved pending set (an
-        // arrival, a settle elsewhere) reads the whole set, and `retain_pending` frees slots.
-        let mut due_left = known.values().filter(|offer| offer.is_due(now)).count();
-        let mut invitation_due = truncated_invitations
-            .values()
-            .filter(|(_, offer)| offer.is_due(now))
-            .count();
-        let skip_drain =
-            whole_read_current && room_for_new == 0 && due_left == 0 && invitation_due == 0;
-        let mut short = skip_drain;
-        let drained = if skip_drain {
-            Ok(())
-        } else {
-            drain_pages(
-                &mut source,
-                &mut assembler,
-                version,
-                MAX_DRAIN_PAGES,
-                |event| -> Result<Stop, std::convert::Infallible> {
-                    let item = match event {
-                        DrainEvent::Invitation(item) => {
-                            pending_invitations.insert(item.id.clone());
-                            let attempt = truncated_invitations
-                                .get(&item.id)
-                                .filter(|(revision, _)| *revision == item.topic_revision)
-                                .map(|(_, offer)| offer);
-                            if attempt.is_some_and(|offer| offer.is_due(now)) {
-                                invitation_due = invitation_due.saturating_sub(1);
-                            }
-                            if whole_invitations.get(&item.id) == Some(&item.topic_revision)
-                                || attempt.is_some_and(|offer| !offer.is_due(now))
-                            {
-                                return Ok(Stop::Continue);
-                            }
-                            let new_id = !whole_invitations.contains_key(&item.id)
-                                && !truncated_invitations.contains_key(&item.id);
-                            if new_id && invitation_capacity == 0 {
-                                return Ok(Stop::Continue);
-                            }
-                            let block = FrameItem {
-                                kind: "invitation".to_owned(),
-                                id: item.id.as_str().to_owned(),
-                                thread: Some(item.content.thread.as_str().to_owned()),
-                                thread_name: item.content.thread_name,
-                                body: item.content.body,
-                                ..FrameItem::default()
-                            };
-                            let bytes = block_bytes(&block);
-                            if !blocks.is_empty()
-                                && (blocks.len() + reserved_blocks >= PAGE_MAX_BLOCKS
-                                    || text_bytes + bytes + reserved_bytes > PAGE_MAX_TEXT_BYTES)
-                            {
-                                more = true;
-                                return Ok(Stop::Halt);
-                            }
-                            if new_id {
-                                invitation_capacity -= 1;
-                            }
-                            shown_invitations.push((
-                                item.id,
-                                item.topic_revision,
-                                item.content.truncated,
-                            ));
-                            text_bytes += bytes;
-                            blocks.push(block);
-                            return Ok(Stop::Continue);
-                        }
-                        DrainEvent::Item(item) => item,
-                        _ => return Ok(Stop::Continue),
-                    };
-                    // A read-only binding (D3) is never offered a receipt-bearing row: it stays
-                    // pending for a writable sibling.
-                    if binding.readonly && item.message.ack_required {
-                        return Ok(Stop::Continue);
-                    }
-                    pending.insert(item.id.clone());
-                    let offered = known.get(&item.id);
-                    let due = offered.is_some_and(|offer| offer.is_due(now));
-                    if due {
-                        due_left = due_left.saturating_sub(1);
-                    }
-                    if offered.is_none() && room_for_new == 0 {
-                        // A full offer table takes no new id: it stays pending and unshown, parked for `inbox`
-                        // (holds_parked).
-                        withheld = true;
-                    } else if offered.is_none() || due {
-                        let block = frame_item(&item);
-                        let bytes = block_bytes(&block);
-                        if !blocks.is_empty()
-                            && (blocks.len() + reserved_blocks >= PAGE_MAX_BLOCKS
-                                || text_bytes + bytes + reserved_bytes > PAGE_MAX_TEXT_BYTES)
-                        {
-                            more = true;
-                            return Ok(Stop::Halt);
-                        }
-                        if offered.is_none() {
-                            room_for_new -= 1;
-                        }
-                        text_bytes += bytes;
-                        shown.push((item.id.clone(), item.message.truncated));
-                        blocks.push(block);
-                    }
-                    if whole_read_current
-                        && room_for_new == 0
-                        && due_left == 0
-                        && invitation_due == 0
-                    {
-                        short = true;
-                        return Ok(Stop::Halt);
-                    }
-                    Ok(Stop::Continue)
-                },
-            )
-        };
-        match drained {
-            Ok(()) => {}
-            Err(delivery::DrainPagesError::Page(_)) => return refused(DeliveryRefusalReason::Busy),
-            Err(
-                delivery::DrainPagesError::Assemble(_) | delivery::DrainPagesError::TooManyPages,
-            ) => {
-                return Err(error(
-                    ErrorCode::StoreCorrupt,
-                    "inbox paging contract broken",
-                ));
-            }
-            Err(delivery::DrainPagesError::Sink(never)) => match never {},
-        }
-        let mut notices_settled = false;
-        let mut notices_has_more = false;
-        let notice_start = blocks.len();
-        let mut carried_blocks = 0;
-        let room = PAGE_MAX_BLOCKS.saturating_sub(blocks.len() + usize::from(with_attention));
-        let limit = room.min(MAX_NOTICE_PAGE_ITEMS);
-        if limit > 0 && view.newest_pending_notice.is_some() {
-            notices_has_more = notice_page.len() > limit;
-            notice_page.truncate(limit);
-            notice_blocks.truncate(limit);
-            let mut kept = 0;
-            let mut bytes_used = text_bytes;
-            for block in &notice_blocks {
-                let bytes = block_bytes(block);
-                if bytes_used + bytes > PAGE_MAX_TEXT_BYTES {
-                    break;
-                }
-                bytes_used += bytes;
-                kept += 1;
-            }
-            if kept < notice_page.len() {
-                notices_has_more = true;
-            }
-            notice_page.truncate(kept);
-            notice_blocks.truncate(kept);
-            let carried: Vec<_> = notice_page.iter().map(|p| p.notice.clone()).collect();
-            notices_settled = match self.store.settle_pulled_notices(
-                seat,
-                &binding.binding_id,
-                binding.generation,
-                &binding.native_session,
-                &carried,
-                budget,
-            ) {
-                Ok(settled) => settled,
-                Err(error) => {
-                    eprintln!(
-                        "herdr-threads: debug: delivery pull: notice settle for seat {} failed ({:?}: {}); retried on the next pull",
-                        seat.as_str(),
-                        error.code,
-                        error.detail
-                    );
-                    false
-                }
-            };
-            if notices_settled {
-                carried_blocks = notice_blocks.len();
-                blocks.append(&mut notice_blocks);
-            }
-        }
-        let carried_all = notices_settled && !notices_has_more;
-        let notices_left = view.newest_pending_notice.is_some() && !carried_all;
-        let reply_version = content_version(
-            &view.fingerprint,
-            if carried_all {
-                None
-            } else {
-                view.newest_pending_notice
-            },
-            view.pending_invitation_version,
-        );
-        if with_attention {
-            blocks.push(FrameItem {
-                kind: "attention".to_owned(),
-                id: version.to_string(),
-                body: crate::protocol::watch::attention_marker_for(&pull.marker_prefix),
-                ..FrameItem::default()
-            });
-        }
-        {
-            let mut ledger = self.delivery_pull.lock();
-            #[cfg(any(test, feature = "test-support"))]
-            if let Some(race) = self
-                .delivery_pull
-                .probe
-                .before_record
-                .lock()
-                .unwrap_or_else(|poison| poison.into_inner())
-                .take()
-            {
-                race(&mut ledger);
-            }
-            let Some(entry) = ledger.binding_mut(seat, &binding.binding_id, binding.generation)
-            else {
-                // Rotated meanwhile: the page belongs to a superseded generation, so no message is recorded or shown
-                // (they stay pending for the new one). Notices this pull settled are committed as carried: return
-                // them rather than lose them to a refusal.
-                if carried_blocks == 0 {
-                    return refused(DeliveryRefusalReason::Busy);
-                }
-                drop(ledger);
-                return Ok(CommandResult::DeliveryPulled(DeliveryPullReply::Page(
-                    DeliveryPage {
-                        attention_version: reply_version,
-                        text: frame(&blocks[notice_start..notice_start + carried_blocks]),
-                        offered: Vec::new(),
-                        truncated: Vec::new(),
-                        more: false,
-                    },
-                )));
-            };
-            for (id, truncated) in &shown {
-                // Never false here unless a concurrent pull of this generation filled the slots first; such an
-                // id was shown once unrecorded (at most one extra showing).
-                entry.record(id, now, *truncated);
-            }
-            for (id, revision, truncated) in shown_invitations {
-                if entry.whole_invitations.len() + entry.truncated_invitations.len()
-                    >= MAX_INVITATION_DISPLAYS_PER_BINDING
-                    && !entry.whole_invitations.contains_key(&id)
-                    && !entry.truncated_invitations.contains_key(&id)
-                {
-                    // A racing pull filled the independent display cache.
-                    // The item stays canonically pending, never accepted/ACKed.
-                    continue;
-                }
-                if truncated {
-                    entry.whole_invitations.remove(&id);
-                    let attempt = entry.truncated_invitations.entry(id).or_insert((
-                        revision,
-                        Offer {
-                            first_at: now,
-                            last_at: now,
-                            count: 0,
-                            truncated: true,
-                        },
-                    ));
-                    if attempt.0 != revision {
-                        *attempt = (
-                            revision,
-                            Offer {
-                                first_at: now,
-                                last_at: now,
-                                count: 0,
-                                truncated: true,
-                            },
-                        );
-                    }
-                    attempt.1.last_at = now;
-                    attempt.1.count = attempt.1.count.saturating_add(1);
-                } else {
-                    entry.truncated_invitations.remove(&id);
-                    entry.whole_invitations.insert(id, revision);
-                }
-            }
-            entry.invitations_pending = more;
-            if !more && !short {
-                // The whole pending set was read: what is no longer in it left.
-                entry.retain_pending(&pending);
-                entry
-                    .whole_invitations
-                    .retain(|id, _| pending_invitations.contains(id));
-                entry
-                    .truncated_invitations
-                    .retain(|id, _| pending_invitations.contains(id));
-                entry.whole_read = Some(pending_version);
-            }
-            // An id withheld at capacity while this whole read freed slots is shown by the next pull instead of
-            // hiding behind `Unchanged`.
-            entry.more_pending = more || (withheld && !entry.is_full());
-            entry.notices_pending = notices_left;
-            entry.read_attention = (!more).then_some(view.fingerprint.attention_version);
-        }
-        if blocks.is_empty() {
-            return Ok(CommandResult::DeliveryPulled(
-                DeliveryPullReply::Unchanged {
-                    attention_version: reply_version,
-                },
-            ));
-        }
-        let (truncated, offered): (Vec<_>, Vec<_>) =
-            shown.into_iter().partition(|(_, truncated)| *truncated);
-        Ok(CommandResult::DeliveryPulled(DeliveryPullReply::Page(
-            DeliveryPage {
-                attention_version: reply_version,
-                text: frame(&blocks),
-                offered: offered.into_iter().map(|(id, _)| id).collect(),
-                truncated: truncated.into_iter().map(|(id, _)| id).collect(),
-                more,
-            },
-        )))
     }
 
     /// `DeliveryConfirm` (delivery-policy DP6): every id gets a result. Ids the

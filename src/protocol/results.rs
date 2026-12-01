@@ -35,7 +35,6 @@ pub enum CommandResult {
     Seats(Page<SeatSummary>),
     SeatInspect(SeatInspection),
     Inbox(Page<InboxItem>),
-    InboxBatch(Page<InboxBatchItem>),
     InboxBatchV2(Page<InboxBatchV2Item>),
     MessageDeliveryModes(Vec<MessageDeliveryMode>),
     InboxDeliveryCompleted(Vec<MessageId>),
@@ -116,7 +115,6 @@ pub enum CommandResult {
     AutomaticBootstrapReserved(Box<crate::protocol::handoff::AutomaticBootstrapReserved>),
     Acknowledged(AckResult),
     ModDeliveryAcked(crate::protocol::watch::ModAckReport),
-    DeliveryPulled(crate::protocol::delivery::DeliveryPullReply),
     DeliveryPulledV2(crate::protocol::delivery::DeliveryPullReplyV2),
     DeliveryPresentationConfirmedV2(
         crate::protocol::delivery::DeliveryPresentationConfirmationReplyV2,
@@ -1498,59 +1496,7 @@ pub struct InboxItem {
 }
 
 /// One complete copyable inbox action, or one UTF-8 aligned body chunk.
-/// `ack_candidate` is present only for a fully displayed canonical pending
-/// agent receipt; consumers commit it only after writing and flushing output.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "snake_case")]
-pub enum InboxBatchItem {
-    Invitation {
-        thread: ThreadId,
-        topic_data: String,
-        /// Complete canonical goal when it fits the selected page. Older
-        /// daemons and byte-constrained pages omit it; inspect before deciding.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        goal_data: Option<String>,
-        invitation: InvitationId,
-        /// Frozen modern policy; absent for historical invitation payloads.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        confirmation: Option<crate::protocol::commands::InvitationConfirmation>,
-        /// Effective modern confirmation deadline; Lazy has no timer.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        deadline_at: Option<UtcMillis>,
-        required_service: Option<RequiredMembership>,
-    },
-    Message {
-        thread: ThreadId,
-        topic_data: String,
-        message: MessageId,
-        sequence: u64,
-        sender: Option<SeatId>,
-        /// A named sender's name (`reviewer`, `reviewer@B`); absent for other seats and from an older daemon.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        sender_label: Option<String>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        author_role: Option<crate::protocol::summary::AuthorRole>,
-        #[serde(default, skip_serializing_if = "is_false")]
-        relays_user: bool,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        user_intent: Option<crate::protocol::summary::UserIntent>,
-        #[serde(default, skip_serializing_if = "is_false")]
-        author_role_backfilled: bool,
-        body: String,
-        body_start: u64,
-        body_end: u64,
-        body_len: u64,
-        ack_candidate: Option<MessageId>,
-    },
-    Warning {
-        thread: ThreadId,
-        topic_data: String,
-        warning: MessageId,
-        sequence: u64,
-    },
-}
-
-/// V2 deliberately leaves every legacy v1 item shape unchanged.
+/// Compact v2 inbox batch item.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum InboxBatchV2Item {

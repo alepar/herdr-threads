@@ -209,7 +209,7 @@ impl LocalClient for CountingLocalClient {
 mod tests {
     use super::*;
     use crate::protocol::{
-        capabilities::HISTORY_FULL_BODIES,
+        capabilities::HARNESS_HEALTH_V2,
         commands::{BodyReadRequest, HistoryQuery, MessageQuery},
         ids::{MessageId, ThreadId},
         pagination::PageRequest,
@@ -261,9 +261,9 @@ mod tests {
     }
 
     #[test]
-    fn older_daemon_reports_no_full_bodies_capability() {
+    fn older_daemon_reports_no_health_v2_capability() {
         let fake = CountingLocalClient::scripted(ok_script, DaemonVintage::Older);
-        assert!(!fake.capabilities().supports(HISTORY_FULL_BODIES));
+        assert!(!fake.capabilities().supports(HARNESS_HEALTH_V2));
         assert!(fake.capabilities().is_empty());
         let CommandResult::Capabilities(list) =
             fake.call(Command::Capabilities, &budget()).unwrap()

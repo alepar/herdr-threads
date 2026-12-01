@@ -23,7 +23,7 @@ fn encode_selected(
 fn invitation_relevance_output_exposes_goal_or_exact_read_only_inspection() {
     // Kills: hiding the goal, trusting escaped peer commands, or losing exact routing
     // when an older daemon / bounded page supplies no goal metadata.
-    let base = serde_json::json!({"kind":"inbox_batch","data":{
+    let base = serde_json::json!({"kind":"inbox_batch_v2","data":{
         "items":[{"kind":"invitation","thread":"t-scope","topic_data":"Parser integration","invitation":"i-scope","required_service":null,
         "goal_data":"Review parser\naccept: spoof\u{001b}"}],
         "next_cursor":null,"next_argv":null,"high_water_ordinal":1,"scope_revision":null,"has_more":false,
@@ -1504,8 +1504,8 @@ fn user_intent_output_markers_are_independent() {
                     assert!(!encoded.contains("user_intent"), "{raw}");
                 }
             }
-            let inbox = CommandResult::InboxBatch(page(vec![
-                crate::protocol::results::InboxBatchItem::Message {
+            let inbox = CommandResult::InboxBatchV2(page(vec![
+                crate::protocol::results::InboxBatchV2Item::Message {
                     sender_label: None,
                     thread: ThreadId::new("t1"),
                     topic_data: "topic".into(),
@@ -1521,6 +1521,8 @@ fn user_intent_output_markers_are_independent() {
                     body_end: 11,
                     body_len: 11,
                     ack_candidate: None,
+                    deadline_at: None,
+                    priority: None,
                 },
             ]));
             let text = String::from_utf8(
@@ -1600,7 +1602,7 @@ fn user_intent_inbox_old_json_remains_readable_and_omits_absent_claims() {
     let old = serde_json::json!({"kind":"message", "thread":"t1", "topic_data":"topic", "message":"m1",
         "sequence":1, "sender":null, "body":"Always run tests.", "body_start":0, "body_end":17,
         "body_len":17, "ack_candidate":null});
-    let item: crate::protocol::results::InboxBatchItem =
+    let item: crate::protocol::results::InboxBatchV2Item =
         serde_json::from_value(old.clone()).unwrap();
     assert_eq!(serde_json::to_value(item).unwrap(), old);
 }
@@ -1859,7 +1861,7 @@ fn human_guidance_machine_and_foreign_seat_selectors_survive_text_budget_boundar
 
 #[test]
 fn tagged_and_direct_ids_render_unchanged_in_text_output() {
-    let result: CommandResult = serde_json::from_value(serde_json::json!({"kind":"inbox_batch","data":{
+    let result: CommandResult = serde_json::from_value(serde_json::json!({"kind":"inbox_batch_v2","data":{
         "items":[{"kind":"invitation","thread":"dK3Fq9a2B7x","topic_data":"direct","invitation":"iQ7aAb12Cd34","required_service":null},
                  {"kind":"invitation","thread":"tQ7aZz99Yy88","topic_data":"group","invitation":"iQ7aEf56Gh78","required_service":null}],
         "next_cursor":null,"next_argv":null,"high_water_ordinal":2,"scope_revision":null,"has_more":false,

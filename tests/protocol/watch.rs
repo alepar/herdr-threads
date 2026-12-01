@@ -524,13 +524,6 @@ fn constants_match_spec() {
 }
 
 #[test]
-fn mod_watch_capability_is_advertised() {
-    use crate::protocol::capabilities::{ADVERTISED, MOD_WATCH};
-    assert_eq!(MOD_WATCH, "mod.watch_v1");
-    assert!(ADVERTISED.contains(&MOD_WATCH));
-}
-
-#[test]
 fn provenance_constants() {
     use crate::protocol::authority::{
         COOPERATIVE_MOD_CHANNEL_PROVENANCE, COOPERATIVE_MOD_DELIVERY_PROVENANCE,

@@ -95,14 +95,12 @@ impl Drop for Fixture {
 }
 struct Client {
     capability: Result<bool, ErrorCode>,
-    send_time_capability: bool,
     calls: Mutex<Vec<Command>>,
 }
 impl Client {
     fn new(capability: Result<bool, ErrorCode>) -> Self {
         Self {
             capability,
-            send_time_capability: true,
             calls: Mutex::new(vec![]),
         }
     }
@@ -122,11 +120,7 @@ impl LocalClient for Client {
             Command::Capabilities => match self.capability.clone() {
                 Ok(supported) => Ok(CommandResult::Capabilities(CapabilityList {
                     capabilities: if supported {
-                        let mut names = vec!["send.lazy_v1".into()];
-                        if self.send_time_capability {
-                            names.push("messages.send_time_receipts_v1".into());
-                        }
-                        names
+                        vec!["send.lazy_v1".into()]
                     } else {
                         vec![]
                     },
@@ -136,6 +130,7 @@ impl LocalClient for Client {
                 Err(code) => Err(ApiError::new(code, "probe failed")),
             },
             Command::SendMessage(_) => Ok(CommandResult::MessageSent(MessageId::new("published"))),
+            Command::WakeStatus(_) => Ok(CommandResult::WakeStatus(vec![])),
             _ => panic!("unexpected command: {command:?}"),
         }
     }
@@ -274,7 +269,7 @@ fn ordinary_send_omits_mode_and_preserves_digest() {
     .unwrap();
     assert!(matches!(
         client.calls.lock().unwrap().as_slice(),
-        [Command::SendMessage(_)]
+        [Command::SendMessage(_), Command::WakeStatus(_)]
     ));
 }
 #[test]
@@ -461,56 +456,6 @@ fn direct_ack_target_rule_is_kept() {
     );
 }
 
-#[test]
-fn ordinary_historical_retry_refuses_unsupported_without_rewriting_intent() {
-    for capability in [
-        Ok(false),
-        Err(ErrorCode::Unsupported),
-        Err(ErrorCode::InvalidRequest),
-    ] {
-        let f = Fixture::new();
-        let legacy: SemanticMutation = serde_json::from_str(r#"{"kind":"send_message","thread":"t1","body":"historical body","invited_recipients":[],"deadline_millis":null}"#).unwrap();
-        let reference = f
-            .journal
-            .record(
-                IntentScope::Cooperative {
-                    host: herdr_threads::test_support::test_host_locator(),
-                    instance: f.context.instance.to_string(),
-                    seat: herdr_threads::protocol::ids::SeatId::new(f.context.seat.clone()),
-                },
-                SemanticMutation::freeze(
-                    legacy,
-                    caller_claim(&f.context, herdr_threads::test_support::test_host_locator())
-                        .unwrap(),
-                )
-                .unwrap(),
-                0,
-            )
-            .unwrap();
-        let original = f.journal.load(&reference).unwrap();
-        let client = Client::new(capability);
-        let result = f.run(
-            &["ht", "retry", &reference.recovery_ref()],
-            &client,
-            &mut Vec::new(),
-        );
-        assert!(
-            matches!(result,Err(RunError::Api(error)) if error.code==ErrorCode::Unsupported && error.detail.contains("messages.send_time_receipts_v1"))
-        );
-        assert_eq!(*client.calls.lock().unwrap(), vec![Command::Capabilities]);
-        let retained = f.journal.load(&reference).unwrap();
-        assert_eq!(
-            retained.header.semantic_digest,
-            original.header.semantic_digest
-        );
-        assert_eq!(retained.operation, original.operation);
-        assert_eq!(
-            serde_json::to_value(retained.semantic).unwrap(),
-            serde_json::to_value(original.semantic).unwrap()
-        );
-    }
-}
-
 fn sent(client: &Client) -> Vec<herdr_threads::protocol::commands::SendMessage> {
     client
         .calls
@@ -537,10 +482,20 @@ fn send_carries_the_priority_and_no_delivery_mode_key() {
         .unwrap();
         // No capability round trip: a send that carries its priority needs neither lazy nor receipts probes.
         let calls = client.calls.lock().unwrap().clone();
-        assert!(
-            matches!(calls.as_slice(), [Command::SendMessage(_)]),
-            "{calls:?}"
-        );
+        if n == 0 {
+            assert!(
+                matches!(
+                    calls.as_slice(),
+                    [Command::SendMessage(_), Command::WakeStatus(_)]
+                ),
+                "{calls:?}"
+            );
+        } else {
+            assert!(
+                matches!(calls.as_slice(), [Command::SendMessage(_)]),
+                "{calls:?}"
+            );
+        }
         let sends = sent(&client);
         assert_eq!(sends[0].priority.map(|p| p.get()), Some(n));
         let json = serde_json::to_value(&sends[0]).unwrap();

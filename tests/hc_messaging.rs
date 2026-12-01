@@ -6,15 +6,12 @@
 //! no Herdr environment: its hook enrolls the terminal's seat, its CLI sends, reads and ACKs, and
 //! its turn hook delivers.
 
-use herdr_threads::{
-    protocol::capabilities::{HOST_SITES_V1, TERMINAL_SITES_V1},
-    test_support::{
-        fake_hc::{FakeHc, FakeTerminal},
-        isolation::{TestIsolation, as_agent},
-        resolve_seeded,
-        spawn::{OwnedChild, SpawnOwned},
-        spawn_node_daemon,
-    },
+use herdr_threads::test_support::{
+    fake_hc::{FakeHc, FakeTerminal},
+    isolation::{TestIsolation, as_agent},
+    resolve_seeded,
+    spawn::{OwnedChild, SpawnOwned},
+    spawn_node_daemon,
 };
 use std::{
     path::{Path, PathBuf},
@@ -910,86 +907,6 @@ fn terminal_me_init_never_dials_the_core() {
     let ran = finish(command);
     assert_eq!(ran.code, Some(0), "{ran:?}");
     assert_core_never_dialled_as_herdr(&rig);
-}
-
-/// A daemon that advertises only the Named-site capability and records what it is sent.
-struct NamedOnlyDaemon {
-    sent: std::sync::Mutex<usize>,
-}
-
-impl herdr_threads::ports::LocalClient for NamedOnlyDaemon {
-    fn supports_capability(
-        &self,
-        name: &str,
-        _: &herdr_threads::protocol::time::CallBudget,
-    ) -> bool {
-        name == HOST_SITES_V1
-    }
-    fn call(
-        &self,
-        _: herdr_threads::protocol::commands::Command,
-        _: &herdr_threads::protocol::time::CallBudget,
-    ) -> Result<
-        herdr_threads::protocol::results::CommandResult,
-        herdr_threads::protocol::results::ApiError,
-    > {
-        *self.sent.lock().unwrap() += 1;
-        Err(herdr_threads::protocol::results::ApiError::unsupported(
-            "not served",
-        ))
-    }
-    fn call_with_output(
-        &self,
-        command: herdr_threads::protocol::commands::Command,
-        _: &herdr_threads::protocol::output::OutputSpec,
-        budget: &herdr_threads::protocol::time::CallBudget,
-    ) -> Result<
-        herdr_threads::protocol::results::CommandResult,
-        herdr_threads::protocol::results::ApiError,
-    > {
-        self.call(command, budget)
-    }
-}
-
-// Kills: a CLI that sends a Terminal site (a socket host the daemon cannot place) to a daemon
-// that only knows Named sites, instead of printing M13 and sending nothing.
-#[test]
-fn terminal_site_against_host_sites_only_daemon_prints_m13() {
-    use herdr_threads::cli::{
-        caller_location::CallerLocator,
-        site_capability::{M13, resolve_thread_query, seats_host},
-    };
-    use herdr_threads::protocol::time::{CallBudget, Cancellation, MonoInstant};
-    let budget = CallBudget {
-        deadline: MonoInstant(u64::MAX),
-        cancellation: Cancellation::default(),
-    };
-    let daemon = NamedOnlyDaemon {
-        sent: std::sync::Mutex::new(0),
-    };
-    let terminal = CallerLocator::Terminal {
-        socket: "/core/work.sock".into(),
-        id: "t2".into(),
-    };
-    let lookup = seats_host(Some(terminal.site()), &daemon, &budget).unwrap_err();
-    assert_eq!(lookup.detail, M13);
-    let resolve = resolve_thread_query(Some(terminal.site()), "ops", None, None, &daemon, &budget)
-        .unwrap_err();
-    assert_eq!(resolve.detail, M13);
-    assert_eq!(*daemon.sent.lock().unwrap(), 0, "no Terminal site was sent");
-    assert_eq!(
-        include_str!("cli/golden/m13.txt"),
-        format!("{M13}\n"),
-        "the line is the Named-site M13"
-    );
-    // A Named site passes the same daemon.
-    let named = CallerLocator::Named(herdr_threads::protocol::ids::SeatName::parse("w").unwrap());
-    assert!(
-        seats_host(Some(named.site()), &daemon, &budget)
-            .unwrap()
-            .is_some()
-    );
-    let _ = TERMINAL_SITES_V1;
 }
 
 /// Two cores that each seat `t1`: the first core's `t1` has no seat yet and the second core's

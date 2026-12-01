@@ -7,8 +7,8 @@ use crate::protocol::{
     attention::{AttentionClass, AttentionDigest},
     ids::{MessageId, ThreadId},
     results::{
-        CapabilityList, CheckInContextDisposition, CheckInResult, ContinuityStatus, MappingStatus,
-        SeatInspection, SeatSummary,
+        CheckInContextDisposition, CheckInResult, ContinuityStatus, MappingStatus, SeatInspection,
+        SeatSummary,
     },
 };
 use crate::test_support::{isolation::TestIsolation, synthetic_fourth::ADAPTER};
@@ -121,12 +121,6 @@ impl crate::ports::LocalService for Service {
             directory: None,
         };
         match c {
-            Command::Capabilities => Ok(CommandResult::Capabilities(CapabilityList {
-                capabilities: vec![
-                    crate::protocol::capabilities::INBOX_BATCH_V2.into(),
-                    crate::protocol::capabilities::LAZY_HOOK_DELIVERY.into(),
-                ],
-            })),
             Command::Seats(_) => {
                 let mut page = empty();
                 page.items.push(summary());

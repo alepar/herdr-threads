@@ -65,19 +65,6 @@ pub(crate) fn require_directory_capability<C: crate::ports::LocalClient + ?Sized
     )
 }
 
-/// The daemon must understand V3 automatic bootstrap records before one is reserved.
-pub(crate) fn require_target_capability<C: crate::ports::LocalClient + ?Sized>(
-    client: &C,
-    clock: &dyn crate::protocol::time::Clock,
-) -> Result<(), RunError> {
-    handoff_core::require_capability(
-        client,
-        clock,
-        crate::protocol::capabilities::AUTOMATIC_TARGET_V1,
-        "daemon lacks automatic target handoff capability",
-    )
-}
-
 /// The exact id of the space `value` names in `topology`: an exact id, else a unique label.
 pub(crate) fn select_space(
     topology: &crate::host::observation::HostTopology,
@@ -387,22 +374,10 @@ pub fn prepare_automatic<C: crate::ports::LocalClient + ?Sized>(
                     .into_owned()
             }
         };
-        let context = crate::protocol::output::ContinuationContext {
-            state_dir: namespace.state_dir.to_str().map(str::to_owned),
-            host: namespace.host_endpoint.to_str().map(str::to_owned),
-        };
-        // Prompt v2 against a daemon that advertises it (no thread id either way).
-        let prompt = if inputs.client.supports_capability(
-            crate::protocol::capabilities::HANDOFF_SENDER_PROMPT_V2,
-            &super::cooperative_budget(inputs.clock),
-        ) {
-            super::handoff::summary_prompt::render_v2(
-                request.summary.as_deref(),
-                &super::handoff::sender_line(inputs.client, inputs.clock, &inputs.claim.seat),
-            )
-        } else {
-            super::handoff::summary_prompt::render_thread_free(request.summary.as_deref(), &context)
-        };
+        let prompt = super::handoff::summary_prompt::render_v2(
+            request.summary.as_deref(),
+            &super::handoff::sender_line(inputs.client, inputs.clock, &inputs.claim.seat),
+        );
         let (applied, _) = startup_input.apply(&launch.argv, &prompt)?;
         let mut argv = registration.host_launch_argv(target.kind);
         argv.extend(applied);
@@ -423,7 +398,7 @@ pub fn prepare_automatic<C: crate::ports::LocalClient + ?Sized>(
             AUTOMATIC_PLAN_VERSION,
             launch.harness_binary,
             launch.argv,
-            super::handoff::frozen_prompt(inputs.client, inputs.clock, request.summary.as_deref()),
+            super::handoff::frozen_prompt(request.summary.as_deref()),
             super::handoff::frozen_sender_prompt(
                 inputs.client,
                 inputs.clock,
@@ -561,7 +536,6 @@ pub fn prepare<C: crate::ports::LocalClient + ?Sized>(
     let fail = super::invalid_request;
     if let Some(policy) = &request.policy {
         policy.validate().map_err(super::invalid_request)?;
-        super::require_handoff_capabilities(inputs.client, inputs.clock, Some(policy))?;
     }
     let label = request
         .new_tab
@@ -680,11 +654,7 @@ pub fn prepare<C: crate::ports::LocalClient + ?Sized>(
                     &launch.argv,
                 )?)
             },
-            summary_prompt: super::handoff::frozen_prompt(
-                inputs.client,
-                inputs.clock,
-                request.summary.as_deref(),
-            ),
+            summary_prompt: super::handoff::frozen_prompt(request.summary.as_deref()),
             sender_prompt: super::handoff::frozen_sender_prompt(
                 inputs.client,
                 inputs.clock,
@@ -1054,18 +1024,10 @@ pub fn resume_to_attachment<
         Ok(CommandResult::Capabilities(c))
             if c.capabilities.iter().any(|name| {
                 name == crate::protocol::capabilities::BOOTSTRAP_GUARDED_RESOLUTION_V1
-            }) && c
-                .capabilities
-                .iter()
-                .any(|name| name == crate::protocol::capabilities::SEND_TIME_RECEIPTS_V1)
-                && (identity.payload.handoff.policy.is_none()
-                    || c.capabilities.iter().any(|name| {
-                        name == crate::protocol::capabilities::INVITATION_CONFIRMATION_V1
-                    }))
-                && (identity.payload.directory_context.is_none()
-                    || c.capabilities.iter().any(|name| {
-                        name == crate::protocol::capabilities::HANDOFF_LAUNCH_DIRECTORIES_V1
-                    })) => {}
+            }) && (identity.payload.directory_context.is_none()
+                || c.capabilities.iter().any(|name| {
+                    name == crate::protocol::capabilities::HANDOFF_LAUNCH_DIRECTORIES_V1
+                })) => {}
         _ => {
             return Err(super::unsupported(
                 "daemon lacks guarded bootstrap resolution capability",

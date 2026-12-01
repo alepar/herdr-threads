@@ -153,7 +153,7 @@ pub(crate) fn require_bootstrap_route_capability<C: LocalClient + ?Sized>(
     identity: &AutomaticBootstrapIdentity,
 ) -> Result<(), RunError> {
     if identity.plan.placement.is_some() {
-        super::topology_handoff::require_target_capability(client, clock)
+        Ok(())
     } else {
         require_automatic_capability(client, clock)
     }
@@ -391,11 +391,9 @@ pub(crate) fn try_run_automatic_new_with_ports(
     if request.profile_dir.is_some() && request.target.is_none() {
         super::topology_handoff::require_directory_capability(client, clock)?;
     }
-    super::handoff_delivery::require_policy_capabilities(client, clock, request.policy.as_ref())?;
-    // A selected target is a V3 plan: the daemon must know the V3 records before anything is
-    // read or published, and the plan's namespace endpoint is the target host's socket. The
-    // node-wide automatic and directory capabilities do not apply to it: the daemon gates the
-    // plan on the target core's own session.
+    // A selected target is a V3 plan: the daemon decodes V3 records directly, and the plan's
+    // namespace endpoint is the target host's socket. The node-wide automatic and directory
+    // capabilities do not apply to it: the daemon gates the plan on the target core's own session.
     let selected_namespace;
     let (topology, namespace) = match &request.target {
         None => (
@@ -403,7 +401,6 @@ pub(crate) fn try_run_automatic_new_with_ports(
             namespace,
         ),
         Some(target) => {
-            super::topology_handoff::require_target_capability(client, clock)?;
             // Spelled as `prepare` freezes it (`RuntimeContext` canonicalizes the socket's
             // parent), so the resume's exact-namespace check matches its own record when the
             // selected socket sits under a symlinked directory (macOS `/var` -> `/private/var`).
@@ -593,7 +590,6 @@ pub(crate) fn run_target(
                     "live retry differs from original caller",
                 ));
             }
-            super::topology_handoff::require_target_capability(client, clock.as_ref())?;
             // A created target is witnessed by its own creation; an uncreated one by the
             // host as probed now.
             let current = match client.call(

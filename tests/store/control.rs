@@ -11839,10 +11839,10 @@ fn invitation_rejection_delivers_reason_once_as_a_thread_warning() {
         deadline: MonoInstant(u64::MAX),
         cancellation: Default::default(),
     };
-    let CommandResult::InboxBatch(batch) = crate::store::queries::query(
+    let CommandResult::InboxBatchV2(batch) = crate::store::queries::query(
         &context,
         "34750f98bd59fcfc946da45aaabe933b",
-        &crate::protocol::commands::Command::InboxBatch(crate::protocol::commands::InboxQuery {
+        &crate::protocol::commands::Command::InboxBatchV2(crate::protocol::commands::InboxQuery {
             pushed: false,
             thread: None,
             seat: Some(SeatId::new("s1")),
@@ -11857,7 +11857,7 @@ fn invitation_rejection_delivers_reason_once_as_a_thread_warning() {
     };
     assert!(
         batch.items.iter().any(|item| matches!(item,
-            crate::protocol::results::InboxBatchItem::Warning { warning, .. }
+            crate::protocol::results::InboxBatchV2Item::Warning { warning, .. }
             if warning.as_str() == id
         )),
         "reason must reach the thread member's inbox: {batch:?}"

@@ -331,19 +331,3 @@ fn priority_sweep_live_schema_has_the_v47_triggers() {
         "message history or priority guard: {error}"
     );
 }
-
-/// The three capabilities of this epic are advertised by the running daemon.
-#[test]
-fn priority_sweep_daemon_advertises_the_epic_capabilities() {
-    let w = World::agents_only();
-    let advertised = herdr_threads::protocol::capabilities::ADVERTISED;
-    for capability in [
-        "send.priority_v1",
-        "seat.nudge_threshold_v1",
-        "direct.auto_join_v1",
-    ] {
-        assert!(advertised.contains(&capability), "{capability}");
-    }
-    let health = w.ok(None, false, &["daemon", "ensure"]);
-    assert!(health.is_object() || health.is_string(), "{health}");
-}

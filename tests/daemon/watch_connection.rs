@@ -602,17 +602,6 @@ async fn daemon_shutdown_closes_open_watches_with_stopping_and_drains() {
 
 #[tokio::test]
 async fn presentation_owner_accepted_wire_carries_the_registered_lease() {
-    for capability in [
-        crate::protocol::capabilities::MOD_WATCH,
-        crate::protocol::capabilities::MOD_WATCH_PRESENTATION_V2,
-        crate::protocol::capabilities::DELIVERY_PRESENTATION_V2,
-        crate::protocol::capabilities::BINDING_CURSORS,
-    ] {
-        assert!(
-            crate::protocol::capabilities::ADVERTISED.contains(&capability),
-            "presentation owner requires advertised {capability}"
-        );
-    }
     let fake = WatchFake::accepting(7);
     let lease = "0123456789abcdef0123456789abcdef".to_owned();
     *fake.presentation_lease.lock().unwrap() = Some(lease.clone());

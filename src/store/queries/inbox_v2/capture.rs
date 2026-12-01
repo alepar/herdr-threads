@@ -8,7 +8,7 @@ pub(in crate::store::queries) fn binding(
     db: &Connection,
     seat: &SeatId,
 ) -> Result<Option<(u64, ExecutionId)>, ApiError> {
-    db.query_row("SELECT s.generation,b.execution_id FROM occupant_bindings b JOIN seats s ON s.id=b.seat_id WHERE b.seat_id=?1 AND b.ended_at IS NULL ORDER BY b.ordinal DESC LIMIT 1",[seat.as_str()],|r|Ok((r.get::<_,i64>(0)? as u64,ExecutionId::new(r.get::<_,String>(1)?)))).optional().map_err(store_error)
+    db.query_row("SELECT s.generation,b.execution_id FROM occupant_bindings b JOIN seats s ON s.id=b.seat_id WHERE b.seat_id=?1 AND b.ended_at IS NULL AND b.execution_id<>'' ORDER BY b.ordinal DESC LIMIT 1",[seat.as_str()],|r|Ok((r.get::<_,i64>(0)? as u64,ExecutionId::new(r.get::<_,String>(1)?)))).optional().map_err(store_error)
 }
 pub(in crate::store::queries) fn fence_holds(
     db: &Connection,

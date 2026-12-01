@@ -36,7 +36,6 @@ use crate::{
     host::observation::{PaneName, SeatHostLabels},
     ports::LocalClient,
     protocol::{
-        capabilities::{HISTORY_FULL_BODIES, HOST_TOPOLOGIES_V1},
         commands::{
             BodyReadRequest, Command, FULL_BODY_FETCH_BYTES, HistoryQuery, HistoryRange,
             MessageQuery, ParticipantsQuery, SeatInspectQuery, SeatsQuery, ThreadQuery,
@@ -186,14 +185,10 @@ pub(crate) trait PaneNameSource {
     fn seat_labels(&self, _budget: &CallBudget) -> Result<Option<Vec<SeatHostLabels>>, ApiError> {
         Ok(None)
     }
-    /// The daemon's capabilities the caller already asked for, so a source holding its own
-    /// connection does not ask again.
-    fn known_capabilities(&self, _capabilities: &crate::protocol::capabilities::Capabilities) {}
 }
 
 /// The production [`PaneNameSource`]: every host's labels from the daemon
-/// (`Command::HostTopologies`), `-` (none) from a daemon that predates it;
-/// the invoking pane resolves through `resolver`.
+/// (`Command::HostTopologies`); the invoking pane resolves through `resolver`.
 struct DaemonPanes {
     client: Option<LocalSocketClient>,
     resolver: Option<CallerResolver>,
@@ -204,9 +199,6 @@ impl DaemonPanes {
         let Some(client) = &self.client else {
             return Ok(Vec::new());
         };
-        if !client.supports_capability(HOST_TOPOLOGIES_V1, budget) {
-            return Ok(Vec::new());
-        }
         match client.call(Command::HostTopologies, budget)? {
             CommandResult::HostTopologies(rows) => Ok(rows
                 .into_iter()
@@ -228,11 +220,6 @@ impl DaemonPanes {
 }
 
 impl PaneNameSource for DaemonPanes {
-    fn known_capabilities(&self, capabilities: &crate::protocol::capabilities::Capabilities) {
-        if let Some(client) = &self.client {
-            client.seed_capabilities(capabilities.clone());
-        }
-    }
     fn current_pane(&self, caller: &str, budget: &CallBudget) -> Result<HostTargetId, ApiError> {
         match &self.resolver {
             Some(resolve) => resolve(caller, budget),
@@ -774,9 +761,6 @@ fn text_spec(spec: &OutputSpec) -> OutputSpec {
 }
 
 /// Human `read`: the IRC transcript with nicks and full bodies resolved.
-/// Asks the daemon to inline complete bodies only when it advertises
-/// `HISTORY_FULL_BODIES`; an older daemon gets today's request and the
-/// per-preview body fetches.
 pub(crate) fn render_history(
     client: &crate::client::local::LocalSocketClient,
     query: HistoryQuery,
@@ -784,18 +768,7 @@ pub(crate) fn render_history(
     cache: &mut NickCache,
     writer: &mut dyn Write,
 ) -> Result<(), RunError> {
-    let capabilities = client.capabilities(&budget(cache.clock.as_ref(), 5_000, &cache.cancel));
-    cache.host.known_capabilities(&capabilities);
-    let full_bodies = capabilities.supports(HISTORY_FULL_BODIES);
-    render_history_with(
-        client,
-        full_bodies,
-        query,
-        spec,
-        cache,
-        writer,
-        &live_style(),
-    )
+    render_history_with(client, true, query, spec, cache, writer, &live_style())
 }
 
 fn render_history_with(
@@ -1492,7 +1465,6 @@ mod lazy_marker_follow_tests {
     use std::sync::Mutex;
     struct Modes {
         calls: Mutex<Vec<Command>>,
-        advertised: bool,
     }
     fn summary() -> MessageSummary {
         MessageSummary {
@@ -1514,9 +1486,6 @@ mod lazy_marker_follow_tests {
         }
     }
     impl LocalClient for Modes {
-        fn supports_capability(&self, name: &str, _: &CallBudget) -> bool {
-            self.advertised && name == crate::protocol::capabilities::MESSAGE_DELIVERY_MODES
-        }
         fn call(&self, command: Command, _: &CallBudget) -> Result<CommandResult, ApiError> {
             self.calls.lock().unwrap().push(command.clone());
             Ok(match command {
@@ -1581,50 +1550,45 @@ mod lazy_marker_follow_tests {
         )
     }
     #[test]
-    fn human_history_canonical_lazy_marker_and_old_daemon_bytes() {
+    fn human_history_canonical_lazy_marker() {
         let spec = OutputSpec {
             format: OutputFormat::Text,
             context: Default::default(),
         };
         let mut current = Vec::new();
-        let mut old = Vec::new();
-        for (advertised, out) in [(true, &mut current), (false, &mut old)] {
-            let client = Modes {
-                calls: Mutex::new(vec![]),
-                advertised,
-            };
-            render_history_with(
-                &client,
-                true,
-                HistoryQuery {
-                    thread: ThreadId::new("t"),
-                    page: PageRequest {
-                        cursor: None,
-                        limit: 100,
-                        max_bytes: 1024,
-                    },
-                    initial: None,
-                    full_bodies: false,
+        let client = Modes {
+            calls: Mutex::new(vec![]),
+        };
+        render_history_with(
+            &client,
+            true,
+            HistoryQuery {
+                thread: ThreadId::new("t"),
+                page: PageRequest {
+                    cursor: None,
+                    limit: 100,
+                    max_bytes: 1024,
                 },
-                &spec,
-                &mut cache(),
-                out,
-                &Style::plain(),
-            )
-            .unwrap();
-            assert_eq!(
-                client
-                    .calls
-                    .lock()
-                    .unwrap()
-                    .iter()
-                    .filter(|c| matches!(c, Command::MessageDeliveryModes(_)))
-                    .count(),
-                usize::from(advertised)
-            );
-        }
+                initial: None,
+                full_bodies: false,
+            },
+            &spec,
+            &mut cache(),
+            &mut current,
+            &Style::plain(),
+        )
+        .unwrap();
+        assert_eq!(
+            client
+                .calls
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|c| matches!(c, Command::MessageDeliveryModes(_)))
+                .count(),
+            1
+        );
         assert!(current.starts_with(b"[p0] m2\n"));
-        assert_eq!(&current[b"[p0] m2\n".len()..], old);
     }
     #[test]
     fn follow_human_marks_exact_message_but_json_lines_stay_unchanged() {
@@ -1635,7 +1599,6 @@ mod lazy_marker_follow_tests {
         for form in [Form::Human, Form::Lines] {
             let client = Modes {
                 calls: Mutex::new(vec![]),
-                advertised: true,
             };
             let mut out = vec![];
             let mut err = vec![];

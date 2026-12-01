@@ -200,13 +200,6 @@ impl LocalClient for Client {
         calls.push(c.clone());
         drop(calls);
         match c {
-            Command::Capabilities => Ok(CommandResult::Capabilities(
-                herdr_threads::protocol::results::CapabilityList {
-                    capabilities: vec![
-                        herdr_threads::protocol::capabilities::INBOX_BATCH_V2.into(),
-                    ],
-                },
-            )),
             Command::InboxBatchV2(_) => Ok(page()),
             Command::AckDisplayed(a) => {
                 assert_eq!(a.messages, vec![MessageId::new("ordinary")]);
@@ -226,6 +219,9 @@ impl LocalClient for Client {
                 } else {
                     Ok(CommandResult::InboxDeliveryCompleted(a.messages))
                 }
+            }
+            Command::AdvanceCursors(cursors) => {
+                Ok(CommandResult::CursorsAdvanced(cursors.displayed))
             }
             _ => panic!("unexpected {c:?}"),
         }

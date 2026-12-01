@@ -1608,6 +1608,38 @@ pub struct OfferedNotice {
     pub ordinal: i64,
 }
 
+pub(in crate::store) fn enrich_offered_notice(
+    db: &Connection,
+    offered: OfferedNotice,
+) -> Result<crate::ports::PulledNotice, ApiError> {
+    let topic: String = db
+        .query_row(
+            "SELECT topic FROM threads WHERE id=?1",
+            [offered.notice.thread.as_str()],
+            |r| r.get(0),
+        )
+        .map_err(store_error)?;
+    let author: Option<String> = db
+        .query_row(
+            "SELECT actor_seat_id FROM messages WHERE id=?1",
+            [offered.notice.warning.as_str()],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(store_error)?
+        .flatten();
+    let author_label = match author.as_deref() {
+        Some(a) => super::seat_directory::sender_label(db, a)?,
+        None => None,
+    };
+    Ok(crate::ports::PulledNotice {
+        notice: offered.notice,
+        topic,
+        author: author.map(SeatId::new),
+        author_label,
+    })
+}
+
 /// The next page of informational notices not yet offered to the seat's
 /// current top-level binding (`seat_notice_binding`): see `notice_offer_page_for`.
 pub fn notice_offer_page(

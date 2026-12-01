@@ -35,6 +35,10 @@ fn notice(body: &str) -> PresentationItemV2 {
         warning: MessageId::new("notice"),
         thread: ThreadId::new("t"),
         body: body.into(),
+        thread_name: None,
+        sender: None,
+        sender_name: None,
+        sender_label: None,
     }
 }
 const LEASE: &str = "0123456789abcdef0123456789abcdef";

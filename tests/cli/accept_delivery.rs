@@ -126,7 +126,6 @@ fn page(items: Vec<InboxBatchV2Item>, has_more: bool) -> Page<InboxBatchV2Item> 
 /// A scripted daemon. `pages` answers the scoped reads in order (the last one repeats);
 /// `scope` says whether it advertises `inbox.thread_scope_v1`.
 struct Script {
-    scope: bool,
     live: bool,
     fail_bookkeeping: bool,
     /// Each page read takes this long, as a slow daemon bounded by the call budget: a budget
@@ -147,7 +146,6 @@ struct Script {
 impl Script {
     fn new(pages: Vec<Page<InboxBatchV2Item>>) -> Self {
         Self {
-            scope: true,
             live: false,
             fail_bookkeeping: false,
             page_delay: Duration::ZERO,
@@ -170,9 +168,6 @@ impl Script {
     }
 }
 impl LocalClient for Script {
-    fn supports_capability(&self, name: &str, _: &CallBudget) -> bool {
-        name != INBOX_THREAD_SCOPE || self.scope
-    }
     fn call_with_output(
         &self,
         command: Command,
@@ -344,16 +339,6 @@ fn a_subagent_caller_prints_no_page_and_reads_nothing() {
     subagent.role = CallerRole::Subagent;
     subagent.agent_id = Some(crate::protocol::ids::AgentId::new("agent-1"));
     let run = run_with(&script, &subagent, Presentation::Auto, CHANNEL_GRACE);
-    assert_eq!(run.out, "");
-    assert_eq!(run.diagnostics, "");
-    assert!(script.calls.lock().unwrap().is_empty());
-}
-
-#[test]
-fn a_daemon_without_thread_scope_gets_no_page_read_and_no_bookkeeping() {
-    let mut script = Script::new(vec![page(vec![lazy("m1", "opener body")], false)]);
-    script.scope = false;
-    let run = run(&script);
     assert_eq!(run.out, "");
     assert_eq!(run.diagnostics, "");
     assert!(script.calls.lock().unwrap().is_empty());

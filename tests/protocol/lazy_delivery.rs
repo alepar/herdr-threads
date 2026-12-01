@@ -120,26 +120,6 @@ fn complete_inbox_delivery_rejects_subagent_and_bad_batch() {
 }
 
 #[test]
-fn inbox_batch_v2_keeps_v1_shapes() {
-    use herdr_threads::protocol::results::{InboxBatchItem, InboxBatchV2Item};
-    let fixtures = [
-        serde_json::json!({"kind":"invitation","thread":"t","topic_data":"topic","invitation":"inv","required_service":null}),
-        serde_json::json!({"kind":"message","thread":"t","topic_data":"topic","message":"m","sequence":1,"sender":"a","body":"hi","body_start":0,"body_end":2,"body_len":2,"ack_candidate":"m"}),
-        serde_json::json!({"kind":"warning","thread":"t","topic_data":"topic","warning":"w","sequence":3}),
-    ];
-    for value in fixtures {
-        let v1: InboxBatchItem = serde_json::from_value(value.clone()).unwrap();
-        let v2: InboxBatchV2Item = serde_json::from_value(value.clone()).unwrap();
-        assert_eq!(serde_json::to_value(v1).unwrap(), value);
-        assert_eq!(serde_json::to_value(v2).unwrap(), value);
-    }
-    let lazy = serde_json::json!({"kind":"lazy_message","thread":"t","topic_data":"topic","message":"m","sequence":1,"sender":"a","author_role":"human","relays_user":true,"user_intent":"rule","author_role_backfilled":true,"body":"hi","body_start":0,"body_end":2,"body_len":2});
-    let v2: InboxBatchV2Item = serde_json::from_value(lazy.clone()).unwrap();
-    assert_eq!(serde_json::to_value(v2).unwrap(), lazy);
-    assert!(serde_json::from_value::<InboxBatchItem>(lazy).is_err());
-}
-
-#[test]
 fn inbox_batch_v2_continuation_body_bounds() {
     use herdr_threads::protocol::{ids::MessageId, pagination::InboxBatchV2BodyPosition};
     for (offset, body_len, valid) in [
@@ -163,11 +143,10 @@ fn inbox_batch_v2_continuation_body_bounds() {
 }
 
 #[test]
-fn activated_lazy_routes_are_advertised() {
+fn activated_lazy_routes_stay_read_only() {
     use herdr_threads::{
         ports::{ReadContext, StorePort},
         protocol::{
-            capabilities::{ADVERTISED, INBOX_BATCH_V2, LAZY_SEND, MESSAGE_DELIVERY_MODES},
             output::OutputSpec,
             results::ErrorCode,
             time::{CallBudget, Clock, MonoInstant, UtcMillis},
@@ -175,13 +154,6 @@ fn activated_lazy_routes_are_advertised() {
         store::{SqliteStore, StoreSettings, connection::StoreContext},
     };
     use std::sync::Arc;
-    assert!(ADVERTISED.contains(&MESSAGE_DELIVERY_MODES));
-    for name in [LAZY_SEND, INBOX_BATCH_V2] {
-        assert!(
-            ADVERTISED.contains(&name),
-            "installed capability {name} must be advertised"
-        );
-    }
     struct FixedClock;
     impl Clock for FixedClock {
         fn utc_now(&self) -> UtcMillis {

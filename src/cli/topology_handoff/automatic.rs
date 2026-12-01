@@ -542,18 +542,8 @@ fn resume_to_attachment<C: LocalClient + ?Sized, N: CreateTargetPort + ?Sized>(
     let _lock = super::super::handoff::lock(journal, reference)?;
     let completed =
         matches!(status(client, clock, &id), Ok(s) if s.state == BootstrapState::Completed);
-    if !completed {
-        if id.plan.payload.directory_context.is_some() && id.plan.placement.is_none() {
-            super::require_directory_capability(client, clock)?;
-        }
-        if id.plan.placement.is_some() {
-            super::require_target_capability(client, clock)?;
-        }
-        super::super::handoff_delivery::require_policy_capabilities(
-            client,
-            clock,
-            id.plan.payload.handoff.policy.as_ref(),
-        )?;
+    if !completed && id.plan.payload.directory_context.is_some() && id.plan.placement.is_none() {
+        super::require_directory_capability(client, clock)?;
     }
     let mut local = load_local(journal, reference, &id)?;
     let current = super::call_or_reconcile_status(

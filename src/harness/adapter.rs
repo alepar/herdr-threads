@@ -986,9 +986,6 @@ pub struct HookStepContext<'a> {
     pub deadline: std::time::Instant,
 }
 pub trait HookStepDaemon {
-    fn supports_capability(&self, _name: &str) -> bool {
-        false
-    }
     fn call(
         &self,
         command: crate::protocol::commands::Command,

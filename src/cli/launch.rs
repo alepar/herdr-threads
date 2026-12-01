@@ -447,20 +447,12 @@ impl LaunchSeatResolver for DaemonSeatResolver<'_> {
     }
 }
 
-/// Send one accepted startup to a daemon that records managed launches; an
-/// older daemon (no `seat.managed_launch` capability) is never sent the
-/// command it cannot decode.
+/// Send one accepted startup to the daemon to record its managed launch.
 fn record_managed_launch_with(
     client: &LocalSocketClient,
     startup: &CorrelatedStartup,
     budget: &CallBudget,
 ) -> Result<Option<ManagedLaunchRecord>, ApiError> {
-    if !client
-        .capabilities(budget)
-        .supports(crate::protocol::capabilities::SEAT_MANAGED_LAUNCH)
-    {
-        return Ok(None);
-    }
     match client.call(
         Command::RecordManagedLaunch(managed_launch_command(startup)?),
         budget,

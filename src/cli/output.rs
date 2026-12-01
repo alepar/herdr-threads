@@ -53,22 +53,22 @@ impl InboxInvocationGuard {
     ) -> Self {
         use crate::protocol::commands::Command;
         let invocation = match &parsed.action {
-            super::commands::CliAction::Wire(
-                Command::Inbox(q) | Command::InboxBatch(q) | Command::InboxBatchV2(q),
-            ) => Some(InboxInvocation {
-                actor: parsed.actor,
-                seat: q
-                    .seat
-                    .clone()
-                    .or(seat)
-                    .or_else(|| parsed.cooperative.as_ref().map(|s| s.seat.clone())),
-                own_text: parsed.caller_read_default
-                    && parsed.output.format == OutputFormat::Text
-                    && parsed.presentation != Presentation::Machine,
-                presentation: parsed.presentation,
-                spec: parsed.output.clone(),
-                page: q.page.clone(),
-            }),
+            super::commands::CliAction::Wire(Command::Inbox(q) | Command::InboxBatchV2(q)) => {
+                Some(InboxInvocation {
+                    actor: parsed.actor,
+                    seat: q
+                        .seat
+                        .clone()
+                        .or(seat)
+                        .or_else(|| parsed.cooperative.as_ref().map(|s| s.seat.clone())),
+                    own_text: parsed.caller_read_default
+                        && parsed.output.format == OutputFormat::Text
+                        && parsed.presentation != Presentation::Machine,
+                    presentation: parsed.presentation,
+                    spec: parsed.output.clone(),
+                    page: q.page.clone(),
+                })
+            }
             _ => None,
         };
         Self(INBOX.with(|slot| slot.replace(invocation)))
@@ -90,7 +90,6 @@ fn inbox_continuation(result: &CommandResult) -> CommandResult {
         };
         let next = match &mut result {
             CommandResult::Inbox(p) => &mut p.next_argv,
-            CommandResult::InboxBatch(p) => &mut p.next_argv,
             CommandResult::InboxBatchV2(p) => &mut p.next_argv,
             _ => return,
         };
@@ -294,7 +293,7 @@ pub fn write_selected<W: Write>(
     };
     if matches!(
         result,
-        CommandResult::Inbox(_) | CommandResult::InboxBatch(_) | CommandResult::InboxBatchV2(_)
+        CommandResult::Inbox(_) | CommandResult::InboxBatchV2(_)
     ) && bytes.len() > max_bytes as usize
     {
         return Err(OutputError::Api(
@@ -328,7 +327,6 @@ impl ReadModes {
         budget: &crate::protocol::time::CallBudget,
     ) -> Result<Self, ApiError> {
         use crate::protocol::{
-            capabilities::MESSAGE_DELIVERY_MODES,
             commands::{Command, MessageDeliveryModesQuery},
             output::selected_result,
             results::{MessageContent, MessageKind, SearchHit},
@@ -364,7 +362,7 @@ impl ReadModes {
                 .collect(),
             _ => return Ok(Self::default()),
         };
-        if ids.is_empty() || !client.supports_capability(MESSAGE_DELIVERY_MODES, budget) {
+        if ids.is_empty() {
             return Ok(Self::default());
         }
         let mut marked = Vec::new();

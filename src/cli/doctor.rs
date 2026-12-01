@@ -131,7 +131,7 @@ pub(crate) struct DaemonDetails {
 /// Legacy projections may remain useful after a rich failure, but are never
 /// represented as a complete rich answer.
 fn daemon_details(client: &dyn LocalClient, budget: &CallBudget) -> DaemonDetails {
-    use crate::protocol::capabilities::{Capabilities, HARNESS_HEALTH_V2, HARNESS_STATES};
+    use crate::protocol::capabilities::{Capabilities, HARNESS_HEALTH_V2};
     let capabilities = match client.call(Command::Capabilities, budget) {
         Ok(CommandResult::Capabilities(list)) => Ok(Capabilities::from_list(list.capabilities)),
         Ok(_) => Err(
@@ -152,23 +152,16 @@ fn daemon_details(client: &dyn LocalClient, budget: &CallBudget) -> DaemonDetail
             Err(error) => Err(format!("advertised harness.health_v2 failed: {} ({})", error.detail, exit::code_name(&error.code))),
         },
     };
-    let states = if capabilities
-        .as_ref()
-        .is_ok_and(|capabilities| capabilities.supports(HARNESS_STATES))
-    {
-        match client.call(Command::HarnessStates, budget) {
-            Ok(CommandResult::HarnessStates(report)) => Ok(report),
-            Ok(_) => Err("the daemon answered harness.states with another result".into()),
-            Err(error) => Err(format!(
-                "harness.states failed: {} ({})",
-                error.detail,
-                exit::code_name(&error.code)
-            )),
-        }
-    } else {
-        Err("the daemon does not advertise harness.states (an older daemon)".into())
+    let states = match client.call(Command::HarnessStates, budget) {
+        Ok(CommandResult::HarnessStates(report)) => Ok(report),
+        Ok(_) => Err("the daemon answered harness.states with another result".into()),
+        Err(error) => Err(format!(
+            "harness.states failed: {} ({})",
+            error.detail,
+            exit::code_name(&error.code)
+        )),
     };
-    let wake = wake_report(client, &capabilities, budget);
+    let wake = wake_report(client, budget);
     DaemonDetails { states, rich, wake }
 }
 
@@ -368,20 +361,8 @@ fn agent_status_report(node_dir: &std::path::Path, clock: &Arc<dyn Clock>) -> Ve
 }
 
 /// Per-seat wake blocks of the local seats with open bindings (`Command::WakeStatus`):
-/// `{"seats": [...]}` with every listed seat, or `{"error": ...}` when the daemon has none.
-fn wake_report(
-    client: &dyn LocalClient,
-    capabilities: &Result<crate::protocol::capabilities::Capabilities, String>,
-    budget: &CallBudget,
-) -> Value {
-    use crate::protocol::capabilities::WAKE_STATUS_V1;
-    match capabilities {
-        Err(error) => return json!({"error": error}),
-        Ok(capabilities) if !capabilities.supports(WAKE_STATUS_V1) => {
-            return json!({"error": "the daemon does not advertise seat.wake_status_v1 (an older daemon)"});
-        }
-        Ok(_) => {}
-    }
+/// `{"seats": [...]}` with every listed seat, or `{"error": ...}` when the query fails.
+fn wake_report(client: &dyn LocalClient, budget: &CallBudget) -> Value {
     let query = crate::protocol::commands::WakeStatusQuery {
         all: true,
         seats: Vec::new(),

@@ -669,7 +669,7 @@ fn invitation_relevance_inbox_supplies_canonical_goal_without_joining() {
     let result = query(
         &store,
         "34750f98bd59fcfc946da45aaabe933b",
-        &Command::InboxBatch(InboxQuery {
+        &Command::InboxBatchV2(InboxQuery {
             pushed: false,
             thread: None,
             claim: None,
@@ -725,7 +725,7 @@ fn invitation_relevance_goal_yields_to_bounded_inspection_without_skipping() {
         let result = query_with_output(
             &store,
             "34750f98bd59fcfc946da45aaabe933b",
-            &Command::InboxBatch(InboxQuery {
+            &Command::InboxBatchV2(InboxQuery {
                 pushed: false,
                 thread: None,
                 claim: None,
@@ -765,7 +765,7 @@ fn inbox_batch_displays_pending_body_and_only_complete_agent_receipt_is_candidat
     let result = query(
         &store,
         "34750f98bd59fcfc946da45aaabe933b",
-        &Command::InboxBatch(InboxQuery {
+        &Command::InboxBatchV2(InboxQuery {
             pushed: false,
             thread: None,
             claim: None,
@@ -776,11 +776,11 @@ fn inbox_batch_displays_pending_body_and_only_complete_agent_receipt_is_candidat
         &budget(),
     )
     .unwrap();
-    let CommandResult::InboxBatch(batch) = result else {
+    let CommandResult::InboxBatchV2(batch) = result else {
         panic!("wrong result")
     };
     assert_eq!(batch.items.len(), 1);
-    let crate::protocol::results::InboxBatchItem::Message {
+    let crate::protocol::results::InboxBatchV2Item::Message {
         message,
         body,
         body_start,
@@ -942,10 +942,10 @@ fn inbox_batch_partial_body_has_cursor_and_no_candidate_until_final_chunk() {
     let mut assembled = String::new();
     let mut chunks = 0;
     loop {
-        let CommandResult::InboxBatch(batch) = query(
+        let CommandResult::InboxBatchV2(batch) = query(
             &store,
             "34750f98bd59fcfc946da45aaabe933b",
-            &Command::InboxBatch(InboxQuery {
+            &Command::InboxBatchV2(InboxQuery {
                 pushed: false,
                 thread: None,
                 claim: None,
@@ -959,7 +959,7 @@ fn inbox_batch_partial_body_has_cursor_and_no_candidate_until_final_chunk() {
             panic!("wrong result")
         };
         assert_eq!(batch.items.len(), 1);
-        let crate::protocol::results::InboxBatchItem::Message {
+        let crate::protocol::results::InboxBatchV2Item::Message {
             body: chunk,
             body_start,
             body_end,
@@ -1002,10 +1002,10 @@ fn inbox_batch_pages_101_receipts_without_acknowledging_or_skipping() {
     };
     let mut candidates = Vec::new();
     loop {
-        let CommandResult::InboxBatch(batch) = query(
+        let CommandResult::InboxBatchV2(batch) = query(
             &store,
             "34750f98bd59fcfc946da45aaabe933b",
-            &Command::InboxBatch(InboxQuery {
+            &Command::InboxBatchV2(InboxQuery {
                 pushed: false,
                 thread: None,
                 claim: None,
@@ -1020,7 +1020,7 @@ fn inbox_batch_pages_101_receipts_without_acknowledging_or_skipping() {
         };
         assert!(batch.items.len() <= 100);
         candidates.extend(batch.items.iter().filter_map(|item| match item {
-            crate::protocol::results::InboxBatchItem::Message { ack_candidate, .. } => {
+            crate::protocol::results::InboxBatchV2Item::Message { ack_candidate, .. } => {
                 ack_candidate.as_ref().map(|id| id.as_str().to_owned())
             }
             _ => None,
@@ -1055,10 +1055,10 @@ fn inbox_batch_defers_later_arrivals_to_next_traversal() {
         limit: 1,
         max_bytes: 65_536,
     };
-    let CommandResult::InboxBatch(first) = query(
+    let CommandResult::InboxBatchV2(first) = query(
         &store,
         "34750f98bd59fcfc946da45aaabe933b",
-        &Command::InboxBatch(InboxQuery {
+        &Command::InboxBatchV2(InboxQuery {
             pushed: false,
             thread: None,
             claim: None,
@@ -1076,10 +1076,10 @@ fn inbox_batch_defers_later_arrivals_to_next_traversal() {
     request.cursor = first.next_cursor;
     let mut seen = Vec::new();
     loop {
-        let CommandResult::InboxBatch(batch) = query(
+        let CommandResult::InboxBatchV2(batch) = query(
             &store,
             "34750f98bd59fcfc946da45aaabe933b",
-            &Command::InboxBatch(InboxQuery {
+            &Command::InboxBatchV2(InboxQuery {
                 pushed: false,
                 thread: None,
                 claim: None,
@@ -1093,7 +1093,7 @@ fn inbox_batch_defers_later_arrivals_to_next_traversal() {
             panic!()
         };
         seen.extend(batch.items.iter().filter_map(|item| match item {
-            crate::protocol::results::InboxBatchItem::Invitation { invitation, .. } => {
+            crate::protocol::results::InboxBatchV2Item::Invitation { invitation, .. } => {
                 Some(invitation.as_str().to_owned())
             }
             _ => None,
@@ -1104,10 +1104,10 @@ fn inbox_batch_defers_later_arrivals_to_next_traversal() {
         request.cursor = batch.next_cursor;
     }
     assert_eq!(seen, vec!["invite-2"]);
-    let CommandResult::InboxBatch(fresh) = query(
+    let CommandResult::InboxBatchV2(fresh) = query(
         &store,
         "34750f98bd59fcfc946da45aaabe933b",
-        &Command::InboxBatch(InboxQuery {
+        &Command::InboxBatchV2(InboxQuery {
             pushed: false,
             thread: None,
             claim: None,
@@ -1125,7 +1125,7 @@ fn inbox_batch_defers_later_arrivals_to_next_traversal() {
         panic!()
     };
     assert!(fresh.items.iter().any(|item| matches!(item,
-        crate::protocol::results::InboxBatchItem::Invitation { invitation, .. } if invitation.as_str()=="invite-3")));
+        crate::protocol::results::InboxBatchV2Item::Invitation { invitation, .. } if invitation.as_str()=="invite-3")));
 }
 
 #[test]
@@ -1147,10 +1147,10 @@ fn inbox_batch_finds_unprojected_active_warning_for_frozen_member() {
         )
         .unwrap();
     assert_eq!(projected, 0);
-    let CommandResult::InboxBatch(batch) = query(
+    let CommandResult::InboxBatchV2(batch) = query(
         &store,
         "34750f98bd59fcfc946da45aaabe933b",
-        &Command::InboxBatch(InboxQuery {
+        &Command::InboxBatchV2(InboxQuery {
             pushed: false,
             thread: None,
             claim: None,
@@ -1165,7 +1165,7 @@ fn inbox_batch_finds_unprojected_active_warning_for_frozen_member() {
     };
     assert!(
         batch.items.iter().any(|item| matches!(item,
-        crate::protocol::results::InboxBatchItem::Warning { warning, .. }
+        crate::protocol::results::InboxBatchV2Item::Warning { warning, .. }
         if warning.as_str() == "warning-full-id")),
         "{:?}",
         batch.items
@@ -1192,10 +1192,10 @@ fn inbox_batch_keeps_open_and_clear_transition_visible_before_recipient_projecti
         .query_row("SELECT count(*) FROM warning_recipients", [], |r| r.get(0))
         .unwrap();
     assert_eq!(projected, 0);
-    let CommandResult::InboxBatch(batch) = query(
+    let CommandResult::InboxBatchV2(batch) = query(
         &store,
         "34750f98bd59fcfc946da45aaabe933b",
-        &Command::InboxBatch(InboxQuery {
+        &Command::InboxBatchV2(InboxQuery {
             pushed: false,
             thread: None,
             claim: None,
@@ -1212,7 +1212,7 @@ fn inbox_batch_keeps_open_and_clear_transition_visible_before_recipient_projecti
         .items
         .iter()
         .filter_map(|item| match item {
-            crate::protocol::results::InboxBatchItem::Warning { warning, .. } => {
+            crate::protocol::results::InboxBatchV2Item::Warning { warning, .. } => {
                 Some(warning.as_str())
             }
             _ => None,
@@ -1230,10 +1230,10 @@ fn inbox_batch_keeps_open_and_clear_transition_visible_before_recipient_projecti
         .unwrap(),
     );
     let inbox = || {
-        let CommandResult::InboxBatch(batch) = query(
+        let CommandResult::InboxBatchV2(batch) = query(
             &store,
             "34750f98bd59fcfc946da45aaabe933b",
-            &Command::InboxBatch(InboxQuery {
+            &Command::InboxBatchV2(InboxQuery {
                 pushed: false,
                 thread: None,
                 claim: None,
@@ -1250,7 +1250,9 @@ fn inbox_batch_keeps_open_and_clear_transition_visible_before_recipient_projecti
             .items
             .into_iter()
             .filter_map(|item| match item {
-                crate::protocol::results::InboxBatchItem::Warning { warning, .. } => Some(warning),
+                crate::protocol::results::InboxBatchV2Item::Warning { warning, .. } => {
+                    Some(warning)
+                }
                 _ => None,
             })
             .collect::<Vec<_>>()
@@ -1376,10 +1378,10 @@ fn warning_continuations_keep_published_identity_during_projection() {
         limit: 1,
         max_bytes: 65_536,
     };
-    let CommandResult::InboxBatch(first_inbox) = query(
+    let CommandResult::InboxBatchV2(first_inbox) = query(
         &store,
         "34750f98bd59fcfc946da45aaabe933b",
-        &Command::InboxBatch(InboxQuery {
+        &Command::InboxBatchV2(InboxQuery {
             pushed: false,
             thread: None,
             claim: None,
@@ -1420,10 +1422,10 @@ fn warning_continuations_keep_published_identity_during_projection() {
     );
     let mut warning_ids = Vec::new();
     for _ in 0..10 {
-        let CommandResult::InboxBatch(batch) = query(
+        let CommandResult::InboxBatchV2(batch) = query(
             &store,
             "34750f98bd59fcfc946da45aaabe933b",
-            &Command::InboxBatch(InboxQuery {
+            &Command::InboxBatchV2(InboxQuery {
                 pushed: false,
                 thread: None,
                 claim: None,
@@ -1437,7 +1439,7 @@ fn warning_continuations_keep_published_identity_during_projection() {
             panic!()
         };
         warning_ids.extend(batch.items.iter().filter_map(|item| match item {
-            crate::protocol::results::InboxBatchItem::Warning { warning, .. } => {
+            crate::protocol::results::InboxBatchV2Item::Warning { warning, .. } => {
                 Some(warning.as_str().to_owned())
             }
             _ => None,
@@ -1479,10 +1481,10 @@ fn queued_close_hides_active_condition_without_inventing_clear_and_allows_reopen
             .collect::<Vec<_>>()
     };
     let inbox = || {
-        let CommandResult::InboxBatch(page) = query(
+        let CommandResult::InboxBatchV2(page) = query(
             &store,
             "34750f98bd59fcfc946da45aaabe933b",
-            &Command::InboxBatch(InboxQuery {
+            &Command::InboxBatchV2(InboxQuery {
                 pushed: false,
                 thread: None,
                 claim: None,
@@ -1498,7 +1500,7 @@ fn queued_close_hides_active_condition_without_inventing_clear_and_allows_reopen
         page.items
             .iter()
             .filter_map(|item| match item {
-                crate::protocol::results::InboxBatchItem::Warning { warning, .. } => {
+                crate::protocol::results::InboxBatchV2Item::Warning { warning, .. } => {
                     Some(warning.as_str().to_owned())
                 }
                 _ => None,
@@ -1581,10 +1583,10 @@ fn inbox_clear_recipient_is_frozen_at_close_decision_before_projection() {
             VALUES ('receipt','t','backlog','s','prior-open',1,'clear-after-close',4);
         UPDATE threads SET next_sequence=2 WHERE id='t';").unwrap();
     let warnings_for = |seat| {
-        let CommandResult::InboxBatch(result) = query(
+        let CommandResult::InboxBatchV2(result) = query(
             &store,
             "34750f98bd59fcfc946da45aaabe933b",
-            &Command::InboxBatch(InboxQuery {
+            &Command::InboxBatchV2(InboxQuery {
                 pushed: false,
                 thread: None,
                 claim: None,
@@ -1601,7 +1603,7 @@ fn inbox_clear_recipient_is_frozen_at_close_decision_before_projection() {
             .items
             .iter()
             .filter_map(|item| match item {
-                crate::protocol::results::InboxBatchItem::Warning { warning, .. } => {
+                crate::protocol::results::InboxBatchV2Item::Warning { warning, .. } => {
                     Some(warning.as_str().to_owned())
                 }
                 _ => None,
@@ -5531,10 +5533,10 @@ fn adapter_inbox_batch_stale_generation_cannot_offer_display_ack() {
     let (store, db) = fixture();
     bind_query_agent(&db);
     db.execute_batch("UPDATE seats SET generation=2 WHERE id='s'; UPDATE occupant_bindings SET ended_at=1 WHERE seat_id='s'; INSERT INTO messages(instance_id,decision_seq,id,thread_id,sequence,kind,body,decision_at) VALUES ('34750f98bd59fcfc946da45aaabe933b',1,'stale','t',1,'ordinary','body',0); INSERT INTO receipts(message_id,thread_id,seat_id,state,frozen_duration_ms) VALUES ('stale','t','s','pending',300); UPDATE threads SET next_sequence=2 WHERE id='t';").unwrap();
-    let CommandResult::InboxBatch(batch) = query(
+    let CommandResult::InboxBatchV2(batch) = query(
         &store,
         "34750f98bd59fcfc946da45aaabe933b",
-        &Command::InboxBatch(InboxQuery {
+        &Command::InboxBatchV2(InboxQuery {
             pushed: false,
             thread: None,
             claim: None,
@@ -5547,7 +5549,7 @@ fn adapter_inbox_batch_stale_generation_cannot_offer_display_ack() {
     .unwrap() else {
         panic!("batch");
     };
-    let crate::protocol::results::InboxBatchItem::Message {
+    let crate::protocol::results::InboxBatchV2Item::Message {
         ack_candidate,
         body,
         ..
@@ -5590,10 +5592,10 @@ fn adapter_inbox_batch_candidates_require_canonical_registered_agent() {
             [],
         )
         .unwrap();
-        let CommandResult::InboxBatch(batch) = query(
+        let CommandResult::InboxBatchV2(batch) = query(
             &store,
             "34750f98bd59fcfc946da45aaabe933b",
-            &Command::InboxBatch(InboxQuery {
+            &Command::InboxBatchV2(InboxQuery {
                 pushed: false,
                 thread: None,
                 claim: None,
@@ -5615,7 +5617,7 @@ fn adapter_inbox_batch_candidates_require_canonical_registered_agent() {
         let offered = batch.items.iter().any(|item| {
             matches!(
                 item,
-                crate::protocol::results::InboxBatchItem::Message {
+                crate::protocol::results::InboxBatchV2Item::Message {
                     ack_candidate: Some(_),
                     ..
                 }
@@ -5634,7 +5636,7 @@ fn adapter_inbox_batch_candidates_require_canonical_registered_agent() {
 #[test]
 fn user_intent_inbox_canonical_claims_survive_full_and_chunked_output() {
     use crate::protocol::{
-        results::InboxBatchItem,
+        results::InboxBatchV2Item,
         summary::{AuthorRole, UserIntent},
     };
     // One store serves every case: each case publishes its own message with
@@ -5701,7 +5703,7 @@ fn user_intent_inbox_canonical_claims_survive_full_and_chunked_output() {
                     let result = query(
                         &store,
                         "34750f98bd59fcfc946da45aaabe933b",
-                        &Command::InboxBatch(InboxQuery {
+                        &Command::InboxBatchV2(InboxQuery {
                             pushed: false,
                             thread: None,
                             claim: None,
@@ -5712,10 +5714,10 @@ fn user_intent_inbox_canonical_claims_survive_full_and_chunked_output() {
                         &budget(),
                     )
                     .unwrap();
-                    let CommandResult::InboxBatch(batch) = &result else {
+                    let CommandResult::InboxBatchV2(batch) = &result else {
                         panic!("wrong result")
                     };
-                    let InboxBatchItem::Message {
+                    let InboxBatchV2Item::Message {
                         author_role,
                         relays_user,
                         user_intent,
@@ -5758,7 +5760,7 @@ fn user_intent_inbox_canonical_claims_survive_full_and_chunked_output() {
                     let marker = intent.map_or(String::new(), |i| format!(" [{}]", i.as_str()));
                     assert!(
                         text.contains(&format!(
-                            "from {}{source}{relayed}{marker} bytes",
+                            "from {} [p0]{source}{relayed}{marker} bytes",
                             if role == Some(AuthorRole::Service) {
                                 "service"
                             } else {

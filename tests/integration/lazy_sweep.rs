@@ -212,14 +212,6 @@ fn lazy_sweep_canonical_markers_summary_cache_and_legacy_reads() {
     }
     let json: Value = serde_json::from_str(&w.text(1, false, &["body", &lazy, "--json"])).unwrap();
     assert!(!json.to_string().contains("[p0]"));
-    let proxy = Proxy::new(w.paths(), &w.root);
-    proxy.mode.store(1, Ordering::SeqCst); // pre-lazy capabilities, supported wire6
-    let legacy = w.text(1, false, &["body", &lazy]);
-    assert!(
-        legacy.contains("canonical sweep needle")
-            && !legacy.contains("[lazy]")
-            && !legacy.contains("[p0]")
-    );
     let inbox = w.text(1, false, &["inbox", "--machine"]);
     assert!(inbox.contains(&ordinary) || inbox.contains(&w.thread));
     assert!(!inbox.contains(&lazy));

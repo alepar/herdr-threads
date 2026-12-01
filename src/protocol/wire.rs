@@ -41,7 +41,9 @@ use std::io::{self, Write};
 ///    target-bearing commands (ht-5fr).
 /// 9: cross-node sync (ht-5fr) on top of main's protocol 8: host locators plus the priority model, so a
 ///    v1.0.x CLI or daemon (protocol 8, no host locators) is refused at the version check.
-pub const PROTOCOL_VERSION: u16 = 9;
+/// 10: retire pre-v10 always-on capability shims and superseded V1 parallel local RPCs (`InboxBatch`,
+///     `DeliveryPull`) (ht-l6qp).
+pub const PROTOCOL_VERSION: u16 = 10;
 pub const MAX_WIRE_FRAME_BYTES: usize = 1_048_576;
 /// Only replies to modern explicitly frozen-policy automatic topology requests use this envelope.
 pub const MAX_AUTOMATIC_RESPONSE_FRAME_BYTES: usize = 2 * MAX_WIRE_FRAME_BYTES;

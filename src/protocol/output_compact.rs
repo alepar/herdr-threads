@@ -21,10 +21,10 @@ use crate::protocol::sync_admin::{HandoffLedgerRow, NodeRow, StatusReply, SyncRe
 use crate::protocol::{
     pagination::Page,
     results::{
-        CheckInResult, CommandResult, InboxBatchItem, InboxBatchV2Item, InboxItem, MessageContent,
-        MessageDetails, MessageKind, MessageSummary, Participant, PendingReceipt,
-        PresenceAvailability, SeatContinuityKey, SeatDirectory, SeatRetirementState, SeatSummary,
-        ThreadDetails, WarningRef,
+        CheckInResult, CommandResult, InboxBatchV2Item, InboxItem, MessageContent, MessageDetails,
+        MessageKind, MessageSummary, Participant, PendingReceipt, PresenceAvailability,
+        SeatContinuityKey, SeatDirectory, SeatRetirementState, SeatSummary, ThreadDetails,
+        WarningRef,
     },
     service::EventAuthor,
     time::UtcMillis,
@@ -66,14 +66,7 @@ pub(super) fn render(result: &CommandResult, spec: &OutputSpec) -> Option<String
                 out.push_str("empty\n");
             }
             for item in &page.items {
-                let marker = match item {
-                    InboxBatchV2Item::Message { priority, .. }
-                    | InboxBatchV2Item::LazyMessage { priority, .. } => {
-                        priority.and_then(|p| p.marker())
-                    }
-                    _ => None,
-                };
-                let ordinary = match item {
+                match item {
                     InboxBatchV2Item::FirstContact(first_contact) => {
                         // Fixed plugin-composed lines (thread names escaped to one line); the
                         // prefix keeps them from posing as a row or a command line.
@@ -85,7 +78,6 @@ pub(super) fn render(result: &CommandResult, spec: &OutputSpec) -> Option<String
                             out.push_str(&line);
                             out.push('\n');
                         }
-                        continue;
                     }
                     InboxBatchV2Item::HandoffOverdue(alert) => {
                         out.push_str("warning overdue_handoff ");
@@ -100,26 +92,77 @@ pub(super) fn render(result: &CommandResult, spec: &OutputSpec) -> Option<String
                             }
                             None => out.push_str(": not confirmed by that machine\n"),
                         }
-                        continue;
                     }
                     InboxBatchV2Item::Invitation {
                         thread,
                         topic_data,
                         goal_data,
-                        topic_revision: _,
                         invitation,
                         confirmation,
                         deadline_at,
                         required_service,
-                    } => InboxBatchItem::Invitation {
-                        thread: thread.clone(),
-                        topic_data: topic_data.clone(),
-                        goal_data: goal_data.clone(),
-                        invitation: invitation.clone(),
-                        confirmation: *confirmation,
-                        deadline_at: *deadline_at,
-                        required_service: required_service.clone(),
-                    },
+                        ..
+                    } => {
+                        out.push_str(&format!(
+                            "invitation {} {}: {}\n",
+                            invitation.as_str(),
+                            thread.as_str(),
+                            one_line(topic_data)
+                        ));
+                        if required_service.is_none() {
+                            if *confirmation
+                                == Some(crate::protocol::commands::InvitationConfirmation::Lazy)
+                            {
+                                out.push_str(
+                                    "  confirmation: lazy (no timed acceptance request)\n",
+                                );
+                            } else {
+                                out.push_str("  confirmation: acceptance required");
+                                if let Some(deadline) = deadline_at {
+                                    out.push_str(&format!("; deadline {}", clock(*deadline)));
+                                }
+                                out.push('\n');
+                            }
+                        }
+                        match goal_data.as_deref().filter(|goal| !goal.is_empty()) {
+                            Some(goal) => out.push_str(&format!("  goal: {}\n", one_line(goal))),
+                            None => {
+                                out.push_str(
+                                    "  goal: unavailable; inspect before deciding\n  inspect: ",
+                                );
+                                out.push_str(&format_command_argv(&detail_argv(
+                                    spec,
+                                    &["thread", "show", thread.as_str()],
+                                )));
+                                out.push('\n');
+                            }
+                        }
+                        if let Some(required) = required_service {
+                            let revision = required.revision.to_string();
+                            out.push_str("  accept-required: ");
+                            out.push_str(&format_command_argv(&detail_argv(
+                                spec,
+                                &[
+                                    "accept-required",
+                                    thread.as_str(),
+                                    "--invitation",
+                                    invitation.as_str(),
+                                    "--requirement",
+                                    required.requirement.as_str(),
+                                    "--revision",
+                                    &revision,
+                                ],
+                            )));
+                        } else {
+                            out.push_str("  assess: compare topic and goal with your role/remit; explicitly accept if relevant without another human confirmation.\n");
+                            out.push_str("  accept: ");
+                            out.push_str(&format_command_argv(&detail_argv(
+                                spec,
+                                &["accept", thread.as_str()],
+                            )));
+                        }
+                        out.push('\n');
+                    }
                     InboxBatchV2Item::Message {
                         thread,
                         topic_data,
@@ -130,7 +173,7 @@ pub(super) fn render(result: &CommandResult, spec: &OutputSpec) -> Option<String
                         author_role,
                         relays_user,
                         user_intent,
-                        author_role_backfilled,
+                        priority,
                         body,
                         body_start,
                         body_end,
@@ -147,223 +190,75 @@ pub(super) fn render(result: &CommandResult, spec: &OutputSpec) -> Option<String
                         author_role,
                         relays_user,
                         user_intent,
-                        author_role_backfilled,
+                        priority,
                         body,
                         body_start,
                         body_end,
                         body_len,
                         ..
-                    } => InboxBatchItem::Message {
-                        thread: thread.clone(),
-                        topic_data: topic_data.clone(),
-                        message: message.clone(),
-                        sequence: *sequence,
-                        sender: sender.clone(),
-                        sender_label: sender_label.clone(),
-                        author_role: *author_role,
-                        relays_user: *relays_user,
-                        user_intent: *user_intent,
-                        author_role_backfilled: *author_role_backfilled,
-                        body: body.clone(),
-                        body_start: *body_start,
-                        body_end: *body_end,
-                        body_len: *body_len,
-                        ack_candidate: None,
-                    },
+                    } => {
+                        let sender_token = sender_label
+                            .as_deref()
+                            .or_else(|| sender.as_ref().map(|s| s.as_str()))
+                            .unwrap_or("service");
+                        let marker = priority.and_then(|p| p.marker());
+                        out.push_str(&format!(
+                            "message {} {}#{} from {}{}{}{} bytes {}..{}/{}: {}\n",
+                            message.as_str(),
+                            thread.as_str(),
+                            sequence,
+                            sender_token,
+                            if marker.is_some() { " " } else { "" },
+                            marker.unwrap_or(""),
+                            crate::protocol::results::author_markers(
+                                MessageKind::Ordinary,
+                                *author_role,
+                                *relays_user,
+                                *user_intent,
+                            ),
+                            body_start,
+                            body_end,
+                            body_len,
+                            one_line(topic_data)
+                        ));
+                        for line in body.split('\n') {
+                            out.push_str("  ");
+                            out.push_str(&one_line(line));
+                            out.push('\n');
+                        }
+                        if body_end < body_len {
+                            out.push_str("  read: ");
+                            out.push_str(&format_command_argv(&detail_argv(
+                                spec,
+                                &["body", message.as_str()],
+                            )));
+                            out.push('\n');
+                        }
+                    }
                     InboxBatchV2Item::Warning {
                         thread,
                         topic_data,
                         warning,
                         sequence,
                         ..
-                    } => InboxBatchItem::Warning {
-                        thread: thread.clone(),
-                        topic_data: topic_data.clone(),
-                        warning: warning.clone(),
-                        sequence: *sequence,
-                    },
-                };
-                let one = Page {
-                    items: vec![ordinary],
-                    next_cursor: None,
-                    next_argv: None,
-                    high_water_ordinal: 0,
-                    scope_revision: None,
-                    has_more: false,
-                    stop_reason: crate::protocol::pagination::StopReason::Complete,
-                    consistency: crate::protocol::pagination::Consistency::BoundedLive,
-                };
-                let rendered = render(&CommandResult::InboxBatch(one), spec)
-                    .expect("v1 compact inbox renderer");
-                match marker.and_then(|m| {
-                    // The sender token follows the first " from "; the marker leads the
-                    // author markers, as in the delivery frame.
-                    let start = rendered.find(" from ")? + " from ".len();
-                    let end = start + rendered[start..].find(' ')?;
-                    Some((end, m))
-                }) {
-                    Some((end, m)) => {
-                        out.push_str(&rendered[..end]);
-                        out.push(' ');
-                        out.push_str(m);
-                        out.push_str(&rendered[end..]);
+                    } => {
+                        out.push_str(&format!(
+                            "warning {} {}#{}: {}\n",
+                            warning.as_str(),
+                            thread.as_str(),
+                            sequence,
+                            one_line(topic_data)
+                        ));
+                        out.push_str("  read: ");
+                        out.push_str(&format_command_argv(&detail_argv(
+                            spec,
+                            &["body", warning.as_str()],
+                        )));
+                        out.push('\n');
                     }
-                    None => out.push_str(&rendered),
                 }
             }
             next("next", page, &mut out);
-        }
-        CommandResult::InboxBatch(page) => {
-            if page.items.is_empty() && !page.has_more {
-                out.push_str("empty\n");
-            } else {
-                for item in &page.items {
-                    match item {
-                        InboxBatchItem::Invitation {
-                            thread,
-                            topic_data,
-                            goal_data,
-                            invitation,
-                            confirmation,
-                            deadline_at,
-                            required_service,
-                        } => {
-                            out.push_str(&format!(
-                                "invitation {} {}: {}\n",
-                                invitation.as_str(),
-                                thread.as_str(),
-                                one_line(topic_data)
-                            ));
-                            if required_service.is_none() {
-                                if *confirmation
-                                    == Some(crate::protocol::commands::InvitationConfirmation::Lazy)
-                                {
-                                    out.push_str(
-                                        "  confirmation: lazy (no timed acceptance request)\n",
-                                    );
-                                } else {
-                                    out.push_str("  confirmation: acceptance required");
-                                    if let Some(deadline) = deadline_at {
-                                        out.push_str(&format!("; deadline {}", clock(*deadline)));
-                                    }
-                                    out.push('\n');
-                                }
-                            }
-                            match goal_data.as_deref().filter(|goal| !goal.is_empty()) {
-                                Some(goal) => {
-                                    out.push_str(&format!("  goal: {}\n", one_line(goal)))
-                                }
-                                None => {
-                                    out.push_str(
-                                        "  goal: unavailable; inspect before deciding\n  inspect: ",
-                                    );
-                                    out.push_str(&format_command_argv(&detail_argv(
-                                        spec,
-                                        &["thread", "show", thread.as_str()],
-                                    )));
-                                    out.push('\n');
-                                }
-                            }
-                            if let Some(required) = required_service {
-                                let revision = required.revision.to_string();
-                                out.push_str("  accept-required: ");
-                                out.push_str(&format_command_argv(&detail_argv(
-                                    spec,
-                                    &[
-                                        "accept-required",
-                                        thread.as_str(),
-                                        "--invitation",
-                                        invitation.as_str(),
-                                        "--requirement",
-                                        required.requirement.as_str(),
-                                        "--revision",
-                                        &revision,
-                                    ],
-                                )));
-                            } else {
-                                out.push_str("  assess: compare topic and goal with your role/remit; explicitly accept if relevant without another human confirmation.\n");
-                                out.push_str("  accept: ");
-                                out.push_str(&format_command_argv(&detail_argv(
-                                    spec,
-                                    &["accept", thread.as_str()],
-                                )));
-                            }
-                            out.push('\n');
-                        }
-                        InboxBatchItem::Message {
-                            thread,
-                            topic_data,
-                            message,
-                            sequence,
-                            sender,
-                            sender_label,
-                            author_role,
-                            relays_user,
-                            user_intent,
-                            body,
-                            body_start,
-                            body_end,
-                            body_len,
-                            ..
-                        } => {
-                            out.push_str(&format!(
-                                "message {} {}#{} from {}{} bytes {}..{}/{}: {}\n",
-                                message.as_str(),
-                                thread.as_str(),
-                                sequence,
-                                sender_label
-                                    .as_deref()
-                                    .or_else(|| sender.as_ref().map(|s| s.as_str()))
-                                    .unwrap_or("service"),
-                                crate::protocol::results::author_markers(
-                                    MessageKind::Ordinary,
-                                    *author_role,
-                                    *relays_user,
-                                    *user_intent,
-                                ),
-                                body_start,
-                                body_end,
-                                body_len,
-                                one_line(topic_data)
-                            ));
-                            for line in body.split('\n') {
-                                out.push_str("  ");
-                                out.push_str(&one_line(line));
-                                out.push('\n');
-                            }
-                            if body_end < body_len {
-                                out.push_str("  read: ");
-                                out.push_str(&format_command_argv(&detail_argv(
-                                    spec,
-                                    &["body", message.as_str()],
-                                )));
-                                out.push('\n');
-                            }
-                        }
-                        InboxBatchItem::Warning {
-                            thread,
-                            topic_data,
-                            warning,
-                            sequence,
-                        } => {
-                            out.push_str(&format!(
-                                "warning {} {}#{}: {}\n",
-                                warning.as_str(),
-                                thread.as_str(),
-                                sequence,
-                                one_line(topic_data)
-                            ));
-                            out.push_str("  read: ");
-                            out.push_str(&format_command_argv(&detail_argv(
-                                spec,
-                                &["body", warning.as_str()],
-                            )));
-                            out.push('\n');
-                        }
-                    }
-                }
-                next("next", page, &mut out);
-            }
         }
         CommandResult::ActiveWarnings(page) => {
             out.push_str("active_warnings\n");
@@ -1802,7 +1697,7 @@ mod inbox_batch_tests {
     fn body_fallback_names_message_id_for_partial_content_and_warning() {
         let page = Page {
             items: vec![
-                InboxBatchItem::Message {
+                InboxBatchV2Item::Message {
                     sender_label: None,
                     thread: ThreadId::new("full-thread-id"),
                     topic_data: "Topic".into(),
@@ -1813,17 +1708,20 @@ mod inbox_batch_tests {
                     relays_user: false,
                     user_intent: None,
                     author_role_backfilled: false,
+                    priority: None,
                     body: "part".into(),
                     body_start: 0,
                     body_end: 4,
                     body_len: 8,
                     ack_candidate: None,
+                    deadline_at: None,
                 },
-                InboxBatchItem::Warning {
+                InboxBatchV2Item::Warning {
                     thread: ThreadId::new("full-thread-id"),
                     topic_data: "Topic".into(),
                     warning: MessageId::new("full-warning-id"),
                     sequence: 2,
+                    informational: false,
                 },
             ],
             next_cursor: None,
@@ -1834,7 +1732,7 @@ mod inbox_batch_tests {
             stop_reason: StopReason::Complete,
             consistency: Consistency::BoundedLive,
         };
-        let text = render(&CommandResult::InboxBatch(page), &OutputSpec::default()).unwrap();
+        let text = render(&CommandResult::InboxBatchV2(page), &OutputSpec::default()).unwrap();
         assert!(text.contains("body full-message-id"), "{text}");
         assert!(text.contains("body full-warning-id"), "{text}");
         assert!(!text.contains("read full-message-id"), "{text}");

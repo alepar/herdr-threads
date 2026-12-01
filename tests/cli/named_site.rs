@@ -1,61 +1,13 @@
-//! The Named caller site's command shape and its `seat.host_sites_v1` gate (M13).
+//! The Named caller site's command shape.
 
 use std::ffi::OsString;
-use std::sync::Mutex;
 
 use herdr_threads::cli::{
     caller_location::{CallerEnv, CallerLocator, EnvMode, Located},
     hook::HookEnv,
-    site_capability::{M13, resolve_thread_query},
+    site_capability::resolve_thread_query,
 };
-use herdr_threads::ports::LocalClient;
-use herdr_threads::protocol::{
-    capabilities::HOST_SITES_V1,
-    commands::Command,
-    ids::{HostTargetId, NAMED_HOST_LOCATOR, SeatId},
-    output::OutputSpec,
-    results::{ApiError, CommandResult, ErrorCode},
-    time::{CallBudget, Cancellation, MonoInstant},
-};
-
-struct Daemon {
-    caps: &'static [&'static str],
-    sent: Mutex<Vec<Command>>,
-}
-
-impl Daemon {
-    fn new(caps: &'static [&'static str]) -> Self {
-        Self {
-            caps,
-            sent: Mutex::new(Vec::new()),
-        }
-    }
-}
-
-impl LocalClient for Daemon {
-    fn supports_capability(&self, name: &str, _: &CallBudget) -> bool {
-        self.caps.contains(&name)
-    }
-    fn call(&self, command: Command, _: &CallBudget) -> Result<CommandResult, ApiError> {
-        self.sent.lock().unwrap().push(command);
-        Err(ApiError::new(ErrorCode::Unsupported, "not served"))
-    }
-    fn call_with_output(
-        &self,
-        command: Command,
-        _: &OutputSpec,
-        budget: &CallBudget,
-    ) -> Result<CommandResult, ApiError> {
-        self.call(command, budget)
-    }
-}
-
-fn budget() -> CallBudget {
-    CallBudget {
-        deadline: MonoInstant(u64::MAX),
-        cancellation: Cancellation::default(),
-    }
-}
+use herdr_threads::protocol::ids::{HostTargetId, NAMED_HOST_LOCATOR, SeatId};
 
 fn env(pairs: &[(&str, &str)]) -> CallerEnv {
     let owned: Vec<(String, String)> = pairs
@@ -85,22 +37,17 @@ fn named_resolve_command_shape() {
     assert!(!e.herdr_env());
     for mode in [EnvMode::Cli, EnvMode::Hook] {
         let locator = named_site(&e, mode);
-        let daemon = Daemon::new(&[HOST_SITES_V1]);
         let query = resolve_thread_query(
             Some(locator.site()),
             "ops",
             Some(SeatId::new("s")),
             Some(HostTargetId::new("w1:p1")),
-            &daemon,
-            &budget(),
-        )
-        .unwrap();
+        );
         assert_eq!(query.selector, "ops");
         assert_eq!(query.caller, Some(SeatId::new("s")));
         // The name replaces the pane target and rides the reserved locator.
         assert_eq!(query.caller_target, Some(HostTargetId::new("worker-1")));
         assert_eq!(query.caller_host.unwrap().as_str(), NAMED_HOST_LOCATOR);
-        assert!(daemon.sent.lock().unwrap().is_empty());
     }
 }
 
@@ -132,45 +79,20 @@ fn named_hook_env_is_located_without_herdr_env() {
     assert_eq!(both.target(), Some("worker-1"));
 }
 
-#[test]
-fn named_site_against_old_daemon_prints_m13() {
-    let locator = CallerLocator::Named(herdr_threads::protocol::ids::SeatName::parse("w").unwrap());
-    let daemon = Daemon::new(&["other.cap"]);
-    let error = resolve_thread_query(Some(locator.site()), "ops", None, None, &daemon, &budget())
-        .unwrap_err();
-    assert_eq!(error.code, ErrorCode::Unsupported);
-    assert_eq!(error.detail, M13);
-    assert!(
-        daemon.sent.lock().unwrap().is_empty(),
-        "no Named site was sent"
-    );
-}
-
-/// A Pane site and no site send no host and keep their pane target, against any daemon.
+/// A Pane site and no site send no host and keep their pane target.
 #[test]
 fn pane_site_bytes_are_unchanged() {
     let locator = CallerLocator::pane("w1:p1");
-    let daemon = Daemon::new(&[]);
     let query = resolve_thread_query(
         Some(locator.site()),
         "ops",
         None,
         Some(HostTargetId::new("w1:p1")),
-        &daemon,
-        &budget(),
-    )
-    .unwrap();
+    );
     assert_eq!(query.caller_target, Some(HostTargetId::new("w1:p1")));
     assert!(query.caller_host.is_none());
-    let none = resolve_thread_query(None, "ops", None, None, &daemon, &budget()).unwrap();
+    let none = resolve_thread_query(None, "ops", None, None);
     assert!(none.caller_target.is_none() && none.caller_host.is_none());
-}
-
-#[test]
-fn m13_golden() {
-    let golden = include_str!("golden/m13.txt");
-    assert_eq!(format!("{M13}\n"), golden);
-    assert_eq!(M13.len(), 63);
 }
 
 fn named_locator() -> CallerLocator {

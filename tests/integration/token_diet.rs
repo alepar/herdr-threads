@@ -10,7 +10,6 @@ use serde_json::{Value, json};
 #[path = "../support/lazy_proxy.rs"]
 pub(super) mod lazy_proxy;
 use herdr_threads::daemon::paths::{NodePaths, RuntimeContext};
-use std::sync::atomic::Ordering;
 use std::{fs, os::unix::fs::DirBuilderExt, path::PathBuf, process::Command};
 
 const BIN: &str = env!("CARGO_BIN_EXE_herdr-threads");
@@ -236,8 +235,7 @@ fn agent_facing_machine_text_is_compact() {
 
     let read = plugin.text(Some(hatter), &["read", &thread, "--recent", "20"]);
     keep("read-recent-20.txt", &read);
-    // Retain the legacy compact byte contract on supported wire6 with
-    // pre-lazy capabilities. Current v2 machine bodies are covered separately.
+    // Explicit `--seat` routes cursorless inbox through `inbox_batch_v2`.
     let inbox = {
         let paths = NodePaths::resolve(
             &RuntimeContext::explicit(plugin.state.clone(), plugin.host.clone(), None)
@@ -246,12 +244,10 @@ fn agent_facing_machine_text_is_compact() {
         )
         .unwrap();
         let proxy = lazy_proxy::Proxy::new(paths, &root);
-        proxy.mode.store(1, Ordering::SeqCst);
-        let text = plugin.text(Some(hatter), &["inbox"]);
+        let text = plugin.text(Some(hatter), &["inbox", "--seat", &hatter_seat]);
         let requests = proxy.requests();
-        assert!(requests.iter().any(|q| q["command"]["kind"] == "inbox"));
         assert!(
-            !requests
+            requests
                 .iter()
                 .any(|q| q["command"]["kind"] == "inbox_batch_v2")
         );
@@ -405,10 +401,10 @@ fn agent_facing_machine_text_is_compact() {
     assert!(json["data"]["next_argv"].is_array());
     assert!(json["data"]["items"][0]["created_at"].is_number());
 
-    assert_eq!(
-        inbox,
-        format!("inbox\n{thread} receipts=9\n{second} invitations=1\n"),
-    );
+    assert!(!inbox.contains('{'), "{inbox}");
+    assert!(inbox.contains(&second), "{inbox}");
+    assert!(inbox.contains("invitation "), "{inbox}");
+    assert!(inbox.contains(&thread), "{inbox}");
     assert!(
         pending.starts_with(&format!("pending_receipts {hatter_seat}\n")),
         "{pending}"

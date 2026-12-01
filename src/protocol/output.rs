@@ -211,7 +211,6 @@ pub fn namespace_result(result: &mut CommandResult) {
         CommandResult::CachedCheckInPage(page) => namespace_optional(&mut page.next_argv),
         CommandResult::Seats(page) => namespace_page(page),
         CommandResult::Inbox(page) => namespace_page(page),
-        CommandResult::InboxBatch(page) => namespace_page(page),
         CommandResult::Warnings(page) | CommandResult::ActiveWarnings(page) => namespace_page(page),
         CommandResult::Participants(page) => namespace_page(page),
         CommandResult::Recipients(page) => namespace_page(page),

@@ -23,7 +23,6 @@ fn lazy_inbox_v2_codec_is_rejected_by_every_legacy_page_route() {
         ("seats", json!({})),
         ("seat_inspect", json!({"seat":"s"})),
         ("inbox", json!({"seat":"s"})),
-        ("inbox_batch", json!({"seat":"s"})),
         ("warnings", json!({"seat":"s"})),
         ("active_warnings", json!({"thread":"t"})),
         ("thread", json!({"thread":"t"})),
@@ -47,7 +46,7 @@ fn lazy_inbox_v2_codec_is_rejected_by_every_legacy_page_route() {
     }
     let old = Cursor {
         instance: "i".into(),
-        scope: CursorScope::InboxBatch,
+        scope: CursorScope::Inbox,
         scope_key: "s".into(),
         filter_digest: "filter".into(),
         direction: CursorDirection::Ascending,

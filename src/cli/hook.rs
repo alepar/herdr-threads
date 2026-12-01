@@ -41,7 +41,6 @@ use crate::{
     },
     ports::LocalClient,
     protocol::{
-        capabilities::{Capabilities, HOOK_PARSE_FAILURE_REPORT},
         commands::{Command, HookParseFailure, SeatInspectQuery},
         ids::{HostTargetId, OperationId, SeatId},
         output::{ContinuationContext, OutputFormat, OutputSpec},
@@ -1472,12 +1471,11 @@ fn unavailable_text(policy: &OutputPolicy, reason: &str, diagnose: &[String]) ->
 }
 
 /// Reports one unparsed payload to the daemon, only when it advertised
-/// `hook.parse_failure_report`. Best effort: the answer and any error are
-/// ignored and nothing here can fail the hook. Returns whether a report was
-/// sent. The detail is the parser's own error kind, never the payload.
+/// Best effort: the answer and any error are ignored and nothing here can
+/// fail the hook. Returns whether a report was sent. The detail is the parser's
+/// own error kind, never the payload.
 pub(crate) fn report_parse_failure(
     client: &dyn LocalClient,
-    capabilities: &Capabilities,
     harness: Harness,
     error: &ContextError,
     budget: &CallBudget,
@@ -1489,9 +1487,6 @@ pub(crate) fn report_parse_failure(
         return false;
     }
     let name = registration.metadata().id;
-    if !capabilities.supports(HOOK_PARSE_FAILURE_REPORT) {
-        return false;
-    }
     let detail = crate::protocol::commands::bounded_hook_detail(&format!("{error:?}"));
     let _ = client.call(
         Command::HookParseFailure(HookParseFailure {
@@ -1539,8 +1534,7 @@ fn report_parse_failure_to_daemon(
         Some(descriptor.boot_id),
     );
     let call_budget = budget(deadline, clock.as_ref());
-    let capabilities = client.capabilities(&call_budget);
-    report_parse_failure(&client, &capabilities, args.harness, error, &call_budget);
+    report_parse_failure(&client, args.harness, error, &call_budget);
 }
 
 /// The call budget left before `deadline`, measured on `clock` (the hook's injected clock:
@@ -1609,16 +1603,11 @@ fn find_seat_for(
     deadline: Instant,
     clock: &dyn Clock,
 ) -> Result<PaneSeat, Failure> {
-    // A named seat's or terminal's lookup is host-scoped (F9), behind `seat.host_sites_v1` /
-    // `seat.terminal_sites_v1` (M13).
     let site = env.site();
     let host = super::site_capability::seats_host(
         site.as_ref()
             .map(super::caller_location::CallerLocator::site),
-        client,
-        &budget(deadline, clock),
-    )
-    .map_err(|e| api_failure("seat lookup", &e))?;
+    );
     let seats = super::collect_seats_on(target, host, |command| {
         client.call(command, &budget(deadline, clock))
     })
@@ -1944,12 +1933,7 @@ fn enroll_pane(
         return Err(Failure::Unavailable(detail));
     }
     // `decoded.enrollment` admitted this start for a top-level event only.
-    let key = enrollment_key(super::site_capability::continuity_key_presentation(
-        &env.caller,
-        true,
-        &client,
-        &budget(deadline, clock.as_ref()),
-    ))?;
+    let key = super::caller_location::caller_continuity_key(&env.caller, true, true);
     let journal = super::journal::Journal::open(paths.node_dir.join("intents"))
         .map_err(|_| Failure::Unavailable("seat enrollment journal unavailable".into()))?;
     let resolved = super::launch::resolve_seat(
@@ -1975,21 +1959,6 @@ fn enroll_pane(
         PaneSeat::Resolved(current, _) if current == resolved => Ok(current),
         _ => Err(Failure::Unavailable(
             "enrolled seat mapping changed; retry".into(),
-        )),
-    }
-}
-
-/// The key an enrollment carries. An unread capability ends the hook quietly with nothing journaled,
-/// never a keyless fallback enrollment (spec 4.2); the next event reads again.
-fn enrollment_key(
-    presented: super::site_capability::PresentedKey,
-) -> Result<Option<crate::protocol::ids::ContinuityKey>, Failure> {
-    use super::site_capability::PresentedKey;
-    match presented {
-        PresentedKey::Absent => Ok(None),
-        PresentedKey::Present(key) => Ok(Some(key)),
-        PresentedKey::Unknown => Err(Failure::Quiet(
-            super::site_capability::KEY_CAPABILITY_UNREAD.into(),
         )),
     }
 }
@@ -2077,7 +2046,6 @@ fn check_in(
         retry: Arc::new(HookDeadline(deadline)),
         turn_end,
         caller: env.caller.clone(),
-        key_capability: std::cell::OnceCell::new(),
     };
     // Daemon check order for a lifecycle check-in (TRUST-POLICY A4, C1):
     // (1) A4 agent-to-human refusal, (2) C1 reattachment on a held or
@@ -2112,7 +2080,6 @@ fn check_in(
             }
             Reattach::Refused(error) => return Err(api_failure("continuity", &error)),
             Reattach::InstallFailed(detail) => return Err(install_failed(&detail)),
-            Reattach::KeyUnread => return Err(key_unread()),
             Reattach::Pending => {
                 return Err(call.pending_failure(
                     event,
@@ -2123,7 +2090,6 @@ fn check_in(
         absent => match call.reattach_by_continuity(event, false) {
             Reattach::Done(done) => return Ok(stamp(*done)),
             Reattach::InstallFailed(detail) => return Err(install_failed(&detail)),
-            Reattach::KeyUnread => return Err(key_unread()),
             Reattach::Declined
                 if enroll != Enroll::No
                     && event.kind != EventKind::Resume
@@ -2169,7 +2135,7 @@ fn check_in(
     let (seat, generation) = if enroll == Enroll::Lifecycle
         || (enroll == Enroll::IfUnowned && existing.is_none())
     {
-        let key = call.key(event)?;
+        let key = call.key(event);
         let journal = call
             .journal()
             .ok_or_else(|| Failure::Unavailable("seat enrollment journal unavailable".into()))?;
@@ -2266,8 +2232,6 @@ struct PaneCall<'a> {
     /// The caller environment the entry point read (swapped for a verified terminal); the
     /// selectors the hook tells the agent to run are detected from it.
     caller: super::caller_location::CallerEnv,
-    /// The daemon's key capability, read at most once per hook and only for a keyed caller.
-    key_capability: std::cell::OnceCell<super::site_capability::KeyCapability>,
 }
 
 /// How a continuity intent's submission ended.
@@ -2305,14 +2269,6 @@ enum Reattach {
     /// pane context locally (the intent stays; the next eligible event installs it).
     /// Carries the failure detail.
     InstallFailed(String),
-    /// A keyed claim whose key capability could not be read: nothing was sent and the journal
-    /// was not touched, so a kept keyed intent stays for the next event.
-    KeyUnread,
-}
-
-/// A keyed hook whose key capability could not be read ends quietly, never keyless.
-fn key_unread() -> Failure {
-    Failure::Quiet(super::site_capability::KEY_CAPABILITY_UNREAD.into())
 }
 pub(super) struct WatchContinuityTarget<'a> {
     pub context: &'a RuntimeContext,
@@ -2357,7 +2313,6 @@ pub(super) fn watch_continuity(
         retry: Arc::new(HookDeadline(deadline)),
         turn_end: false,
         caller: claim.caller,
-        key_capability: std::cell::OnceCell::new(),
     };
     let event = LifecycleEvent {
         auxiliary_session: false,
@@ -2388,11 +2343,7 @@ impl Reattach {
     fn done(self) -> Option<CheckedIn> {
         match self {
             Self::Done(done) => Some(*done),
-            Self::Declined
-            | Self::Refused(_)
-            | Self::Pending
-            | Self::InstallFailed(_)
-            | Self::KeyUnread => None,
+            Self::Declined | Self::Refused(_) | Self::Pending | Self::InstallFailed(_) => None,
         }
     }
 }
@@ -2499,53 +2450,33 @@ impl PaneCall<'_> {
         }
     }
 
-    /// What `event` presents: a top-level, non-subagent event's key, when the daemon advertises
-    /// `seat.continuity_key_v1`. A keyless caller or a subagent event asks the daemon nothing; a
-    /// keyed one reads the capability once per hook.
-    fn presentation(&self, event: &LifecycleEvent) -> super::site_capability::PresentedKey {
+    /// The key `event` presents.
+    fn key(&self, event: &LifecycleEvent) -> Option<crate::protocol::ids::ContinuityKey> {
         let top_level = event.role == Role::TopLevel && event.agent_id.is_none();
-        if !self.caller.may_present_key(top_level) {
-            return super::site_capability::PresentedKey::Absent;
-        }
-        self.key_capability
-            .get_or_init(|| {
-                super::site_capability::key_capability(
-                    self.client,
-                    &budget(self.deadline, self.clock.as_ref()),
-                )
-            })
-            .present(&self.caller, top_level)
-    }
-
-    /// The key `event` presents; an unread capability ends the hook quietly ([`enrollment_key`]).
-    fn key(
-        &self,
-        event: &LifecycleEvent,
-    ) -> Result<Option<crate::protocol::ids::ContinuityKey>, Failure> {
-        enrollment_key(self.presentation(event))
+        super::caller_location::caller_continuity_key(&self.caller, top_level, true)
     }
 
     /// A pane reading resolved may be a restored one (the same pane id, a new incarnation) the
     /// daemon has not reconciled yet. Resume probes it, and so does a lifecycle event presenting a
     /// key: a fresh agent has no later event to wait for, so its claim must reach the daemon, which
     /// keeps it through the lag. A current mapping refuses the claim and takes the ordinary check-in.
-    /// An unread key capability is `Err`: whether to probe is unknown.
-    fn probes_resolved_pane(&self, event: &LifecycleEvent) -> Result<bool, Failure> {
+    fn probes_resolved_pane(&self, event: &LifecycleEvent) -> bool {
         if event.kind == EventKind::Resume {
-            return Ok(true);
+            return true;
         }
         if event.kind.mode() != crate::harness::context::CheckInMode::Lifecycle {
-            return Ok(false);
+            return false;
         }
-        Ok(self.key(event)?.is_some())
+        self.key(event).is_some()
     }
 
     /// A claim left pending: the kept intent retries on the next event. A keyed one is unseen by
     /// the model and never falls back to a keyless enrollment.
     fn pending_failure(&self, event: &LifecycleEvent, detail: &str) -> Failure {
-        match self.key(event) {
-            Ok(None) => Failure::Unavailable(detail.into()),
-            Ok(Some(_)) | Err(_) => Failure::Quiet(detail.into()),
+        if self.key(event).is_some() {
+            Failure::Quiet(detail.into())
+        } else {
+            Failure::Unavailable(detail.into())
         }
     }
 
@@ -2726,12 +2657,8 @@ impl PaneCall<'_> {
         if event.role != Role::TopLevel || event.agent_id.is_some() {
             return Err(Reattach::Declined);
         }
-        if pane_resolved {
-            match self.probes_resolved_pane(event) {
-                Ok(true) => {}
-                Ok(false) => return Err(Reattach::Declined),
-                Err(_) => return Err(Reattach::KeyUnread),
-            }
+        if pane_resolved && !self.probes_resolved_pane(event) {
+            return Err(Reattach::Declined);
         }
         let Some(harness) = wire_harness(event.harness) else {
             return Err(Reattach::Declined);
@@ -2746,26 +2673,12 @@ impl PaneCall<'_> {
         if session.as_str().starts_with("plugin_context:") {
             return Err(Reattach::Declined);
         }
-        if event.kind != EventKind::Resume
-            && !self.client.supports_capability(
-                crate::protocol::capabilities::SAME_SESSION_CONTINUITY_V1,
-                &budget(self.deadline, self.clock.as_ref()),
-            )
-        {
-            // An older daemon still serves resume and ordinary guarded startup.
-            // Missing capability is never evidence that a held target is free.
-            return Err(Reattach::Declined);
-        }
         // C1 reattachment is a lifecycle check-in: the successor binding records this
         // process's fingerprint. A failure declines, so ordinary enrollment surfaces it.
         let Ok(liveness) = hook_fingerprint(event.harness) else {
             return Err(Reattach::Declined);
         };
-        // Read before the journal: an unread capability must never supersede a kept keyed intent
-        // with a keyless one.
-        let Ok(key) = self.key(event) else {
-            return Err(Reattach::KeyUnread);
-        };
+        let key = self.key(event);
         let Some(journal) = self.journal() else {
             return Err(Reattach::Pending);
         };
@@ -3222,7 +3135,7 @@ impl PaneCall<'_> {
             role: Role::TopLevel,
         };
         contexts
-            .with_continuity_key(self.key(event)?)
+            .with_continuity_key(self.key(event))
             .with_agent_caller(current, liveness)
             .map_err(|e| Failure::Unavailable(format!("seat context: {e:?}")))
     }
@@ -3257,17 +3170,15 @@ impl PaneCall<'_> {
             self.clock.instant_now() + crate::protocol::time::external_bound(INBOX_READ_BUDGET),
         );
         let budget = budget(capped, self.clock.as_ref());
-        self.client
-            .supports_capability(crate::protocol::capabilities::TURN_END_DUE, &budget)
-            && matches!(
-                self.client.call(
-                    crate::protocol::commands::Command::TurnEndDue(
-                        crate::protocol::commands::TurnEndDue { claim }
-                    ),
-                    &budget,
+        matches!(
+            self.client.call(
+                crate::protocol::commands::Command::TurnEndDue(
+                    crate::protocol::commands::TurnEndDue { claim }
                 ),
-                Ok(crate::protocol::results::CommandResult::TurnEndDue { due: true })
-            )
+                &budget,
+            ),
+            Ok(crate::protocol::results::CommandResult::TurnEndDue { due: true })
+        )
     }
 
     fn inbox_offer(
@@ -3935,10 +3846,6 @@ struct HookStepClient<'a> {
     deadline: Instant,
 }
 impl HookStepDaemon for HookStepClient<'_> {
-    fn supports_capability(&self, name: &str) -> bool {
-        self.client
-            .supports_capability(name, &budget(self.deadline, self.clock))
-    }
     fn call(&self, command: Command) -> Result<CommandResult, ApiError> {
         self.client
             .call(command, &budget(self.deadline, self.clock))
@@ -4470,12 +4377,6 @@ fn report_turn_edge_on(
         ..
     } = call;
     use crate::protocol::commands::TurnStateReport;
-    if !client.supports_capability(
-        crate::protocol::capabilities::TURN_STATE_EDGE,
-        &budget(deadline, clock.as_ref()),
-    ) {
-        return Ok(());
-    }
     let pane = env
         .target()
         .ok_or_else(|| Failure::Quiet("HERDR_PANE_ID missing".into()))?;
@@ -4513,17 +4414,7 @@ fn report_turn_edge_on(
     client
         .call(
             Command::TurnState(TurnStateReport {
-                native_turn_id: decoded
-                    .metadata
-                    .native_turn_id
-                    .as_ref()
-                    .filter(|_| {
-                        client.supports_capability(
-                            crate::protocol::capabilities::NATIVE_TURN_OBSERVATION,
-                            &budget(deadline, clock.as_ref()),
-                        )
-                    })
-                    .cloned(),
+                native_turn_id: decoded.metadata.native_turn_id.clone(),
                 claim,
                 edge,
                 tmux_hint,

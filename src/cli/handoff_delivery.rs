@@ -43,7 +43,6 @@ pub fn run_automatic_existing<C: LocalClient + ?Sized, W: Write>(
     writer: &mut W,
 ) -> Result<(), RunError> {
     require_automatic_capability(inputs.client, inputs.clock)?;
-    require_policy_capabilities(inputs.client, inputs.clock, request.policy.as_ref())?;
     let claim = inputs.claim.clone();
     let namespace = inputs.namespace.clone();
     let clock = inputs.clock;
@@ -82,23 +81,6 @@ pub(crate) fn require_automatic_capability<C: LocalClient + ?Sized>(
         crate::protocol::capabilities::AUTOMATIC_HANDOFF_V1,
         "daemon lacks automatic handoff capability",
     )
-}
-
-pub(crate) fn require_policy_capabilities<C: LocalClient + ?Sized>(
-    client: &C,
-    clock: &dyn Clock,
-    policy: Option<&crate::protocol::handoff::HandoffPolicy>,
-) -> Result<(), RunError> {
-    super::require_handoff_capabilities(client, clock, policy)?;
-    if policy.is_some() {
-        super::require_mutation_capability(
-            client,
-            clock,
-            crate::protocol::capabilities::ENSURE_CREATION_POLICY_V1,
-            "freezing direct invitation creation policy",
-        )?;
-    }
-    Ok(())
 }
 
 pub(crate) fn automatic_envelope(
@@ -463,7 +445,6 @@ pub fn prepare<C: LocalClient + ?Sized>(
     let fail = super::invalid_request;
     if let Some(policy) = &request.policy {
         policy.validate().map_err(super::invalid_request)?;
-        super::require_handoff_capabilities(inputs.client, inputs.clock, Some(policy))?;
     }
     if !request.existing
         || request.new_tab.is_some()
@@ -872,9 +853,6 @@ fn execute_locked<C: LocalClient + ?Sized>(
         Ok(_) => return Err(super::invalid_request("unexpected delivery status result")),
     };
     let completed = status.filter(|current| current.state == HandoffState::Completed);
-    if completed.is_none() {
-        super::require_handoff_capabilities(client, clock, plan.payload.policy.as_ref())?;
-    }
     let keys = &plan.payload.keys;
     let identity = HandoffIdentity {
         compound: keys.compound.clone(),
@@ -1720,16 +1698,6 @@ fn retry_automatic_inner<C: LocalClient + ?Sized, W: Write>(
         )?;
         terminal
     } else {
-        let mut query = envelope.clone();
-        query.action = crate::protocol::handoff::AutomaticDeliveryAction::Status;
-        let completed = matches!(call(query), Ok(CommandResult::Handoff(s)) if s.state == HandoffState::Completed);
-        if !completed {
-            require_policy_capabilities(
-                client,
-                clock,
-                original.delivery().payload.policy.as_ref(),
-            )?;
-        }
         let exact_original = journal.snapshot_automatic_origin(reference)?;
         let mut progress: AutomaticProgress = handoff::load_progress(journal, reference)?;
         validate_automatic_selection(&original, &progress)?;

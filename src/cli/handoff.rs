@@ -778,7 +778,7 @@ pub(crate) fn prepare_automatic_startup(
 #[allow(clippy::too_many_arguments)]
 fn start_automatic<C: LocalClient + ?Sized, W: Write>(
     journal: &Journal,
-    mut request: HandoffRequest,
+    request: HandoffRequest,
     claim: CallerClaim,
     client: &C,
     launcher: &mut dyn HandoffLauncher,
@@ -802,17 +802,6 @@ fn start_automatic<C: LocalClient + ?Sized, W: Write>(
         ));
     }
     super::handoff_delivery::require_automatic_capability(client, clock)?;
-    super::handoff_delivery::require_policy_capabilities(client, clock, request.policy.as_ref())?;
-    // An older daemon refuses the plan's `summary` field: the launch then names only the thread.
-    if request.summary.is_some()
-        && !client.supports_capability(
-            crate::protocol::capabilities::HANDOFF_SUMMARY_PROMPT_V1,
-            &super::cooperative_budget(clock),
-        )
-    {
-        eprintln!("{SUMMARY_DROPPED}");
-        request.summary = None;
-    }
     let namespace = HandoffNamespace {
         instance: claim.instance.clone(),
         state_dir: output
@@ -921,7 +910,6 @@ pub fn start<C: LocalClient + ?Sized, W: Write>(
         );
     }
     request.validate()?;
-    super::require_handoff_capabilities(client, clock, request.policy.as_ref())?;
     if claim.role != crate::protocol::authority::CallerRole::TopLevel || claim.instance.is_empty() {
         return Err(super::invalid_request(
             "handoff requires top-level caller context",
@@ -1124,7 +1112,6 @@ pub fn resume<C: LocalClient + ?Sized, W: Write>(
         }
         ProgressPhase::LaunchEligible => {}
     }
-    super::require_handoff_capabilities(client, clock, plan.request.policy.as_ref())?;
     let template = match &plan.startup_input {
         Some(template) => template.clone(),
         None => launcher.select_startup_input(&plan.request.launch)?,
@@ -1966,29 +1953,6 @@ pub(crate) mod summary_prompt {
         out.push_str(from);
         out
     }
-
-    /// The startup prompt of a plan that creates its target before the thread exists (V3): it
-    /// names no thread, because the harness argv is frozen at creation and the handoff
-    /// arrives by ordinary delivery. 79 bytes plus the summary and the command with a
-    /// summary, 76 plus the command without one; never longer than [`render`].
-    pub(crate) fn render_thread_free(
-        summary: Option<&str>,
-        context: &ContinuationContext,
-    ) -> String {
-        let mut out = String::from(LEAD);
-        match summary {
-            Some(summary) => {
-                out.push_str(summary);
-                out.push_str(" (full task arrives as a herdr-threads message; if not shown, run `");
-            }
-            None => {
-                out.push_str("full task arrives as a herdr-threads message; if not shown, run `")
-            }
-        }
-        super::bootstrap_v1::fallback_inbox(context, &mut out);
-        out.push_str(if summary.is_some() { "`)." } else { "`." });
-        out
-    }
 }
 
 /// Stderr hint for a launching handoff without a usable summary: no `--summary` and no `--goal`
@@ -2007,26 +1971,11 @@ pub(crate) fn launch_lacks_summary(action: &super::commands::CliAction) -> bool 
     }
 }
 
-/// Stderr line when the daemon predates the summary prompt and a given summary is dropped
-/// (91 bytes).
-pub(crate) const SUMMARY_DROPPED: &str =
-    "herdr-threads: daemon predates handoff summaries; --summary dropped (restart it to use one)";
-
-/// The frozen prompt a new topology plan records: the summary prompt, or None (the frozen V1
-/// prompt) only when the daemon predates it and would refuse the field.
-pub(crate) fn frozen_prompt<C: LocalClient + ?Sized>(
-    client: &C,
-    clock: &dyn Clock,
+/// The frozen prompt a new topology plan records.
+pub(crate) fn frozen_prompt(
     summary: Option<&str>,
 ) -> Option<crate::protocol::handoff::SummaryPrompt> {
-    let supported = client.supports_capability(
-        crate::protocol::capabilities::HANDOFF_SUMMARY_PROMPT_V1,
-        &super::cooperative_budget(clock),
-    );
-    if !supported && summary.is_some() {
-        eprintln!("{SUMMARY_DROPPED}");
-    }
-    supported.then(|| crate::protocol::handoff::SummaryPrompt {
+    Some(crate::protocol::handoff::SummaryPrompt {
         summary: summary.map(str::to_owned),
     })
 }
@@ -2060,23 +2009,17 @@ pub(crate) fn sender_line<C: LocalClient + ?Sized>(
     }
 }
 
-/// The frozen v2 sender prompt a new local handoff records: `Some` only when the daemon
-/// advertises [`HANDOFF_SENDER_PROMPT_V2`]; otherwise the v1 path applies unchanged.
+/// The frozen v2 sender prompt a new local handoff records.
 pub(crate) fn frozen_sender_prompt<C: LocalClient + ?Sized>(
     client: &C,
     clock: &dyn Clock,
     summary: Option<&str>,
     seat: &SeatId,
 ) -> Option<crate::protocol::handoff::SenderPrompt> {
-    client
-        .supports_capability(
-            crate::protocol::capabilities::HANDOFF_SENDER_PROMPT_V2,
-            &super::cooperative_budget(clock),
-        )
-        .then(|| crate::protocol::handoff::SenderPrompt {
-            summary: summary.map(str::to_owned),
-            from: sender_line(client, clock, seat).render(),
-        })
+    Some(crate::protocol::handoff::SenderPrompt {
+        summary: summary.map(str::to_owned),
+        from: sender_line(client, clock, seat).render(),
+    })
 }
 
 /// The prompt a launch of a frozen plan carries: the summary prompt when it froze one, else

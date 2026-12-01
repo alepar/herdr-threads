@@ -230,7 +230,7 @@ fn invitation_policy_compact_keeps_lazy_discoverable_and_timed_deadline_honest()
         commands::InvitationConfirmation,
         ids::{InvitationId, ThreadId},
         pagination::{Consistency, Page, StopReason},
-        results::InboxBatchItem,
+        results::InboxBatchV2Item,
         time::UtcMillis,
     };
     for (mode, deadline, expected) in [
@@ -246,11 +246,12 @@ fn invitation_policy_compact_keeps_lazy_discoverable_and_timed_deadline_honest()
         ),
         (None, None, "confirmation: acceptance required"),
     ] {
-        let result = CommandResult::InboxBatch(Page {
-            items: vec![InboxBatchItem::Invitation {
+        let result = CommandResult::InboxBatchV2(Page {
+            items: vec![InboxBatchV2Item::Invitation {
                 thread: ThreadId::new("thread-1"),
                 topic_data: "topic".into(),
                 goal_data: Some("goal".into()),
+                topic_revision: None,
                 invitation: InvitationId::new("invitation-1"),
                 confirmation: mode,
                 deadline_at: deadline,

@@ -3039,42 +3039,27 @@ mod parse_failure_report {
         )
     }
 
-    /// Kills: a report sent to a daemon that did not advertise
-    /// `hook.parse_failure_report` (an older daemon cannot decode it), a
-    /// report never sent to one that did, and a report that panics or fails
-    /// the hook when the daemon refuses it.
+    /// Kills: a report never sent, a report that panics or fails the hook
+    /// when the daemon refuses it, and a human occupant sending a report.
     #[test]
-    fn hook_reports_parse_failure_only_when_advertised() {
+    fn hook_reports_parse_failure_best_effort() {
         let error = ContextError::Invalid;
         let current = daemon(DaemonVintage::Current);
         assert!(report_parse_failure(
             &current,
-            &current.capabilities(),
             Harness::Claude,
             &error,
             &budget()
         ));
         assert_eq!(current.calls(CallKind::HookParseFailure), 1);
 
-        let older = daemon(DaemonVintage::Older);
-        assert!(!report_parse_failure(
-            &older,
-            &older.capabilities(),
-            Harness::Claude,
-            &error,
-            &budget()
-        ));
-        assert_eq!(older.calls(CallKind::HookParseFailure), 0);
-
-        // A daemon that advertises the capability but refuses the report:
-        // best effort, nothing propagates.
+        // A daemon that refuses the report: best effort, nothing propagates.
         let refusing = CountingLocalClient::scripted(
             |_| Err(ApiError::new(ErrorCode::Unsupported, "no")),
             DaemonVintage::Current,
         );
         assert!(report_parse_failure(
             &refusing,
-            &refusing.capabilities(),
             Harness::Codex,
             &error,
             &budget()
@@ -3134,7 +3119,6 @@ mod parse_failure_report {
         let current = daemon(DaemonVintage::Current);
         assert!(!report_parse_failure(
             &current,
-            &current.capabilities(),
             Harness::Human,
             &ContextError::Invalid,
             &budget()
@@ -3232,10 +3216,6 @@ mod continuity_gate {
         lookups: Mutex<VecDeque<Vec<&'static str>>>,
         /// The last scripted reply repeats once the script runs out.
         sticky: bool,
-        /// The daemon advertises `seat.continuity_key_v1`.
-        keyed: bool,
-        /// Answers every fresh `Command::Capabilities` read, outside the script.
-        capabilities: Option<Reply>,
     }
     impl Daemon {
         fn new(replies: Vec<Reply>) -> Self {
@@ -3244,37 +3224,7 @@ mod continuity_gate {
                 seen: Mutex::new(Vec::new()),
                 lookups: Mutex::new(VecDeque::new()),
                 sticky: false,
-                keyed: false,
-                capabilities: None,
             }
-        }
-        fn keyed(mut self) -> Self {
-            self.keyed = true;
-            self
-        }
-        /// The key capability is not advertised and a fresh read of it fails in transport.
-        fn unread(mut self) -> Self {
-            self.capabilities = Some(Err(rejection(ErrorCode::HostUnavailable)));
-            self
-        }
-        /// A fresh read answers a list without the key capability: a definitive no.
-        fn lacking(mut self) -> Self {
-            self.capabilities = Some(Ok(Ok(CommandResult::Capabilities(
-                crate::protocol::results::CapabilityList {
-                    capabilities: vec![
-                        crate::protocol::capabilities::SAME_SESSION_CONTINUITY_V1.to_owned(),
-                    ],
-                },
-            ))));
-            self
-        }
-        fn capability_reads(&self) -> usize {
-            self.seen
-                .lock()
-                .unwrap()
-                .iter()
-                .filter(|command| matches!(command, Command::Capabilities))
-                .count()
         }
         fn with_lookups(self, lookups: Vec<Vec<&'static str>>) -> Self {
             *self.lookups.lock().unwrap() = lookups.into();
@@ -3305,10 +3255,6 @@ mod continuity_gate {
         }
     }
     impl LocalClient for Daemon {
-        fn supports_capability(&self, name: &str, _: &CallBudget) -> bool {
-            name == crate::protocol::capabilities::SAME_SESSION_CONTINUITY_V1
-                || (self.keyed && name == crate::protocol::capabilities::SEAT_CONTINUITY_KEY_V1)
-        }
         fn call_with_output(
             &self,
             command: Command,
@@ -3362,11 +3308,7 @@ mod continuity_gate {
             command: Command,
             _: &CallBudget,
         ) -> Result<Result<CommandResult, ApiError>, ApiError> {
-            let capabilities = matches!(command, Command::Capabilities);
             self.seen.lock().unwrap().push(command);
-            if capabilities && let Some(reply) = &self.capabilities {
-                return reply.clone();
-            }
             let mut replies = self.replies.lock().unwrap();
             if self.sticky && replies.len() == 1 {
                 return replies.front().cloned().unwrap();
@@ -3445,7 +3387,6 @@ mod continuity_gate {
                 retry,
                 turn_end: false,
                 caller: Default::default(),
-                key_capability: Default::default(),
             }
         }
         fn saved_context(&self, seat: &str) -> Option<OccupantContext> {
@@ -3807,9 +3748,8 @@ mod continuity_gate {
             Role::TopLevel,
             Some("S-1"),
         );
-        let daemon = Daemon::new(vec![busy(), reattached("saved", 2)])
-            .keyed()
-            .with_lookups(vec![vec!["saved"]]);
+        let daemon =
+            Daemon::new(vec![busy(), reattached("saved", 2)]).with_lookups(vec![vec!["saved"]]);
         let mut call = pane.call_with(&daemon, ScriptedWindow::allowing(0));
         call.caller = key_env("key-1");
         assert!(matches!(
@@ -3838,7 +3778,7 @@ mod continuity_gate {
     #[test]
     fn subagent_event_presents_no_key() {
         let pane = Pane::new();
-        let daemon = Daemon::new(vec![]).keyed();
+        let daemon = Daemon::new(vec![]);
         let mut call = pane.call(&daemon);
         call.caller = key_env("clone-1");
         let top = event(
@@ -3848,10 +3788,7 @@ mod continuity_gate {
             Some("S-1"),
         );
         assert_eq!(
-            call.key(&top)
-                .ok()
-                .flatten()
-                .map(|key| key.as_str().to_owned()),
+            call.key(&top).map(|key| key.as_str().to_owned()),
             Some("clone-1".to_owned())
         );
         let child = event(
@@ -3860,12 +3797,12 @@ mod continuity_gate {
             Role::Subagent,
             Some("S-1"),
         );
-        assert!(matches!(call.key(&child), Ok(None)));
+        assert!(call.key(&child).is_none());
         let named_child = LifecycleEvent {
             agent_id: Some("a1".into()),
             ..top
         };
-        assert!(matches!(call.key(&named_child), Ok(None)));
+        assert!(call.key(&named_child).is_none());
     }
 
     // A keyless intent from before the upgrade never answers for a keyed claim.
@@ -3879,7 +3816,7 @@ mod continuity_gate {
             Role::TopLevel,
             Some("S-1"),
         );
-        let daemon = Daemon::new(vec![reattached("saved", 2)]).keyed();
+        let daemon = Daemon::new(vec![reattached("saved", 2)]);
         let mut call = pane.call(&daemon);
         call.caller = key_env("key-1");
         assert!(call.reattach_by_continuity(&ev, false).done().is_some());
@@ -3902,9 +3839,8 @@ mod continuity_gate {
             Role::TopLevel,
             Some("S-1"),
         );
-        let daemon = Daemon::new(vec![busy(), reattached("saved", 2)])
-            .keyed()
-            .with_lookups(vec![vec!["saved"]]);
+        let daemon =
+            Daemon::new(vec![busy(), reattached("saved", 2)]).with_lookups(vec![vec!["saved"]]);
         let mut call = pane.call_with(&daemon, ScriptedWindow::allowing(0));
         call.caller = key_env("clone-1");
         assert!(matches!(
@@ -3954,7 +3890,7 @@ mod continuity_gate {
             ),
         ] {
             let pane = Pane::new();
-            let daemon = Daemon::new(vec![reattached("saved", 2)]).keyed();
+            let daemon = Daemon::new(vec![reattached("saved", 2)]);
             assert!(watch_continuity(
                 WatchContinuityTarget {
                     context: &pane.context,
@@ -3976,124 +3912,6 @@ mod continuity_gate {
                 requests[0].continuity_key.as_ref().map(|key| key.as_str()),
                 expected
             );
-            if expected.is_none() {
-                assert!(
-                    !daemon
-                        .seen
-                        .lock()
-                        .unwrap()
-                        .iter()
-                        .any(|command| matches!(command, Command::Capabilities)),
-                    "a keyless claim asks nothing"
-                );
-            }
-        }
-    }
-
-    fn keyed_startup() -> LifecycleEvent {
-        event(
-            Harness::Claude,
-            EventKind::Startup,
-            Role::TopLevel,
-            Some("S-1"),
-        )
-    }
-
-    // Kills: an unread capability taken for no key, which supersedes the kept keyed intent with a
-    // keyless claim (and a keyless enrollment would mint a second seat).
-    #[test]
-    fn a_keyed_lifecycle_event_with_an_unread_capability_sends_nothing_keyless() {
-        let pane = Pane::new();
-        let ev = keyed_startup();
-        let first = Daemon::new(vec![busy()]).keyed();
-        let mut call = pane.call_with(&first, ScriptedWindow::allowing(0));
-        call.caller = key_env("clone-1");
-        assert!(matches!(
-            call.reattach_by_continuity(&ev, false),
-            Reattach::Pending
-        ));
-        let kept = pane.pending().expect("kept").header.reference.operation;
-
-        let daemon = Daemon::new(vec![busy()]).unread();
-        let mut call = pane.call_with(&daemon, ScriptedWindow::allowing(0));
-        call.caller = key_env("clone-1");
-        assert!(matches!(
-            call.reattach_by_continuity(&ev, false),
-            Reattach::KeyUnread
-        ));
-        // `check_in` ends quietly on it, and so do enrollment and the pending report.
-        assert!(matches!(
-            key_unread(),
-            Failure::Quiet(detail) if detail == crate::cli::site_capability::KEY_CAPABILITY_UNREAD
-        ));
-        assert!(matches!(
-            call.key(&ev),
-            Err(Failure::Quiet(detail)) if detail == crate::cli::site_capability::KEY_CAPABILITY_UNREAD
-        ));
-        assert!(matches!(call.pending_failure(&ev, "x"), Failure::Quiet(_)));
-        assert!(
-            !daemon.seen.lock().unwrap().iter().any(|command| matches!(
-                command,
-                Command::ContinuityCheckIn(_) | Command::ResolveSeat(_)
-            )),
-            "{:?}",
-            daemon.seen.lock().unwrap()
-        );
-        let pending = pane.pending().expect("the keyed intent is kept");
-        assert_eq!(pending.header.reference.operation, kept);
-        assert!(matches!(
-            &pending.semantic,
-            SemanticMutation::ContinuityCheckIn { continuity_key, .. }
-                if continuity_key.as_ref().map(|key| key.as_str()) == Some("clone-1")
-        ));
-    }
-
-    // Kills: the resolved-pane probe reading an unread capability as no key: a resume then claims
-    // keyless, and a keyed start skips the probe its claim needs.
-    #[test]
-    fn a_resolved_pane_probe_with_an_unread_capability_sends_nothing_keyless() {
-        for kind in [EventKind::Startup, EventKind::Resume] {
-            let pane = Pane::new();
-            let ev = event(Harness::Claude, kind, Role::TopLevel, Some("S-1"));
-            let daemon = Daemon::new(vec![busy()]).unread();
-            let mut call = pane.call_with(&daemon, ScriptedWindow::allowing(0));
-            call.caller = key_env("clone-1");
-            assert!(
-                matches!(call.reattach_by_continuity(&ev, true), Reattach::KeyUnread),
-                "{kind:?}"
-            );
-            assert!(
-                !daemon.seen.lock().unwrap().iter().any(|command| matches!(
-                    command,
-                    Command::ContinuityCheckIn(_) | Command::ResolveSeat(_)
-                )),
-                "{kind:?}: {:?}",
-                daemon.seen.lock().unwrap()
-            );
-            assert!(pane.pending().is_none(), "{kind:?}");
-        }
-    }
-
-    // Kills: a presentation read per use (probe, claim, pending report, enrollment, context),
-    // which costs a daemon without the capability ~4 round trips per hook.
-    #[test]
-    fn a_hook_reads_the_key_capability_at_most_once() {
-        for (name, daemon) in [
-            ("unread", Daemon::new(vec![busy()]).unread()),
-            ("lacking", Daemon::new(vec![busy()]).lacking()),
-        ] {
-            let pane = Pane::new();
-            let ev = keyed_startup();
-            let mut call = pane.call_with(&daemon, ScriptedWindow::allowing(0));
-            call.caller = key_env("clone-1");
-            // What one check-in of a keyed lifecycle event asks: the resolved-pane probe, the
-            // absent-pane claim, its pending report, the enrollment key and the context key.
-            let _ = call.reattach_by_continuity(&ev, true);
-            let _ = call.reattach_by_continuity(&ev, false);
-            let _ = call.pending_failure(&ev, "x");
-            let _ = call.key(&ev);
-            let _ = call.key(&ev);
-            assert_eq!(daemon.capability_reads(), 1, "{name}");
         }
     }
 
@@ -6378,10 +6196,11 @@ mod mod_channel_live {
             self.call(command, budget)
         }
         fn call(&self, command: Command, _: &CallBudget) -> Result<CommandResult, ApiError> {
+            let delivery = matches!(command, Command::AttentionDigestDelivery(_));
             match command {
-                Command::AttentionDigest(query) => {
+                Command::AttentionDigest(query) | Command::AttentionDigestDelivery(query) => {
                     self.calls.lock().unwrap().push("digest");
-                    Ok(CommandResult::AttentionDigest(AttentionDigest {
+                    let digest = AttentionDigest {
                         lazy: None,
                         mail: None,
                         version: DIGEST_VERSION,
@@ -6407,7 +6226,15 @@ mod mod_channel_live {
                         unavailability_open: false,
                         mod_channel_live: self.live.load(Ordering::SeqCst),
                         no_turn_delivery: false,
-                    }))
+                    };
+                    if delivery {
+                        Ok(CommandResult::AttentionDigestDelivery {
+                            digest,
+                            notices_pending: false,
+                        })
+                    } else {
+                        Ok(CommandResult::AttentionDigest(digest))
+                    }
                 }
                 Command::Directory(_) => Ok(CommandResult::Directory(empty())),
                 Command::CheckIn(check) => {
@@ -6437,6 +6264,7 @@ mod mod_channel_live {
                         fast_forward: self.fast_forward.lock().unwrap().clone(),
                     }))
                 }
+                Command::InboxBatchV2(_) => Ok(CommandResult::InboxBatchV2(empty())),
                 other => panic!("unexpected hook call {other:?}"),
             }
         }
@@ -6492,7 +6320,6 @@ mod mod_channel_live {
                 retry: Arc::new(Window),
                 turn_end: false,
                 caller: Default::default(),
-                key_capability: Default::default(),
             }
         }
     }
@@ -6871,7 +6698,11 @@ mod mod_channel_live {
             .map_err(describe)
             .expect("a child's tool call is quiet, not an error");
         assert!(done.text.is_empty());
-        assert_eq!(daemon.calls(), Vec::<&str>::new(), "no digest, no CheckIn");
+        assert_eq!(
+            daemon.calls(),
+            vec!["digest"],
+            "subagent digest only, no CheckIn"
+        );
         assert!(daemon.check_ins().is_empty());
     }
 
@@ -6897,9 +6728,6 @@ mod mod_channel_live {
         }
     }
     impl LocalClient for BindingDaemon {
-        fn supports_capability(&self, name: &str, _: &CallBudget) -> bool {
-            name == crate::protocol::capabilities::BINDING_DIGEST
-        }
         fn call_with_output(
             &self,
             command: Command,
@@ -6909,8 +6737,9 @@ mod mod_channel_live {
             self.call(command, budget)
         }
         fn call(&self, command: Command, _: &CallBudget) -> Result<CommandResult, ApiError> {
+            let delivery = matches!(command, Command::AttentionDigestDelivery(_));
             match command {
-                Command::AttentionDigest(query) => {
+                Command::AttentionDigest(query) | Command::AttentionDigestDelivery(query) => {
                     let claim = query.claim.expect("a binding digest names its claim");
                     let key = format!(
                         "{}:{}",
@@ -6928,7 +6757,7 @@ mod mod_channel_live {
                     let delivered = *self.delivered.lock().unwrap();
                     let unread: Vec<u64> = (seen + 1..=delivered).collect();
                     let newest = unread.last().copied();
-                    Ok(CommandResult::AttentionDigest(AttentionDigest {
+                    let digest = AttentionDigest {
                         lazy: None,
                         mail: (!unread.is_empty()).then(|| AttentionClass {
                             count: unread.len() as u64,
@@ -6964,7 +6793,15 @@ mod mod_channel_live {
                         unavailability_open: false,
                         mod_channel_live: false,
                         no_turn_delivery: false,
-                    }))
+                    };
+                    if delivery {
+                        Ok(CommandResult::AttentionDigestDelivery {
+                            digest,
+                            notices_pending: false,
+                        })
+                    } else {
+                        Ok(CommandResult::AttentionDigest(digest))
+                    }
                 }
                 Command::Directory(_) => Ok(CommandResult::Directory(empty())),
                 Command::CheckIn(check) => {
@@ -6990,6 +6827,7 @@ mod mod_channel_live {
                         fast_forward: None,
                     }))
                 }
+                Command::InboxBatchV2(_) => Ok(CommandResult::InboxBatchV2(empty())),
                 other => panic!("unexpected hook call {other:?}"),
             }
         }
@@ -7200,10 +7038,6 @@ mod mod_channel_live {
             inner: Daemon,
         }
         impl LocalClient for StopDaemon {
-            fn supports_capability(&self, name: &str, budget: &CallBudget) -> bool {
-                name == crate::protocol::capabilities::TURN_END_DUE
-                    || self.inner.supports_capability(name, budget)
-            }
             fn call_with_output(
                 &self,
                 command: Command,
@@ -8621,15 +8455,10 @@ mod registered_resume {
                             "continuity target w9:p1 already belongs to registered-seat; no seat moved",
                         ));
                     }
-                    if c.source == "same_session" && self.control("legacy-continuity.json") {
-                        return Err(ApiError::new(
-                            ErrorCode::InvalidRequest,
-                            "only a resume check-in can reattach a seat",
-                        ));
-                    }
-                    if c.source == "same_session"
-                        && !self.control("same-session-match.json")
-                        && !self.control("same-session-conflict.json")
+                    if c.harness.as_str() != "synthetic_fourth"
+                        || (c.source == "same_session"
+                            && !self.control("same-session-match.json")
+                            && !self.control("same-session-conflict.json"))
                     {
                         return Err(ApiError::new(
                             ErrorCode::NotFound,
@@ -8696,6 +8525,14 @@ mod registered_resume {
                     d.seat = SeatId::new("registered-seat");
                     Ok(CommandResult::AttentionDigest(d))
                 }
+                Command::AttentionDigestDelivery(_) => {
+                    let mut d = digest(&[], &[]);
+                    d.seat = SeatId::new("registered-seat");
+                    Ok(CommandResult::AttentionDigestDelivery {
+                        digest: d,
+                        notices_pending: false,
+                    })
+                }
                 Command::Directory(_) => {
                     if self.transcript.as_ref().is_some_and(|path| {
                         path.with_file_name("task52-directory-failure.json")
@@ -8720,31 +8557,12 @@ mod registered_resume {
                 }
                 Command::HookParseFailure(_) => Ok(CommandResult::HookParseFailureRecorded),
                 Command::BindingEvent(_) => Ok(CommandResult::BindingEventRecorded { changed: 1 }),
-                // Scripted only for the hook inbox page tests: the v2 inbox and
-                // hook lazy delivery are advertised and one page is served.
-                Command::Capabilities => {
-                    if self.control("capabilities-failed.json") {
-                        return Err(ApiError::new(ErrorCode::ServiceBusy, "fixture read failed"));
-                    }
-                    let mut capabilities = Vec::new();
-                    if !self.control("legacy-continuity.json") {
-                        capabilities
-                            .push(crate::protocol::capabilities::SAME_SESSION_CONTINUITY_V1.into());
-                    }
-                    if self.control("continuity-key.json") {
-                        capabilities
-                            .push(crate::protocol::capabilities::SEAT_CONTINUITY_KEY_V1.into());
-                    }
-                    if self.control("inbox-v2.json") {
-                        capabilities.extend([
-                            crate::protocol::capabilities::INBOX_BATCH_V2.into(),
-                            crate::protocol::capabilities::LAZY_HOOK_DELIVERY.into(),
-                        ]);
-                    }
-                    Ok(CommandResult::Capabilities(
-                        crate::protocol::results::CapabilityList { capabilities },
-                    ))
-                }
+                // Scripted only for the hook inbox page tests: one page is served.
+                Command::Capabilities => Ok(CommandResult::Capabilities(
+                    crate::protocol::results::CapabilityList {
+                        capabilities: vec![],
+                    },
+                )),
                 Command::InboxBatchV2(query) if self.control("inbox-v2.json") => {
                     assert_eq!(
                         query.seat.as_ref().map(SeatId::as_str),
@@ -8759,6 +8577,7 @@ mod registered_resume {
                         .map_err(|_| crate::test_support::unserved("no scripted inbox page"))?;
                     Ok(CommandResult::InboxBatchV2(page))
                 }
+                Command::InboxBatchV2(_) => Ok(CommandResult::InboxBatchV2(empty())),
                 _ => Err(crate::test_support::unserved(
                     "unused registered fixture command",
                 )),
@@ -9312,50 +9131,6 @@ mod registered_resume {
         );
     }
     #[test]
-    fn same_session_continuity_legacy_daemon_keeps_startup_and_resume_working() {
-        for resume in [false, true] {
-            let f = Fixture::new(false);
-            write_fixture_json(&f.root.join("legacy-continuity.json"), &true).unwrap();
-            if !resume {
-                write_fixture_json(&f.root.join("enrollment-unowned.json"), &true).unwrap();
-            }
-            let outcome = f.run(
-                registration(),
-                &input(
-                    if resume {
-                        "SyntheticResume"
-                    } else {
-                        "SyntheticStart"
-                    },
-                    "top_level",
-                    Some("fourth-resume-session"),
-                ),
-            );
-            assert_eq!(outcome.diagnostic, None);
-            if resume {
-                assert_eq!(f.service.requests().len(), 1);
-                assert_eq!(f.service.requests()[0].source, "resume");
-            } else {
-                assert!(f.service.requests().is_empty());
-                assert_eq!(enrollment_counts(&f), (1, 1));
-            }
-        }
-    }
-
-    #[test]
-    fn same_session_continuity_legacy_daemon_does_not_bypass_a_held_target() {
-        let f = Fixture::new(false);
-        write_fixture_json(&f.root.join("legacy-continuity.json"), &true).unwrap();
-        let outcome = f.run(
-            registration(),
-            &input("SyntheticStart", "top_level", Some("fourth-resume-session")),
-        );
-        assert!(outcome.diagnostic.is_some());
-        assert!(f.service.requests().is_empty());
-        assert_eq!(enrollment_counts(&f), (0, 0));
-    }
-
-    #[test]
     fn same_session_continuity_no_match_keeps_ordinary_held_and_unowned_behavior() {
         for event in ["SyntheticStart", "SyntheticResume", "SyntheticTool"] {
             for unowned in [false, true] {
@@ -9506,21 +9281,16 @@ mod registered_resume {
     fn start_input() -> HookInput {
         input("SyntheticStart", "top_level", Some("fourth-resume-session"))
     }
-    fn enrolling_fixture(advertised: bool) -> Fixture {
+    fn enrolling_fixture() -> Fixture {
         let f = Fixture::new(false);
         write_fixture_json(&f.root.join("enrollment-unowned.json"), &true).unwrap();
         write_fixture_json(&f.root.join("enrollment-no-match.json"), &true).unwrap();
-        if advertised {
-            write_fixture_json(&f.root.join("continuity-key.json"), &true).unwrap();
-        }
         f
     }
 
-    // Kills: a key sent to a daemon that does not know the field, or one missing from any of the
-    // three commands the top-level event sends.
     #[test]
-    fn key_sent_only_when_advertised() {
-        let f = enrolling_fixture(true);
+    fn key_sent_on_enrolling_claims_resolve_and_checkin() {
+        let f = enrolling_fixture();
         let outcome = f.run_env(registration(), &start_input(), &keyed_herdr("clone-1"));
         assert_eq!(outcome.diagnostic, None);
         let sent = sent_keys(&f);
@@ -9532,20 +9302,13 @@ mod registered_resume {
             );
         }
         assert!(sent.iter().all(|(_, key)| key.is_some()), "{sent:?}");
-
-        let older = enrolling_fixture(false);
-        let outcome = older.run_env(registration(), &start_input(), &keyed_herdr("clone-1"));
-        assert_eq!(outcome.diagnostic, None);
-        let sent = sent_keys(&older);
-        assert!(!sent.is_empty());
-        assert!(sent.iter().all(|(_, key)| key.is_none()), "{sent:?}");
     }
 
     #[test]
     fn invalid_key_sends_nothing_and_prints_nothing_new() {
-        let plain = enrolling_fixture(true);
+        let plain = enrolling_fixture();
         let expected = plain.run_env(registration(), &start_input(), &herdr());
-        let f = enrolling_fixture(true);
+        let f = enrolling_fixture();
         let outcome = f.run_env(registration(), &start_input(), &keyed_herdr("has space"));
         assert_eq!(outcome.diagnostic, None);
         assert_eq!(
@@ -9561,7 +9324,6 @@ mod registered_resume {
     #[test]
     fn subagent_sends_nothing() {
         let f = Fixture::new(true);
-        write_fixture_json(&f.root.join("continuity-key.json"), &true).unwrap();
         let outcome = f.run_env(
             registration(),
             &input("SyntheticStart", "subagent", Some("fourth-resume-session")),
@@ -9584,7 +9346,6 @@ mod registered_resume {
     #[test]
     fn conflict_leaves_hook_successful_and_silent() {
         let f = Fixture::new(false);
-        write_fixture_json(&f.root.join("continuity-key.json"), &true).unwrap();
         write_fixture_json(&f.root.join("key-conflict.json"), &true).unwrap();
         for attempt in 1..=2 {
             let outcome = f.run_env(registration(), &start_input(), &keyed_herdr("clone-1"));
@@ -9610,7 +9371,7 @@ mod registered_resume {
     // Kills: a claimless refusal that reaches the model or goes on to a check-in.
     #[test]
     fn key_pending_on_enrollment_is_quiet_and_successful() {
-        let f = enrolling_fixture(true);
+        let f = enrolling_fixture();
         write_fixture_json(&f.root.join("key-pending.json"), &true).unwrap();
         let outcome = f.run_env(registration(), &start_input(), &keyed_herdr("clone-1"));
         assert!(
@@ -9630,7 +9391,6 @@ mod registered_resume {
     #[test]
     fn busy_keyed_claim_is_silent_and_never_enrolls() {
         let f = Fixture::new(false);
-        write_fixture_json(&f.root.join("continuity-key.json"), &true).unwrap();
         write_fixture_json(&f.root.join("key-busy.json"), &true).unwrap();
         let outcome = f.run_env(registration(), &start_input(), &keyed_herdr("clone-1"));
         assert!(
@@ -9648,7 +9408,6 @@ mod registered_resume {
     #[test]
     fn keyed_start_on_a_resolved_pane_claims_and_stays_silent_during_lag() {
         let f = Fixture::new(true);
-        write_fixture_json(&f.root.join("continuity-key.json"), &true).unwrap();
         write_fixture_json(&f.root.join("key-busy.json"), &true).unwrap();
         let outcome = f.run_env(registration(), &start_input(), &keyed_herdr("clone-1"));
         assert!(
@@ -9664,7 +9423,6 @@ mod registered_resume {
     #[test]
     fn keyed_start_on_a_current_mapping_takes_the_ordinary_check_in() {
         let f = Fixture::new(true);
-        write_fixture_json(&f.root.join("continuity-key.json"), &true).unwrap();
         write_fixture_json(&f.root.join("enrollment-no-match.json"), &true).unwrap();
         let outcome = f.run_env(registration(), &start_input(), &keyed_herdr("clone-1"));
         assert_eq!(outcome.diagnostic, None);
@@ -9679,7 +9437,6 @@ mod registered_resume {
         assert_eq!(claims(&f), before, "a steady keyed turn probed");
 
         let keyless = Fixture::new(true);
-        write_fixture_json(&keyless.root.join("continuity-key.json"), &true).unwrap();
         write_fixture_json(&keyless.root.join("enrollment-no-match.json"), &true).unwrap();
         keyless.run(registration(), &start_input());
         assert_eq!(
@@ -9687,65 +9444,6 @@ mod registered_resume {
             0,
             "a keyless start probed a resolved pane"
         );
-    }
-
-    // Kills: a failed read taken for "not advertised", which enrolls keyless and mints a second seat.
-    #[test]
-    fn failed_capability_read_ends_quiet_with_no_enrollment() {
-        let f = enrolling_fixture(true);
-        let failed = f.root.join("capabilities-failed.json");
-        write_fixture_json(&failed, &true).unwrap();
-        let outcome = f.run_env(registration(), &start_input(), &keyed_herdr("clone-1"));
-        assert!(
-            outcome.stdout.is_empty(),
-            "{}",
-            String::from_utf8_lossy(&outcome.stdout)
-        );
-        assert!(
-            outcome.diagnostic.as_deref().is_some_and(
-                |detail| detail.contains(crate::cli::site_capability::KEY_CAPABILITY_UNREAD)
-            ),
-            "{:?}",
-            outcome.diagnostic
-        );
-        assert_eq!(enrollment_counts(&f), (0, 0));
-        assert_no_enrollment_intents(&f);
-
-        std::fs::remove_file(&failed).unwrap();
-        let outcome = f.run_env(registration(), &start_input(), &keyed_herdr("clone-1"));
-        assert_eq!(outcome.diagnostic, None);
-        let sent = sent_keys(&f);
-        assert!(
-            sent.iter()
-                .any(|(kind, key)| *kind == "resolve" && key.as_deref() == Some("clone-1")),
-            "{sent:?}"
-        );
-    }
-
-    // Kills: the same fallback on the enroll-only route a start callback takes.
-    #[test]
-    fn failed_capability_read_on_enroll_only_start_ends_quiet() {
-        let r = task52_registration();
-        let f = unowned_fixture();
-        write_fixture_json(&f.root.join("continuity-key.json"), &true).unwrap();
-        let failed = f.root.join("capabilities-failed.json");
-        write_fixture_json(&failed, &true).unwrap();
-        let outcome = f.run_env(r, &hermes_cli_start("cli-a", 1), &keyed_herdr("clone-1"));
-        assert!(outcome.stdout.is_empty());
-        assert!(
-            outcome.diagnostic.as_deref().is_some_and(
-                |detail| detail.contains(crate::cli::site_capability::KEY_CAPABILITY_UNREAD)
-            ),
-            "{:?}",
-            outcome.diagnostic
-        );
-        assert_eq!(enrollment_counts(&f), (0, 0));
-        assert_no_enrollment_intents(&f);
-
-        std::fs::remove_file(&failed).unwrap();
-        let outcome = f.run_env(r, &hermes_cli_start("cli-a", 2), &keyed_herdr("clone-1"));
-        assert_eq!(outcome.diagnostic, None);
-        assert_eq!(sent_keys(&f), vec![("resolve", Some("clone-1".to_owned()))]);
     }
 
     #[test]
@@ -10268,7 +9966,6 @@ mod registered_resume {
             retry: Arc::new(HookDeadline(Instant::now() + TOOL_BUDGET)),
             turn_end: false,
             caller: Default::default(),
-            key_capability: Default::default(),
         };
         let ev = LifecycleEvent {
             auxiliary_session: false,
@@ -11727,8 +11424,11 @@ mod registered_resume {
                 | Command::SeatInspect(_)
                 | Command::ResolveSeat(_)
                 | Command::CheckIn(_)
+                | Command::ContinuityCheckIn(_)
                 | Command::Capabilities
                 | Command::AttentionDigest(_)
+                | Command::AttentionDigestDelivery(_)
+                | Command::InboxBatchV2(_)
                 | Command::Directory(_)
                 | Command::HotThreads(_)
         )));
@@ -12146,57 +11846,6 @@ fn restore_hold_hook_context_keeps_the_daemons_operator_guidance() {
     );
 }
 
-/// ht-dtx0 (TRUST-POLICY C1): a push-channel watch never sends a `same_session` claim to a
-/// daemon that does not advertise `seat.continuity_same_session_v1`. Kills: a watch claim that
-/// skips the capability gate the hooks keep.
-#[test]
-fn watch_continuity_sends_nothing_to_an_older_daemon() {
-    struct Legacy(std::sync::Mutex<Vec<Command>>);
-    impl LocalClient for Legacy {
-        fn call(&self, command: Command, _: &CallBudget) -> Result<CommandResult, ApiError> {
-            self.0.lock().unwrap().push(command);
-            Err(ApiError::new(ErrorCode::NotFound, "legacy test daemon"))
-        }
-        fn call_with_output(
-            &self,
-            command: Command,
-            _: &crate::protocol::output::OutputSpec,
-            budget: &CallBudget,
-        ) -> Result<CommandResult, ApiError> {
-            self.call(command, budget)
-        }
-    }
-    let (dir, _) = scratch_pane();
-    let context =
-        RuntimeContext::explicit(dir.join("state"), dir.join("herdr.sock"), None).unwrap();
-    let paths = NodePaths::resolve(&context.state_dir).unwrap();
-    let client = Legacy(std::sync::Mutex::new(Vec::new()));
-    let clock = clock();
-    assert!(!watch_continuity(
-        WatchContinuityTarget {
-            context: &context,
-            paths: &paths,
-            client: &client,
-            instance: crate::node::NodeUuid::from_bytes([7; 16]),
-            target: &HostTargetId::new("w1:p1"),
-            clock,
-        },
-        WatchContinuityClaim {
-            harness: crate::protocol::authority::Harness::Claude,
-            session: "sess-1",
-            caller: Default::default(),
-        },
-    ));
-    let sent = client.0.lock().unwrap();
-    assert!(
-        !sent
-            .iter()
-            .any(|command| matches!(command, Command::ContinuityCheckIn(_))),
-        "{sent:?}"
-    );
-    std::fs::remove_dir_all(dir).unwrap();
-}
-
 // -- two-family caller guard (ht-kqrt.11 F8, ht-kqrt.46 H1) --------------
 
 mod two_family_guard {
@@ -12343,11 +11992,9 @@ mod two_family_guard {
         );
     }
 
-    // Kills: a guard that falls back to the pane when the daemon cannot be asked, is too old
-    // to know the command (no request is sent), or answers with an error.
+    // Kills: a guard that falls back to the pane when the daemon cannot be asked or answers with an error.
     #[test]
-    fn unreachable_or_older_daemon_is_unverified() {
-        let older = CountingLocalClient::scripted(|_| panic!("sent"), DaemonVintage::Older);
+    fn unreachable_daemon_is_unverified() {
         let candidates = vec![
             crate::cli::caller_location::CallerLocator::pane("w1:p1"),
             crate::cli::caller_location::CallerLocator::Terminal {
@@ -12355,11 +12002,6 @@ mod two_family_guard {
                 id: "t3".into(),
             },
         ];
-        assert!(matches!(
-            verify(&older, &candidates, &budget()),
-            Guard::Refused(_)
-        ));
-        assert_eq!(older.total_calls(), 0);
         let failing = CountingLocalClient::scripted(
             |_| Err(ApiError::host_unavailable("down")),
             DaemonVintage::Current,
@@ -12487,10 +12129,7 @@ mod two_family_guard {
             match c {
                 Command::Capabilities => Ok(CommandResult::Capabilities(
                     crate::protocol::results::CapabilityList {
-                        capabilities: vec![
-                            crate::protocol::capabilities::LOCATE_CALLER_V1.to_owned(),
-                            crate::protocol::capabilities::TERMINAL_SITES_V1.to_owned(),
-                        ],
+                        capabilities: vec![],
                     },
                 )),
                 Command::LocateCaller(request) => Ok(CommandResult::Located(self.service.locate(
@@ -12903,13 +12542,9 @@ mod terminal_turn_edge {
     struct Daemon {
         core: String,
         reports: Mutex<Vec<TurnStateReport>>,
-        native_capability: bool,
     }
     impl LocalClient for Daemon {
         crate::default_output_local_client!();
-        fn supports_capability(&self, cap: &str, _: &CallBudget) -> bool {
-            cap != crate::protocol::capabilities::NATIVE_TURN_OBSERVATION || self.native_capability
-        }
         fn call(&self, command: Command, _: &CallBudget) -> Result<CommandResult, ApiError> {
             match command {
                 // Only a host-scoped lookup of `t3` finds the seat: a bare pane id, or the same
@@ -12987,7 +12622,6 @@ mod terminal_turn_edge {
         let daemon = Daemon {
             core: core.clone(),
             reports: Mutex::new(Vec::new()),
-            native_capability: true,
         };
         let mut target = HostTargetId::new("t3");
         let event = decoded();
@@ -13075,7 +12709,7 @@ mod terminal_turn_edge {
         );
     }
     #[test]
-    fn native_turn_report_omits_identity_for_older_peers() {
+    fn native_turn_report_carries_identity() {
         let dir = scratch_pane().0;
         let state = dir.join("state");
         std::fs::create_dir_all(&state).unwrap();
@@ -13088,47 +12722,43 @@ mod terminal_turn_edge {
             .unwrap();
         let args = args(&state);
         let runtime = hook_runtime_context(&args, &env.caller).unwrap();
-        for capable in [false, true] {
-            let daemon = Daemon {
-                core: core.clone(),
-                reports: Mutex::new(Vec::new()),
-                native_capability: capable,
-            };
-            let mut event = decoded();
-            event.metadata.native_turn_id =
-                Some(crate::protocol::ids::NativeTurnId::new("native-id"));
-            let mut t3 = HostTargetId::new("t3");
-            let test_clock = clock();
-            report_turn_edge_on(
-                &mut TurnEdgeTarget {
-                    client: &daemon,
-                    runtime: &runtime,
-                    instance: crate::node::NodeUuid::from_bytes([7; 16]),
-                    target: &mut t3,
-                },
-                HookCall {
-                    args: &args,
-                    env: &env,
-                    deadline: Instant::now() + Duration::from_secs(5),
-                    clock: &test_clock,
-                    ensure_executable: None,
-                },
-                &event,
-                TurnEdge::Busy,
-            )
-            .unwrap_or_else(|_| panic!("native turn report"));
-            let reports = daemon.reports.lock().unwrap();
-            assert_eq!(reports.len(), 1);
-            assert_eq!(reports[0].native_turn_id.is_some(), capable);
-            let wire = serde_json::to_value(&reports[0]).unwrap();
-            assert_eq!(wire.get("native_turn_id").is_some(), capable);
-        }
+        let daemon = Daemon {
+            core: core.clone(),
+            reports: Mutex::new(Vec::new()),
+        };
+        let mut event = decoded();
+        event.metadata.native_turn_id = Some(crate::protocol::ids::NativeTurnId::new("native-id"));
+        let mut t3 = HostTargetId::new("t3");
+        let test_clock = clock();
+        report_turn_edge_on(
+            &mut TurnEdgeTarget {
+                client: &daemon,
+                runtime: &runtime,
+                instance: crate::node::NodeUuid::from_bytes([7; 16]),
+                target: &mut t3,
+            },
+            HookCall {
+                args: &args,
+                env: &env,
+                deadline: Instant::now() + Duration::from_secs(5),
+                clock: &test_clock,
+                ensure_executable: None,
+            },
+            &event,
+            TurnEdge::Busy,
+        )
+        .unwrap_or_else(|_| panic!("native turn report"));
+        let reports = daemon.reports.lock().unwrap();
+        assert_eq!(reports.len(), 1);
+        assert!(reports[0].native_turn_id.is_some());
+        let wire = serde_json::to_value(&reports[0]).unwrap();
+        assert!(wire.get("native_turn_id").is_some());
         std::fs::remove_dir_all(dir).unwrap();
     }
 }
 
-/// ht-z41e.33: the auxiliary-session evidence of a hook event rides every claim built from it,
-/// only to a daemon that advertises `seat.auxiliary_session_v1`, and survives a journal replay.
+/// ht-z41e.33: the auxiliary-session evidence of a hook event rides every claim built from it
+/// and survives a journal replay.
 mod auxiliary_claim_gate {
     use crate::harness::bridge::{decode_request, prepare_event, tool_boundary_check_in};
     use crate::harness::context::{
@@ -13136,9 +12766,6 @@ mod auxiliary_claim_gate {
         SessionReference,
     };
     use crate::harness::{Capability, LifecycleEvent};
-    use crate::protocol::capabilities::{
-        ATTENTION_NOTICE_DELIVERY, BINDING_DIGEST, SEAT_AUXILIARY_SESSION_V1,
-    };
     use crate::protocol::commands::Command;
     use crate::protocol::results::{ApiError, CommandResult, ErrorCode};
     use crate::protocol::time::{CallBudget, MonoInstant};
@@ -13150,14 +12777,10 @@ mod auxiliary_claim_gate {
     /// Records every command and refuses each one, so a tool boundary fails open and still sends
     /// its CheckIn (the digest read failing keeps the offer).
     struct Probe {
-        capabilities: Vec<&'static str>,
         seen: Mutex<Vec<Command>>,
     }
     impl crate::ports::LocalClient for Probe {
         crate::default_output_local_client!();
-        fn supports_capability(&self, name: &str, _: &CallBudget) -> bool {
-            self.capabilities.contains(&name)
-        }
         fn call(&self, command: Command, _: &CallBudget) -> Result<CommandResult, ApiError> {
             self.seen.lock().unwrap().push(command);
             Err(ApiError::new(ErrorCode::Unauthorized, "probe"))
@@ -13211,7 +12834,7 @@ mod auxiliary_claim_gate {
     }
 
     /// Every claim the boundary sent: the digest query's and the CheckIn's.
-    fn boundary_claims(capabilities: Vec<&'static str>) -> Vec<(&'static str, bool)> {
+    fn boundary_claims() -> Vec<(&'static str, bool)> {
         let root = crate::test_support::scratch::temp_path_canonical(format!(
             "aux-gate-{}",
             uuid::Uuid::new_v4()
@@ -13224,7 +12847,6 @@ mod auxiliary_claim_gate {
         let contexts = journal(&root);
         contexts.install_reattached(context()).unwrap();
         let client = Probe {
-            capabilities,
             seen: Mutex::default(),
         };
         let _ = tool_boundary_check_in(
@@ -13250,22 +12872,9 @@ mod auxiliary_claim_gate {
             .collect()
     }
 
-    // Kills: copying the event's bit onto the tool-boundary claim without the capability gate (an
-    // older daemon refuses the unknown claim field), or dropping it from the digest claim only.
     #[test]
-    fn tool_boundary_claims_carry_the_bit_only_to_an_advertising_daemon() {
-        let base = vec![ATTENTION_NOTICE_DELIVERY, BINDING_DIGEST];
-        assert_eq!(
-            boundary_claims(base.clone()),
-            [("digest", false), ("check_in", false)],
-            "a daemon without the capability sees today's bytes"
-        );
-        let mut capable = base;
-        capable.push(SEAT_AUXILIARY_SESSION_V1);
-        assert_eq!(
-            boundary_claims(capable),
-            [("digest", true), ("check_in", true)]
-        );
+    fn tool_boundary_claims_carry_the_auxiliary_bit() {
+        assert_eq!(boundary_claims(), [("digest", true), ("check_in", true)]);
     }
 
     // Kills: the replay comparison resetting the bit, so a journaled request from an auxiliary

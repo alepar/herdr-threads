@@ -69,8 +69,8 @@ accepted limit); no new provenance or wire value.
 
 Amended 2026-11-01 for local plain launch onto a herdr-core (ht-kqrt.186): a second gate-only record, on
 `local_launch_gates`; the daemon allocates the seat with `managed_launch` provenance before the gate opens
-(the launch gate paragraph in H3, an accepted limit); no new provenance. New local capability
-`launch.local_gate_v1`; no peer wire change.
+(the launch gate paragraph in H3, an accepted limit); no new provenance or peer wire change
+(`launch.local_gate_v1` is guaranteed by `PROTOCOL_VERSION = 10`).
 
 Amended 2026-10-31 for persistently refused seats (ht-wp7n): a reconciliation pass records its marker past a
 transition refused on 3 consecutive finished passes unless that transition is an unresolve (`MarkUnresolved`,
@@ -247,7 +247,7 @@ explicitly, so that a weakness is a documented decision rather than a surprise.
 - **Origin**: the node that authored and signed a fact.
 - **Incarnation**: one generation of a node's log; a fork repair or restore starts a new one under the same key.
 
-Read-only `seat inspect --binding-details` (`seat.binding_details_v1`) exposes each listed open
+Read-only `seat inspect --binding-details` (guaranteed by `PROTOCOL_VERSION = 10`) exposes each listed open
 binding's id, native session, connected state and observation provenance together. These are
 canonical stored cooperative claims (A1–A3), not native attestation or proof that a session is
 ready for work. Consumers check the exact session's entry, never a sibling's presence or the
@@ -292,7 +292,7 @@ record who resolved the seat, so that state is the whole guard. The binding move
 no seat history, and reattachment still needs an agent presenting the key.
 
 **Continuity key (ht-ma6i.2).** A launcher presents a reserved key on `ContinuityCheckIn`, `ResolveSeat` and `CheckIn`
-(`continuity_key`, `seat.continuity_key_v1`). It is cooperative evidence, like a resumed session id: any same-uid process
+(`continuity_key`, guaranteed by `PROTOCOL_VERSION = 10`). It is cooperative evidence, like a resumed session id: any same-uid process
 could present it. The daemon judges it in the deciding transaction after the target and evidence guards, with one pure
 judge (`store::seats::key_verdict`) at all three entry points. "Lag" is a host whose first reconciliation pass of the
 current recovery epoch has not run. Only pane seats on a Herdr host: a key presented on another host kind is ignored, a
@@ -339,10 +339,8 @@ conflict row refuses them like any ordinary resolution, and a keyless hook there
 under its own domain.
 
 The client reads `HERDR_THREADS_CONTINUITY_KEY` through one helper (`caller_continuity_key`) and sends it only for a
-top-level, non-subagent caller of a daemon that advertises `seat.continuity_key_v1`; an invalid value is absent, with no
-diagnostic. A keyed caller whose capability read fails sends nothing keyless: a CLI resolve refuses with the retryable
-`ServiceBusy` before anything is sent or journaled, and a hook ends quietly with its kept intent untouched; the next call
-reads again. A hook presents it on its C1 claim, enrollment and check-in, and the watch on its claim. `ResolveSeat` presents
+top-level, non-subagent caller (`PROTOCOL_VERSION = 10` guarantees support); an invalid value is absent, with no
+diagnostic. A hook presents it on its C1 claim, enrollment and check-in, and the watch on its claim. `ResolveSeat` presents
 it only for the caller's own pane. The retained continuity intent stores the key, a replay presents it, and a changed key
 records a fresh intent. A hook answered with a key refusal (a conflict or `ContinuityKeyPending`) succeeds with no enrollment
 and shows the model nothing; the refusal goes to its stderr diagnostic and the next event presents the key again. A keyed
@@ -361,9 +359,7 @@ guards; neither permits a new native session to take an old seat except through 
 agent ids, `plugin_context:` sessions, human and `managed_launch` candidate bindings
 remain excluded. Claims and replay are cooperative, not process attestation. Existing
 resume operation digests stay compatible; `same_session` has a separate digest domain.
-Hooks send the new claim only when the daemon advertises
-`seat.continuity_same_session_v1`; an older daemon keeps its existing guarded startup
-and resume paths, with no fallback that treats an unsupported claim as continuity.
+`PROTOCOL_VERSION = 10` guarantees `same_session` support (`skew_guard` enforces exact protocol equality).
 On a transient non-resume attempt the hook retains the same durable intent for
 the next eligible event, reports pending recovery and never ordinary-enrolls.
 It does not spend the remaining callback in a retry loop; explicit resume keeps
@@ -373,8 +369,8 @@ harness evidence after check-in, under the existing shared callback deadline.
 **Watch claims (ht-dtx0).** A push-channel harness (today the Claude mod) runs `watch` inside the harness process
 for the session the mod serves. When the watch's pane maps to no seat it can register on, the watch submits that
 session's `same_session` claim once per run, through the same pane continuity journal as the hooks (a pending
-intent of the same session, such as a resume the daemon kept, is replayed under its operation key), and only when
-the daemon advertises `seat.continuity_same_session_v1`. The claim carries the harness process's fingerprint and
+intent of the same session, such as a resume the daemon kept, is replayed under its operation key), guaranteed by
+`PROTOCOL_VERSION = 10`. The claim carries the harness process's fingerprint and
 the session id the harness engine reports; every C1 guard above applies unchanged. A watch with no daemon reachable
 ensures one, as a lifecycle hook does (a live owner is never displaced).
 
@@ -878,8 +874,8 @@ records there are replay machinery, never its identity.
 | `cooperative_top_level` | bindings, receipts | The pane's top-level agent claimed the action through its hook-registered check-in. Prompted, not proven: a disobedient child is indistinguishable. |
 | `cooperative_inbox_display` | receipt action observation | The selected top-level agent's text `inbox` command fully wrote and flushed a bounded page before claiming that its listed complete messages were displayed. It is a cooperative output claim, not proof that the model consumed the text. The receipt retains the binding's observation provenance separately. JSON, machine, foreign-seat and other read commands do not make this claim. |
 | `cooperative_mod_channel` | mod channel registrations only (process-local) | The pane's top-level session of a harness whose adapter declares a push delivery channel (today Claude, opencode through its herdr-threads plugin, and pi through its native extension), through that harness's bundled herdr-threads mod's (or plugin's) `watch` child, opened a delivery channel for its own binding. Channels are held per binding: every connected top-level binding of such a harness on a seat may hold one, and its deliveries, closes, grace and stall cooldown are that binding's alone. The daemon decides the registration against A2 (seat resolved and not held; the claim's key of seat, a harness that declares a push delivery channel, native session and no agent id names an open, connected, top-level binding of that harness (whatever its observation provenance); no stall cooldown for that binding; `mod_delivery` on). A subagent claim, an unknown session or a disconnected binding holds no channel, and a binding that disconnects or ends loses its channel. It grants nothing but receiving that binding's deliveries and making `cooperative_mod_delivery` claims through that binding. Never on bindings or receipts. |
-| `cooperative_mod_delivery` | receipt action observation; lazy completion claim | The mod reported that a delivery path's predicate held (spec D6): for an ordinary message, that its full body entered the model's context through the mod (an answered tool result carrying the mod's context; an errored main tool result carrying it, once the model's next main request of the same turn began (a user reject at a permission dialog reaches the mod as the same errored result but ends the turn with no further request, so its context is never claimed); or, while idle, a `$.session.append` of its frame that resolved without `deny` (the mod then submits the content-free wake prompt `wake up` (Claude Code supplies the plugin attribution; older mod records use `herdr-threads: wake up`), which carries no item); the `$.prompt.submit` wording applies only to a predecessor record written by an older mod instance: a submit that resolved without `drop`; or, after a plugin reload disposed the instance whose submit was still in flight, a main turn whose prompt carries the mod's frame naming the id, or the completion of the turn that was open when the successor loaded (the engine does not report the disposed instance's submit outcome)); for a lazy row, that it was appended to the transcript (`$.session.append` resolved without `deny`). When the append of an ordinary message resolved with the id of the row the engine stored, the mod reports it (`watch ack --via append --row <id>`, only to a daemon advertising `mod.ack_row_v1`) and the receipt's ACK observation records it as `row`: the mod's report of the stored transcript row, which an operator can look up in the session's transcript. The daemon checks only its form (1-128 ASCII letters, digits, `-`, `_`; `via = append`), not the transcript; it is part of the same cooperative claim, with no new provenance value. An append result without a row id still settles, with no `row` (lazy completions store no per-row source, so no row either). For opencode the plugin is the mod: the delivery path is the append alone, a `client.session.prompt` with `noReply` and one synthetic text part carrying the frame, into the bound session whether it is idle or running a turn (a running turn's next model step reads it); the claim is made only after the call returned the stored message, whose id (`data.info.id`) the ACK carries as `row`; a failed append, or one that returned no stored id, claims nothing. A waking item appended into a running turn sets a wake-pending mark that only a model step whose message list held the append clears (its assistant message names the append, or a later user message, as `parentID`; a step created after the append from a list read before it does not); if the session goes idle with the mark set (the turn ended on its final text, an interrupt or a rejected permission), the plugin submits the content-free wake `herdr-threads: wake up` with `client.session.promptAsync`, which carries no item, so the claimed item gets a turn. Receipt readers see `row` with the rest of the ACK observation, as they see its native session. The ACK is decided against the channel's own binding (the one the claim's key names) and the receipt records that binding as its ACK binding; the seat's receipt still settles once, so a second binding's ACK of the same id is `already_settled`. A cooperative delivery claim, not proof that the model read it. The receipt keeps the binding's observation provenance separately. A truncated item never carries it. |
-| `cooperative_hook_delivery` | receipt action observation; lazy completion claim | The top-level hook of a harness whose adapter declares hook-pull delivery reported that it found the id's frame header at the start of a line of a hook-injected step it decoded from the session's transcript, after a `DeliveryPull` showed the id (spec delivery-policy DP5/DP6). The daemon decides it against A2 and additionally requires that it recorded the id as offered to that binding (the connected top-level binding the claim's key names, at its binding generation) by a `DeliveryPull` (process-local offered ledger). A cooperative delivery claim, not proof that the model read it. The receipt keeps the binding's observation provenance separately. A truncated item never carries it. |
+| `cooperative_mod_delivery` | receipt action observation; lazy completion claim | The mod reported that a delivery path's predicate held (spec D6): for an ordinary message, that its full body entered the model's context through the mod (an answered tool result carrying the mod's context; an errored main tool result carrying it, once the model's next main request of the same turn began (a user reject at a permission dialog reaches the mod as the same errored result but ends the turn with no further request, so its context is never claimed); or, while idle, a `$.session.append` of its frame that resolved without `deny` (the mod then submits the content-free wake prompt `wake up` (Claude Code supplies the plugin attribution; older mod records use `herdr-threads: wake up`), which carries no item); the `$.prompt.submit` wording applies only to a predecessor record written by an older mod instance: a submit that resolved without `drop`; or, after a plugin reload disposed the instance whose submit was still in flight, a main turn whose prompt carries the mod's frame naming the id, or the completion of the turn that was open when the successor loaded (the engine does not report the disposed instance's submit outcome)); for a lazy row, that it was appended to the transcript (`$.session.append` resolved without `deny`). When the append of an ordinary message resolved with the id of the row the engine stored, the mod reports it (`watch ack --via append --row <id>`) and the receipt's ACK observation records it as `row`: the mod's report of the stored transcript row, which an operator can look up in the session's transcript. The daemon checks only its form (1-128 ASCII letters, digits, `-`, `_`; `via = append`), not the transcript; it is part of the same cooperative claim, with no new provenance value. An append result without a row id still settles, with no `row` (lazy completions store no per-row source, so no row either). For opencode the plugin is the mod: the delivery path is the append alone, a `client.session.prompt` with `noReply` and one synthetic text part carrying the frame, into the bound session whether it is idle or running a turn (a running turn's next model step reads it); the claim is made only after the call returned the stored message, whose id (`data.info.id`) the ACK carries as `row`; a failed append, or one that returned no stored id, claims nothing. A waking item appended into a running turn sets a wake-pending mark that only a model step whose message list held the append clears (its assistant message names the append, or a later user message, as `parentID`; a step created after the append from a list read before it does not); if the session goes idle with the mark set (the turn ended on its final text, an interrupt or a rejected permission), the plugin submits the content-free wake `herdr-threads: wake up` with `client.session.promptAsync`, which carries no item, so the claimed item gets a turn. Receipt readers see `row` with the rest of the ACK observation, as they see its native session. The ACK is decided against the channel's own binding (the one the claim's key names) and the receipt records that binding as its ACK binding; the seat's receipt still settles once, so a second binding's ACK of the same id is `already_settled`. A cooperative delivery claim, not proof that the model read it. The receipt keeps the binding's observation provenance separately. A truncated item never carries it. |
+| `cooperative_hook_delivery` | receipt action observation; lazy completion claim | The top-level hook of a harness whose adapter declares hook-pull delivery reported that it found the id's frame header at the start of a line of a hook-injected step it decoded from the session's transcript, after a `DeliveryPullV2` showed the id (spec delivery-policy DP5/DP6). The daemon decides it against A2 and additionally requires that it recorded the id as offered to that binding (the connected top-level binding the claim's key names, at its binding generation) by a `DeliveryPullV2` (process-local offered ledger). A cooperative delivery claim, not proof that the model read it. The receipt keeps the binding's observation provenance separately. A truncated item never carries it. |
 | `cooperative_hook_context` | receipt action observation and lazy completion claim | A top-level standard native hook **of a harness whose adapter declares no hook-pull delivery** wrote and flushed output whose context carried the message's complete body, and the adapter reported that the output carries context (A8). Claimed by `CompleteInboxDelivery.via = hook_context`; its exact receipt candidates, source and original caller claim are frozen into the accountable payload digest. Receipt observations preserve binding provenance separately. Lazy rows store no per-row source. Not proof that the harness ingested it or the model read it. A prefix never carries it. The daemon refuses this claim from a hook-pull binding. |
 | `operator_human` | bindings, receipts | A person declared this pane human with `ht human me init` and acted from it. Best effort: refused where the system sees evidence of an agent, and always from an agent session, `--operator` included (A4). |
 | `cooperative_continuity` | seat rebinds only | The seat was reattached because the same native harness session id matched (C1). Never on receipts. |
@@ -1302,8 +1298,8 @@ model open work, and summary closure never changes receipt state or installs glo
 - *Wake, hc terminal seats (H1g, ht-kqrt.48)*: a herdr-core terminal seat has no composer wake until herdr-core
   offers an upstream way to type into a terminal (`HcHost` is `wake: None`; `safe_wake_target` is `None`). Its
   caller site is `HC_TERMINAL_ID` with `HC_TERMINAL_SOCKET` (the core's socket is the claim host and the host
-  locator a request carries, the terminal id its target), sent only to a daemon that advertises
-  `seat.terminal_sites_v1` (M13 otherwise). It enrolls through its hooks and sends, reads, ACKs and accepts like
+  locator a request carries, the terminal id its target), guaranteed by `PROTOCOL_VERSION = 10`
+  (`skew_guard` enforces exact protocol equality). It enrolls through its hooks and sends, reads, ACKs and accepts like
   any seat; items reach it in-turn (hooks) or through a live mod channel, which the mod's watch child keeps with
   `HC_TERMINAL_ID`/`HC_TERMINAL_SOCKET` forwarded and never stopping on `no_pane`. A sender whose ACK request or
   p0 send names such a seat without a live channel gets `wake=no_wake` once per (sender, seat) episode
@@ -1622,7 +1618,7 @@ and wake are unchanged.
 | native hook context receipt completion | an exact connected registered top-level standard-hook agent binding, for existing addressed ordinary agent receipts (including retained work after leave and explicit invitee receipts), after complete context output was written and flushed; never a subagent or hook-pull claim; no membership acceptance |
 | open a mod delivery channel (`watch`) | the pane's top-level session of a push-channel harness through its mod, for its own connected top-level binding (the claim's native session); several bindings of one seat each hold their own; recorded as `cooperative_mod_channel`; it grants no other row |
 | mod delivery ACK (`watch ack`) | the connected top-level binding of a push-channel harness that holds a live channel (grace included), the one the claim's key names; the daemon decides each id again before settlement and refuses unknown, unaddressed and truncated ids |
-| hook-pull delivery (`DeliveryPull`, `DeliveryConfirm`) | the connected top-level binding of a hook-pull harness that the claim's key (seat, harness, native session) names, from any of its top-level hooks (including `Stop`); settlement only for ids the daemon offered to that binding; the daemon decides each id against A2 again; recorded as `cooperative_hook_delivery` |
+| hook-pull delivery (`DeliveryPullV2`, `DeliveryConfirm`) | the connected top-level binding of a hook-pull harness that the claim's key (seat, harness, native session) names, from any of its top-level hooks (including `Stop`); settlement only for ids the daemon offered to that binding; the daemon decides each id against A2 again; recorded as `cooperative_hook_delivery` |
 | set the nudge threshold (`SetNudgeThreshold`; legacy `wake-on [nudge\|all]` = threshold 0 \| -1) | a connected top-level binding of the seat (cooperative; changes wake eligibility only, never receipts or authority) |
 | read seat config (`GetSeatConfig`) | any caller, subagents included (the read carries no claim), for any local seat; a remote seat is refused (node-local) |
 | set or unset an agent-tier seat config key (`SetSeatConfig`/`UnsetSeatConfig`, tier `agent`; today `nudge_threshold`) | a connected top-level, non-read-only binding of the seat, for its own seat only (`cooperative_top_level`), decided exactly as `SetNudgeThreshold` (same permit, cooperative payload hash and wake re-judgement); never a subagent, a read-only binding (`HERDR_THREADS_SEAT_READONLY`) or another seat; an agent-tier write of a human-tier key is refused naming `ht human config seat set` |
@@ -1721,8 +1717,8 @@ Explicit human/operator invitation semantics remain separate and unchanged.
 **Automatic pair reservation.** `EnsureDirectThread` resolves one immutable canonical channel for
 exactly the caller and recipient seats, under the caller's ordinary `cooperative_top_level` or
 `operator_human` claim and the A2 deciding transaction. Initial creation joins both reserved seats in that
-one transaction and records no invitation (the user's explicit decision D7, advertised as
-`direct.auto_join_v1`): a pair is a reserved two-seat channel, so the consent an invitation would collect is
+one transaction and records no invitation (the user's explicit decision D7, always-on in `PROTOCOL_VERSION = 10`):
+a pair is a reserved two-seat channel, so the consent an invitation would collect is
 given by pair creation itself. The peer's membership interval starts at its own join event, and a creation
 policy is validated for shape and otherwise ignored. A pair seat with no cursor for the pair starts at the
 thread head as of that join (the auto-joined pair floor), not at its first session's head, so its first
@@ -1745,8 +1741,8 @@ canonical selection at the original keyed decision; replay never refreshes the
 policy or deadline, and local copies remain hints. Historical NULL confirmation is
 presented as effective RequireAck while preserving its original deadline and NULL
 inviter. Existing episodes and historical absent-policy creation remain unchanged.
-The additive `direct_threads.ensure_creation_policy_v1`
-capability admits an explicit frozen initial Lazy or RequireAck policy and optional
+Historical `EnsureDirectThread` creation policy (`direct_threads.ensure_creation_policy_v1`,
+guaranteed by `PROTOCOL_VERSION = 10`) admits an explicit frozen initial Lazy or RequireAck policy and optional
 positive duration. Only creation of a new pair applies it; existing pending or joined
 participation keeps its original policy, inviter and deadline, and left/rejected
 participation still requires explicit repair. Modern direct sends and automatic
@@ -1816,12 +1812,8 @@ running sparse deadline using the earliest canonical availability recorded befor
 and before retirement; stored running deadlines and terminal receipt provenance are preserved.
 Previously dormant obligations derive their deadline from immutable send time and duration.
 
-Modern clients require `messages.send_time_receipts_v1` before a new ACK-required send;
-absent or refused discovery fails explicitly without a legacy fallback. Sends without explicit ACK recipients are exempt.
-Accepted mixed-version limit: ordinary CLI and service clients cannot prove that the canonical
-recipient audience is entirely human-waived, so an ordinary send that can create an agent
-obligation conservatively requires the capability, even when its eventual audience is all human.
-The sender's human harness never implies a recipient waiver. Completed retained compound
+`PROTOCOL_VERSION = 10` guarantees `messages.send_time_receipts_v1` (`skew_guard` enforces exact protocol equality).
+Sends without explicit ACK recipients are exempt. Completed retained compound
 results and service journal records remain inspectable unchanged without new send effects.
 Public ordinary CLI operation-status reads require a verified scope unavailable on that wire path,
 so the client cannot recover an exact pending key's committed outcome through that command.
@@ -1846,7 +1838,7 @@ its audience is the members at the rejection decision plus the rejecting seat, n
 Only the exact native warning backed by the retained rejection record is classified this way.
 Historical info rejection events remain unchanged on replay. Rejection notices are passive for every
 recipient: they create no wake, poke, receipt or ACK obligation. A committed check-in, or a
-hook-pull harness's `DeliveryPull` page or a capable Watch presentation page, settles only the
+hook-pull harness's `DeliveryPullV2` page or a capable Watch presentation page, settles only the
 bounded prefix of attributed events it carries to the exact checking-in or pulling binding:
 the notice frontier and warning offer frontier are kept per binding, so another session's
 check-in or lifecycle start neither settles nor resets them, and a binding's digest token names
@@ -1999,7 +1991,7 @@ and confer no receipt, ACK or wake authority; a bookkeeping failure still leaves
 A top-level agent's text `accept` (and `accept-required`) output is that same default text inbox
 display, thread-scoped (ht-br0): after the accept result was written and flushed (with a live mod channel,
 only after the channel grace below has run out), it reads one `InboxBatchV2` page of the caller's own stream restricted to the
-accepted thread's unread delivery rows of every priority (`InboxQuery.thread`, `inbox.thread_scope_v1`; no ordinary, receipt,
+accepted thread's unread delivery rows of every priority (`InboxQuery.thread`, guaranteed by `PROTOCOL_VERSION = 10`; no ordinary, receipt,
 invitation or warning row). The thread scope only narrows the unchanged lazy eligibility (the binding's own
 cursor/scope branch and the top-level legacy-pending branch); it never admits a row the unscoped text inbox
 would not show that binding. It narrows it further to rows below the binding's first ordinary walk stop in
@@ -2064,18 +2056,16 @@ is woken for its own rows its nudge threshold admits (wake eligibility only, abo
 presents (marker advanced, or a lifecycle check-in) and no mod channel is live, it reads one bounded
 read-only v2 inbox page and places only complete items in the bytes its ordinary context leaves under the
 context bound. After its stdout was written and flushed, and the adapter reported that the output carries
-context, it submits exactly the lazy IDs shown whole and, with `hook.context_receipts_v1`, exact
+context, it submits exactly the lazy IDs shown whole and exact
 existing receipt candidates in a separate optional list with `CompleteInboxDelivery` under the registered
 execution's canonical claim and the `cooperative_hook_context` claim (`via: hook_context`). The daemon
 decides it under the same checks as inbox completion (A2). The claim is that the hook emitted the body as
 context, not that the harness ingested it or the model read it. Complete receipt candidates settle
 through the common canonical receipt writer with `cooperative_hook_context` action provenance;
 ordinary sends without receipt obligations create none. Receipt-only completion is valid; lazy IDs
-are never synthesized. Empty/omitted receipt lists retain the historical lazy-only behavior. Older
-daemons receive no unsupported extension. A hook that ran inside the
+are never synthesized. Empty/omitted receipt lists retain the historical lazy-only behavior. A hook that ran inside the
 occupant's turn (a tool boundary, or a turn start that checks in the same way; never a lifecycle check-in,
-after which the session may sit idle) marks its cursor advance `in_turn` (ht-705, only to a daemon
-advertising `inbox.in_turn_offer_v1`) and names the invitations it showed: the daemon then records in
+after which the session may sit idle) marks its cursor advance `in_turn` (ht-705, guaranteed in `PROTOCOL_VERSION = 10`) and names the invitations it showed: the daemon then records in
 `in_turn_offer`, for the displaying top-level binding, each displayed message whose seat receipt is still
 pending and each named invitation still pending for the seat. That record is wake eligibility only, and
 it is per binding (delivery contract rule 4: served in-turn, so no idle wake is owed to that binding):
@@ -3457,12 +3447,12 @@ These are decisions, not bugs. Each is safe to rely on only as stated.
   lifecycle check-in reconnects it. Nothing is lost: the reconnect re-seeds the view from the binding's own
   cursors and display marks, so it is offered exactly the rows it has not displayed.
 - **A 1:1 pair joins both seats without an invitation.** Pair creation is the consent an invitation would
-  collect (D7, `direct.auto_join_v1`; A5 "Automatic pair reservation"): the peer seat is joined in the creating
+  collect (D7, always-on in `PROTOCOL_VERSION = 10`; A5 "Automatic pair reservation"): the peer seat is joined in the creating
   transaction, and its first session is offered the opener and every later send. Explicit leave still applies.
   A pair created before the upgrade with a pending invitation keeps it.
 - **Hook turn state is cooperative and in memory (N2-turn).** The daemon records busy/idle per top-level binding
-  from the harness's own hooks (`HarnessAdapter::turn_state_edge`, reported by `Command::TurnState`, gated by
-  `turn_state.edge_v1`): a turn start is busy; a `Stop` that ended the turn, a Claude `StopFailure`, or a stale busy
+  from the harness's own hooks (`HarnessAdapter::turn_state_edge`, reported by `Command::TurnState`, guaranteed by
+  `PROTOCOL_VERSION = 10`): a turn start is busy; a `Stop` that ended the turn, a Claude `StopFailure`, or a stale busy
   cleared by the screen (`ScreenIdle`, only for a binding recorded busy, only after 60 s of busy and two
   `screen_turn_running == Some(false)` reads at least 5 s apart) is idle. A `Stop` the daemon answered with a
   continuation (`TurnEndDue` due) leaves the binding busy. A binding the daemon has not heard from since it started
@@ -3808,7 +3798,7 @@ Two of them bear on this policy:
 
 - **D7 pair auto-join.** A 1:1 pair is a reserved two-seat channel, so its creation joins both seats with no
   invitation; the consent an invitation would collect is given by pair creation itself (A5 "Automatic pair
-  reservation", `direct.auto_join_v1`). It also fixes the mismatch between the docs, which described pairs as
+  reservation", always-on in `PROTOCOL_VERSION = 10`). It also fixes the mismatch between the docs, which described pairs as
   automatic, and the behaviour, where the peer had to `accept`.
 - **Per-session views exist only while connected** (ht-yha.44, ht-yha.54, ht-yha.57; user decision at
   ht-yha.57). Every disconnect, process exit included, drops the binding's view and its next connected
@@ -3876,7 +3866,7 @@ nested in bootstrap status; an inspection-aware client is required to present th
 new records. Guards are never stripped to fabricate older-client compatibility. No heuristic PID or topology
 snapshot proves quiescence, and recovery never kills an unowned process.
 
-A V3 automatic bootstrap (plan version 3, `handoff.automatic_target_v1`) freezes a
+A V3 automatic bootstrap (plan version 3, guaranteed by `PROTOCOL_VERSION = 10`) freezes a
 placement and records its creation as a `CreatedTarget` instead of a Herdr tab. Its
 namespace endpoint is the target core's socket, so a caller in a Herdr pane or a named
 seat may hand off into a core and its claim host need not equal that endpoint; its
@@ -4315,9 +4305,8 @@ not recreate a sibling-settled receipt or change native attention. The subsequen
 canonical pull decides whether content is pending or passive and whether this
 binding's own cursor still needs it.
 
-Watch presentation mode is an explicit per-channel election, advertised by
-mod.watch_presentation_v2 together with the existing generic presentation and
-binding-cursor capabilities. Absent/false election keeps the historical Watch
+Watch presentation mode is an explicit per-channel election (always supported in
+`PROTOCOL_VERSION = 10`). Absent/false election keeps the historical Watch
 wire and aggregate view; only capable Live owners receive presentation leases.
 Worker and direct-producer sends compare their captured channel id and immutable
 mode under the same registry lock as final enqueue and any existing active-push
@@ -4416,9 +4405,8 @@ persists the side chat's rollout (ht-z41e.43) gives its hook events a path inste
 The Codex adapter reports (1) a null `transcript_path` on a top-level SessionStart, UserPromptSubmit, PreToolUse
 or Stop event, or (2) a SessionStart `source: fork` whose `transcript_path` is a non-empty absolute path of a
 regular file (no symlink) whose rollout first line has `/payload/thread_source == "tui_side_chat"`, as
-neutral auxiliary-session evidence on the check-in claim (`CallerClaim.auxiliary_session`, sent only to a daemon
-advertising `seat.auxiliary_session_v1`; an older daemon never sees it and loses queue routing for that session,
-nothing else). Cooperative evidence like the rest of the claim, it is persisted as the binding row's sticky
+neutral auxiliary-session evidence on the check-in claim (`CallerClaim.auxiliary_session`, guaranteed by
+`PROTOCOL_VERSION = 10`). Cooperative evidence like the rest of the claim, it is persisted as the binding row's sticky
 `auxiliary_session` bit (node migration 22, default 0, scoped to the row so a new binding starts at 0, never
 cleared by a later non-null event) and nothing else: it never sets `concurrent_session`, which stays set only by
 SessionStart `source: fork` ("Independent lifecycle forks (ht-i9a7)" is unchanged), and liveness, dormant-target
@@ -4642,7 +4630,7 @@ queue-admission baseline. Existing current-Started/mismatched-End protection and
 the accepted delayed-ID observation limit remain.
 ## Deferred canonical notice presentation (2026-11-15, ht-jr1g.5)
 
-An explicitly elected manual Watch consumer (`delivery.presentation_deferred_notice_v1`) may buffer
+An explicitly elected manual Watch consumer (supported in `PROTOCOL_VERSION = 10`) may buffer
 an emitted page without declaring its notices presented. The daemon freezes each Notice's complete
 canonical WarningRef and positive projection ordinal in the existing private context_key string,
 versioned `dn1:<sequence>:<event_seq>:<ordinal>` (at most 65 ASCII bytes). Malformed or unknown tags,

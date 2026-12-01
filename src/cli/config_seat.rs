@@ -10,13 +10,11 @@
 use super::{
     RunError,
     commands::{CliAction, ConfigSeatAction, CooperativeSelection, ParsedCli},
-    site_capability::require_site_capability,
 };
 use crate::daemon::paths::NodePaths;
 use crate::harness::context::Role;
 use crate::ports::LocalClient;
 use crate::protocol::{
-    capabilities::SEAT_CONFIG_V1,
     commands::{Command, GetSeatConfig, SetSeatConfig, UnsetSeatConfig},
     ids::OperationId,
     output::OutputFormat,
@@ -25,9 +23,6 @@ use crate::protocol::{
     time::Clock,
 };
 use std::io::Write;
-
-/// The daemon does not advertise `seat.config_v1` (54 bytes).
-pub const SEAT_CONFIG_REFUSAL: &str = "herdr-threads: daemon predates seat config; restart it";
 
 /// `config seat get` with no `--seat` and no caller seat (62 bytes).
 pub const GET_NEEDS_SEAT: &str = "herdr-threads: config seat get needs --seat S (no caller seat)";
@@ -132,7 +127,6 @@ pub(crate) fn run<C: LocalClient + ?Sized, W: Write>(
                 .clone()
                 .or_else(caller_seat)
                 .ok_or_else(|| super::invalid_request(GET_NEEDS_SEAT))?;
-            gate(client, &budget)?;
             Command::GetSeatConfig(GetSeatConfig {
                 seat,
                 key: key.clone(),
@@ -145,7 +139,6 @@ pub(crate) fn run<C: LocalClient + ?Sized, W: Write>(
                     .cloned()
                     .or_else(caller_seat)
                     .ok_or_else(|| super::invalid_request(HUMAN_NEEDS_SEAT))?;
-                gate(client, &budget)?;
                 (Some(seat), None)
             } else {
                 let selection = selection.ok_or_else(|| {
@@ -154,7 +147,6 @@ pub(crate) fn run<C: LocalClient + ?Sized, W: Write>(
                 if selection.role != Role::TopLevel {
                     return Err(super::unsupported(SUBAGENT_REFUSAL));
                 }
-                gate(client, &budget)?;
                 let claim = super::wake_on::current_claim(
                     selection, paths, instance, host, client, parsed, clock,
                 )?;
@@ -213,15 +205,6 @@ pub(crate) fn run<C: LocalClient + ?Sized, W: Write>(
     writer.write_all(&bytes)?;
     writer.flush()?;
     Ok(())
-}
-
-/// Refuse before anything is sent when the daemon lacks `seat.config_v1`.
-fn gate<C: LocalClient + ?Sized>(
-    client: &C,
-    budget: &crate::protocol::time::CallBudget,
-) -> Result<(), RunError> {
-    require_site_capability(client, SEAT_CONFIG_V1, SEAT_CONFIG_REFUSAL, budget)
-        .map_err(RunError::Api)
 }
 
 #[cfg(test)]

@@ -14,7 +14,6 @@
 use crate::ports::LocalClient;
 use crate::protocol::{
     authority::CallerClaim,
-    capabilities::WAKE_STATUS_V1,
     commands::{Command, WakeStatusQuery},
     ids::{MessageId, SeatId},
     results::{CommandResult, SeatWakeStatus, WakeBlock},
@@ -44,9 +43,7 @@ pub(crate) fn show<C: LocalClient + ?Sized>(
     message: Option<MessageId>,
     err: &mut dyn Write,
 ) {
-    if (seats.is_empty() && message.is_none())
-        || !client.supports_capability(WAKE_STATUS_V1, budget)
-    {
+    if seats.is_empty() && message.is_none() {
         return;
     }
     let query = WakeStatusQuery {

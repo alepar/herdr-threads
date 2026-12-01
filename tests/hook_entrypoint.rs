@@ -394,8 +394,10 @@ impl Counting {
         }
     }
     fn withhold_capabilities(&self, command: &Command) {
-        if matches!(command, Command::Capabilities)
-            && self.mode.load(Ordering::SeqCst) == WITHHOLD_CAPABILITIES
+        if matches!(
+            command,
+            Command::Capabilities | Command::HookParseFailure(_)
+        ) && self.mode.load(Ordering::SeqCst) == WITHHOLD_CAPABILITIES
         {
             self.withheld_capabilities.fetch_add(1, Ordering::SeqCst);
             self.withheld_capabilities_started

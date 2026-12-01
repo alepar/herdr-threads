@@ -510,7 +510,7 @@ impl World {
             ids::SeatId,
             pagination::PageRequest,
         };
-        self.daemon_call(Command::InboxBatch(InboxQuery {
+        self.daemon_call(Command::InboxBatchV2(InboxQuery {
             pushed: false,
             thread: None,
             claim: None,
@@ -3191,7 +3191,8 @@ fn inbox_first_useful_page_skips_historical_work() {
     // Historical only (no pending mail yet): the display reaches empty. It
     // reads without ACKing anything, so the history below is unchanged.
     inbox_first_useful_page_historical_only_reaches_empty(&fx, &proxy);
-    for v1 in [true, false] {
+    {
+        let v1 = false;
         let mark = select_reader(&proxy, v1);
         let (db, sent) = add_pending_sent(&fx, v1);
         let sent = sent.as_str();
@@ -3248,7 +3249,8 @@ fn inbox_first_useful_page_historical_only_reaches_empty(
     fx: &Fixture,
     proxy: &useful_page_proxy::Proxy,
 ) {
-    for v1 in [true, false] {
+    {
+        let v1 = false;
         let mark = select_reader(proxy, v1);
         let out = fx
             .world
@@ -3276,7 +3278,8 @@ fn inbox_first_useful_page_scan_cap_preserves_pending_and_exact_continuation() {
     // Only the v2 reader: a real require-ACK receipt is a manifest-sourced candidate that the v1
     // reader orders ahead of the physical history (its body is on the first page), so the bounded
     // scan has nothing to cap there. A lazy delivery row sits behind the history in v2.
-    for v1 in [false] {
+    {
+        let v1 = false;
         let mark = select_reader(&proxy, v1);
         let (db, sent) = add_pending_sent(&fx, v1);
         let sent = sent.as_str();
@@ -3365,7 +3368,8 @@ fn inbox_first_useful_page_v2_sparse_settled_history() {
             },
         ))
         .expect("advance B's cursors over the displayed history");
-    for (pass, v1) in [false, true].into_iter().enumerate() {
+    {
+        let (pass, v1) = (0usize, false);
         let mark = select_reader(&proxy, v1);
         let sent = fx.send_as_a(
             "SPARSE USEFUL BODY",

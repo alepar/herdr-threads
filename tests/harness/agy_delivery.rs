@@ -14,10 +14,10 @@ use crate::{
     },
     protocol::{
         authority::{CallerRole, Harness},
-        delivery::{DeliveryConfirmItem, DeliveryConfirmReport, DeliveryPage},
         delivery::{
-            DeliveryPresentationConfirmationReplyV2, PresentationItemV2,
-            PresentationRenderSelection,
+            DeliveryConfirmItem, DeliveryConfirmReport, DeliveryPageV2,
+            DeliveryPresentationConfirmationReplyV2, DeliveryPullReplyV2, PresentationItemV2,
+            PresentationRenderRequest, PresentationRenderSelection,
         },
         ids::{ExecutionId, HostTargetId, NativeSessionId, SeatId},
         results::{ApiError, ErrorCode},
@@ -325,14 +325,12 @@ fn unparseable_missing_and_non_file_transcripts_find_nothing() {
 struct Fake {
     replies: RefCell<VecDeque<Result<CommandResult, ApiError>>>,
     calls: RefCell<Vec<Command>>,
-    modern: bool,
 }
 impl Fake {
     fn with(replies: Vec<Result<CommandResult, ApiError>>) -> Self {
         Self {
             replies: RefCell::new(replies.into()),
             calls: RefCell::default(),
-            modern: false,
         }
     }
     fn calls(&self) -> Vec<Command> {
@@ -351,33 +349,98 @@ impl Fake {
     }
 }
 impl HookStepDaemon for Fake {
-    fn supports_capability(&self, name: &str) -> bool {
-        self.modern && name == PRESENTATION_V2
-    }
-
     fn call(&self, command: Command) -> Result<CommandResult, ApiError> {
-        self.calls.borrow_mut().push(command);
-        self.replies.borrow_mut().pop_front().unwrap_or_else(|| {
+        let mut reply = self.replies.borrow_mut().pop_front().unwrap_or_else(|| {
             Err(ApiError::new(
                 ErrorCode::InvalidRequest,
                 "no scripted reply",
             ))
-        })
+        });
+        if let (
+            Command::DeliveryPullV2(pull),
+            Ok(CommandResult::DeliveryPulledV2(DeliveryPullReplyV2::Page(page))),
+        ) = (&command, &mut reply)
+            && page.output_bytes == 0
+            && !page.items.is_empty()
+            && let PresentationRenderRequest::Hook {
+                confirmable_selector,
+                passive_selector,
+            } = pull.render
+        {
+            let selector = if page.offered.is_empty() {
+                passive_selector
+            } else {
+                confirmable_selector
+            };
+            page.render = PresentationRenderSelection::Hook { selector };
+            if let Some(step) = InjectionStep::from_presentation_selector(selector) {
+                page.output_bytes = step.encode_presentation(&page.text).unwrap().len() as u32;
+            }
+        }
+        self.calls.borrow_mut().push(command);
+        reply
     }
 }
-fn page(ids: &[&str], text: &str, version: u64) -> Result<CommandResult, ApiError> {
-    Ok(CommandResult::DeliveryPulled(DeliveryPullReply::Page(
-        DeliveryPage {
+fn hook_message_item(id: &str, truncated: bool) -> PresentationItemV2 {
+    PresentationItemV2::Message {
+        id: MessageId::new(id),
+        lazy: false,
+        content: crate::protocol::watch::WatchMessage {
+            sender_label: None,
+            deadline_at: None,
+            priority: None,
+            thread: crate::protocol::ids::ThreadId::new("t1"),
+            thread_name: None,
+            sender: Some(SeatId::new("s2")),
+            sender_name: None,
+            author_role: None,
+            relays_user: false,
+            user_intent: None,
+            body: "hello \"q\"".into(),
+            body_len: 9,
+            truncated,
+            ack_required: !truncated,
+            wakes: false,
+        },
+    }
+}
+fn hook_text() -> String {
+    crate::delivery::presentation::presentation_hook_text(&[hook_message_item("msg-a1", false)])
+}
+fn sys_bytes(text: &str) -> Vec<u8> {
+    InjectionStep::SystemMessage
+        .encode_presentation(text)
+        .unwrap()
+}
+fn user_bytes(text: &str) -> Vec<u8> {
+    InjectionStep::UserMessage
+        .encode_presentation(text)
+        .unwrap()
+}
+fn page(ids: &[&str], _text: &str, version: u64) -> Result<CommandResult, ApiError> {
+    let items = vec![hook_message_item("msg-a1", ids.is_empty())];
+    let text = crate::delivery::presentation::presentation_hook_text(&items);
+    Ok(CommandResult::DeliveryPulledV2(DeliveryPullReplyV2::Page(
+        DeliveryPageV2 {
             attention_version: version,
-            text: text.to_owned(),
+            text,
             offered: ids.iter().map(|id| MessageId::new(*id)).collect(),
-            truncated: vec![],
+            truncated: if ids.is_empty() {
+                vec![MessageId::new("msg-a1")]
+            } else {
+                vec![]
+            },
             more: false,
+            presentation_token: None,
+            render: PresentationRenderSelection::Hook { selector: 0 },
+            output_bytes: 0,
+            items,
+            emitted_controls: vec![],
         },
     )))
 }
-fn pulled(reply: DeliveryPullReply) -> Result<CommandResult, ApiError> {
-    Ok(CommandResult::DeliveryPulled(reply))
+fn pulled(reply: DeliveryPullReplyV2) -> Result<CommandResult, ApiError> {
+    Ok(CommandResult::DeliveryPulledV2(reply))
 }
 fn confirmed(ids: &[&str]) -> Result<CommandResult, ApiError> {
     Ok(CommandResult::DeliveryConfirmed(DeliveryConfirmReport {
@@ -516,20 +579,20 @@ fn output_shapes_are_byte_locked() {
     let rig = Rig::new();
     let rt = runtime(1000, &ident("a"));
     let out = rig.pre(0, &offering(), &rt);
-    assert_eq!(out, fixture_bytes("output-system-message.json"));
+    assert_eq!(out, sys_bytes(&hook_text()));
 }
 
 #[test]
 fn nothing_is_printed_for_unchanged_refusals_and_daemon_errors() {
     let rt = runtime(1000, &ident("a"));
     for reply in [
-        pulled(DeliveryPullReply::Unchanged {
+        pulled(DeliveryPullReplyV2::Unchanged {
             attention_version: 3,
         }),
-        pulled(DeliveryPullReply::Refused {
+        pulled(DeliveryPullReplyV2::Refused {
             reason: DeliveryRefusalReason::NoBinding,
         }),
-        pulled(DeliveryPullReply::Refused {
+        pulled(DeliveryPullReplyV2::Refused {
             reason: DeliveryRefusalReason::Held,
         }),
         Err(ApiError::new(ErrorCode::InvalidRequest, "down")),
@@ -587,7 +650,7 @@ fn hook_step_does_not_commit_offered_page_before_stdout_emission() {
     let native: Value = serde_json::from_slice(&output).unwrap();
     assert_eq!(
         native["injectSteps"][0]["systemMessage"]["systemMessage"],
-        TEXT
+        hook_text()
     );
     // Nothing consumes or emits `output`. In particular, no stdout completion occurred.
     let (state, _) = ConversationState::load(&rig.state_file());
@@ -612,7 +675,7 @@ fn the_state_file_is_created_after_a_pull_and_deleted_on_session_mismatch() {
     // A refused pull creates nothing.
     rig.pre(
         0,
-        &Fake::with(vec![pulled(DeliveryPullReply::Refused {
+        &Fake::with(vec![pulled(DeliveryPullReplyV2::Refused {
             reason: DeliveryRefusalReason::NoBinding,
         })]),
         &rt,
@@ -626,14 +689,14 @@ fn the_state_file_is_created_after_a_pull_and_deleted_on_session_mismatch() {
     let raw: Value = serde_json::from_slice(&std::fs::read(rig.state_file()).unwrap()).unwrap();
     assert_eq!(
         raw,
-        json!({"v": 1, "seen_attention_version": 11,
+        json!({"v": 1, "seen_attention_version": null,
                "injected": [{"id": "msg-a1", "offset": initial_len, "turn": 1}],
                "turn": 1, "injected_this_turn": true, "generation": 0})
     );
     // A non-mismatch refusal leaves it; session_mismatch deletes it.
     rig.pre(
         1,
-        &Fake::with(vec![pulled(DeliveryPullReply::Refused {
+        &Fake::with(vec![pulled(DeliveryPullReplyV2::Refused {
             reason: DeliveryRefusalReason::Busy,
         })]),
         &rt,
@@ -641,7 +704,7 @@ fn the_state_file_is_created_after_a_pull_and_deleted_on_session_mismatch() {
     assert!(rig.state_file().exists());
     rig.pre(
         1,
-        &Fake::with(vec![pulled(DeliveryPullReply::Refused {
+        &Fake::with(vec![pulled(DeliveryPullReplyV2::Refused {
             reason: DeliveryRefusalReason::SessionMismatch,
         })]),
         &rt,
@@ -657,41 +720,12 @@ fn a_no_binding_refusal_keeps_the_state_file() {
     let before = std::fs::read(rig.state_file()).unwrap();
     rig.pre(
         1,
-        &Fake::with(vec![pulled(DeliveryPullReply::Refused {
+        &Fake::with(vec![pulled(DeliveryPullReplyV2::Refused {
             reason: DeliveryRefusalReason::NoBinding,
         })]),
         &rt,
     );
     assert_eq!(std::fs::read(rig.state_file()).unwrap(), before);
-}
-
-#[test]
-fn an_unchanged_reply_caches_the_attention_version_and_the_next_pull_sends_it() {
-    let rig = Rig::new();
-    let rt = runtime(1000, &ident("a"));
-    let fake = Fake::with(vec![
-        pulled(DeliveryPullReply::Unchanged {
-            attention_version: 42,
-        }),
-        pulled(DeliveryPullReply::Unchanged {
-            attention_version: 42,
-        }),
-    ]);
-    assert!(rig.pre(0, &fake, &rt).is_empty());
-    assert_eq!(rig.conversation().seen_attention_version, Some(42));
-    assert!(rig.pre(1, &fake, &rt).is_empty());
-    let seen: Vec<Option<u64>> = fake
-        .calls()
-        .into_iter()
-        .filter_map(|call| match call {
-            Command::DeliveryPull(pull) => {
-                assert_eq!(pull.marker_prefix, vec!["herdr-threads".to_owned()]);
-                Some(pull.seen_attention_version)
-            }
-            _ => None,
-        })
-        .collect();
-    assert_eq!(seen, vec![None, Some(42)]);
 }
 
 #[test]
@@ -752,7 +786,7 @@ fn a_new_binding_generation_forgets_the_previous_generations_ids() {
         &input,
     )
     .unwrap();
-    let fake = Fake::with(vec![pulled(DeliveryPullReply::Unchanged {
+    let fake = Fake::with(vec![pulled(DeliveryPullReplyV2::Unchanged {
         attention_version: 5,
     })]);
     run_step(
@@ -769,7 +803,8 @@ fn a_new_binding_generation_forgets_the_previous_generations_ids() {
     );
     let state = rig.conversation();
     assert!(state.injected.is_empty());
-    assert_eq!(state.generation, Some(1));
+    // V2 Unchanged leaves state.generation untouched until the next emitted page.
+    assert_eq!(state.generation, Some(0));
     assert!(fake.confirmed().is_empty());
 }
 
@@ -784,7 +819,7 @@ fn the_next_pre_invocation_confirms_the_frame_it_finds_after_the_offset() {
     rig.append(&frame_line());
     let fake = Fake::with(vec![
         confirmed(&["msg-a1"]),
-        pulled(DeliveryPullReply::Unchanged {
+        pulled(DeliveryPullReplyV2::Unchanged {
             attention_version: 12,
         }),
     ]);
@@ -808,7 +843,7 @@ fn a_retryable_confirm_keeps_the_id_for_the_next_attempt() {
     }));
     let fake = Fake::with(vec![
         retry,
-        pulled(DeliveryPullReply::Unchanged {
+        pulled(DeliveryPullReplyV2::Unchanged {
             attention_version: 12,
         }),
     ]);
@@ -873,7 +908,7 @@ fn misses_on_two_distinct_turns_downgrade_to_user_message() {
     assert_eq!(record.identity, ident("a"));
     // The next page is a userMessage, and its ids carry no systemMessage evidence.
     let out = rig.pre(0, &offering(), &rt);
-    assert_eq!(out, fixture_bytes("output-user-message.json"));
+    assert_eq!(out, user_bytes(&hook_text()));
     assert!(rig.conversation().injected.iter().all(|entry| entry.user));
     // A userMessage turn that goes missing changes nothing.
     rig.stop("stop-no-tool-call.json", &Fake::default(), &rt);
@@ -932,7 +967,7 @@ fn unreadable_cancelled_errored_and_oversized_transcripts_are_non_evidence() {
     let rig = Rig::new();
     rig.pre(
         0,
-        &Fake::with(vec![pulled(DeliveryPullReply::Unchanged {
+        &Fake::with(vec![pulled(DeliveryPullReplyV2::Unchanged {
             attention_version: 1,
         })]),
         &rt,
@@ -950,9 +985,9 @@ fn a_new_executable_identity_injects_a_system_message_again() {
         &runtime(1000, &ident("a")),
     );
     let out = rig.pre(0, &offering(), &runtime(1000, &ident("a")));
-    assert_eq!(out, fixture_bytes("output-user-message.json"));
+    assert_eq!(out, user_bytes(&hook_text()));
     let out = rig.pre(0, &offering(), &runtime(1000, &ident("b")));
-    assert_eq!(out, fixture_bytes("output-system-message.json"));
+    assert_eq!(out, sys_bytes(&hook_text()));
     // Its misses start from nothing: identity a's record is not extended.
     rig.stop(
         "stop-no-tool-call.json",
@@ -971,12 +1006,12 @@ fn probation_after_24_hours_is_one_system_message_turn() {
     missing_turn(&rig, "stop-error-unknown-step.json", &runtime(1000, &a));
     // Before 24 h: still userMessage.
     let early = rig.pre(0, &offering(), &runtime(1000 + 24 * HOUR - 1, &a));
-    assert_eq!(early, fixture_bytes("output-user-message.json"));
+    assert_eq!(early, user_bytes(&hook_text()));
     assert!(!rig.record().unwrap().probation);
     // At 24 h: one systemMessage retry, marked as probation.
     let late = runtime(1000 + 24 * HOUR, &a);
     let out = rig.pre(0, &offering(), &late);
-    assert_eq!(out, fixture_bytes("output-system-message.json"));
+    assert_eq!(out, sys_bytes(&hook_text()));
     assert!(rig.record().unwrap().probation);
     // A miss re-downgrades from now on.
     rig.stop("stop-no-tool-call.json", &Fake::default(), &late);
@@ -1011,7 +1046,7 @@ fn open_probation(rig: &Rig) -> u64 {
     missing_turn(rig, "stop-error-unknown-step.json", &runtime(1000, &a));
     let at = 1000 + 24 * HOUR;
     let out = rig.pre(0, &offering(), &runtime(at, &a));
-    assert_eq!(out, fixture_bytes("output-system-message.json"));
+    assert_eq!(out, sys_bytes(&hook_text()));
     assert!(rig.record().unwrap().probation);
     at
 }
@@ -1023,7 +1058,7 @@ fn a_probation_confirmed_at_a_later_pre_invocation_clears_the_downgrade() {
     rig.append(&frame_line());
     let fake = Fake::with(vec![
         confirmed(&["msg-a1"]),
-        pulled(DeliveryPullReply::Unchanged {
+        pulled(DeliveryPullReplyV2::Unchanged {
             attention_version: 11,
         }),
     ]);
@@ -1076,11 +1111,11 @@ fn a_probation_with_no_stop_re_downgrades_at_the_next_injection_after_24_hours()
     let a = ident("a");
     // Still inside the probation window: the turn continues with systemMessage.
     let out = rig.pre(1, &offering(), &runtime(at + 24 * HOUR - 1, &a));
-    assert_eq!(out, fixture_bytes("output-system-message.json"));
+    assert_eq!(out, sys_bytes(&hook_text()));
     assert_eq!(rig.record().unwrap().downgraded_at, Some(1000));
     // 24 h with no Stop: the probation is over, and the injection is a userMessage.
     let out = rig.pre(1, &offering(), &runtime(at + 24 * HOUR, &a));
-    assert_eq!(out, fixture_bytes("output-user-message.json"));
+    assert_eq!(out, user_bytes(&hook_text()));
     let record = rig.record().unwrap();
     assert_eq!(record.downgraded_at, Some(at + 24 * HOUR));
     assert!(!record.probation);
@@ -1096,7 +1131,7 @@ fn a_page_with_no_offered_id_neither_opens_nor_spends_probation() {
     // A notices-only page while the probation is due: userMessage, no probation.
     let notices = Fake::with(vec![page(&[], TEXT, 12)]);
     let out = rig.pre(0, &notices, &runtime(at, &a));
-    assert_eq!(out, fixture_bytes("output-user-message.json"));
+    assert_eq!(out, user_bytes(&hook_text()));
     let record = rig.record().unwrap();
     assert!(!record.probation, "no probation turn opened");
     assert_eq!(record, before, "the record is unchanged");
@@ -1109,7 +1144,7 @@ fn a_page_with_no_offered_id_neither_opens_nor_spends_probation() {
     assert_eq!(rig.record().unwrap(), before);
     // A page with an offered id opens probation as before.
     let out = rig.pre(0, &offering(), &runtime(at, &a));
-    assert_eq!(out, fixture_bytes("output-system-message.json"));
+    assert_eq!(out, sys_bytes(&hook_text()));
     assert!(rig.record().unwrap().probation);
 }
 
@@ -1119,7 +1154,7 @@ fn a_notices_only_page_renders_a_system_message_when_not_downgraded() {
     let a = ident("a");
     let notices = Fake::with(vec![page(&[], TEXT, 12)]);
     let out = rig.pre(0, &notices, &runtime(1000, &a));
-    assert_eq!(out, fixture_bytes("output-system-message.json"));
+    assert_eq!(out, sys_bytes(&hook_text()));
     assert!(!rig.conversation().injected_this_turn);
 }
 
@@ -1621,18 +1656,25 @@ mod daemon {
     #[test]
     fn a_clear_rotation_discards_the_agy_pull_ledger() {
         use crate::protocol::delivery::{
-            DeliveryConfirm, DeliveryConfirmOutcome, DeliveryPull, DeliveryPullReply,
+            DeliveryConfirm, DeliveryConfirmOutcome, DeliveryPullReplyV2, DeliveryPullV2,
+            PresentationConsumer, PresentationRenderRequest,
         };
         let world = world();
         let first = world.check_in();
         let pull = |claim: &CallerClaim| {
-            let command = Command::DeliveryPull(DeliveryPull {
+            let command = Command::DeliveryPullV2(DeliveryPullV2 {
+                defer_notice_settlement: false,
+                render: PresentationRenderRequest::Hook {
+                    confirmable_selector: 0,
+                    passive_selector: 0,
+                },
                 claim: claim.clone(),
-                seen_attention_version: None,
+                consumer: PresentationConsumer::Hook,
+                presentation_lease: None,
                 marker_prefix: vec![],
             });
             match world.service.handle(command, peer(), &budget()).unwrap() {
-                CommandResult::DeliveryPulled(reply) => reply,
+                CommandResult::DeliveryPulledV2(reply) => reply,
                 other => panic!("unexpected {other:?}"),
             }
         };
@@ -1649,7 +1691,7 @@ mod daemon {
                 other => panic!("unexpected {other:?}"),
             }
         };
-        let DeliveryPullReply::Page(page) = pull(&first) else {
+        let DeliveryPullReplyV2::Page(page) = pull(&first) else {
             panic!("the first pull offers m1");
         };
         assert_eq!(page.offered.len(), 1);
@@ -1684,7 +1726,7 @@ mod daemon {
             DeliveryConfirmOutcome::StaleGeneration
         );
         assert_eq!(world.receipt().0, "pending");
-        let DeliveryPullReply::Page(again) = pull(&second) else {
+        let DeliveryPullReplyV2::Page(again) = pull(&second) else {
             panic!("the new generation is offered m1 afresh");
         };
         assert_eq!(again.offered, page.offered);
@@ -1819,9 +1861,6 @@ mod daemon {
             observation: RefCell<PullObservation>,
         }
         impl HookStepDaemon for Canonical<'_> {
-            fn supports_capability(&self, name: &str) -> bool {
-                name == PRESENTATION_V2
-            }
             fn call(&self, command: Command) -> Result<CommandResult, ApiError> {
                 // The external transport is in-process, but every deciding pull
                 // and confirmation is the actual production DomainService.
@@ -2057,7 +2096,7 @@ fn a_stale_never_found_id_does_not_block_confirming_newer_frames() {
     let rig = rig_with_stale_id_and_new_frame(&rt);
     let fake = Fake::with(vec![
         confirmed(&["msg-a1"]),
-        pulled(DeliveryPullReply::Unchanged {
+        pulled(DeliveryPullReplyV2::Unchanged {
             attention_version: 3,
         }),
     ]);
@@ -2084,7 +2123,7 @@ fn an_id_within_one_window_of_the_end_stays_tracked() {
     rig.append(&fixture_bytes("tool-output-line.jsonl"));
     rig.pre(
         1,
-        &Fake::with(vec![pulled(DeliveryPullReply::Unchanged {
+        &Fake::with(vec![pulled(DeliveryPullReplyV2::Unchanged {
             attention_version: 12,
         })]),
         &rt,
@@ -2146,7 +2185,7 @@ fn an_existing_conversation_does_not_prune() {
     let rt = runtime(now_ms(), &ident("a"));
     rig.pre(
         1,
-        &Fake::with(vec![pulled(DeliveryPullReply::Unchanged {
+        &Fake::with(vec![pulled(DeliveryPullReplyV2::Unchanged {
             attention_version: 12,
         })]),
         &rt,
@@ -2194,74 +2233,13 @@ fn preparing_probation_does_not_open_it_before_emission() {
         },
         &runtime(1000 + 24 * HOUR, &identity),
     );
-    assert_eq!(output, fixture_bytes("output-system-message.json"));
+    assert_eq!(output, sys_bytes(&hook_text()));
     // Deliberately no write or flush of the returned native bytes.
     assert_eq!(
         rig.record(),
         Some(record),
         "un-emitted probation must remain available"
     );
-}
-fn native_escaping_invitation_page() -> String {
-    use crate::delivery::invitation::InvitationContext;
-    let items: Vec<_> = (0..8)
-        .map(|n| {
-            InvitationContext {
-                id: crate::protocol::ids::InvitationId::new(format!("invite-{n}")),
-                thread: crate::protocol::ids::ThreadId::new(format!("thread-{n}")),
-                topic: "\0".repeat(1024),
-                goal: "\0".repeat(1024),
-                episode: 1,
-                topic_revision: 1,
-                command_epoch: 0,
-                confirmation: Some(crate::protocol::commands::InvitationConfirmation::Lazy),
-                deadline: None,
-                required: None,
-            }
-            .render(&["herdr-threads".into()])
-        })
-        .collect();
-    crate::delivery::frame(&items)
-}
-
-#[test]
-fn historical_system_message_scripted_page_preserves_native_bytes_and_oversize_geometry() {
-    let rig = Rig::new();
-    let text = native_escaping_invitation_page();
-    assert!(text.len() < 65_536, "supported canonical plaintext page");
-    let output = rig.pre(
-        0,
-        &Fake::with(vec![page(&[], &text, 11)]),
-        &runtime(1000, &ident("a")),
-    );
-    let native: Value = serde_json::from_slice(&output).unwrap();
-    assert_eq!(
-        native["injectSteps"][0]["systemMessage"]["systemMessage"],
-        text
-    );
-    // Corrected scope: this is a handcrafted V1 daemon page, not a supported
-    // canonical V2 allocation. Preserve historical bytes; actual V2 allocation
-    // tests below own the final64KiB guarantee.
-    assert_eq!(output.len(), 100_333);
-}
-
-#[test]
-fn historical_downgraded_user_message_scripted_page_preserves_native_bytes_and_oversize_geometry() {
-    let rig = Rig::new();
-    let identity = ident("a");
-    let mut record = DowngradeRecord::blank(&identity);
-    record.downgrade("abort", 1000);
-    save_downgrade(&rig.state, &record);
-    let text = native_escaping_invitation_page();
-    assert!(text.len() < 65_536, "supported canonical plaintext page");
-    let output = rig.pre(
-        0,
-        &Fake::with(vec![page(&[], &text, 11)]),
-        &runtime(1001, &identity),
-    );
-    let native: Value = serde_json::from_slice(&output).unwrap();
-    assert_eq!(native["injectSteps"][0]["userMessage"], text);
-    assert_eq!(output.len(), 100_313);
 }
 
 fn modern_items() -> Vec<PresentationItemV2> {
@@ -2341,9 +2319,7 @@ fn modern_system_output() -> Vec<u8> {
     .unwrap()
 }
 fn modern_fake(replies: Vec<Result<CommandResult, ApiError>>) -> Fake {
-    let mut fake = Fake::with(replies);
-    fake.modern = true;
-    fake
+    Fake::with(replies)
 }
 
 #[test]
@@ -2525,7 +2501,7 @@ fn probation_opening_is_deferred_until_successful_completion() {
         Some(&fake),
         &rt,
     );
-    assert_eq!(prepared.stdout, fixture_bytes("output-system-message.json"));
+    assert_eq!(prepared.stdout, sys_bytes(&hook_text()));
     assert_eq!(rig.record(), Some(record.clone()));
     assert!(!rig.state_file().exists());
     // Dropped output or an expired completion cannot spend the retry.
@@ -2650,7 +2626,7 @@ fn expired_probation_maintenance_remains_independent_of_page_emission() {
         Some(&offering()),
         &runtime(now, &identity),
     );
-    assert_eq!(prepared.stdout, fixture_bytes("output-user-message.json"));
+    assert_eq!(prepared.stdout, user_bytes(&hook_text()));
     let saved = rig.record().unwrap();
     assert!(!saved.probation);
     assert_eq!(saved.downgraded_at, Some(now));

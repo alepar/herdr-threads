@@ -11,7 +11,6 @@ use std::sync::Mutex;
 struct AutomaticClient {
     body: String,
     supported: bool,
-    sender_v2: bool,
     calls: Mutex<Vec<Command>>,
     thread: Mutex<Option<ThreadId>>,
     sent: Mutex<bool>,
@@ -28,7 +27,6 @@ impl AutomaticClient {
         Self {
             body: "secret durable task".into(),
             supported: true,
-            sender_v2: false,
             calls: Mutex::new(vec![]),
             thread: Mutex::new(None),
             sent: Mutex::new(false),
@@ -43,14 +41,6 @@ impl AutomaticClient {
     }
 }
 impl LocalClient for AutomaticClient {
-    fn supports_capability(&self, name: &str, _: &CallBudget) -> bool {
-        self.sender_v2
-            && [
-                crate::protocol::capabilities::HANDOFF_SUMMARY_PROMPT_V1,
-                crate::protocol::capabilities::HANDOFF_SENDER_PROMPT_V2,
-            ]
-            .contains(&name)
-    }
     fn call_with_output(
         &self,
         command: Command,
@@ -65,21 +55,7 @@ impl LocalClient for AutomaticClient {
             Command::Capabilities => Ok(CommandResult::Capabilities(
                 crate::protocol::results::CapabilityList {
                     capabilities: if self.supported {
-                        let mut caps = vec![
-                            crate::protocol::capabilities::AUTOMATIC_HANDOFF_V1.into(),
-                            crate::protocol::capabilities::ENSURE_CREATION_POLICY_V1.into(),
-                            crate::protocol::capabilities::SEND_TIME_RECEIPTS_V1.into(),
-                            crate::protocol::capabilities::INVITATION_CONFIRMATION_V1.into(),
-                        ];
-                        if self.sender_v2 {
-                            caps.push(
-                                crate::protocol::capabilities::HANDOFF_SUMMARY_PROMPT_V1.into(),
-                            );
-                            caps.push(
-                                crate::protocol::capabilities::HANDOFF_SENDER_PROMPT_V2.into(),
-                            );
-                        }
-                        caps
+                        vec![crate::protocol::capabilities::AUTOMATIC_HANDOFF_V1.into()]
                     } else {
                         vec![]
                     },
@@ -276,7 +252,7 @@ fn automatic_launched_oversized_original_refuses_before_recipient_allocation() {
             .lock()
             .unwrap()
             .iter()
-            .all(|c| matches!(c, Command::Capabilities))
+            .all(|c| matches!(c, Command::Capabilities | Command::SeatInspect(_)))
     );
 }
 
@@ -515,8 +491,7 @@ fn automatic_launched_pane_freezes_and_launches_v2_prompt() {
     };
     assert!(request.automatic);
     let (_temp, journal) = journal();
-    let mut client = AutomaticClient::new();
-    client.sender_v2 = true;
+    let client = AutomaticClient::new();
     let mut launcher = AutomaticLauncher::default();
     let mut output = OutputSpec::default();
     output.context.state_dir = Some("/tmp/automatic-state".into());
@@ -1209,7 +1184,6 @@ impl LocalClient for Client {
                     capabilities: crate::protocol::capabilities::ADVERTISED
                         .iter()
                         .copied()
-                        .chain([crate::protocol::capabilities::INVITATION_CONFIRMATION_V1])
                         .map(str::to_owned)
                         .collect(),
                 },
@@ -1242,6 +1216,9 @@ impl LocalClient for Client {
                 vec![]
             };
             return Ok(CommandResult::Directory(serde_json::from_value(serde_json::json!({"items":items,"next_cursor":null,"next_argv":null,"high_water_ordinal":1,"scope_revision":null,"has_more":false,"stop_reason":"complete","consistency":"bounded_live"})).unwrap()));
+        }
+        if matches!(command, Command::SeatInspect(_)) {
+            return Err(ApiError::new(ErrorCode::NotFound, "seat not found"));
         }
         let (key, phase, result) = match &command {
             Command::CreateThread(q) => {
@@ -1826,14 +1803,9 @@ fn handoff_bootstrap_prefers_recipient_hook_commands_and_replays_exact_fallback(
         &mut Vec::new(),
     )
     .unwrap();
-    // The pointer line names the exact pinned prefix of the frozen namespace; no routing
-    // record, no body text.
+    // The sender-attributed V2 launch prompt stays minimal while the journal retains the pinned namespace.
     let prompt = launcher.submitted_argv.last().unwrap();
-    assert_eq!(
-        prompt,
-        "Handoff: see thread t1 (arrives as a herdr-threads message; if not shown, run \
-         `herdr-threads --state-dir '/tmp/handoff state' --host-endpoint /tmp/handoff.sock inbox`)."
-    );
+    assert_eq!(prompt, "Handoff \u{2014} from: sender");
     assert!(
         matches!(before.semantic, SemanticMutation::Frozen { mutation, .. }
         if matches!(mutation.as_ref(), SemanticMutation::Handoff(plan) if plan.context == pinned.context))
@@ -1886,16 +1858,7 @@ fn handoff_prompt_leads_with_sender_summary_and_pins_frozen_namespace() {
     )
     .unwrap();
     let prompt = launcher.submitted_argv.last().unwrap();
-    assert_eq!(
-        prompt,
-        &format!(
-            "Handoff: Fix the flaky wake test \u{2014} full task in thread t1 (arrives as a \
-             herdr-threads message; if not shown, run `herdr-threads --state-dir {} \
-             --host-endpoint {} inbox`).",
-            state.display(),
-            host.display()
-        )
-    );
+    assert_eq!(prompt, "Fix the flaky wake test \u{2014} from: sender");
     assert!(!prompt.contains("secret durable task"));
 }
 struct FencedClient {
@@ -1915,7 +1878,7 @@ impl LocalClient for FencedClient {
     fn call(&self, c: Command, b: &CallBudget) -> Result<CommandResult, ApiError> {
         use crate::protocol::handoff::{HandoffResult, HandoffState};
         match c {
-            Command::Capabilities => self.inner.call(c, b),
+            Command::Capabilities | Command::SeatInspect(_) => self.inner.call(c, b),
             Command::BeginHandoff(q) => {
                 self.events.lock().unwrap().push("begin");
                 Ok(CommandResult::Handoff(HandoffResult {
@@ -2385,9 +2348,7 @@ fn handoff_bootstrap_is_one_native_shell_argument() {
 // Template-free plans retain frozen V1 bytes; newer plans capture today's
 // bootstrap at preparation. Tests must not conflate the two render contracts.
 fn expected_plan_bootstrap(plan: &HandoffPlan) -> String {
-    if plan.startup_input.is_some() {
-        bootstrap(&ThreadId::new("t1"), &plan.context, &claim().instance)
-    } else {
+    if plan.sender_prompt.is_some() || plan.startup_input.is_none() {
         launch_prompt(
             plan.summary_prompt.as_ref(),
             plan.sender_prompt.as_ref(),
@@ -2395,6 +2356,8 @@ fn expected_plan_bootstrap(plan: &HandoffPlan) -> String {
             &plan.context,
             &claim().instance,
         )
+    } else {
+        bootstrap(&ThreadId::new("t1"), &plan.context, &claim().instance)
     }
 }
 
@@ -2527,15 +2490,17 @@ fn check_registered_report(
     assert_eq!(&suffix[..suffix.len() - 1], plan.request.launch.argv);
     let prompt = suffix.last().unwrap();
     assert_eq!(prompt, &expected_plan_bootstrap(plan));
-    // Both prompt contracts (template-free V1 and today's) pin the frozen namespace.
-    assert!(
-        prompt.contains(&format!(
-            "--state-dir {} --host-endpoint {} inbox`",
-            plan.context.state_dir.as_deref().unwrap(),
-            plan.context.host.as_deref().unwrap()
-        )),
-        "{prompt}"
-    );
+    if plan.sender_prompt.is_none() {
+        // Pre-V2 prompt contracts pin the frozen namespace inside the prompt text.
+        assert!(
+            prompt.contains(&format!(
+                "--state-dir {} --host-endpoint {} inbox`",
+                plan.context.state_dir.as_deref().unwrap(),
+                plan.context.host.as_deref().unwrap()
+            )),
+            "{prompt}"
+        );
+    }
     let prefix = super::super::hook::cli_prefix(&plan.context);
     assert!(
         manual[..launch].ends_with(&prefix),
@@ -3741,7 +3706,6 @@ impl LocalClient for Task48DurableClient {
                     capabilities: crate::protocol::capabilities::ADVERTISED
                         .iter()
                         .copied()
-                        .chain([crate::protocol::capabilities::INVITATION_CONFIRMATION_V1])
                         .map(str::to_owned)
                         .collect(),
                 },
@@ -3780,6 +3744,7 @@ impl LocalClient for Task48DurableClient {
                 events.push("send");
                 CommandResult::MessageSent(MessageId::new("m1"))
             }
+            Command::SeatInspect(_) => return Err(ApiError::new(ErrorCode::NotFound, "no seat")),
             other => panic!("unexpected actual Task48 coordinator command: {other:?}"),
         })
     }
@@ -3840,7 +3805,7 @@ fn task48_hermes_actual_native_launcher_composes_before_durable_work() {
         .iter()
         .position(|arg| arg == "--query")
         .unwrap();
-    assert!(native[0].argv[query + 1].starts_with("Handoff: see thread t1 ("));
+    assert_eq!(native[0].argv[query + 1], "Handoff \u{2014} from: sender");
     assert_eq!(records.len(), 1);
 }
 
@@ -4117,7 +4082,6 @@ impl LocalClient for Task48PhaseClient {
                     capabilities: crate::protocol::capabilities::ADVERTISED
                         .iter()
                         .copied()
-                        .chain([crate::protocol::capabilities::INVITATION_CONFIRMATION_V1])
                         .map(str::to_owned)
                         .collect(),
                 },
@@ -4391,12 +4355,14 @@ fn task48_claude_instruction_is_positional(argv: &[String]) -> bool {
     }
     prompts
         .iter()
-        .filter(|token| token.starts_with("Handoff: "))
+        .filter(|token| {
+            token.starts_with("Handoff: ") || token.starts_with("Handoff \u{2014} from: ")
+        })
         .count()
         == 1
-        && !list_values
-            .iter()
-            .any(|token| token.starts_with("Handoff: "))
+        && !list_values.iter().any(|token| {
+            token.starts_with("Handoff: ") || token.starts_with("Handoff \u{2014} from: ")
+        })
 }
 struct Task48SelectionSpy<'a, 'b> {
     inner: &'a mut NativeLauncher<'b>,
@@ -4589,7 +4555,9 @@ fn task48_claude_actual_native_boundary_covers_fresh_old_new_and_safe_list_mutan
             );
             let prompt = actual
                 .iter()
-                .position(|token| token.starts_with("Handoff: "))
+                .position(|token| {
+                    token.starts_with("Handoff: ") || token.starts_with("Handoff \u{2014} from: ")
+                })
                 .unwrap();
             let mut recovered = actual.clone();
             let instruction = recovered.remove(prompt);
@@ -4741,7 +4709,9 @@ fn task48_claude_lossless_manual_shell_parser_options_and_actual_native_chain() 
         assert!(task48_claude_instruction_is_positional(&actual));
         let original = actual
             .iter()
-            .filter(|token| !token.starts_with("Handoff: "))
+            .filter(|token| {
+                !token.starts_with("Handoff: ") && !token.starts_with("Handoff \u{2014} from: ")
+            })
             .map(String::as_str)
             .collect::<Vec<_>>();
         assert_eq!(original, argv);
@@ -4781,7 +4751,7 @@ fn task48_nonpositional_optional_provider_reaches_actual_guarded_native() {
         ["--fourth-owned", "literal", "", "$HOME $(id)"]
     );
     let input = native[0].argv.last().unwrap();
-    assert!(input.starts_with("--initial=Handoff: "));
+    assert_eq!(input, "--initial=Handoff \u{2014} from: sender");
     let (registry, _) = crate::cli::launch::tests::fourth_adapter::registry(true, false);
     let policy = registry
         .by_id(registry.agent("fourth").unwrap())
@@ -5411,75 +5381,6 @@ fn handoff_invitations_always_require_ack_and_the_old_flag_is_gone() {
 }
 
 #[test]
-fn handoff_policy_refuses_unsupported_daemon_before_journal_or_launch() {
-    struct Old(Client, Vec<String>);
-    impl LocalClient for Old {
-        fn call_with_output(
-            &self,
-            command: Command,
-            _: &OutputSpec,
-            budget: &CallBudget,
-        ) -> Result<CommandResult, ApiError> {
-            self.call(command, budget)
-        }
-        fn call(&self, command: Command, budget: &CallBudget) -> Result<CommandResult, ApiError> {
-            if matches!(command, Command::Capabilities) {
-                return Ok(CommandResult::Capabilities(
-                    crate::protocol::results::CapabilityList {
-                        capabilities: self.1.clone(),
-                    },
-                ));
-            }
-            self.0.call(command, budget)
-        }
-    }
-    for advertised in [
-        vec![],
-        vec![crate::protocol::capabilities::SEND_TIME_RECEIPTS_V1.to_owned()],
-    ] {
-        let (_temp, journal) = journal();
-        let mut request = request();
-        request.policy = Some(crate::protocol::handoff::HandoffPolicy {
-            deadline_millis: Some(7000),
-            invitation_confirmation: crate::protocol::commands::InvitationConfirmation::Lazy,
-            invite_deadline_millis: None,
-        });
-        let client = Old(Client::new(None), advertised);
-        let mut launcher = Launcher::default();
-        let result = start(
-            &journal,
-            request,
-            claim(),
-            "peer",
-            &client,
-            &mut launcher,
-            &TestClock,
-            &OutputSpec::default(),
-            &mut Vec::new(),
-        );
-        assert!(
-            matches!(
-                result,
-                Err(RunError::Api(ApiError {
-                    code: ErrorCode::Unsupported,
-                    ..
-                }))
-            ),
-            "{result:?}"
-        );
-        assert_eq!((launcher.preflights, launcher.starts), (0, 0));
-        assert!(client.0.calls.lock().unwrap().is_empty());
-        assert!(!std::fs::read_dir(journal.root()).unwrap().any(|entry| {
-            entry
-                .unwrap()
-                .path()
-                .extension()
-                .is_some_and(|ext| ext == "intent")
-        }));
-    }
-}
-
-#[test]
 fn automatic_presentation_admission_counts_exact_local_root() {
     let (_temp, journal) = journal();
     let namespace = crate::protocol::handoff::HandoffNamespace {
@@ -5638,46 +5539,16 @@ fn summary_prompt_plans_validate_only_their_own_frozen_prompt() {
     );
 }
 
-/// A new topology plan always freezes a summary prompt against a daemon that serves it, and
-/// falls back to V1 only against one that predates it.
 #[test]
-fn frozen_prompt_follows_the_daemon_capability() {
-    struct Caps(bool);
-    impl LocalClient for Caps {
-        fn supports_capability(&self, name: &str, _: &crate::protocol::time::CallBudget) -> bool {
-            self.0 && name == crate::protocol::capabilities::HANDOFF_SUMMARY_PROMPT_V1
-        }
-        fn call(
-            &self,
-            _: Command,
-            _: &crate::protocol::time::CallBudget,
-        ) -> Result<CommandResult, ApiError> {
-            unreachable!("no call")
-        }
-        fn call_with_output(
-            &self,
-            _: Command,
-            _: &OutputSpec,
-            _: &crate::protocol::time::CallBudget,
-        ) -> Result<CommandResult, ApiError> {
-            unreachable!("no call")
-        }
-    }
+fn frozen_prompt_captures_optional_summary() {
     use crate::protocol::handoff::SummaryPrompt;
     assert_eq!(
-        frozen_prompt(&Caps(true), &TestClock, Some("Fix it")),
+        frozen_prompt(Some("Fix it")),
         Some(SummaryPrompt {
             summary: Some("Fix it".into())
         })
     );
-    assert_eq!(
-        frozen_prompt(&Caps(true), &TestClock, None),
-        Some(SummaryPrompt { summary: None })
-    );
-    assert_eq!(
-        frozen_prompt(&Caps(false), &TestClock, Some("Fix it")),
-        None
-    );
+    assert_eq!(frozen_prompt(None), Some(SummaryPrompt { summary: None }));
 }
 
 fn sender_line_for(name: Option<&str>) -> summary_prompt::SenderLine {
@@ -5738,16 +5609,12 @@ fn render_v2_is_one_line_and_passes_argv_validation() {
     }
 }
 
-/// A client that serves a chosen capability set and a `SeatInspect` answer with an optional name.
+/// A client that serves a `SeatInspect` answer with an optional name.
 struct SenderCaps {
-    sender_v2: bool,
     name: Option<&'static str>,
     inspect_fails: bool,
 }
 impl LocalClient for SenderCaps {
-    fn supports_capability(&self, name: &str, _: &crate::protocol::time::CallBudget) -> bool {
-        self.sender_v2 && name == crate::protocol::capabilities::HANDOFF_SENDER_PROMPT_V2
-    }
     fn call(
         &self,
         command: Command,
@@ -5789,7 +5656,6 @@ fn new_local_handoff_freezes_v2_prompt() {
     let seat = SeatId::new("s12345678901");
     let freeze = |name, summary| {
         let client = SenderCaps {
-            sender_v2: true,
             name,
             inspect_fails: false,
         };
@@ -5815,7 +5681,6 @@ fn new_local_handoff_freezes_v2_prompt() {
 #[test]
 fn sender_name_lookup_failure_falls_back_to_id() {
     let client = SenderCaps {
-        sender_v2: true,
         name: Some("reviewer"),
         inspect_fails: true,
     };
@@ -5824,16 +5689,7 @@ fn sender_name_lookup_failure_falls_back_to_id() {
 }
 
 #[test]
-fn older_daemon_keeps_v1_render() {
-    let client = SenderCaps {
-        sender_v2: false,
-        name: Some("reviewer"),
-        inspect_fails: false,
-    };
-    assert_eq!(
-        frozen_sender_prompt(&client, &TestClock, Some("Fix it"), &SeatId::new("s1")),
-        None
-    );
+fn legacy_retained_prompts_keep_v1_render() {
     let context = v1_context("/state", "/host.sock");
     let instance = claim().instance;
     // No sender prompt: launch_prompt and pane_prompt are today's v1 / summary renders.

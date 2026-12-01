@@ -249,7 +249,6 @@ fn terminal_site_is_not_a_pane_and_scopes_its_lookup() {
     let locator = terminal("/s", "t1");
     let site = locator.site();
     assert_eq!(site.relative_pane(), None);
-    assert_eq!(site.required_capability(), Some("seat.terminal_sites_v1"));
     let (host, target) = site.sent_scope().unwrap();
     assert_eq!((host.as_str(), target.as_str()), ("/s", "t1"));
 }

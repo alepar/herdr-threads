@@ -147,16 +147,6 @@ pub(super) fn confirm(
     receipt: Receipt,
     out: &mut dyn Write,
 ) -> Result<(), RunError> {
-    if !matches!(
-        probe_mod_watch(client, &cooperative_budget(clock)),
-        Probe::Supported {
-            presentation: true,
-            deferred_notices: true,
-            ..
-        }
-    ) {
-        return Err(RunError::Exit(1));
-    }
     let command = receipt.command(claim);
     command.validate().map_err(ApiError::invalid_request)?;
     let result = client

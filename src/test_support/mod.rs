@@ -712,6 +712,7 @@ pub mod synthetic_fourth {
             if argv.iter().any(|word| {
                 word != "synthetic-prompt"
                     && !word.starts_with("Expected handoff command routing (JSON data): ")
+                    && !word.starts_with("Handoff \u{2014} from: ")
             }) {
                 Err(crate::protocol::results::ApiError::invalid_request(
                     "synthetic fourth: unsupported argv",

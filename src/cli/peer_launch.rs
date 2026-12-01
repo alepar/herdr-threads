@@ -585,9 +585,6 @@ impl Launched {
     }
 }
 
-/// What a CLI says to a daemon that lacks [`HANDOFF_ATOMIC_REMOTE_V1`] (43 bytes).
-const NO_ATOMIC_REMOTE: &str = "daemon predates remote handoffs; restart it";
-
 /// Removes request `file` when it still names `id` (a later run of the same command may have
 /// replaced it).
 fn settle_request(file: &Path, id: uuid::Uuid) {
@@ -663,14 +660,6 @@ fn run_remote_timed<C: crate::ports::LocalClient + ?Sized, W: Write>(
         cancellation: Cancellation::default(),
     };
     let handoff = remote.is_handoff();
-    if handoff
-        && !client.supports_capability(
-            crate::protocol::capabilities::HANDOFF_ATOMIC_REMOTE_V1,
-            &budget(),
-        )
-    {
-        return Err(ApiError::new(ErrorCode::Unsupported, NO_ATOMIC_REMOTE).into());
-    }
     let node = match client.call(
         crate::protocol::commands::Command::Sync(SyncCommand::ResolveMachine {
             machine: remote.machine.clone(),
@@ -1580,33 +1569,6 @@ mod tests {
             .map(|b| format!("{b:02x}"))
             .collect();
         assert_eq!(key, expected);
-    }
-
-    // Kills: a handoff sent to a daemon that cannot take a claim (it would drop the claim and
-    // sign nothing), a different refusal text, and anything sent before the refusal.
-    #[test]
-    fn daemon_without_atomic_remote_cap() {
-        let dir = scratch("handoff-nocap");
-        let script = Script::new(false, vec![]);
-        let (result, _) = drive(&handoff_remote("t", "s", None), &script, &dir, 1000);
-        let (code, text) = detail(result);
-        assert_eq!(code, ErrorCode::Unsupported);
-        assert_eq!(text, "daemon predates remote handoffs; restart it");
-        assert_eq!(text.len(), 43);
-        assert!(script.commands.lock().unwrap().is_empty(), "nothing sent");
-        // A bare launch needs no such capability.
-        let bare = Script::new(
-            false,
-            vec![(
-                answered(crate::sync::frame::LaunchState::Launched {
-                    seat: "sQ0Vseat0001".into(),
-                    pane: "w1:p2".into(),
-                }),
-                None,
-            )],
-        );
-        assert!(drive(&remote("t"), &bare, &dir, 1000).0.is_ok());
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     // Kills: a claim not sent (the sender's daemon refuses it), sent on a bare launch, the

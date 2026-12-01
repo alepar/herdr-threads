@@ -37,7 +37,6 @@ use crate::{
     ports::LocalClient,
     protocol::{
         authority::{CallerClaim, CallerRole, Harness},
-        capabilities::{BINDING_CURSORS, INBOX_BATCH_V2, INBOX_THREAD_SCOPE},
         commands::{AdvanceCursors, Command, InboxQuery, MAX_BATCH_ITEMS},
         ids::{MessageId, OperationId, ThreadId},
         output::{OutputFormat, OutputSpec},
@@ -218,13 +217,6 @@ fn run<C: LocalClient + ?Sized, W: Write>(
         || output.format != OutputFormat::Text
         || claim.harness == Harness::Human
         || claim.role != CallerRole::TopLevel
-    {
-        return Ok(());
-    }
-    let probe = budget();
-    if ![INBOX_BATCH_V2, BINDING_CURSORS, INBOX_THREAD_SCOPE]
-        .into_iter()
-        .all(|name| client.supports_capability(name, &probe))
     {
         return Ok(());
     }
