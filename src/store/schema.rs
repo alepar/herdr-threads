@@ -208,6 +208,11 @@ pub(crate) const NODE_DELTAS: &[NodeDelta] = &[
         sql: include_str!("../../migrations/node/0023_binding_auxiliary_session.sql"),
         rebuild: None,
     },
+    NodeDelta {
+        version: 24,
+        sql: include_str!("../../migrations/node/0024_prepared_warning_pending.sql"),
+        rebuild: None,
+    },
 ];
 
 /// Latest `PRAGMA user_version` supported by this binary's production schema.

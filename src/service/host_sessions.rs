@@ -271,6 +271,8 @@ pub struct HostSession {
     stop: Cancellation,
     /// Keeps the link from the daemon's stop token to `stop` alive.
     _link: CancelSubscription,
+    /// Worker thread ids pushed into the registry's slot for this session.
+    thread_ids: Vec<ThreadId>,
 }
 
 impl HostSession {
@@ -397,6 +399,7 @@ impl HostSession {
             wake: Some(lane(Lane::Wakes)),
             stop,
             _link: link,
+            thread_ids: Vec::new(),
         })
     }
 }
@@ -423,7 +426,9 @@ impl BootstrapObserver for RefusedBootstrapObserver {
 /// [`MAX_ATTACHED_HOSTS`] dialled sessions keyed by `HostId`, attached at
 /// startup, lazily through [`HostSessions::resolve`] on the request path (one
 /// attach under concurrent first claims, bounded by the request budget,
-/// `StoreBusy` past it) and by a periodic sweep; never detached. Each session
+/// `StoreBusy` past it) and by a periodic sweep; dead dialled servers whose
+/// socket is gone are detached by the sweep (when unseated) or evicted at the
+/// cap. Each session
 /// owns its port, reachability, identity, bootstrap runtime, evidence and its
 /// own observation and wake workers; publication into `HostIndex` happens only
 /// after those workers run. A failed attach unregisters its Pacers and
@@ -737,6 +742,9 @@ impl HostSessions {
             return Err(ApiError::invalid_request("host locator is not canonical"));
         }
         if self.attached_count() >= MAX_ATTACHED_HOSTS {
+            self.evict_dead_at_cap_locked(budget);
+        }
+        if self.attached_count() >= MAX_ATTACHED_HOSTS {
             return Err(unavailable(format!(
                 "too many Herdr servers attached ({MAX_ATTACHED_HOSTS})"
             )));
@@ -1006,6 +1014,7 @@ impl HostSessions {
                 locator.as_str()
             )));
         }
+        let thread_ids: Vec<ThreadId> = started.iter().map(|handle| handle.thread().id()).collect();
         self.hand_to_slot(started);
         Ok(Arc::new(HostSession {
             host_id,
@@ -1029,6 +1038,7 @@ impl HostSessions {
             }),
             stop,
             _link: link,
+            thread_ids,
         }))
     }
 
@@ -1042,6 +1052,107 @@ impl HostSessions {
         for handle in handles {
             ids.push(handle.thread().id());
             slot.push(handle);
+        }
+    }
+
+    fn take_slot_handles(&self, ids: &[ThreadId]) -> Vec<JoinHandle<()>> {
+        let mut slot = self
+            .deps
+            .worker_slot
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let (mine, others): (Vec<_>, Vec<_>) = std::mem::take(&mut *slot)
+            .into_iter()
+            .partition(|handle| ids.contains(&handle.thread().id()));
+        *slot = others;
+        mine
+    }
+
+    fn detach_session_locked(&self, session: &Arc<HostSession>) {
+        session.stop();
+        if let Ok(mut map) = self.sessions.write()
+            && map
+                .get(&session.host_id)
+                .is_some_and(|current| Arc::ptr_eq(current, session))
+        {
+            map.remove(&session.host_id);
+        }
+        self.index.unpublish(&session.locator, session.host_id);
+        if let Some(wake) = session.wake() {
+            self.deps.kicks.unregister(Lane::Wakes, wake.pacer());
+        }
+        self.deps
+            .kicks
+            .unregister(Lane::Observation, session.observation().pacer());
+        if !session.thread_ids.is_empty() {
+            let mut tracked = self.threads.lock().unwrap_or_else(|e| e.into_inner());
+            tracked.retain(|id| !session.thread_ids.contains(id));
+            drop(tracked);
+            for handle in self.take_slot_handles(&session.thread_ids) {
+                let _ = handle.join();
+            }
+        }
+    }
+
+    fn evict_dead_at_cap_locked(&self, budget: &CallBudget) {
+        let dead: Vec<Arc<HostSession>> = self
+            .attached()
+            .into_iter()
+            .filter(|session| !(self.factory.exists)(session.locator.as_path()))
+            .collect();
+        if dead.is_empty() {
+            return;
+        }
+        let seated = (self.deps.seated)(budget).unwrap_or_default();
+        // Evict unseated dead servers first; evict seated dead ones only if still at cap.
+        let ordered = dead
+            .iter()
+            .filter(|s| !seated.contains(&s.host_id))
+            .chain(dead.iter().filter(|s| seated.contains(&s.host_id)));
+        for session in ordered {
+            if self.attached_count() < MAX_ATTACHED_HOSTS {
+                break;
+            }
+            self.detach_session_locked(session);
+        }
+    }
+
+    fn detach_dead_unseated(&self) {
+        let has_dead = self
+            .attached()
+            .iter()
+            .any(|session| !(self.factory.exists)(session.locator.as_path()));
+        if !has_dead || self.sweep_stop.is_cancelled() || self.stopped.load(Ordering::SeqCst) {
+            return;
+        }
+        let budget = CallBudget {
+            deadline: MonoInstant(
+                self.deps
+                    .clock
+                    .monotonic_now()
+                    .0
+                    .saturating_add(BACKGROUND_ATTACH_MS),
+            ),
+            cancellation: self.sweep_stop.clone(),
+        };
+        let Ok(_attaching) = self.lock_attach(&budget) else {
+            return;
+        };
+        if self.sweep_stop.is_cancelled() || self.stopped.load(Ordering::SeqCst) {
+            return;
+        }
+        let Ok(seated) = (self.deps.seated)(&budget) else {
+            return;
+        };
+        for session in self.attached() {
+            if self.sweep_stop.is_cancelled() || self.stopped.load(Ordering::SeqCst) {
+                break;
+            }
+            if !seated.contains(&session.host_id)
+                && !(self.factory.exists)(session.locator.as_path())
+            {
+                self.detach_session_locked(&session);
+            }
         }
     }
 
@@ -1162,8 +1273,10 @@ impl HostSessions {
         Ok(())
     }
 
-    /// One sweep pass: at most 64 unattached rows, round-robin by `host_id`.
+    /// One sweep pass: detaches dead unseated servers, then attaches at most 64
+    /// unattached remembered rows, round-robin by `host_id`.
     fn sweep_tick(&self) {
+        self.detach_dead_unseated();
         // Dialled-only: the sweep re-attaches remembered rows; the built-in host is never dialled.
         let attached: Vec<HostLocator> = self
             .attached()
@@ -1200,8 +1313,8 @@ impl HostSessions {
         }
     }
 
-    /// Cancels every session and the sweep, then joins their threads (taken
-    /// from the worker slot). There is no detach: sessions end with the daemon.
+    /// Cancels every remaining session and the sweep, then joins their threads
+    /// (taken from the worker slot).
     pub fn stop_all(&self) {
         self.stopped.store(true, Ordering::SeqCst);
         self.sweep_stop.cancel();
@@ -1212,19 +1325,7 @@ impl HostSessions {
         }
         let ours: Vec<ThreadId> =
             std::mem::take(&mut *self.threads.lock().unwrap_or_else(|e| e.into_inner()));
-        let handles: Vec<JoinHandle<()>> = {
-            let mut slot = self
-                .deps
-                .worker_slot
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
-            let (mine, others): (Vec<_>, Vec<_>) = std::mem::take(&mut *slot)
-                .into_iter()
-                .partition(|handle| ours.contains(&handle.thread().id()));
-            *slot = others;
-            mine
-        };
-        for handle in handles {
+        for handle in self.take_slot_handles(&ours) {
             let _ = handle.join();
         }
     }
@@ -1703,6 +1804,69 @@ mod tests {
         assert_eq!(error.detail, "too many Herdr servers attached (16)");
         assert_eq!(rig.sessions.attached_count(), 16);
         assert_eq!(rig.index.ids().len(), 16);
+    }
+
+    // Kills (ht-uvv1): ephemeral servers whose sockets vanished permanently
+    // wedging HostSessions at MAX_ATTACHED_HOSTS=16 until daemon restart.
+    #[test]
+    fn dead_socket_servers_evicted_at_cap_and_detached_by_sweep() {
+        let rig = Rig::new("hs-evict-dead", false, Duration::from_millis(20));
+        for n in 0..MAX_ATTACHED_HOSTS {
+            let locator = format!("/herdr/h{n}.sock");
+            rig.world.set_live(&locator, true);
+            rig.sessions
+                .resolve(&loc(&locator), &rig.budget(10_000))
+                .unwrap();
+        }
+        assert_eq!(rig.sessions.attached_count(), MAX_ATTACHED_HOSTS);
+        let dead = loc("/herdr/h0.sock");
+        let dead_session = rig.sessions.by_locator(&dead).unwrap();
+        rig.world.set_live(dead.as_str(), false);
+
+        // Reaching MAX_ATTACHED_HOSTS evicts the dead-socket server and attaches the 17th.
+        let extra = loc("/herdr/extra.sock");
+        rig.world.set_live(extra.as_str(), true);
+        let extra_session = rig
+            .sessions
+            .resolve(&extra, &rig.budget(10_000))
+            .expect("evicting a dead server must free a slot for the 17th live server");
+        assert_eq!(rig.sessions.attached_count(), MAX_ATTACHED_HOSTS);
+        assert!(rig.sessions.by_locator(&dead).is_none());
+        assert!(rig.sessions.by_locator(&extra).is_some());
+        assert_eq!(
+            rig.index.attached_id(&extra).unwrap(),
+            extra_session.host_id()
+        );
+        assert!(
+            rig.index.attached_id(&dead).is_err(),
+            "evicted host must be removed from HostIndex"
+        );
+        assert!(
+            dead_session.is_stopped(),
+            "evicted session's workers must be stopped"
+        );
+
+        // Sweep also detaches unseated dead-socket servers proactively.
+        let sweep_dead = loc("/herdr/h1.sock");
+        let sweep_session = rig.sessions.by_locator(&sweep_dead).unwrap();
+        rig.world.set_live(sweep_dead.as_str(), false);
+        rig.sessions.start_sweep().unwrap();
+        wait("sweep to detach dead unseated server", &|| {
+            rig.sessions.by_locator(&sweep_dead).is_none()
+                && rig.slot.lock().unwrap().len() == (MAX_ATTACHED_HOSTS - 1) * 2 + 1
+        });
+        assert!(sweep_session.is_stopped());
+        assert!(rig.index.attached_id(&sweep_dead).is_err());
+        assert_eq!(rig.sessions.attached_count(), MAX_ATTACHED_HOSTS - 1);
+        assert_eq!(
+            rig.kicks.pacer_count(Lane::Observation),
+            MAX_ATTACHED_HOSTS - 1
+        );
+        assert_eq!(rig.kicks.pacer_count(Lane::Wakes), MAX_ATTACHED_HOSTS - 1);
+        assert_eq!(
+            rig.slot.lock().unwrap().len(),
+            (MAX_ATTACHED_HOSTS - 1) * 2 + 1
+        );
     }
 
     // Kills: a failed attach leaving a registered Pacer, a running thread or an

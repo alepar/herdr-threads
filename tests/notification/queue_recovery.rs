@@ -980,3 +980,62 @@ fn pending_helper_late_in_history_keeps_initial_and_later_sweeps_live() {
         }
     }
 }
+
+#[test]
+fn same_boot_unwitnessed_list_and_delete_metadata_failure_recovers_on_next_visit() {
+    use herdr_threads::{
+        ports::WakeIntentLogical, protocol::results::ErrorCode, test_support::failpoints::Failpoint,
+    };
+    for is_delete in [false, true] {
+        let (store, clock, recovery, row) = rig();
+        retire(&store, &row, "unknown");
+        if is_delete {
+            let db = store.context().open_writer().unwrap();
+            db.execute(
+                "UPDATE wake_intents SET cleanup_list_attempted=1 WHERE attempt=?1",
+                [row.attempt.as_str()],
+            )
+            .unwrap();
+            db.execute(
+                "INSERT INTO wake_intent_ids(intent_ordinal,queue_id) VALUES(?1,'retained-id')",
+                [row.ordinal as i64],
+            )
+            .unwrap();
+        }
+        let fault = Failpoint::error(
+            "wake_intents.record_completion",
+            row.attempt.as_str(),
+            ErrorCode::DeadlineExceeded,
+        );
+        let err = recovery.tick(&budget()).unwrap_err();
+        assert_eq!(err.code, ErrorCode::DeadlineExceeded);
+        assert_eq!(fault.fired(), 1);
+        drop(fault);
+
+        let mid = get(&store, &row);
+        assert!(
+            mid.cleanup_quarantined,
+            "quarantined until completion commits"
+        );
+        assert!(mid.helper.as_ref().is_some_and(|h| h.witness.is_none()));
+        assert!(
+            recovery.has_work(),
+            "uncommitted cleanup completion must keep recovery work live"
+        );
+
+        // Next tick on the same boot must settle the retained completion and clear quarantine.
+        clock.0.store(6000, Ordering::SeqCst);
+        recovery.tick(&budget()).unwrap();
+        let after = get(&store, &row);
+        assert_eq!(after.logical, WakeIntentLogical::ScopeEnded);
+        assert!(
+            !after.cleanup_quarantined,
+            "same-boot List/Delete metadata timeout must recover without daemon restart (is_delete={is_delete})"
+        );
+        assert!(after.cleanup_list_attempted);
+        if is_delete {
+            assert!(after.cleanup_pending_ids.is_empty());
+        }
+        assert!(!recovery.has_work());
+    }
+}

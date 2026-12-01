@@ -146,6 +146,8 @@ pub(crate) fn record_wake_helper_completion(
     confirmed: bool,
     budget: &CallBudget,
 ) -> Result<bool, ApiError> {
+    #[cfg(any(test, feature = "test-support"))]
+    crate::test_support::failpoints::hit("wake_intents.record_completion", attempt.as_str())?;
     let mut writer = store.writer(budget)?;
     store.context.execute_budgeted_decision(
         &mut writer,

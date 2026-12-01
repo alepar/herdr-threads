@@ -2863,8 +2863,8 @@ fn presentation_relevance_canonical_receipt_sweep_closes_before_clear_publicatio
         "positive early exit examines one actual source"
     );
     assert_eq!(
-        initial.work.highwater_seeks, 15,
-        "thirteen captures plus source and empty coverage seek share one meter"
+        initial.work.highwater_seeks, 16,
+        "thirteen source captures, prepared highwater capture, source and empty coverage seek share one meter"
     );
     let witness = relevance_pull(&db);
     assert_eq!(witness.relevance, Relevance::Open);
@@ -3092,7 +3092,7 @@ fn relevance_seed_stale_sources(db: &Connection, count: u32) {
         INSERT OR IGNORE INTO digest_open_warnings(source,source_ordinal,warning_id,thread_id,affected_seat_id,condition_kind,condition_id) SELECT 'job',ordinal,warning_id,thread_id,'s',condition_kind,condition_id FROM warning_jobs WHERE warning_id IN ('relevance-stale-a-{n}','relevance-stale-b-{n}');
         INSERT OR IGNORE INTO digest_open_warning_recipients(seat_id,warning_id,thread_id,source,source_ordinal) SELECT 's',warning_id,thread_id,'job',ordinal FROM warning_jobs WHERE warning_id IN ('relevance-stale-a-{n}','relevance-stale-b-{n}');
         INSERT INTO send_preparations(id,instance_id,operation_scope,operation_key,digest,thread_id,captured_membership_revision,captured_lifecycle_revision,captured_eligibility_revision,captured_timeline_revision,captured_config_revision,interval_high_water,recipient_high_water,status) VALUES ('prep-relevance-stale-{n}','34750f98bd59fcfc946da45aaabe933b','seat:o','stale-{n}',zeroblob(32),'relevance-thread',0,0,0,0,0,0,0,'sealed');
-        INSERT INTO prepared_unavailable_warnings(preparation_id,warning_key,warning_id,affected_seat_id,unavailability_episode,warning_offset,event_json) VALUES ('prep-relevance-stale-{n}','stale-prepared-{n}','relevance-stale-prepared-{n}','s',1,1,'{{}}');
+        INSERT INTO prepared_unavailable_warnings(preparation_id,warning_key,warning_id,affected_seat_id,unavailability_episode,warning_offset,event_json,attention_pending) VALUES ('prep-relevance-stale-{n}','stale-prepared-{n}','relevance-stale-prepared-{n}','s',1,1,'{{}}',1);
         INSERT OR IGNORE INTO digest_open_warnings(source,source_ordinal,warning_id,thread_id,affected_seat_id,condition_kind,condition_id,episode) SELECT 'prepared',ordinal,warning_id,'relevance-thread','s','unavailable',warning_key,1 FROM prepared_unavailable_warnings WHERE preparation_id='prep-relevance-stale-{n}';
         INSERT OR IGNORE INTO digest_open_warning_recipients(seat_id,warning_id,thread_id,source,source_ordinal) SELECT 's',warning_id,'relevance-thread','prepared',ordinal FROM prepared_unavailable_warnings WHERE preparation_id='prep-relevance-stale-{n}';
         INSERT INTO work_jobs(id,kind,subject_id,high_water,status) VALUES ('relevance-stale-work-a-{n}','send_attention','service-notify:relevance-stale-notify-a-{n}',0,'pending'),('relevance-stale-work-b-{n}','send_attention','service-notify:relevance-stale-notify-b-{n}',0,'failed');")).unwrap();
@@ -3327,7 +3327,11 @@ fn presentation_relevance_all_thirteen_actual_source_heads_and_ranges_have_bound
         ("warning_jobs", "status='failed'", 1),
         ("work_jobs", "status='pending'", 1),
         ("work_jobs", "status='failed'", 1),
-        ("prepared_unavailable_warnings", " WHERE 1 AND ", 1),
+        (
+            "prepared_unavailable_warnings",
+            " WHERE attention_pending=1 AND ",
+            1,
+        ),
     ];
     let mut measurements = Vec::new();
     for count in [32u32, 512] {
@@ -3368,8 +3372,8 @@ fn presentation_relevance_all_thirteen_actual_source_heads_and_ranges_have_bound
             .collect();
         assert_eq!(
             source_work.len(),
-            26,
-            "thirteen actual heads and thirteen actual ranges"
+            27,
+            "thirteen source heads, one prepared highwater head, and thirteen actual ranges"
         );
         assert_eq!(charged_rows, 15 * u64::from(count));
         // The two job projections each contain two stale candidates/group,
@@ -3894,6 +3898,108 @@ fn presentation_relevance_private_proof_refuses_corruption_without_effects() {
         db.execute("UPDATE presentation_warning_proofs SET proof_json=NULL", [])
             .is_err()
     );
+}
+
+// Kills (ht-mryt): SOURCE[12] sweeping all historical completed
+// prepared_unavailable_warnings on every unrelated presentation_warning_fence
+// bump, forcing ceil(N/50) empty Unknown pulls that loop DeliveryPullV2.
+#[test]
+fn presentation_relevance_completed_prepared_warnings_resolve_in_one_pull_across_fence_bumps() {
+    use crate::store::presentation_relevance::Relevance;
+    let mut db = relevance_db();
+    db.execute_batch(
+        "INSERT INTO threads(id,instance_id,topic,goal,created_at,updated_at,journaled)
+         VALUES ('other-thread','34750f98bd59fcfc946da45aaabe933b','other','other',0,0,0);",
+    )
+    .unwrap();
+    let tx = db.transaction().unwrap();
+    for n in 0..300u32 {
+        let seq = i64::from(n) + 10;
+        let prep = format!("prep-hist-{n}");
+        let msg = format!("msg-hist-{n}");
+        let warn = format!("warn-hist-{n}");
+        let wkey = format!("key-hist-{n}");
+        let job = format!("work:send:{msg}");
+        tx.execute(
+            "INSERT INTO send_preparations(id,instance_id,operation_scope,operation_key,digest,thread_id,captured_membership_revision,captured_lifecycle_revision,captured_eligibility_revision,captured_timeline_revision,captured_config_revision,interval_high_water,recipient_high_water,status)
+             VALUES (?1,'34750f98bd59fcfc946da45aaabe933b','seat:o',?1,zeroblob(32),'other-thread',0,0,0,0,0,0,0,'sealed')",
+            [&prep],
+        )
+        .unwrap();
+        tx.execute(
+            "INSERT INTO prepared_unavailable_warnings(preparation_id,warning_key,warning_id,affected_seat_id,unavailability_episode,warning_offset,event_json)
+             VALUES (?1,?2,?3,'o',1,1,'{}')",
+            params![prep, wkey, warn],
+        )
+        .unwrap();
+        tx.execute(
+            "INSERT INTO messages(id,instance_id,thread_id,sequence,kind,body,decision_at,decision_seq)
+             VALUES (?1,'34750f98bd59fcfc946da45aaabe933b','other-thread',?2,'ordinary','hi',0,?2)",
+            params![msg, seq],
+        )
+        .unwrap();
+        tx.execute(
+            "INSERT INTO send_manifests(preparation_id,message_id,instance_id,thread_id,decision_seq,decision_at,base_sequence,interval_high_water,recipient_count,warning_count)
+             VALUES (?1,?2,'34750f98bd59fcfc946da45aaabe933b','other-thread',?3,0,?3,0,0,1)",
+            params![prep, msg, seq],
+        )
+        .unwrap();
+        tx.execute(
+            "INSERT INTO work_jobs(id,kind,subject_id,high_water,status)
+             VALUES (?1,'send_attention',?2,1,'complete')",
+            params![job, prep],
+        )
+        .unwrap();
+        tx.execute(
+            "INSERT INTO warning_jobs(warning_id,event_seq,thread_id,interval_high_water,affected_seat_id,condition_kind,condition_id,status)
+             VALUES (?1,?2,'other-thread',0,'o','unavailable',?3,'complete')",
+            params![warn, seq, wkey],
+        )
+        .unwrap();
+    }
+    tx.commit().unwrap();
+    let first = relevance_pull(&db);
+    assert_eq!(
+        first.relevance,
+        Relevance::Absent,
+        "must not spin on historical rows"
+    );
+    assert!(!first.more);
+    assert_eq!(first.work.sources, 0);
+
+    // Unrelated write bumps presentation_warning_fence; next pull must still
+    // resolve Absent in one call without rescanning historical prepared warnings.
+    db.execute(
+        "INSERT INTO messages(id,instance_id,thread_id,sequence,kind,body,decision_at,decision_seq)
+         VALUES ('msg-fence-bump','34750f98bd59fcfc946da45aaabe933b','other-thread',999,'ordinary','bump',0,999)",
+        [],
+    )
+    .unwrap();
+    let second = relevance_pull(&db);
+    assert_eq!(second.relevance, Relevance::Absent);
+    assert!(!second.more);
+    assert_eq!(second.work.sources, 0);
+
+    // An active pending send_attention job for a seat-relevant prepared warning
+    // still opens relevance cleanly and clears once the send job completes.
+    db.execute_batch(
+        "UPDATE seats SET unavailability_open=1,unavailability_episode=1 WHERE id='o';
+         INSERT INTO memberships(thread_id,seat_id,state) VALUES ('relevance-thread','s','joined'),('relevance-thread','o','joined');
+         INSERT INTO membership_intervals(thread_id,seat_id,episode,joined_seq) VALUES ('relevance-thread','s',1,1),('relevance-thread','o',1,1);
+         INSERT INTO send_preparations(id,instance_id,operation_scope,operation_key,digest,thread_id,captured_membership_revision,captured_lifecycle_revision,captured_eligibility_revision,captured_timeline_revision,captured_config_revision,interval_high_water,recipient_high_water,status)
+         VALUES ('prep-active','34750f98bd59fcfc946da45aaabe933b','seat:o','prep-active',zeroblob(32),'relevance-thread',0,0,0,0,0,10,0,'sealed');
+         INSERT INTO prepared_unavailable_warnings(preparation_id,warning_key,warning_id,affected_seat_id,unavailability_episode,warning_offset,event_json)
+         VALUES ('prep-active','key-active','warn-active','o',1,1,'{}');
+         INSERT INTO messages(id,instance_id,thread_id,sequence,kind,body,decision_at,decision_seq)
+         VALUES ('msg-active','34750f98bd59fcfc946da45aaabe933b','relevance-thread',1,'ordinary','hi',0,500);
+         INSERT INTO send_manifests(preparation_id,message_id,instance_id,thread_id,decision_seq,decision_at,base_sequence,interval_high_water,recipient_count,warning_count)
+         VALUES ('prep-active','msg-active','34750f98bd59fcfc946da45aaabe933b','relevance-thread',500,0,500,10,0,1);
+         INSERT INTO work_jobs(id,kind,subject_id,high_water,status)
+         VALUES ('work:send:msg-active','send_attention','prep-active',1,'pending');",
+    )
+    .unwrap();
+    let active = relevance_pull(&db);
+    assert_eq!(active.relevance, Relevance::Open);
 }
 
 // Kills: exact-key helper hiding retained-relation scans or bypassing logical

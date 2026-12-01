@@ -7742,6 +7742,47 @@ fn migration_0023_binding_auxiliary_session_defaults_to_zero_and_upgrades_existi
 }
 
 #[test]
+fn migration_0024_prepared_warning_pending_backfills_and_maintains_index() {
+    let db = Connection::open_in_memory().unwrap();
+    let old = &schema::NODE_DELTAS[..23];
+    open_with(&db, old).unwrap();
+    crate::test_support::attach_test_host_to_connection(&db);
+    db.execute_batch(
+        "INSERT INTO seats(id,instance_id,state,role,generation,created_at,home_node,is_local,host_id)
+         VALUES ('s','34750f98bd59fcfc946da45aaabe933b','unresolved','native',1,0,(SELECT id FROM local_node),1,(SELECT min(host_id) FROM herdr_hosts));
+         INSERT INTO threads(id,instance_id,topic,goal,created_at,updated_at,journaled)
+         VALUES ('t','34750f98bd59fcfc946da45aaabe933b','topic','goal',0,0,0);
+         INSERT INTO send_preparations(id,instance_id,operation_scope,operation_key,digest,thread_id,captured_membership_revision,captured_lifecycle_revision,captured_eligibility_revision,captured_timeline_revision,captured_config_revision,interval_high_water,recipient_high_water,status)
+         VALUES ('p-done','34750f98bd59fcfc946da45aaabe933b','seat:s','done',zeroblob(32),'t',0,0,0,0,0,0,0,'sealed'),
+                ('p-live','34750f98bd59fcfc946da45aaabe933b','seat:s','live',zeroblob(32),'t',0,0,0,0,0,0,0,'sealed');
+         INSERT INTO prepared_unavailable_warnings(preparation_id,warning_key,warning_id,affected_seat_id,unavailability_episode,warning_offset,event_json)
+         VALUES ('p-done','k-done','w-done','s',1,1,'{}'),
+                ('p-live','k-live','w-live','s',1,1,'{}');
+         INSERT INTO work_jobs(id,kind,subject_id,high_water,status)
+         VALUES ('work:send:done','send_attention','p-done',1,'complete'),
+                ('work:send:live','send_attention','p-live',1,'pending');",
+    )
+    .unwrap();
+    open_with(&db, schema::NODE_DELTAS).unwrap();
+    let pending = |id: &str| -> i64 {
+        db.query_row(
+            "SELECT attention_pending FROM prepared_unavailable_warnings WHERE warning_id=?1",
+            [id],
+            |r| r.get(0),
+        )
+        .unwrap()
+    };
+    assert_eq!(pending("w-done"), 0);
+    assert_eq!(pending("w-live"), 1);
+    db.execute(
+        "UPDATE work_jobs SET status='complete' WHERE id='work:send:live'",
+        [],
+    )
+    .unwrap();
+    assert_eq!(pending("w-live"), 0);
+}
+
+#[test]
 fn migration_0015_handoff_obligations() {
     // Fresh and upgraded stores both land on the same DDL.
     let upgraded = Connection::open_in_memory().unwrap();

@@ -304,7 +304,7 @@ pub(crate) fn seat_claim_host(db: &Connection, seat: &str) -> HostLocator {
 /// Role: held by `StoreContext` as an `Arc` and shared with `HostSessions`. The
 /// store depends on it; it depends on nothing in `service`, so the store never
 /// reaches up to the registry. Created before `StoreContext`, lives for the
-/// daemon; entries are only added (no detach).
+/// daemon; entries are added on attach and removed when a dead session detaches.
 #[derive(Debug, Default)]
 pub struct HostIndex {
     by_locator: RwLock<BTreeMap<HostLocator, HostId>>,
@@ -346,6 +346,16 @@ impl HostIndex {
     pub(crate) fn publish(&self, locator: HostLocator, id: HostId) {
         if let Ok(mut map) = self.by_locator.write() {
             map.insert(locator, id);
+        }
+    }
+
+    /// Removes `locator` when it still maps to `id`. `HostSessions` only, on
+    /// dead-server detach.
+    pub(crate) fn unpublish(&self, locator: &HostLocator, id: HostId) {
+        if let Ok(mut map) = self.by_locator.write()
+            && map.get(locator).is_some_and(|known| *known == id)
+        {
+            map.remove(locator);
         }
     }
 
@@ -488,5 +498,13 @@ mod tests {
         assert!(index.contains(HostId::from_row(2)));
         assert!(!index.contains(HostId::from_row(9)));
         assert_eq!(index.ids(), vec![HostId::from_row(2), HostId::from_row(3)]);
+        // Unpublishing with a mismatched id leaves the entry intact; matching id removes it.
+        index.unpublish(&a, HostId::from_row(9));
+        assert_eq!(index.attached_id(&a).unwrap(), HostId::from_row(3));
+        index.unpublish(&a, HostId::from_row(3));
+        assert_eq!(
+            index.attached_id(&a).unwrap_err().code,
+            ErrorCode::HostUnavailable
+        );
     }
 }

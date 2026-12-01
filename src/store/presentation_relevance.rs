@@ -14,6 +14,7 @@ use rusqlite::{Connection, OptionalExtension, Params, params};
 use serde::{Deserialize, Serialize};
 
 const SOURCES: usize = 13;
+const SNAPSHOT_SEEKS: u16 = SOURCES as u16 + 1;
 const ROW_LIMIT: u16 = 100;
 const SEEK_LIMIT: u16 = 26;
 const POINT_LIMIT: u16 = 64;
@@ -104,6 +105,7 @@ struct State {
     fence: i64,
     frontier: i64,
     native_version: i64,
+    prepared_high: i64,
     slots: [Slot; SOURCES],
     source_rotation: usize,
     fallback_rotation: usize,
@@ -207,9 +209,9 @@ const SOURCE: [Source; SOURCES] = [
     },
     Source {
         table: "prepared_unavailable_warnings",
-        index: "prepared_unavailable_warnings_ordinal",
+        index: "prepared_unavailable_warnings_pending",
         ordinal: "ordinal",
-        predicate: "1",
+        predicate: "attention_pending=1",
         id: "warning_id",
     },
 ];
@@ -244,6 +246,7 @@ fn validate(state: &State) -> Result<(), ApiError> {
         || state.fence < 0
         || state.frontier < 0
         || state.native_version < 0
+        || state.prepared_high < state.slots[12].high
         || state.source_rotation >= SOURCES
         || state.fallback_rotation >= SOURCES
     {
@@ -266,7 +269,7 @@ fn validate(state: &State) -> Result<(), ApiError> {
                 n,
                 slot.candidate.unwrap_or_default(),
                 authority,
-                state.slots[12].high,
+                state.prepared_high,
             )
         {
             return Err(corrupt("invalid relevance judgment authority"));
@@ -275,7 +278,7 @@ fn validate(state: &State) -> Result<(), ApiError> {
             return Err(corrupt("invalid relevance representation family"));
         }
         match slot.judge {
-            Some(Judge::Representations { after }) if after < 0 || after > state.slots[12].high => {
+            Some(Judge::Representations { after }) if after < 0 || after > state.prepared_high => {
                 return Err(corrupt("invalid representation cursor"));
             }
             Some(Judge::Membership {
@@ -286,7 +289,7 @@ fn validate(state: &State) -> Result<(), ApiError> {
                 || high < after
                 || authority
                     .representation()
-                    .is_some_and(|r| r <= 0 || r > state.slots[12].high) =>
+                    .is_some_and(|r| r <= 0 || r > state.prepared_high) =>
             {
                 return Err(corrupt("invalid membership cursor"));
             }
@@ -304,13 +307,13 @@ fn validate(state: &State) -> Result<(), ApiError> {
     }
     if let Some(w) = &state.witness
         && (w.slot >= SOURCES
-            || !authority_valid(w.slot, w.key, w.authority, state.slots[12].high)
+            || !authority_valid(w.slot, w.key, w.authority, state.prepared_high)
             || w.key.row <= 0
             || w.key.ordinal <= 0
             || w.key.ordinal > state.slots[w.slot].high
             || w.authority
                 .representation()
-                .is_some_and(|n| n <= 0 || n > state.slots[12].high)
+                .is_some_and(|n| n <= 0 || n > state.prepared_high)
             || w.interval.is_some_and(|n| n <= 0))
     {
         return Err(corrupt("invalid relevance witness"));
@@ -385,6 +388,14 @@ fn snapshot(
     frontier: i64,
     work: &mut RelevanceWork,
 ) -> Result<State, ApiError> {
+    work.highwater_seeks += 1;
+    let prepared_high: i64 = db
+        .query_row(
+            "SELECT COALESCE(MAX(ordinal),0) FROM prepared_unavailable_warnings INDEXED BY prepared_unavailable_warnings_ordinal",
+            [],
+            |r| r.get(0),
+        )
+        .map_err(store_error)?;
     let mut state = State {
         claim: claim.clone(),
         binding_id: binding.clone(),
@@ -397,6 +408,7 @@ fn snapshot(
                 |r| r.get(0),
             )
             .map_err(store_error)?,
+        prepared_high,
         slots: std::array::from_fn(|_| Slot::default()),
         source_rotation: 0,
         fallback_rotation: 0,
@@ -1005,7 +1017,7 @@ fn fallback_step(
             work.highwater_seeks += 1;
             let ordinal:Option<i64> = db.query_row(
                 "SELECT ordinal FROM prepared_unavailable_warnings INDEXED BY presentation_prepared_warning WHERE warning_id=?1 AND ordinal>?2 AND ordinal<=?3 ORDER BY ordinal LIMIT 1",
-                params![warning_id,after,state.slots[12].high],|r|r.get(0)).optional().map_err(store_error)?;
+                params![warning_id,after,state.prepared_high],|r|r.get(0)).optional().map_err(store_error)?;
             if let Some(ordinal) = ordinal {
                 work.fallback += 1;
                 let authority = Authority::PreparedRepresentation(ordinal);
@@ -1283,8 +1295,8 @@ pub(super) fn advance(
             Relevance::Absent
         } else {
             // Finish the captured finite sweep before recapture. A full
-            // recapture consumes13 seeks; yield if this call lacks room.
-            if work.highwater_seeks + SOURCES as u16 <= SEEK_LIMIT {
+            // recapture consumes SNAPSHOT_SEEKS seeks; yield if this call lacks room.
+            if work.highwater_seeks + SNAPSHOT_SEEKS <= SEEK_LIMIT {
                 state = snapshot(db, claim, &binding, frontier, &mut work)?;
             }
             Relevance::Unknown
