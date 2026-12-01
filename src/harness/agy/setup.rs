@@ -189,14 +189,8 @@ fn inspect_allow(
 
 /// Whether the user's own `settings.json` holds the allow member; any error reads as no.
 fn rule_in_file(path: &Path) -> bool {
-    let Ok(bytes) = crate::harness::setup::config_bytes(path) else {
-        return false;
-    };
-    serde_json::from_slice::<Value>(&bytes).is_ok_and(|value| {
-        value["permissions"]["allow"]
-            .as_array()
-            .is_some_and(|allow| allow.iter().any(|rule| rule == ALLOW_RULE))
-    })
+    crate::harness::setup::config_bytes(path)
+        .is_ok_and(|bytes| crate::harness::setup::has_allow_rule(&bytes, ALLOW_RULE))
 }
 
 /// Add the owned allow member, creating `settings.json` as `{}` when absent.

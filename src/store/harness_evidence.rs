@@ -255,16 +255,25 @@ pub fn all(db: &Connection, harness: &str) -> Result<Vec<EvidenceRow>, ApiError>
     )
 }
 
+fn collect_rows<T>(
+    db: &Connection,
+    sql: &str,
+    params: impl rusqlite::Params,
+    map_row: fn(&Row<'_>) -> rusqlite::Result<T>,
+) -> Result<Vec<T>, ApiError> {
+    let mut stmt = db.prepare(sql).map_err(store_error)?;
+    stmt.query_map(params, map_row)
+        .map_err(store_error)?
+        .collect::<Result<_, _>>()
+        .map_err(store_error)
+}
+
 fn collect(
     db: &Connection,
     sql: &str,
     params: impl rusqlite::Params,
 ) -> Result<Vec<EvidenceRow>, ApiError> {
-    let mut stmt = db.prepare(sql).map_err(store_error)?;
-    stmt.query_map(params, row_of)
-        .map_err(store_error)?
-        .collect::<Result<_, _>>()
-        .map_err(store_error)
+    collect_rows(db, sql, params, row_of)
 }
 
 /// Keeps the newest reason a payload of `harness` could not be attributed.
@@ -345,14 +354,6 @@ pub struct RecordedV2 {
 fn invalid_v2(detail: impl Into<String>) -> ApiError {
     super::api_error(crate::protocol::results::ErrorCode::InvalidRequest, detail)
 }
-fn origin_name(origin: crate::harness::evidence::EvidenceOrigin) -> &'static str {
-    use crate::harness::evidence::EvidenceOrigin::*;
-    match origin {
-        NativePayload => "native_payload",
-        NativeShapeObservation => "native_shape_observation",
-        BridgeEnvelope => "bridge_envelope",
-    }
-}
 fn valid_harness(harness: &str) -> bool {
     !harness.is_empty()
         && harness.len() <= 64
@@ -407,14 +408,8 @@ fn row_v2(row: &Row<'_>) -> rusqlite::Result<EvidenceRowV2> {
     if identity.descriptor.canonical_json() != text {
         return Err(decode_error(2, "noncanonical runtime descriptor"));
     }
-    let origin = match row.get::<_, String>(4)?.as_str() {
-        "native_payload" => crate::harness::evidence::EvidenceOrigin::NativePayload,
-        "native_shape_observation" => {
-            crate::harness::evidence::EvidenceOrigin::NativeShapeObservation
-        }
-        "bridge_envelope" => crate::harness::evidence::EvidenceOrigin::BridgeEnvelope,
-        _ => return Err(decode_error(4, "invalid evidence origin")),
-    };
+    let origin = crate::harness::evidence::EvidenceOrigin::parse(&row.get::<_, String>(4)?)
+        .ok_or_else(|| decode_error(4, "invalid evidence origin"))?;
     let text: String = row.get(8)?;
     if text.len() > 4096 {
         return Err(decode_error(8, "milestones exceed bound"));
@@ -467,7 +462,7 @@ pub fn record_v2(
     let contract = descriptor.contract_id_v2().map_err(invalid_v2)?;
     let harness = descriptor.contract.harness;
     let domain = descriptor.domain_id;
-    let origin = origin_name(descriptor.origin);
+    let origin = descriptor.origin.as_str();
     let identity = &record.identity.key;
     let now = now_ms(context);
     let tx = writer
@@ -523,7 +518,7 @@ pub fn get_v2(
     origin: crate::harness::evidence::EvidenceOrigin,
     contract: &str,
 ) -> Result<Option<EvidenceRowV2>, ApiError> {
-    db.query_row(&format!("SELECT {V2_COLUMNS} FROM {V2_JOIN} WHERE e.harness=?1 AND e.identity_key=?2 AND e.domain=?3 AND e.origin=?4 AND e.contract_id=?5"),params![harness,identity,domain,origin_name(origin),contract],row_v2).optional().map_err(store_error)
+    db.query_row(&format!("SELECT {V2_COLUMNS} FROM {V2_JOIN} WHERE e.harness=?1 AND e.identity_key=?2 AND e.domain=?3 AND e.origin=?4 AND e.contract_id=?5"),params![harness,identity,domain,origin.as_str(),contract],row_v2).optional().map_err(store_error)
 }
 /// Newest exact rows, including their canonical runtime descriptor. Ties are stable.
 pub fn all_v2(
@@ -531,7 +526,7 @@ pub fn all_v2(
     harness: &str,
     since_ms: u64,
 ) -> Result<Vec<EvidenceRowV2>, ApiError> {
-    collect_v2(
+    collect_rows(
         db,
         &format!(
             "SELECT {V2_COLUMNS} FROM {V2_JOIN} WHERE e.harness=?1 AND e.last_seen_at>=?2 ORDER BY {V2_ORDER} LIMIT ?3"
@@ -541,10 +536,11 @@ pub fn all_v2(
             i64::try_from(since_ms).unwrap_or(i64::MAX),
             EVIDENCE_READ_CAP
         ],
+        row_v2,
     )
 }
 pub fn since_v2(db: &Connection, since_ms: u64) -> Result<Vec<EvidenceRowV2>, ApiError> {
-    collect_v2(
+    collect_rows(
         db,
         &format!(
             "SELECT {V2_COLUMNS} FROM {V2_JOIN} WHERE e.last_seen_at>=?1 ORDER BY {V2_ORDER} LIMIT ?2"
@@ -553,18 +549,8 @@ pub fn since_v2(db: &Connection, since_ms: u64) -> Result<Vec<EvidenceRowV2>, Ap
             i64::try_from(since_ms).unwrap_or(i64::MAX),
             EVIDENCE_READ_CAP
         ],
+        row_v2,
     )
-}
-fn collect_v2(
-    db: &Connection,
-    sql: &str,
-    params: impl rusqlite::Params,
-) -> Result<Vec<EvidenceRowV2>, ApiError> {
-    let mut stmt = db.prepare(sql).map_err(store_error)?;
-    stmt.query_map(params, row_v2)
-        .map_err(store_error)?
-        .collect::<Result<_, _>>()
-        .map_err(store_error)
 }
 /// One latest bounded reason for the exact harness/domain/origin, never an identity.
 pub fn record_unattributed_v2(
@@ -582,7 +568,7 @@ pub fn record_unattributed_v2(
     let tx = writer
         .transaction_with_behavior(TransactionBehavior::Immediate)
         .map_err(store_error)?;
-    tx.execute("INSERT INTO harness_unattributed_v2(harness,domain,origin,reason,at) VALUES(?1,?2,?3,?4,?5) ON CONFLICT(harness,domain,origin) DO UPDATE SET reason=excluded.reason,at=excluded.at WHERE excluded.at>=at",params![harness,domain,origin_name(origin),reason,now_ms(context)]).map_err(store_error)?;
+    tx.execute("INSERT INTO harness_unattributed_v2(harness,domain,origin,reason,at) VALUES(?1,?2,?3,?4,?5) ON CONFLICT(harness,domain,origin) DO UPDATE SET reason=excluded.reason,at=excluded.at WHERE excluded.at>=at",params![harness,domain,origin.as_str(),reason,now_ms(context)]).map_err(store_error)?;
     tx.commit().map_err(store_error)
 }
 pub fn last_unattributed_v2(
@@ -591,7 +577,7 @@ pub fn last_unattributed_v2(
     domain: &str,
     origin: crate::harness::evidence::EvidenceOrigin,
 ) -> Result<Option<(String, u64)>, ApiError> {
-    db.query_row("SELECT reason,at FROM harness_unattributed_v2 WHERE harness=?1 AND domain=?2 AND origin=?3",params![harness,domain,origin_name(origin)],|r|Ok((r.get(0)?,ms(r.get(1)?)))).optional().map_err(store_error)
+    db.query_row("SELECT reason,at FROM harness_unattributed_v2 WHERE harness=?1 AND domain=?2 AND origin=?3",params![harness,domain,origin.as_str()],|r|Ok((r.get(0)?,ms(r.get(1)?)))).optional().map_err(store_error)
 }
 
 #[cfg(test)]
@@ -643,16 +629,10 @@ pub fn record_diagnostic(
     writer: &mut Connection,
     record: &DiagnosticRecord<'_>,
 ) -> Result<(), ApiError> {
-    let printable = |value: &str, bound: usize| {
-        !value.is_empty() && value.len() <= bound && !value.chars().any(char::is_control)
-    };
+    use crate::harness::{evidence::valid_hex16, runtime::printable};
     if !valid_harness(record.harness)
         || !printable(record.session_id, 256)
-        || record.contract_id.len() != 16
-        || !record
-            .contract_id
-            .bytes()
-            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        || !valid_hex16(record.contract_id)
         || record.event.len() > 63
         || !record
             .event
@@ -693,14 +673,11 @@ pub fn diagnostics(
     harness: &str,
     now: UtcMillis,
 ) -> Result<Vec<DiagnosticRow>, ApiError> {
-    let mut stmt = db
-        .prepare(
-            "SELECT harness,session_id,contract_id,event,field,first_seen_at,last_seen_at
+    collect_rows(
+        db,
+        "SELECT harness,session_id,contract_id,event,field,first_seen_at,last_seen_at
         FROM harness_contract_diagnostics WHERE harness=?1 AND last_seen_at >= ?2
         ORDER BY last_seen_at DESC,first_seen_at DESC,session_id,contract_id LIMIT ?3",
-        )
-        .map_err(store_error)?;
-    stmt.query_map(
         params![
             harness,
             now.0.saturating_sub(DIAGNOSTIC_RETENTION_MS),
@@ -718,7 +695,4 @@ pub fn diagnostics(
             })
         },
     )
-    .map_err(store_error)?
-    .collect::<Result<_, _>>()
-    .map_err(store_error)
 }

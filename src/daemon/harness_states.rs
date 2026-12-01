@@ -444,6 +444,11 @@ impl HarnessStatesProvider {
     /// The `harness.states` report.
     pub fn report(&self, budget: &CallBudget) -> Result<HarnessStatesReport, ApiError> {
         let now = self.now_ms();
+        let counts = self
+            .parse_failures
+            .as_ref()
+            .map(|failures| failures.snapshot())
+            .unwrap_or_default();
         let mut harnesses = Vec::new();
         for registration in self.registry.registrations() {
             let harness = registration.metadata().id;
@@ -465,14 +470,10 @@ impl HarnessStatesProvider {
                     at: row.last_seen_at,
                 })
                 .or(unattributed);
-            let failures = self
-                .parse_failures
-                .as_ref()
-                .map(|failures| failures.snapshot())
-                .unwrap_or_default()
-                .into_iter()
+            let failures = counts
+                .iter()
                 .find(|(name, _)| name == harness)
-                .map_or(0, |(_, count)| count);
+                .map_or(0, |(_, count)| *count);
             let detected = legacy
                 .then(|| (self.detected)(harness))
                 .flatten()

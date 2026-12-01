@@ -25,11 +25,8 @@
 //!
 //! - `schema_version` other than [`SUPPORTED_SCHEMA_VERSION`] means no
 //!   manifest (never an error the operator sees).
-//! - A document is at most [`MAX_MANIFEST_BYTES`] (256 KB). The writer
-//!   (ht-xoc.6) keeps per harness the newest [`RETAIN_NEWEST_PER_HARNESS`]
-//!   versions plus every `known_broken` row and every recipe-listed version,
-//!   and fails above [`WRITER_FAIL_FRACTION_PERCENT`] percent of the cap.
-//!   A `known_broken` row must carry `broken_event` and `broken_field`.
+//! - A document is at most [`MAX_MANIFEST_BYTES`] (256 KB). A `known_broken`
+//!   row must carry `broken_event` and `broken_field`.
 //! - Files produced by the writer and by the in-repo generator
 //!   (`admission::versions_document`) both pass [`parse`].
 //!
@@ -45,7 +42,6 @@
 //! optional `If-None-Match`.
 use crate::daemon::settings::{HarnessManifestSetting, InstanceSettings};
 use crate::protocol::time::Clock;
-use crate::store::connection::DurableSync;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::BTreeMap;
@@ -57,15 +53,11 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 pub const SUPPORTED_SCHEMA_VERSION: u64 = 2;
-pub const MANIFEST_BRANCH: &str = "harness-manifest";
-/// At the root of [`MANIFEST_BRANCH`].
 pub const MANIFEST_FILE: &str = "harness-versions.json";
 /// Owner and repository as in `admission::ISSUES_URL`.
 pub const MANIFEST_URL: &str =
     "https://raw.githubusercontent.com/alepar/herdr-threads/harness-manifest/harness-versions.json";
 pub const MAX_MANIFEST_BYTES: usize = 262_144;
-pub const RETAIN_NEWEST_PER_HARNESS: usize = 50;
-pub const WRITER_FAIL_FRACTION_PERCENT: usize = 80;
 /// At most one fetch per harness per this interval.
 pub const FETCH_INTERVAL: Duration = Duration::from_secs(24 * 60 * 60);
 pub const FETCH_TIMEOUT_SECS: u64 = 5;
@@ -207,11 +199,6 @@ fn names_unique(names: &[String]) -> bool {
     let mut seen = std::collections::HashSet::new();
     names.iter().all(|s| seen.insert(s))
 }
-fn hash16(s: &str) -> bool {
-    s.len() == 16
-        && s.bytes()
-            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
-}
 fn harness_id(s: &str) -> bool {
     s.len() <= 64
         && s.as_bytes().first().is_some_and(u8::is_ascii_lowercase)
@@ -224,7 +211,7 @@ fn field_name(s: &str) -> bool {
         && s.bytes()
             .all(|b| b.is_ascii_alphanumeric() || b"._".contains(&b))
 }
-type RuntimeKey = (String, String, String, String, String);
+type RuntimeKey = (String, String, String, &'static str, String);
 fn runtime_key(
     harness: &str,
     key: &str,
@@ -236,7 +223,7 @@ fn runtime_key(
         harness.into(),
         key.into(),
         domain.into(),
-        serde_json::to_string(&origin).expect("origin enum serializes"),
+        origin.as_str(),
         contract.into(),
     )
 }
@@ -289,11 +276,7 @@ fn runtime_collections(bytes: &[u8]) -> Result<RuntimeCollections, ManifestError
         // but enforce the manifest's domain/origin/id uniqueness independently.
         let mut seen = std::collections::HashSet::new();
         for d in domains {
-            if !seen.insert((
-                &d.domain,
-                serde_json::to_string(&d.origin).expect("origin serializes"),
-                &d.id,
-            )) {
+            if !seen.insert((&d.domain, d.origin.as_str(), &d.id)) {
                 return Err(invalid("duplicate runtime descriptor"));
             }
             if d.required_milestones.is_empty() {
@@ -340,7 +323,7 @@ fn runtime_collections(bytes: &[u8]) -> Result<RuntimeCollections, ManifestError
     for (i, row) in rows.iter().enumerate() {
         if !harness_id(&row.harness)
             || row.last_seen_at > i64::MAX as u64
-            || !hash16(&row.contract_id)
+            || !super::evidence::valid_hex16(&row.contract_id)
             || !names_unique(&row.required_milestones)
             || !names_unique(&row.successful_milestones)
             || row.successful_milestones.len() > 8
@@ -793,10 +776,7 @@ pub fn should_fetch(
     } = reason
         && (identity.validate().is_err()
             || !super::evidence::valid_name(domain)
-            || contract_id.len() != 16
-            || !contract_id
-                .bytes()
-                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)))
+            || !super::evidence::valid_hex16(contract_id))
     {
         return Decision::Skip("invalid exact runtime observation");
     }
@@ -1020,24 +1000,8 @@ pub fn read_meta(cache_dir: &Path) -> CacheMeta {
 }
 
 fn write_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
-    use std::io::Write;
-    use std::os::unix::fs::OpenOptionsExt;
-    let temp = path.with_extension(format!("tmp-{}", std::process::id()));
-    let result = (|| {
-        let mut file = std::fs::OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .mode(0o600)
-            .open(&temp)?;
-        file.write_all(bytes)?;
-        file.durable_sync()?;
-        std::fs::rename(&temp, path)
-    })();
-    if result.is_err() {
-        let _ = std::fs::remove_file(&temp);
-    }
-    result
+    super::setup::write_replacement(path, bytes, true)
+        .map_err(|error| std::io::Error::other(format!("{error:?}")))
 }
 
 impl Inner {

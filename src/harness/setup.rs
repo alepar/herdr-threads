@@ -55,15 +55,26 @@ pub fn shell_command(argv: &[String]) -> Result<String, SetupError> {
     }
     Ok(words.join(" "))
 }
+fn parse_hook_strings(argv: &[String]) -> Option<Result<crate::cli::hook::HookArgs, String>> {
+    let words: Vec<std::ffi::OsString> = argv.iter().map(std::ffi::OsString::from).collect();
+    crate::cli::hook::parse_hook_argv(&words)
+}
+
+fn route_from_parsed(exe: &str, parsed: &crate::cli::hook::HookArgs) -> Option<String> {
+    shell_command(&crate::cli::hook::installed_argv(
+        exe,
+        parsed.state_dir.as_ref().and_then(|p| p.to_str()),
+        parsed.host_endpoint.as_ref().and_then(|p| p.to_str()),
+        parsed.harness,
+    ))
+    .ok()
+}
+
 /// Quote one complete stable event argv produced by
 /// [`crate::cli::hook::installed_event_argv`]. This never appends an event,
 /// canonicalizes an executable spelling, or adds an installation owner marker.
 pub fn native_event_command(event_argv: &[String]) -> Result<String, SetupError> {
-    let words = event_argv
-        .iter()
-        .map(std::ffi::OsString::from)
-        .collect::<Vec<_>>();
-    let parsed = crate::cli::hook::parse_hook_argv(&words)
+    let parsed = parse_hook_strings(event_argv)
         .ok_or(SetupError::Invalid)?
         .map_err(|_| SetupError::Invalid)?;
     if parsed.event.is_none()
@@ -238,11 +249,7 @@ pub(super) fn native_entries(
     kind: SettingsKind,
     argv: &[String],
 ) -> Result<Option<Vec<OwnedEntry>>, SetupError> {
-    let words = argv
-        .iter()
-        .map(std::ffi::OsString::from)
-        .collect::<Vec<_>>();
-    let parsed = match crate::cli::hook::parse_hook_argv(&words) {
+    let parsed = match parse_hook_strings(argv) {
         Some(Ok(parsed)) => parsed,
         Some(Err(_)) if argv.iter().any(|a| a == crate::cli::hook::EVENT_SUBCOMMAND) => {
             return Err(SetupError::Invalid);
@@ -294,21 +301,11 @@ fn native_command_route(command: &str, event: &str) -> Option<String> {
     if native_event_command(&argv).ok()?.as_str() != command {
         return None;
     }
-    let words = argv
-        .iter()
-        .map(std::ffi::OsString::from)
-        .collect::<Vec<_>>();
-    let parsed = crate::cli::hook::parse_hook_argv(&words)?.ok()?;
+    let parsed = parse_hook_strings(&argv)?.ok()?;
     if parsed.event.as_deref() != Some(event) {
         return None;
     }
-    shell_command(&crate::cli::hook::installed_argv(
-        &argv[0],
-        parsed.state_dir.as_ref().and_then(|p| p.to_str()),
-        parsed.host_endpoint.as_ref().and_then(|p| p.to_str()),
-        parsed.harness,
-    ))
-    .ok()
+    route_from_parsed(&argv[0], &parsed)
 }
 
 /// Historical shared/evented registrations remain executable alongside stable hooks. Accept
@@ -317,21 +314,11 @@ fn native_command_route(command: &str, event: &str) -> Option<String> {
 fn legacy_command_route(command: &str, event: &str) -> Option<String> {
     let command = owner_marker_index(command).map_or(command, |at| &command[..at]);
     let argv = shlex::split(command)?;
-    let words = argv
-        .iter()
-        .map(std::ffi::OsString::from)
-        .collect::<Vec<_>>();
-    let parsed = crate::cli::hook::parse_hook_argv(&words)?.ok()?;
+    let parsed = parse_hook_strings(&argv)?.ok()?;
     if parsed.event.as_deref().is_some_and(|name| name != event) {
         return None;
     }
-    let route = shell_command(&crate::cli::hook::installed_argv(
-        &argv[0],
-        parsed.state_dir.as_ref().and_then(|p| p.to_str()),
-        parsed.host_endpoint.as_ref().and_then(|p| p.to_str()),
-        parsed.harness,
-    ))
-    .ok()?;
+    let route = route_from_parsed(&argv[0], &parsed)?;
     let expected = if parsed.event.is_some() {
         event_command(&route, event)
     } else {
@@ -639,6 +626,12 @@ fn allow_count(value: &Value, rule: &str) -> Result<usize, SetupError> {
         .filter(|entry| entry.as_str() == Some(rule))
         .count())
 }
+pub(crate) fn has_allow_rule(bytes: &[u8], rule: &str) -> bool {
+    serde_json::from_slice::<Value>(bytes)
+        .ok()
+        .and_then(|value| allow_count(&value, rule).ok())
+        .is_some_and(|count| count > 0)
+}
 /// Append `rule` to `permissions.allow` unless an identical rule is already there.
 fn ensure_allow(value: &mut Value, rule: &str) -> Result<(), SetupError> {
     if allow_count(value, rule)? > 0 {
@@ -936,12 +929,11 @@ fn restoration_base(
     base: &[u8],
     current: &[u8],
     entries: &[OwnedEntry],
-    rule: Option<&str>,
+    rules: &[&str],
 ) -> Result<Vec<u8>, SetupError> {
-    let rules: Vec<&str> = rule.into_iter().collect();
-    let stripped = uninstall_settings(current, entries, &rules, base)?;
+    let stripped = uninstall_settings(current, entries, rules, base)?;
     if !base.is_empty()
-        && compose_json(base, entries, &rules).is_ok_and(|plan| plan.proposed_bytes == current)
+        && compose_json(base, entries, rules).is_ok_and(|plan| plan.proposed_bytes == current)
     {
         return Ok(base.to_vec());
     }
@@ -1044,13 +1036,14 @@ fn plan_resume(
             .iter()
             .any(|entry| has_entry_command(&value, entry));
         if !leftover {
+            let rules: Vec<&str> = rule.into_iter().collect();
             return Ok(Resume {
                 bytes: current.to_vec(),
                 base: restoration_base(
                     &manifest.installation_base_bytes,
                     current,
                     &manifest.owned,
-                    rule,
+                    &rules,
                 )?,
                 publish: false,
             });
@@ -1096,26 +1089,25 @@ fn plan_resume(
                 compose_json(recorded_base, &recorded, &rules_present)
                     .is_ok_and(|plan| plan.proposed_bytes == plain)
             });
+        let uninstall_and_prune = |entries: &[OwnedEntry], rules: &[&str]| {
+            prune_emptied_recorded_events(
+                &uninstall_settings(current, entries, rules, recorded_base)?,
+                manifest,
+                recorded_base,
+            )
+        };
         let base = if base_plus_grant {
             recorded_base.clone()
         } else if recorded.is_empty() && rules_present.is_empty() {
             current.to_vec()
         } else {
-            prune_emptied_recorded_events(
-                &uninstall_settings(current, &recorded, &rules_present, recorded_base)?,
-                manifest,
-                recorded_base,
-            )?
+            uninstall_and_prune(&recorded, &rules_present)?
         };
         let retiring: Vec<&str> = retired_present.into_iter().collect();
         let stripped = if superseded.is_empty() && retiring.is_empty() {
             current.to_vec()
         } else {
-            prune_emptied_recorded_events(
-                &uninstall_settings(current, &superseded, &retiring, recorded_base)?,
-                manifest,
-                recorded_base,
-            )?
+            uninstall_and_prune(&superseded, &retiring)?
         };
         (
             base,
@@ -1159,6 +1151,29 @@ fn plan_resume(
     })
 }
 
+fn prune_emptied_event_arrays(
+    bytes: &[u8],
+    entries: &[OwnedEntry],
+    base_hooks: Option<&Value>,
+) -> Result<Vec<u8>, SetupError> {
+    let mut value = root(bytes)?;
+    let Some(hooks) = value.get_mut("hooks").and_then(Value::as_object_mut) else {
+        return Ok(bytes.to_vec());
+    };
+    for entry in entries {
+        let base_held = base_hooks.is_some_and(|hooks| hooks.get(&entry.event).is_some());
+        if !base_held
+            && hooks
+                .get(&entry.event)
+                .and_then(Value::as_array)
+                .is_some_and(Vec::is_empty)
+        {
+            hooks.remove(&entry.event);
+        }
+    }
+    serde_json::to_vec(&value).map_err(|_| SetupError::Invalid)
+}
+
 /// Drop an event array, for any event this installation owns or supersedes, that stripping recorded
 /// groups left empty when the recorded base did not hold that event: the array existed only for
 /// our groups, so neither the published file nor the restoration base keeps an `"Event":[]`
@@ -1170,25 +1185,16 @@ fn prune_emptied_recorded_events(
     manifest: &OwnershipManifest,
     recorded_base: &[u8],
 ) -> Result<Vec<u8>, SetupError> {
-    let base_hooks = root(recorded_base).ok().map(|base| base["hooks"].clone());
-    let mut value = root(bytes)?;
-    let Some(hooks) = value.get_mut("hooks").and_then(Value::as_object_mut) else {
+    let Ok(base) = root(recorded_base) else {
         return Ok(bytes.to_vec());
     };
-    for entry in manifest.owned.iter().chain(&manifest.superseded) {
-        let base_held = base_hooks
-            .as_ref()
-            .is_none_or(|hooks| hooks.get(&entry.event).is_some());
-        if !base_held
-            && hooks
-                .get(&entry.event)
-                .and_then(Value::as_array)
-                .is_some_and(Vec::is_empty)
-        {
-            hooks.remove(&entry.event);
-        }
-    }
-    serde_json::to_vec(&value).map_err(|_| SetupError::Invalid)
+    let entries: Vec<OwnedEntry> = manifest
+        .owned
+        .iter()
+        .chain(&manifest.superseded)
+        .cloned()
+        .collect();
+    prune_emptied_event_arrays(bytes, &entries, Some(&base["hooks"]))
 }
 
 /// Whether the file holds, under the entry's event, a group running the entry's own command.
@@ -1300,6 +1306,20 @@ pub struct HookInspection {
     /// install, fixed by re-running `herdr-threads setup`. Empty for a current install and for
     /// one that is not installed at all.
     pub missing_required_events: Vec<String>,
+}
+
+impl HookInspection {
+    fn not_installed(observed: NativeObservation) -> Self {
+        Self {
+            installed: false,
+            observed,
+            configured_hook: None,
+            allow_rule: None,
+            adopted: None,
+            legacy_event_registration: false,
+            missing_required_events: Vec::new(),
+        }
+    }
 }
 
 /// The `required_hooks` events of `harness` that none of `installed` names.
@@ -1442,20 +1462,82 @@ pub(crate) enum InstallFault {
     InterruptAfterPublication,
 }
 
-pub(crate) fn config_bytes(path: &Path) -> Result<Vec<u8>, SetupError> {
-    if path
-        .symlink_metadata()
-        .map_err(|_| SetupError::Io)?
-        .file_type()
-        .is_symlink()
-    {
+pub(crate) fn read_bounded_bytes(
+    path: &Path,
+    max_bytes: usize,
+) -> Result<Option<Vec<u8>>, SetupError> {
+    let meta = match path.symlink_metadata() {
+        Ok(meta) => meta,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(_) => return Err(SetupError::Io),
+    };
+    if meta.file_type().is_symlink() {
         return Err(SetupError::Invalid);
     }
-    let bytes = fs::read(path).map_err(|_| SetupError::Io)?;
-    if bytes.len() > 1_048_576 {
+    if meta.len() > max_bytes as u64 {
         return Err(SetupError::TooLarge);
     }
-    Ok(bytes)
+    let bytes = fs::read(path).map_err(|_| SetupError::Io)?;
+    if bytes.len() > max_bytes {
+        return Err(SetupError::TooLarge);
+    }
+    Ok(Some(bytes))
+}
+
+pub(crate) fn config_bytes(path: &Path) -> Result<Vec<u8>, SetupError> {
+    read_bounded_bytes(path, 1_048_576)?.ok_or(SetupError::Io)
+}
+
+pub(crate) fn read_optional_config(path: &Path) -> Result<Option<Vec<u8>>, SetupError> {
+    read_bounded_bytes(path, 1_048_576)
+}
+
+pub(crate) fn read_json_manifest<T: serde::de::DeserializeOwned>(
+    path: &Path,
+) -> Result<Option<T>, SetupError> {
+    let Some(bytes) = read_bounded_bytes(path, 16_777_216)? else {
+        return Ok(None);
+    };
+    serde_json::from_slice(&bytes)
+        .map(Some)
+        .map_err(|_| SetupError::Invalid)
+}
+
+pub(crate) fn remove_file_if_present(path: &Path) -> Result<(), SetupError> {
+    match fs::remove_file(path) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(SetupError::Io),
+        _ => Ok(()),
+    }
+}
+
+pub(crate) fn write_json_manifest<T: Serialize>(path: &Path, value: &T) -> Result<(), SetupError> {
+    let bytes = serde_json::to_vec(value).map_err(|_| SetupError::Invalid)?;
+    write_replacement(path, &bytes, true)
+}
+
+/// Write `manifest_bytes` to `manifest_path` (creating if `is_new`, else replacing),
+/// then replace `config` via `write_user_config`; removes a newly created manifest if
+/// `write_user_config` fails.
+pub(crate) fn write_config_with_manifest(
+    config: &Path,
+    current: &[u8],
+    written: &[u8],
+    manifest_path: &Path,
+    manifest_bytes: &[u8],
+    is_new: bool,
+) -> Result<(), SetupError> {
+    if is_new {
+        publish_manifest(manifest_path, manifest_bytes, false)?;
+    } else {
+        write_replacement(manifest_path, manifest_bytes, true)?;
+    }
+    if let Err(error) = write_user_config(config, current, written) {
+        if is_new {
+            let _ = fs::remove_file(manifest_path);
+        }
+        return Err(error);
+    }
+    Ok(())
 }
 
 /// Replace a user configuration file whose bytes the caller just validated as `current`.
@@ -1523,6 +1605,36 @@ fn back_up_before_change(path: &Path, current: &[u8]) -> Result<(), SetupError> 
     Ok(())
 }
 
+fn sync_parent(path: &Path) -> Result<(), SetupError> {
+    let parent = path.parent().ok_or(SetupError::Invalid)?;
+    fs::File::open(parent)
+        .and_then(|dir| dir.durable_sync())
+        .map_err(|_| SetupError::Io)
+}
+
+fn create_synced_file(
+    path: &Path,
+    bytes: &[u8],
+    permissions: Option<fs::Permissions>,
+) -> Result<(), SetupError> {
+    let result = (|| {
+        let mut options = fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        options.mode(0o600);
+        let mut file = options.open(path).map_err(|_| SetupError::Io)?;
+        if let Some(perms) = permissions {
+            file.set_permissions(perms).map_err(|_| SetupError::Io)?;
+        }
+        file.write_all(bytes).map_err(|_| SetupError::Io)?;
+        file.durable_sync().map_err(|_| SetupError::Io)
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(path);
+    }
+    result
+}
+
 /// Delete a user configuration file whose bytes the caller just validated as `current`, keeping
 /// them first as a backup (see [`backup_user_config`]).
 pub(crate) fn remove_user_config(path: &Path, current: &[u8]) -> Result<(), SetupError> {
@@ -1531,9 +1643,7 @@ pub(crate) fn remove_user_config(path: &Path, current: &[u8]) -> Result<(), Setu
     }
     back_up_before_change(path, current)?;
     fs::remove_file(path).map_err(|_| SetupError::Io)?;
-    fs::File::open(path.parent().ok_or(SetupError::Invalid)?)
-        .and_then(|dir| dir.durable_sync())
-        .map_err(|_| SetupError::Io)
+    sync_parent(path)
 }
 
 /// Keep `current` beside `path` as `<name>.<UTC timestamp>-<uuid>.herdr-threads`: mode 0600,
@@ -1561,22 +1671,12 @@ pub(crate) fn backup_user_config(
         "{file_name}.{stamp}-{}.herdr-threads",
         uuid::Uuid::new_v4()
     ));
-    let result = (|| {
-        let mut options = fs::OpenOptions::new();
-        options.write(true).create_new(true);
-        #[cfg(unix)]
-        options.mode(0o600);
-        let mut file = options.open(&backup).map_err(|_| SetupError::Io)?;
-        file.write_all(current).map_err(|_| SetupError::Io)?;
-        file.durable_sync().map_err(|_| SetupError::Io)?;
-        fs::File::open(parent)
-            .and_then(|dir| dir.durable_sync())
-            .map_err(|_| SetupError::Io)
-    })();
-    if result.is_err() {
+    create_synced_file(&backup, current, None)?;
+    if let Err(error) = sync_parent(&backup) {
         let _ = fs::remove_file(&backup);
+        return Err(error);
     }
-    result.map(|()| backup)
+    Ok(backup)
 }
 
 /// Test oracle: the retained backups of `config`, as sorted byte contents.
@@ -1607,31 +1707,24 @@ pub(crate) fn write_replacement(
         .ok_or(SetupError::Invalid)?
         .to_string_lossy();
     let temp = parent.join(format!(".{file_name}.herdr-{}", uuid::Uuid::new_v4()));
-    let result = (|| {
-        let mut options = fs::OpenOptions::new();
-        options.write(true).create_new(true);
-        #[cfg(unix)]
-        options.mode(0o600);
-        let mut file = options.open(&temp).map_err(|_| SetupError::Io)?;
-        if !private {
-            file.set_permissions(
-                fs::metadata(path)
-                    .map_err(|_| SetupError::Io)?
-                    .permissions(),
-            )
-            .map_err(|_| SetupError::Io)?;
-        }
-        file.write_all(bytes).map_err(|_| SetupError::Io)?;
-        file.durable_sync().map_err(|_| SetupError::Io)?;
-        fs::rename(&temp, path).map_err(|_| SetupError::Io)?;
-        fs::File::open(parent)
-            .and_then(|dir| dir.durable_sync())
-            .map_err(|_| SetupError::Io)
-    })();
-    if result.is_err() {
+    let permissions = if private {
+        None
+    } else {
+        Some(
+            fs::metadata(path)
+                .map_err(|_| SetupError::Io)?
+                .permissions(),
+        )
+    };
+    create_synced_file(&temp, bytes, permissions)?;
+    if let Err(error) = fs::rename(&temp, path)
+        .map_err(|_| SetupError::Io)
+        .and_then(|()| sync_parent(path))
+    {
         let _ = fs::remove_file(&temp);
+        return Err(error);
     }
-    result
+    Ok(())
 }
 
 /// Whether a recorded manifest belongs to this kind of installation of exactly `config`. A kind
@@ -1690,6 +1783,160 @@ pub(crate) fn install_user_settings_with_fault<F: FnOnce()>(
     )
 }
 
+struct InstallTarget<'a> {
+    kind: SettingsKind,
+    config: &'a Path,
+    manifest_path: &'a Path,
+    hook_argv: &'a [String],
+    expected_base: &'a [u8],
+}
+
+fn commit_prepared_install<F: FnOnce()>(
+    target: &InstallTarget<'_>,
+    write_bytes: Option<&[u8]>,
+    manifest: OwnershipManifest,
+    fault: InstallFault,
+    mut action: Option<F>,
+) -> Result<OwnershipManifest, SetupError> {
+    let manifest_bytes = serde_json::to_vec(&manifest).map_err(|_| SetupError::Invalid)?;
+    if manifest_bytes.len() > 16_777_216 {
+        return Err(SetupError::TooLarge);
+    }
+    publish_manifest(
+        target.manifest_path,
+        &manifest_bytes,
+        fault == InstallFault::PartialManifest,
+    )?;
+    if fault == InstallFault::AfterManifest {
+        action.take().expect("one fault action")();
+    }
+    if config_bytes(target.config)? != target.expected_base {
+        return Err(SetupError::Conflict);
+    }
+    if fault == InstallFault::BeforeReplacement {
+        action.take().expect("one fault action")();
+    }
+    if let Some(proposed) = write_bytes {
+        write_user_config(target.config, target.expected_base, proposed)?;
+    }
+    let mut installed = manifest;
+    installed.phase = InstallPhase::Installed;
+    write_json_manifest(target.manifest_path, &installed)?;
+    Ok(installed)
+}
+
+fn resume_user_settings<F: FnOnce()>(
+    target: &InstallTarget<'_>,
+    native: Option<&[OwnedEntry]>,
+    mut manifest: OwnershipManifest,
+    fault: InstallFault,
+    action: &mut Option<F>,
+) -> Result<OwnershipManifest, SetupError> {
+    let expected_command = owned_command(target.hook_argv, &manifest.installation_id)?;
+    let expected = native
+        .map(<[OwnedEntry]>::to_vec)
+        .unwrap_or(target.kind.entries(&expected_command)?);
+    let unmarked_command = shell_command(target.hook_argv)?;
+    // Ownership is validated against the manifest's own records. A different hook command
+    // (argv) is not an upgrade: remove the installation first, then set up again.
+    if !manifest_matches(target.kind, &manifest, target.config)?
+        || !recorded_ownership_valid(target.kind, &manifest)
+        || ownership_route(&manifest.owned).as_deref() != Some(unmarked_command.as_str())
+        || manifest.original_bytes != target.expected_base
+    {
+        return Err(SetupError::Conflict);
+    }
+    if native.is_none()
+        && manifest.installation_id.is_empty()
+        && (manifest.phase == InstallPhase::Prepared || manifest.owned != expected)
+    {
+        return Err(SetupError::Conflict);
+    }
+    let current = config_bytes(target.config)?;
+    if native.is_some() {
+        let mut recorded = manifest.owned.clone();
+        recorded.extend(manifest.superseded.iter().cloned());
+        if conflicting_native_registration(&root(&current)?, target.kind, &expected, &recorded) {
+            return Err(SetupError::Conflict);
+        }
+    }
+    // The permission rule is not part of the hook installation: a manifest that still records
+    // one is first settled by the permission component, which retires the record.
+    if manifest.permission.is_some() || manifest.superseded_permission.is_some() {
+        return Err(SetupError::Conflict);
+    }
+    if manifest.phase == InstallPhase::Installed {
+        // Every recorded owned group must still be exact before anything is claimed.
+        uninstall_json(&current, &manifest.owned)?;
+        if manifest.owned == expected {
+            return Ok(manifest);
+        }
+        // Upgrade to the current declaration. Prove the target composes before durably
+        // recording the intent, so a conflict leaves both files untouched.
+        if expected.iter().any(|entry| {
+            !manifest.owned.contains(entry)
+                && !manifest.owned.iter().any(|old| {
+                    old.event == entry.event && entry_command(old) == entry_command(entry)
+                })
+                && has_entry_command(&root(&current).unwrap_or(Value::Null), entry)
+        }) {
+            return Err(SetupError::Conflict);
+        }
+        let mut intent = manifest.clone();
+        if native.is_some() {
+            intent.version = 3;
+            if intent.installation_id.is_empty() {
+                intent.installation_id = uuid::Uuid::new_v4().to_string();
+            }
+        }
+        intent.superseded = manifest
+            .owned
+            .iter()
+            .filter(|entry| !expected.contains(entry))
+            .cloned()
+            .collect();
+        intent.owned = expected;
+        intent.phase = InstallPhase::Prepared;
+        plan_resume(target.kind, &current, &intent, &unmarked_command)?;
+        write_json_manifest(target.manifest_path, &intent)?;
+        if fault == InstallFault::InterruptAfterIntent {
+            action.take().expect("one fault action")();
+            return Err(SetupError::Io);
+        }
+        manifest = intent;
+    } else if manifest.owned != expected {
+        // A prepared installation recorded under an earlier declaration: its groups become
+        // superseded by the current target.
+        for entry in std::mem::take(&mut manifest.owned) {
+            if !expected.contains(&entry) && !manifest.superseded.contains(&entry) {
+                if manifest.superseded.iter().any(|s| s.event == entry.event) {
+                    return Err(SetupError::Conflict);
+                }
+                manifest.superseded.push(entry);
+            }
+        }
+        manifest.owned = expected;
+        if native.is_some() {
+            manifest.version = 3;
+        }
+        write_json_manifest(target.manifest_path, &manifest)?;
+    }
+    let resume = plan_resume(target.kind, &current, &manifest, &unmarked_command)?;
+    if resume.publish {
+        write_user_config(target.config, &current, &resume.bytes)?;
+        if fault == InstallFault::InterruptAfterPublication {
+            action.take().expect("one fault action")();
+            return Err(SetupError::Io);
+        }
+    }
+    manifest.phase = InstallPhase::Installed;
+    manifest.installed_fingerprint = fingerprint(&resume.bytes);
+    manifest.installation_base_bytes = resume.base;
+    manifest.superseded.clear();
+    write_json_manifest(target.manifest_path, &manifest)?;
+    Ok(manifest)
+}
+
 fn install_user_settings_inner<F: FnOnce()>(
     kind: SettingsKind,
     config: &Path,
@@ -1705,15 +1952,15 @@ fn install_user_settings_inner<F: FnOnce()>(
     {
         return Err(SetupError::Invalid);
     }
+    let target = InstallTarget {
+        kind,
+        config,
+        manifest_path,
+        hook_argv,
+        expected_base,
+    };
     if kind.allow_member_only() {
-        return install_allow_member(
-            kind,
-            config,
-            manifest_path,
-            expected_base,
-            fault,
-            action.take(),
-        );
+        return install_allow_member(&target, fault, action.take());
     }
     let native = native_entries(kind, hook_argv)?;
     let unmarked_entries = native
@@ -1721,127 +1968,26 @@ fn install_user_settings_inner<F: FnOnce()>(
         .unwrap_or(kind.entries(&shell_command(hook_argv)?)?);
     let unmarked_plan = compose_json(expected_base, &unmarked_entries, &[])?;
     let unmarked_legacy = legacy_entries(&unmarked_entries)?;
-    if read_manifest(manifest_path)?.is_none() {
-        // A file that already holds exactly this command's groups under another setup's owner
-        // marker is adopted, not given a second set: only a manifest is recorded, and the
-        // recorded-manifest path below then finds the installation complete.
-        if config_bytes(config)? != expected_base {
-            return Err(SetupError::Conflict);
-        }
-        // Another setup's groups for this command that are not adoptable (edited, duplicated)
-        // refuse: a second owned set beside them would run the hook twice per event.
-        if adopt_user_settings(kind, config, manifest_path, hook_argv)?.is_none()
-            && holds_registrations(kind, expected_base, hook_argv)?
-        {
-            return Err(SetupError::Conflict);
-        }
-    }
-    if let Some(mut manifest) = read_manifest(manifest_path)? {
-        let expected_command = owned_command(hook_argv, &manifest.installation_id)?;
-        let expected = native.clone().unwrap_or(kind.entries(&expected_command)?);
-        // Ownership is validated against the manifest's own records. A different hook command
-        // (argv) is not an upgrade: remove the installation first, then set up again.
-        if !manifest_matches(kind, &manifest, config)?
-            || !recorded_ownership_valid(kind, &manifest)
-            || ownership_route(&manifest.owned).as_deref()
-                != Some(shell_command(hook_argv)?.as_str())
-            || manifest.original_bytes != expected_base
-        {
-            return Err(SetupError::Conflict);
-        }
-        if native.is_none()
-            && manifest.installation_id.is_empty()
-            && (manifest.phase == InstallPhase::Prepared || manifest.owned != expected)
-        {
-            return Err(SetupError::Conflict);
-        }
-        let unmarked_command = shell_command(hook_argv)?;
-        let current = config_bytes(config)?;
-        if native.is_some() {
-            let mut recorded = manifest.owned.clone();
-            recorded.extend(manifest.superseded.iter().cloned());
-            if conflicting_native_registration(&root(&current)?, kind, &expected, &recorded) {
+    let existing = match read_manifest(manifest_path)? {
+        Some(manifest) => Some(manifest),
+        None => {
+            // A file that already holds exactly this command's groups under another setup's owner
+            // marker is adopted, not given a second set: only a manifest is recorded, and the
+            // recorded-manifest path below then finds the installation complete.
+            if config_bytes(config)? != expected_base {
                 return Err(SetupError::Conflict);
             }
-        }
-        // The permission rule is not part of the hook installation: a manifest that still records
-        // one is first settled by the permission component, which retires the record.
-        if manifest.permission.is_some() || manifest.superseded_permission.is_some() {
-            return Err(SetupError::Conflict);
-        }
-        if manifest.phase == InstallPhase::Installed {
-            // Every recorded owned group must still be exact before anything is claimed.
-            uninstall_json(&current, &manifest.owned)?;
-            if manifest.owned == expected {
-                return Ok(manifest);
-            }
-            // Upgrade to the current declaration. Prove the target composes before durably
-            // recording the intent, so a conflict leaves both files untouched.
-            if expected.iter().any(|entry| {
-                !manifest.owned.contains(entry)
-                    && !manifest.owned.iter().any(|old| {
-                        old.event == entry.event && entry_command(old) == entry_command(entry)
-                    })
-                    && has_entry_command(&root(&current).unwrap_or(Value::Null), entry)
-            }) {
+            let adopted = adopt_user_settings(kind, config, manifest_path, hook_argv)?;
+            // Another setup's groups for this command that are not adoptable (edited, duplicated)
+            // refuse: a second owned set beside them would run the hook twice per event.
+            if adopted.is_none() && holds_registrations(kind, expected_base, hook_argv)? {
                 return Err(SetupError::Conflict);
             }
-            let mut intent = manifest.clone();
-            if native.is_some() {
-                intent.version = 3;
-                if intent.installation_id.is_empty() {
-                    intent.installation_id = uuid::Uuid::new_v4().to_string();
-                }
-            }
-            intent.superseded = manifest
-                .owned
-                .iter()
-                .filter(|entry| !expected.contains(entry))
-                .cloned()
-                .collect();
-            intent.owned = expected.clone();
-            intent.phase = InstallPhase::Prepared;
-            plan_resume(kind, &current, &intent, &unmarked_command)?;
-            replace_manifest(manifest_path, &intent)?;
-            if fault == InstallFault::InterruptAfterIntent {
-                action.take().expect("one fault action")();
-                return Err(SetupError::Io);
-            }
-            manifest = intent;
-        } else if manifest.owned != expected {
-            // A prepared installation recorded under an earlier declaration: its groups become
-            // superseded by the current target.
-            for entry in std::mem::take(&mut manifest.owned) {
-                if !expected.contains(&entry) && !manifest.superseded.contains(&entry) {
-                    if manifest.superseded.iter().any(|s| s.event == entry.event) {
-                        return Err(SetupError::Conflict);
-                    }
-                    manifest.superseded.push(entry);
-                }
-            }
-            manifest.owned = expected.clone();
-            if native.is_some() {
-                manifest.version = 3;
-            }
-            replace_manifest(manifest_path, &manifest)?;
+            adopted
         }
-        let resume = plan_resume(kind, &current, &manifest, &unmarked_command)?;
-        if resume.publish {
-            if config_bytes(config)? != current {
-                return Err(SetupError::Conflict);
-            }
-            write_user_config(config, &current, &resume.bytes)?;
-            if fault == InstallFault::InterruptAfterPublication {
-                action.take().expect("one fault action")();
-                return Err(SetupError::Io);
-            }
-        }
-        manifest.phase = InstallPhase::Installed;
-        manifest.installed_fingerprint = fingerprint(&resume.bytes);
-        manifest.installation_base_bytes = resume.base;
-        manifest.superseded.clear();
-        replace_manifest(manifest_path, &manifest)?;
-        return Ok(manifest);
+    };
+    if let Some(manifest) = existing {
+        return resume_user_settings(&target, native.as_deref(), manifest, fault, &mut action);
     }
     if config_bytes(config)? != expected_base {
         return Err(SetupError::Conflict);
@@ -1887,29 +2033,13 @@ fn install_user_settings_inner<F: FnOnce()>(
         superseded_permission: None,
         adopted: false,
     };
-    let manifest_bytes = serde_json::to_vec(&manifest).map_err(|_| SetupError::Invalid)?;
-    if manifest_bytes.len() > 16_777_216 {
-        return Err(SetupError::TooLarge);
-    }
-    publish_manifest(
-        manifest_path,
-        &manifest_bytes,
-        fault == InstallFault::PartialManifest,
-    )?;
-    if fault == InstallFault::AfterManifest {
-        action.take().expect("one fault action")();
-    }
-    if config_bytes(config)? != expected_base {
-        return Err(SetupError::Conflict);
-    }
-    if fault == InstallFault::BeforeReplacement {
-        action.take().expect("one fault action")();
-    }
-    write_user_config(config, expected_base, &plan.proposed_bytes)?;
-    let mut installed = manifest;
-    installed.phase = InstallPhase::Installed;
-    replace_manifest(manifest_path, &installed)?;
-    Ok(installed)
+    commit_prepared_install(
+        &target,
+        Some(&plan.proposed_bytes),
+        manifest,
+        fault,
+        action.take(),
+    )
 }
 
 /// A manifest of an allow-member-only installation: no owned hook groups, one recorded declared
@@ -1932,14 +2062,16 @@ fn member_manifest_valid(kind: SettingsKind, manifest: &OwnershipManifest) -> bo
 /// `permissions` only when that base lacked them. A recorded member that is missing again (the
 /// harness rewrote the file) is re-added when the kind declares `native_rewrites`, else refused.
 fn install_allow_member<F: FnOnce()>(
-    kind: SettingsKind,
-    config: &Path,
-    manifest_path: &Path,
-    expected_base: &[u8],
+    target: &InstallTarget<'_>,
     fault: InstallFault,
     action: Option<F>,
 ) -> Result<OwnershipManifest, SetupError> {
-    let mut action = action;
+    let (kind, config, manifest_path, expected_base) = (
+        target.kind,
+        target.config,
+        target.manifest_path,
+        target.expected_base,
+    );
     let rule = kind.declared_rule();
     let current = config_bytes(config)?;
     if let Some(mut manifest) = read_manifest(manifest_path)? {
@@ -1975,7 +2107,7 @@ fn install_allow_member<F: FnOnce()>(
         };
         manifest.phase = InstallPhase::Installed;
         manifest.installed_fingerprint = fingerprint(&bytes);
-        replace_manifest(manifest_path, &manifest)?;
+        write_json_manifest(manifest_path, &manifest)?;
         return Ok(manifest);
     }
     if current != expected_base {
@@ -2011,28 +2143,13 @@ fn install_allow_member<F: FnOnce()>(
         superseded_permission: None,
         adopted: false,
     };
-    let manifest_bytes = serde_json::to_vec(&manifest).map_err(|_| SetupError::Invalid)?;
-    publish_manifest(
-        manifest_path,
-        &manifest_bytes,
-        fault == InstallFault::PartialManifest,
-    )?;
-    if fault == InstallFault::AfterManifest {
-        action.take().expect("one fault action")();
-    }
-    if config_bytes(config)? != expected_base {
-        return Err(SetupError::Conflict);
-    }
-    if fault == InstallFault::BeforeReplacement {
-        action.take().expect("one fault action")();
-    }
-    if !permission.pre_existing {
-        write_user_config(config, expected_base, &proposed)?;
-    }
-    let mut installed = manifest;
-    installed.phase = InstallPhase::Installed;
-    replace_manifest(manifest_path, &installed)?;
-    Ok(installed)
+    commit_prepared_install(
+        target,
+        (!permission.pre_existing).then_some(proposed.as_slice()),
+        manifest,
+        fault,
+        action,
+    )
 }
 
 /// Inspect an allow-member-only installation: installed means the recorded member is present now,
@@ -2045,25 +2162,14 @@ fn inspect_allow_member(
     observed: NativeObservation,
 ) -> Result<HookInspection, SetupError> {
     let Some(manifest) = read_manifest(manifest_path)? else {
-        return Ok(HookInspection {
-            installed: false,
-            observed,
-            configured_hook: None,
-            allow_rule: None,
-            adopted: None,
-            legacy_event_registration: false,
-            missing_required_events: Vec::new(),
-        });
+        return Ok(HookInspection::not_installed(observed));
     };
     if !manifest_matches(kind, &manifest, config)? {
         return Err(SetupError::Conflict);
     }
     let current = config_bytes(config)?;
     let rule = kind.declared_rule();
-    let rule_present = serde_json::from_slice::<Value>(&current)
-        .ok()
-        .and_then(|value| allow_count(&value, rule).ok())
-        .is_some_and(|count| count > 0);
+    let rule_present = has_allow_rule(&current, rule);
     let valid = recorded_ownership_valid(kind, &manifest);
     let installed = valid && manifest.phase == InstallPhase::Installed && rule_present;
     Ok(HookInspection {
@@ -2105,9 +2211,6 @@ fn remove_allow_member(
         Some(rule) => remove_allow(&current, rule, &manifest.installation_base_bytes)?,
         None => current.clone(),
     };
-    if config_bytes(config)? != current {
-        return Err(SetupError::Conflict);
-    }
     if removed != current {
         write_user_config(config, &current, &removed)?;
     }
@@ -2117,52 +2220,22 @@ fn remove_allow_member(
 pub(crate) fn publish_manifest(path: &Path, bytes: &[u8], partial: bool) -> Result<(), SetupError> {
     let parent = path.parent().ok_or(SetupError::Invalid)?;
     let temp = parent.join(format!(".herdr-manifest-{}", uuid::Uuid::new_v4()));
-    let result = (|| {
-        let mut options = fs::OpenOptions::new();
-        options.write(true).create_new(true);
-        #[cfg(unix)]
-        options.mode(0o600);
-        let mut file = options.open(&temp).map_err(|_| SetupError::Io)?;
-        if partial {
-            file.write_all(&bytes[..bytes.len() / 2])
-                .map_err(|_| SetupError::Io)?;
-            return Err(SetupError::Io);
-        }
-        file.write_all(bytes)
-            .and_then(|_| file.durable_sync())
-            .map_err(|_| SetupError::Io)?;
-        fs::hard_link(&temp, path).map_err(|_| SetupError::Conflict)?;
-        fs::File::open(parent)
-            .and_then(|dir| dir.durable_sync())
-            .map_err(|_| SetupError::Io)
-    })();
+    let result = if partial {
+        create_synced_file(&temp, &bytes[..bytes.len() / 2], None).and(Err(SetupError::Io))
+    } else {
+        create_synced_file(&temp, bytes, None).and_then(|()| {
+            fs::hard_link(&temp, path).map_err(|_| SetupError::Conflict)?;
+            sync_parent(path)
+        })
+    };
     let _ = fs::remove_file(&temp);
     result
 }
 
-fn replace_manifest(path: &Path, manifest: &OwnershipManifest) -> Result<(), SetupError> {
-    let bytes = serde_json::to_vec(manifest).map_err(|_| SetupError::Invalid)?;
-    write_replacement(path, &bytes, true)
-}
-
 fn read_manifest(path: &Path) -> Result<Option<OwnershipManifest>, SetupError> {
-    if !path.exists() {
+    let Some(manifest) = read_json_manifest::<OwnershipManifest>(path)? else {
         return Ok(None);
-    }
-    if path
-        .symlink_metadata()
-        .map_err(|_| SetupError::Io)?
-        .file_type()
-        .is_symlink()
-    {
-        return Err(SetupError::Invalid);
-    }
-    let bytes = fs::read(path).map_err(|_| SetupError::Io)?;
-    if bytes.len() > 16_777_216 {
-        return Err(SetupError::TooLarge);
-    }
-    let manifest: OwnershipManifest =
-        serde_json::from_slice(&bytes).map_err(|_| SetupError::Invalid)?;
+    };
     if !matches!(manifest.version, 1..=3) {
         return Err(SetupError::Invalid);
     }
@@ -2242,7 +2315,7 @@ pub fn retire_hook_permission(
     {
         manifest.installed_fingerprint = fingerprint(&plan.proposed_bytes);
     }
-    replace_manifest(manifest_path, &manifest)
+    write_json_manifest(manifest_path, &manifest)
 }
 
 /// The recorded ownership manifest, if one exists. The setup CLI passes its
@@ -2347,15 +2420,7 @@ pub fn inspect_user_settings_for(
                 legacy_event_registration: false,
             });
         }
-        return Ok(HookInspection {
-            installed: false,
-            observed,
-            configured_hook: None,
-            allow_rule: None,
-            adopted: None,
-            legacy_event_registration: false,
-            missing_required_events: Vec::new(),
-        });
+        return Ok(HookInspection::not_installed(observed));
     };
     if !manifest_matches(kind, &manifest, config)? {
         return Err(SetupError::Conflict);
@@ -2388,19 +2453,17 @@ pub fn inspect_user_settings_for(
                 p if p.pre_existing => AllowRuleOwnership::PreExisting,
                 _ => AllowRuleOwnership::Owned,
             },
-            present: serde_json::from_slice::<Value>(&current)
-                .ok()
-                .and_then(|v| allow_count(&v, rule).ok())
-                .is_some_and(|count| count > 0),
+            present: has_allow_rule(&current, rule),
         }
     });
+    let parsed_current = serde_json::from_slice::<Value>(&current).ok();
     let installed = manifest.phase == InstallPhase::Installed
         && declaration_valid
         && uninstall_json(&current, &manifest.owned).is_ok()
         && manifest.owned.iter().all(|entry| {
-            serde_json::from_slice::<Value>(&current)
-                .ok()
-                .and_then(|v| v["hooks"][&entry.event].as_array().cloned())
+            parsed_current
+                .as_ref()
+                .and_then(|v| v["hooks"][&entry.event].as_array())
                 .is_some_and(|groups| groups.contains(&entry.group))
                 && owned(&entry.event, entry.group.clone())
                     .is_ok_and(|actual| actual.fingerprint == entry.fingerprint)
@@ -2458,14 +2521,7 @@ pub fn remove_user_settings(
     let removed = if manifest.phase == InstallPhase::Installed
         && !manifest.installation_base_bytes.is_empty()
     {
-        let structurally_removed = uninstall_settings(&current, &manifest.owned, &rules, base)?;
-        if compose_json(&manifest.installation_base_bytes, &manifest.owned, &rules)
-            .is_ok_and(|plan| plan.proposed_bytes == current)
-        {
-            manifest.installation_base_bytes.clone()
-        } else {
-            structurally_removed
-        }
+        restoration_base(base, &current, &manifest.owned, &rules)?
     } else if manifest.phase == InstallPhase::Prepared {
         // Remove the exact recorded groups that are present (owned or superseded); an edited copy
         // of the owned command under any recorded event conflicts.
@@ -2496,9 +2552,6 @@ pub fn remove_user_settings(
     } else {
         uninstall_settings(&current, &manifest.owned, &rules, base)?
     };
-    if config_bytes(config)? != current {
-        return Err(SetupError::Conflict);
-    }
     if removed != current {
         write_user_config(config, &current, &removed)?;
     }
@@ -2833,21 +2886,7 @@ fn adoption_base(current: &[u8], owned: &[OwnedEntry]) -> Vec<u8> {
     let Ok(stripped) = uninstall_json(current, owned) else {
         return Vec::new();
     };
-    let Ok(mut value) = root(&stripped) else {
-        return Vec::new();
-    };
-    if let Some(hooks) = value.get_mut("hooks").and_then(Value::as_object_mut) {
-        for entry in owned {
-            if hooks
-                .get(&entry.event)
-                .and_then(Value::as_array)
-                .is_some_and(Vec::is_empty)
-            {
-                hooks.remove(&entry.event);
-            }
-        }
-    }
-    match serde_json::to_vec(&value) {
+    match prune_emptied_event_arrays(&stripped, owned, None) {
         Ok(base)
             if compose_json(&base, owned, &[]).is_ok_and(|plan| plan.proposed_bytes == current) =>
         {
@@ -2992,7 +3031,7 @@ pub fn readopt_stale_record(
     let manifest = adoption_manifest(kind, config, &current, adoptable)?;
     let stale_bytes = fs::read(manifest_path).map_err(|_| SetupError::Io)?;
     let stale_backup = backup_user_config(manifest_path, &stale_bytes)?;
-    replace_manifest(manifest_path, &manifest)?;
+    write_json_manifest(manifest_path, &manifest)?;
     if config_bytes(config)? != current {
         // The file changed meanwhile: put the stale record back and refuse.
         write_replacement(manifest_path, &stale_bytes, true)?;
@@ -3714,7 +3753,7 @@ pub(crate) mod legacy {
                 Ok(Some(binary))
             }
             None => Ok(hook::resolve_on_path(
-                harness_name(request.harness),
+                request.harness.as_str(),
                 env.path.as_deref(),
             )),
         }
@@ -3841,11 +3880,14 @@ pub(crate) mod legacy {
             }
             let marker =
                 json!({"settings_created": self.created_file, "dir_created": self.created_dir});
-            let result = fs::OpenOptions::new()
-                .write(true)
-                .create(true)
-                .truncate(true)
-                .mode_private()
+            let mut options = fs::OpenOptions::new();
+            options.write(true).create(true).truncate(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                options.mode(0o600);
+            }
+            let result = options
                 .open(created_marker_path(&self.manifest))
                 .and_then(|mut file| file.write_all(marker.to_string().as_bytes()));
             if result.is_err() {
@@ -3879,16 +3921,6 @@ pub(crate) mod legacy {
             let _ = fs::remove_file(&marker_path);
         }
         deleted
-    }
-
-    pub(crate) trait PrivateMode {
-        fn mode_private(&mut self) -> &mut Self;
-    }
-    impl PrivateMode for fs::OpenOptions {
-        fn mode_private(&mut self) -> &mut Self {
-            use std::os::unix::fs::OpenOptionsExt;
-            self.mode(0o600)
-        }
     }
 
     /// The state directory, made ready to hold setup manifests.
@@ -4150,58 +4182,64 @@ pub(crate) mod legacy {
                 failed(format!("could not read {}: {error}", file.path.display()))
             })?,
         };
-        // Another setup's groups for this command that cannot be adopted: unsetup cannot remove
-        // them either, so name the hand edit instead of the generic conflict advice.
-        // A symlinked file keeps its own refusal (setup never follows the link).
-        if recorded.is_none()
-            && !fs::symlink_metadata(&file.path).is_ok_and(|meta| meta.file_type().is_symlink())
-            && lib::holds_registrations(kind, &base, &argv).unwrap_or(false)
-            && !matches!(lib::find_adoptable(kind, &base, &argv), Ok(Some(_)))
-        {
-            file.undo();
-            return Err(api(
-                ErrorCode::Conflict,
-                format!(
-                    "{} holds herdr-threads hook registrations setup cannot adopt: another \
-                     setup's groups or copies of the hook command that are edited, duplicated, \
-                     unmarked or registered without `--event`. \
-                     Setup does not add a second set beside them, and unsetup does not own them: \
-                     remove those groups from the file by hand, then set up again; nothing was \
-                     changed",
-                    file.path.display()
-                ),
-            ));
-        }
-        // Beside a recorded installation: any other registration of the hook that setup's own
-        // conflict handling does not refuse (edited, moved, doubled) is refused the same way
-        // before the recorded groups are upgraded or migrated next to it.
-        if let Some(recorded) = &recorded
-            && !fs::symlink_metadata(&file.path).is_ok_and(|meta| meta.file_type().is_symlink())
-            && let Ok(current) = fs::read(&file.path)
-            && let Ok(rest) = lib::without_groups(
-                &current,
-                &[recorded.owned.as_slice(), recorded.superseded.as_slice()].concat(),
-            )
-            && lib::holds_registrations(kind, &rest, &argv).unwrap_or(false)
-        {
-            return Err(api(
-                ErrorCode::Conflict,
-                format!(
-                    "{} holds herdr-threads hook registrations beside the recorded installation \
-                     that setup does not own: copies of the hook command that are edited, \
-                     moved to another event or duplicated (or a recorded group whose command was \
-                     edited). Setup does not add or migrate groups beside them: remove or restore \
-                     them by hand, then set up again; nothing was changed",
-                    file.path.display()
-                ),
-            ));
-        }
-        let previous_bytes = fs::read(&file.path)
-            .map_err(|error| failed(format!("could not read {}: {error}", file.path.display())))?;
+        let is_symlink =
+            fs::symlink_metadata(&file.path).is_ok_and(|meta| meta.file_type().is_symlink());
+        let previous_bytes = if let Some(recorded) = &recorded {
+            // Beside a recorded installation: any other registration of the hook that setup's own
+            // conflict handling does not refuse (edited, moved, doubled) is refused the same way
+            // before the recorded groups are upgraded or migrated next to it.
+            let current = fs::read(&file.path).map_err(|error| {
+                failed(format!("could not read {}: {error}", file.path.display()))
+            })?;
+            if !is_symlink
+                && let Ok(rest) = lib::without_groups(
+                    &current,
+                    &[recorded.owned.as_slice(), recorded.superseded.as_slice()].concat(),
+                )
+                && lib::holds_registrations(kind, &rest, &argv).unwrap_or(false)
+            {
+                return Err(api(
+                    ErrorCode::Conflict,
+                    format!(
+                        "{} holds herdr-threads hook registrations beside the recorded installation \
+                         that setup does not own: copies of the hook command that are edited, \
+                         moved to another event or duplicated (or a recorded group whose command was \
+                         edited). Setup does not add or migrate groups beside them: remove or restore \
+                         them by hand, then set up again; nothing was changed",
+                        file.path.display()
+                    ),
+                ));
+            }
+            current
+        } else {
+            // Another setup's groups for this command that cannot be adopted: unsetup cannot remove
+            // them either, so name the hand edit instead of the generic conflict advice.
+            // A symlinked file keeps its own refusal (setup never follows the link).
+            if !is_symlink
+                && lib::holds_registrations(kind, &base, &argv).unwrap_or(false)
+                && !matches!(lib::find_adoptable(kind, &base, &argv), Ok(Some(_)))
+            {
+                file.undo();
+                return Err(api(
+                    ErrorCode::Conflict,
+                    format!(
+                        "{} holds herdr-threads hook registrations setup cannot adopt: another \
+                         setup's groups or copies of the hook command that are edited, duplicated, \
+                         unmarked or registered without `--event`. \
+                         Setup does not add a second set beside them, and unsetup does not own them: \
+                         remove those groups from the file by hand, then set up again; nothing was \
+                         changed",
+                        file.path.display()
+                    ),
+                ));
+            }
+            base.clone()
+        };
         match install_user_settings(kind, &file.path, &file.manifest, &argv, &base) {
             Ok(installed) => {
                 file.record(warnings);
-                let unchanged = fs::read(&file.path).is_ok_and(|bytes| bytes == previous_bytes);
+                let after_bytes = fs::read(&file.path).ok();
+                let unchanged = after_bytes.as_deref() == Some(previous_bytes.as_slice());
                 if legacy && !unchanged {
                     let harness = kind.harness();
                     warnings.push(EVENT_DOWNGRADE_WARNING.replace("<harness>", harness));
@@ -4218,8 +4256,8 @@ pub(crate) mod legacy {
                         &installed.installation_id,
                     ));
                 }
-                if let Ok(bytes) = fs::read(&file.path)
-                    && let Ok(doubled) = lib::doubled_events(kind, &bytes, &argv)
+                if let Some(bytes) = after_bytes.as_deref()
+                    && let Ok(doubled) = lib::doubled_events(kind, bytes, &argv)
                     && !doubled.is_empty()
                 {
                     warnings.push(lib::doubled_warning(&file.path, &doubled));
@@ -4362,6 +4400,7 @@ pub(crate) mod legacy {
                 ))
             })
             .unwrap_or(Value::Null);
+        let recorded_cmd = recorded.as_ref().and_then(|m| shared_command(&m.owned));
         if let Some(recorded) = recorded {
             report["commands"] = super::commands_json(&recorded.owned);
             report["recorded_phase"] = json!(match recorded.phase {
@@ -4369,7 +4408,7 @@ pub(crate) mod legacy {
                 lib::InstallPhase::Installed => "installed",
             });
         }
-        if let Some(command) = recorded_command(&manifest) {
+        if let Some(command) = recorded_cmd {
             report["command"] = json!(command);
         } else if let Some(adoption) = &inspection.adopted
             && let Some(argv) = &argv
@@ -4380,8 +4419,8 @@ pub(crate) mod legacy {
                 adoption.owner
             ));
         }
-        if let Ok(argv) = env.hook_argv(kind_harness(kind))
-            && let Ok(expected) = shell_command(&argv)
+        if let Some(argv) = &argv
+            && let Ok(expected) = shell_command(argv)
         {
             report["current_command_matches"] = json!(
                 report["command"]
@@ -4458,8 +4497,5 @@ pub(crate) mod legacy {
                 .agent(kind.harness())
                 .expect("a settings kind names a registered harness"),
         ))
-    }
-    pub(crate) fn harness_name(harness: Harness) -> &'static str {
-        harness.as_str()
     }
 }

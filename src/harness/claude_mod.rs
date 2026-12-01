@@ -23,7 +23,9 @@ use super::{
         DISABLE_SIDELOAD_FLAGS_KEY, MANAGED_SETTINGS_DROPIN_DIR, MANAGED_SETTINGS_LINUX,
         MANAGED_SETTINGS_MACOS, MOD_MIN_VERSION, PLUGIN_DIRS_ENV, SERVER_MANAGED_SETTINGS_CACHE,
     },
-    setup::{SetupError, config_bytes, publish_manifest, write_replacement, write_user_config},
+    setup::{
+        SetupError, config_bytes, read_json_manifest, write_config_with_manifest, write_user_config,
+    },
 };
 use crate::store::connection::DurableSync;
 use serde::{Deserialize, Serialize};
@@ -485,18 +487,9 @@ pub struct ModManifest {
 
 /// The recorded edit, if any.
 pub fn recorded(manifest_path: &Path) -> Result<Option<ModManifest>, SetupError> {
-    let Ok(meta) = manifest_path.symlink_metadata() else {
+    let Some(manifest) = read_json_manifest::<ModManifest>(manifest_path)? else {
         return Ok(None);
     };
-    if meta.file_type().is_symlink() {
-        return Err(SetupError::Invalid);
-    }
-    // Two copies of a settings file of at most 1 MiB, as JSON byte arrays.
-    if meta.len() > 16_777_216 {
-        return Err(SetupError::TooLarge);
-    }
-    let bytes = fs::read(manifest_path).map_err(|_| SetupError::Io)?;
-    let manifest: ModManifest = serde_json::from_slice(&bytes).map_err(|_| SetupError::Invalid)?;
     if manifest.version != 1 {
         return Err(SetupError::Invalid);
     }
@@ -637,24 +630,14 @@ pub fn install(input: &InstallInput) -> Result<InstallOutcome, SetupError> {
         files_fingerprint: files_fingerprint(input.launch),
     };
     let manifest_bytes = serde_json::to_vec(&manifest).map_err(|_| SetupError::Invalid)?;
-    if earlier.is_some() {
-        write_replacement(input.manifest, &manifest_bytes, true)?;
-    } else {
-        publish_manifest(input.manifest, &manifest_bytes, false)?;
-    }
-    let published = (|| {
-        if config_bytes(input.settings)? != current {
-            return Err(SetupError::Conflict);
-        }
-        write_user_config(input.settings, &current, &written)
-    })();
-    if let Err(error) = published {
-        // Nothing was written: drop a record this run created, keep an earlier one.
-        if earlier.is_none() {
-            let _ = fs::remove_file(input.manifest);
-        }
-        return Err(error);
-    }
+    write_config_with_manifest(
+        input.settings,
+        &current,
+        &written,
+        input.manifest,
+        &manifest_bytes,
+        earlier.is_none(),
+    )?;
     Ok(InstallOutcome {
         action: ModAction::Installed,
         policy,

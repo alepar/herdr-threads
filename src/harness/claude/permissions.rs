@@ -20,14 +20,14 @@ use crate::harness::permissions::{
     VerifiedConfigIdentity,
 };
 use crate::harness::setup::{
-    self, RecordedPermission, SetupError, config_bytes, recorded_hook_permission,
-    retire_hook_permission, write_replacement, write_user_config,
+    self, RecordedPermission, SetupError, read_json_manifest, read_optional_config,
+    recorded_hook_permission, remove_file_if_present, retire_hook_permission, write_json_manifest,
+    write_user_config,
 };
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{
     collections::BTreeSet,
-    fs,
     path::{Path, PathBuf},
     time::Duration,
 };
@@ -244,23 +244,14 @@ impl ClaudePermissions {
     }
 
     fn current(&self) -> Result<Option<Vec<u8>>, SetupError> {
-        match self.settings.symlink_metadata() {
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
-            _ => config_bytes(&self.settings).map(Some),
-        }
+        read_optional_config(&self.settings)
     }
 
     fn read(&self) -> Result<Option<PermissionComponentManifest>, SetupError> {
-        let bytes = match fs::read(&self.manifest) {
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-            Err(_) => return Err(SetupError::Io),
-            Ok(bytes) => bytes,
+        let Some(manifest) = read_json_manifest::<PermissionComponentManifest>(&self.manifest)?
+        else {
+            return Ok(None);
         };
-        if bytes.len() > 16 * 1024 * 1024 {
-            return Err(SetupError::TooLarge);
-        }
-        let manifest: PermissionComponentManifest =
-            serde_json::from_slice(&bytes).map_err(|_| SetupError::Invalid)?;
         let file = self.recorded_file();
         // A manifest can never direct removal of a rule it does not fingerprint.
         if manifest.version != PERMISSION_MANIFEST_VERSION
@@ -275,15 +266,11 @@ impl ClaudePermissions {
     }
 
     fn write(&self, manifest: &PermissionComponentManifest) -> Result<(), SetupError> {
-        let bytes = serde_json::to_vec(manifest).map_err(|_| SetupError::Invalid)?;
-        write_replacement(&self.manifest, &bytes, true)
+        write_json_manifest(&self.manifest, manifest)
     }
 
     fn remove_manifest(&self) -> Result<(), SetupError> {
-        match fs::remove_file(&self.manifest) {
-            Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(SetupError::Io),
-            _ => Ok(()),
-        }
+        remove_file_if_present(&self.manifest)
     }
 
     fn lock(&self) -> Result<OwnedConfigWriteGuard, SetupError> {

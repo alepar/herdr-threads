@@ -43,7 +43,7 @@ use crate::{
     harness::context::Harness,
     protocol::{
         output::{OutputFormat, OutputSpec},
-        results::{ApiError, ErrorCode},
+        results::ErrorCode,
     },
 };
 use serde_json::{Value, json};
@@ -181,21 +181,7 @@ pub enum PromptSuggestionPolicy {
 /// `setup_options()` owns its meaning.
 const HOOKS_ONLY_OPTION: &str = "hooks-only";
 
-/// A person's pane identity (`me init`) has no hooks to set up.
-const NO_HUMAN_SETUP: &str =
-    "setup manages agent hooks only; a person uses `herdr-threads human me init`";
-
-fn harness_name(harness: Harness) -> &'static str {
-    harness.as_str()
-}
-
-fn api(code: ErrorCode, detail: impl Into<String>) -> RunError {
-    RunError::Api(ApiError::new(code, detail))
-}
-
-fn invalid(detail: impl Into<String>) -> RunError {
-    api(ErrorCode::InvalidRequest, detail)
-}
+use crate::harness::setup::legacy::{NO_HUMAN_SETUP, invalid};
 
 /// Everything the commands take from the process, injectable for tests.
 #[derive(Debug, Clone)]
@@ -562,14 +548,23 @@ pub fn run<W: Write>(
             )
             .map_err(adapter_run_error)?;
     }
-    let bytes = match output.format {
+    write_setup_output(writer, output.format, &report, render_text)
+}
+
+fn write_setup_output<W: Write>(
+    writer: &mut W,
+    format: OutputFormat,
+    report: &Value,
+    render_text_fn: fn(&Value) -> String,
+) -> Result<(), RunError> {
+    let bytes = match format {
         OutputFormat::Json => {
             let mut bytes = serde_json::to_vec(&json!({ "setup": report }))
                 .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
             bytes.push(b'\n');
             bytes
         }
-        OutputFormat::Text => render_text(&report).into_bytes(),
+        OutputFormat::Text => render_text_fn(report).into_bytes(),
     };
     writer.write_all(&bytes)?;
     writer.flush()?;
@@ -832,17 +827,7 @@ pub fn run_all<W: Write>(
             }
         }
     }
-    let bytes = match output.format {
-        OutputFormat::Json => {
-            let mut bytes = serde_json::to_vec(&json!({ "setup": report }))
-                .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
-            bytes.push(b'\n');
-            bytes
-        }
-        OutputFormat::Text => render_all_text(&report).into_bytes(),
-    };
-    writer.write_all(&bytes)?;
-    writer.flush()?;
+    write_setup_output(writer, output.format, &report, render_all_text)?;
     if let Some(entries) = report["harnesses"].as_array() {
         for entry in entries {
             if entry["outcome"] == "failed" {
@@ -965,7 +950,7 @@ pub fn execute_all_registered_with(
     let mut trust_reminder = Value::Null;
     let mut trust_reminders = Vec::new();
     for (registration, harness, binary) in found {
-        let name = harness_name(harness);
+        let name = harness.as_str();
         let mut entry = json!({"harness": name, "detected": binary.is_some()});
         if registration
             .metadata()
@@ -1286,7 +1271,7 @@ mod tests {
     fn installed_hook_argv_round_trips_through_the_hook_entrypoint_parser() {
         for harness in [Harness::Claude, Harness::Codex] {
             let argv = env(Some("/s d")).hook_argv(harness).expect("argv");
-            let word = harness_name(harness);
+            let word = harness.as_str();
             let host = Path::new("/tmp")
                 .canonicalize()
                 .unwrap()

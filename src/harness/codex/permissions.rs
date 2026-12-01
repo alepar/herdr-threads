@@ -14,8 +14,8 @@ use crate::harness::permissions::{
     VerifiedConfigIdentity,
 };
 use crate::harness::setup::{
-    SetupError, config_bytes, publish_manifest, remove_user_config, write_replacement,
-    write_user_config,
+    SetupError, publish_manifest, read_json_manifest, read_optional_config, remove_file_if_present,
+    remove_user_config, write_json_manifest, write_user_config,
 };
 use sha2::{Digest, Sha256};
 use std::{
@@ -83,10 +83,7 @@ impl CodexPermissions {
     }
 
     fn current(&self) -> Result<Option<Vec<u8>>, SetupError> {
-        match self.rules.symlink_metadata() {
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
-            _ => config_bytes(&self.rules).map(Some),
-        }
+        read_optional_config(&self.rules)
     }
 
     fn fingerprint(&self) -> Result<String, SetupError> {
@@ -96,13 +93,10 @@ impl CodexPermissions {
     }
 
     fn read(&self) -> Result<Option<PermissionComponentManifest>, SetupError> {
-        let bytes = match fs::read(&self.manifest) {
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-            Err(_) => return Err(SetupError::Io),
-            Ok(bytes) => bytes,
+        let Some(manifest) = read_json_manifest::<PermissionComponentManifest>(&self.manifest)?
+        else {
+            return Ok(None);
         };
-        let manifest: PermissionComponentManifest =
-            serde_json::from_slice(&bytes).map_err(|_| SetupError::Invalid)?;
         if manifest.version != PERMISSION_MANIFEST_VERSION
             || manifest.backend != BACKEND
             || manifest.resources.len() > 1
@@ -116,15 +110,11 @@ impl CodexPermissions {
     }
 
     fn write(&self, manifest: &PermissionComponentManifest) -> Result<(), SetupError> {
-        let bytes = serde_json::to_vec(manifest).map_err(|_| SetupError::Invalid)?;
-        write_replacement(&self.manifest, &bytes, true)
+        write_json_manifest(&self.manifest, manifest)
     }
 
     fn remove_manifest(&self) -> Result<(), SetupError> {
-        match fs::remove_file(&self.manifest) {
-            Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(SetupError::Io),
-            _ => Ok(()),
-        }
+        remove_file_if_present(&self.manifest)
     }
 
     fn lock(&self) -> Result<OwnedConfigWriteGuard, SetupError> {

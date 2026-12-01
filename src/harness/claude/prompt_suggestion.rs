@@ -16,7 +16,7 @@
 //! a value changed by hand since is left alone.
 use super::PROMPT_SUGGESTION_SETTING;
 use crate::harness::setup::{
-    SetupError, config_bytes, publish_manifest, write_replacement, write_user_config,
+    SetupError, config_bytes, read_json_manifest, write_config_with_manifest, write_user_config,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -86,19 +86,9 @@ pub struct SuggestionManifest {
 
 /// Whether setup recorded setting the key (a manifest exists).
 pub fn recorded(manifest_path: &Path) -> Result<Option<SuggestionManifest>, SetupError> {
-    let Ok(meta) = manifest_path.symlink_metadata() else {
+    let Some(manifest) = read_json_manifest::<SuggestionManifest>(manifest_path)? else {
         return Ok(None);
     };
-    if meta.file_type().is_symlink() {
-        return Err(SetupError::Invalid);
-    }
-    // Two copies of a settings file of at most 1 MiB, as JSON byte arrays.
-    if meta.len() > 16_777_216 {
-        return Err(SetupError::TooLarge);
-    }
-    let bytes = fs::read(manifest_path).map_err(|_| SetupError::Io)?;
-    let manifest: SuggestionManifest =
-        serde_json::from_slice(&bytes).map_err(|_| SetupError::Invalid)?;
     if manifest.version != 1 {
         return Err(SetupError::Invalid);
     }
@@ -153,24 +143,14 @@ pub fn disable(config: &Path, manifest_path: &Path) -> Result<DisableOutcome, Se
         written_bytes: written.clone(),
     };
     let manifest_bytes = serde_json::to_vec(&manifest).map_err(|_| SetupError::Invalid)?;
-    if earlier.is_some() {
-        write_replacement(manifest_path, &manifest_bytes, true)?;
-    } else {
-        publish_manifest(manifest_path, &manifest_bytes, false)?;
-    }
-    let published = (|| {
-        if config_bytes(config)? != current {
-            return Err(SetupError::Conflict);
-        }
-        write_user_config(config, &current, &written)
-    })();
-    if let Err(error) = published {
-        // Nothing was written: drop a record this run created, keep an earlier one.
-        if earlier.is_none() {
-            let _ = fs::remove_file(manifest_path);
-        }
-        return Err(error);
-    }
+    write_config_with_manifest(
+        config,
+        &current,
+        &written,
+        manifest_path,
+        &manifest_bytes,
+        earlier.is_none(),
+    )?;
     Ok(DisableOutcome::Disabled)
 }
 

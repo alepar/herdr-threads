@@ -1007,14 +1007,7 @@ pub(crate) fn health_degrades_result(health: &crate::protocol::results::Health) 
 pub(crate) const DAEMON_STARTING_TEXT: &str = "note: daemon starting; first reconciliation pending";
 
 fn writes_safe(report: &Value) -> bool {
-    report["context"]["ok"] == true
-        && report["state_dir"]["safe"] == true
-        && report["context"]["source"]["state_dir_leftover"].is_null()
-        && report["daemon"]["version_matches"] != false
-        && matches!(
-            report["daemon"]["state"].as_str(),
-            Some("not_running" | "healthy" | "starting" | "store-only" | "degraded")
-        )
+    repairs_allowed(report)
 }
 fn repair_outcome(name: &str, outcome: Result<String, String>) -> Value {
     match outcome {

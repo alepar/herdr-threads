@@ -43,6 +43,33 @@ pub enum EvidenceOrigin {
     NativeShapeObservation,
     BridgeEnvelope,
 }
+
+impl EvidenceOrigin {
+    /// Wire/storage token for this origin.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::NativePayload => "native_payload",
+            Self::NativeShapeObservation => "native_shape_observation",
+            Self::BridgeEnvelope => "bridge_envelope",
+        }
+    }
+
+    /// Parse from the stored snake_case token.
+    pub fn parse(s: &str) -> Option<Self> {
+        match s {
+            "native_payload" => Some(Self::NativePayload),
+            "native_shape_observation" => Some(Self::NativeShapeObservation),
+            "bridge_envelope" => Some(Self::BridgeEnvelope),
+            _ => None,
+        }
+    }
+}
+
+pub(crate) fn valid_hex16(s: &str) -> bool {
+    s.len() == 16
+        && s.bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum AttributionHolding {

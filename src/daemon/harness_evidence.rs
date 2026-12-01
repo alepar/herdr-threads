@@ -112,6 +112,23 @@ struct Held {
     outcome: EvidenceOutcome,
 }
 
+fn restore_by_time<T>(
+    queue: &mut VecDeque<T>,
+    item: T,
+    now_ms: i64,
+    received: fn(&T) -> i64,
+    same_key: impl Fn(&T) -> bool,
+) {
+    if now_ms.saturating_sub(received(&item)) >= PENDING_MAX_AGE_MS || queue.iter().any(same_key) {
+        return;
+    }
+    let at = queue
+        .iter()
+        .position(|old| received(old) > received(&item))
+        .unwrap_or(queue.len());
+    queue.insert(at, item);
+}
+
 /// Unattributed `SessionStart` outcomes, oldest first.
 #[derive(Default)]
 struct PendingSessionStarts(VecDeque<Held>, PendingV2, SuppressedSessions);
@@ -152,20 +169,15 @@ impl PendingSessionStarts {
     /// it goes back in `received_ms` order, within the bound.
     fn restore(&mut self, held: Held, now_ms: i64) {
         self.expire(now_ms);
-        if now_ms.saturating_sub(held.received_ms) >= PENDING_MAX_AGE_MS
-            || self
-                .0
-                .iter()
-                .any(|old| old.harness == held.harness && old.session_id == held.session_id)
-        {
-            return;
-        }
-        let at = self
-            .0
-            .iter()
-            .position(|old| old.received_ms > held.received_ms)
-            .unwrap_or(self.0.len());
-        self.0.insert(at, held);
+        let harness = held.harness.clone();
+        let session_id = held.session_id.clone();
+        restore_by_time(
+            &mut self.0,
+            held,
+            now_ms,
+            |h| h.received_ms,
+            |old| old.harness == harness && old.session_id == session_id,
+        );
         self.bound();
     }
 
@@ -413,13 +425,7 @@ impl SuppressedSessions {
             key.harness.as_str(),
             key.session.as_str(),
             key.domain.as_str(),
-            match key.origin {
-                crate::harness::evidence::EvidenceOrigin::NativePayload => "native_payload",
-                crate::harness::evidence::EvidenceOrigin::NativeShapeObservation => {
-                    "native_shape_observation"
-                }
-                crate::harness::evidence::EvidenceOrigin::BridgeEnvelope => "bridge_envelope",
-            },
+            key.origin.as_str(),
             key.contract.as_str(),
         ] {
             hash.update((field.len() as u64).to_be_bytes());
@@ -461,17 +467,8 @@ impl PendingV2 {
     }
     fn restore(&mut self, held: HeldV2, now: i64) {
         self.expire(now);
-        if now.saturating_sub(held.received_ms) >= PENDING_MAX_AGE_MS
-            || self.0.iter().any(|h| h.key == held.key)
-        {
-            return;
-        }
-        let at = self
-            .0
-            .iter()
-            .position(|h| h.received_ms > held.received_ms)
-            .unwrap_or(self.0.len());
-        self.0.insert(at, held);
+        let key = held.key.clone();
+        restore_by_time(&mut self.0, held, now, |h| h.received_ms, |h| h.key == key);
         while self.0.len() > PENDING_MAX_ENTRIES {
             self.0.pop_front();
         }
