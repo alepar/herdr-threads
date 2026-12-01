@@ -5884,7 +5884,6 @@ pub(crate) mod tests {
     use crate::harness::adapter::*;
     struct FourthAdapter(bool, bool);
     impl HarnessAdapter for FourthAdapter {
-        type Admission = crate::harness::claude::ClaudeContract;
         fn metadata(&self) -> &'static AdapterMetadata {
             static META: AdapterMetadata = AdapterMetadata {
                 agent_env_markers: &[],
@@ -5931,11 +5930,7 @@ pub(crate) mod tests {
         ) -> InstallObservation {
             crate::harness::claude::ClaudeAdapter.observe_install(env, budget)
         }
-        fn admit(
-            &self,
-            request: &AdmissionRequest,
-            budget: &CallBudget,
-        ) -> AdmissionDecision<Self::Admission> {
+        fn admit(&self, request: &AdmissionRequest, budget: &CallBudget) -> AdmissionDecision {
             crate::harness::claude::ClaudeAdapter.admit(request, budget)
         }
         fn version_ladder(&self, identity: &RuntimeIdentity) -> Ladder {
@@ -5946,14 +5941,14 @@ pub(crate) mod tests {
         }
         fn decode(
             &self,
-            admitted: &Self::Admission,
+            admitted: &ErasedAdmission,
             input: &HookInput,
         ) -> Result<DecodedEvent, DecodeFailure> {
             crate::harness::claude::ClaudeAdapter.decode(admitted, input)
         }
         fn encode(
             &self,
-            admitted: &Self::Admission,
+            admitted: &ErasedAdmission,
             event: &DecodedEvent,
             offer: &NeutralOffer,
         ) -> Result<EncodedOutput, EncodeFailure> {

@@ -946,7 +946,6 @@ struct ProfileDoctorAdapter {
     captured_scope: Option<ResolvedSetupScope>,
 }
 impl HarnessAdapter for ProfileDoctorAdapter {
-    type Admission = ();
     fn metadata(&self) -> &'static AdapterMetadata {
         static META: AdapterMetadata = AdapterMetadata {
             agent_env_markers: &[],
@@ -971,7 +970,7 @@ impl HarnessAdapter for ProfileDoctorAdapter {
     fn observe_install(&self, _: &InstallEnvironment, _: &CallBudget) -> InstallObservation {
         panic!("doctor status must not use mutating installation observer")
     }
-    fn admit(&self, _: &AdmissionRequest, _: &CallBudget) -> AdmissionDecision<()> {
+    fn admit(&self, _: &AdmissionRequest, _: &CallBudget) -> AdmissionDecision {
         panic!("no native admission")
     }
     fn version_ladder(&self, _: &RuntimeIdentity) -> Ladder {
@@ -980,12 +979,12 @@ impl HarnessAdapter for ProfileDoctorAdapter {
     fn classify(&self, _: &HookInput) -> ContractObservation {
         panic!("no callback")
     }
-    fn decode(&self, _: &(), _: &HookInput) -> Result<DecodedEvent, DecodeFailure> {
+    fn decode(&self, _: &ErasedAdmission, _: &HookInput) -> Result<DecodedEvent, DecodeFailure> {
         panic!("no callback")
     }
     fn encode(
         &self,
-        _: &(),
+        _: &ErasedAdmission,
         _: &DecodedEvent,
         _: &NeutralOffer,
     ) -> Result<EncodedOutput, EncodeFailure> {

@@ -124,9 +124,9 @@ impl<'a> Case<'a> {
     fn refined(&self, input: &HookInput) -> DecodedEvent {
         let mut decoded = AgyAdapter
             .decode(
-                &AgyAdmission {
+                &crate::harness::adapter::ErasedAdmission::new(AgyAdmission {
                     step: InjectionStep::SystemMessage,
-                },
+                }),
                 input,
             )
             .unwrap();

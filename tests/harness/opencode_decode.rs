@@ -3,7 +3,7 @@
 //! (`tests/fixtures/opencode/encode/`). Included from `src/harness/opencode/decode.rs`.
 use super::*;
 use crate::harness::{
-    adapter::{ContractObservation, HarnessAdapter},
+    adapter::{ContractObservation, ErasedAdmission, HarnessAdapter},
     contract::Classification,
     opencode::{OpencodeAdapter, OpencodeAdmission},
 };
@@ -27,7 +27,10 @@ fn input(bytes: Vec<u8>, event: &str) -> HookInput {
 }
 
 fn decoded(bytes: Vec<u8>, event: &str) -> Result<DecodedEvent, DecodeFailure> {
-    OpencodeAdapter.decode(&OpencodeAdmission, &input(bytes, event))
+    OpencodeAdapter.decode(
+        &ErasedAdmission::new(OpencodeAdmission),
+        &input(bytes, event),
+    )
 }
 
 fn payload(value: serde_json::Value) -> Vec<u8> {
@@ -228,6 +231,7 @@ fn offer(text: &str) -> NeutralOffer {
 /// verbatim. Byte-locked against `tests/fixtures/opencode/encode/context.txt`.
 #[test]
 fn encode_is_the_context_text_verbatim() {
+    let admitted = ErasedAdmission::new(OpencodeAdmission);
     let text = String::from_utf8(fixture("encode/context.txt")).unwrap();
     let event = decoded(
         fixture("payloads/session-start-startup.json"),
@@ -235,7 +239,7 @@ fn encode_is_the_context_text_verbatim() {
     )
     .unwrap();
     match OpencodeAdapter
-        .encode(&OpencodeAdmission, &event, &offer(&text))
+        .encode(&admitted, &event, &offer(&text))
         .unwrap()
     {
         EncodedOutput::ContextBearing { bytes } => {
@@ -244,7 +248,7 @@ fn encode_is_the_context_text_verbatim() {
         EncodedOutput::ObserverOnly { .. } => panic!("top-level lifecycle bears context"),
     }
     match OpencodeAdapter
-        .encode(&OpencodeAdmission, &event, &offer(""))
+        .encode(&admitted, &event, &offer(""))
         .unwrap()
     {
         EncodedOutput::ContextBearing { bytes } => assert!(bytes.is_empty()),
@@ -252,12 +256,12 @@ fn encode_is_the_context_text_verbatim() {
     }
     assert!(
         OpencodeAdapter
-            .encode(&OpencodeAdmission, &event, &offer(&"x".repeat(4097)))
+            .encode(&admitted, &event, &offer(&"x".repeat(4097)))
             .is_err()
     );
     let child = decoded(fixture("payloads/subagent-start.json"), "SubagentStart").unwrap();
     match OpencodeAdapter
-        .encode(&OpencodeAdmission, &child, &offer("child restriction\n"))
+        .encode(&admitted, &child, &offer("child restriction\n"))
         .unwrap()
     {
         EncodedOutput::ObserverOnly { bytes } => assert_eq!(bytes, b"child restriction\n"),

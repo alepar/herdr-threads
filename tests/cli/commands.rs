@@ -3510,7 +3510,6 @@ static SELECTOR_INSTALL_CALLS: std::sync::atomic::AtomicUsize =
     std::sync::atomic::AtomicUsize::new(0);
 struct SelectorAdapter(u8);
 impl crate::harness::adapter::HarnessAdapter for SelectorAdapter {
-    type Admission = ();
     fn metadata(&self) -> &'static crate::harness::adapter::AdapterMetadata {
         use crate::harness::adapter::*;
         static METADATA: AdapterMetadata = AdapterMetadata {
@@ -3567,7 +3566,7 @@ impl crate::harness::adapter::HarnessAdapter for SelectorAdapter {
         &self,
         _: &crate::harness::adapter::AdmissionRequest,
         _: &crate::protocol::time::CallBudget,
-    ) -> crate::harness::adapter::AdmissionDecision<()> {
+    ) -> crate::harness::adapter::AdmissionDecision {
         panic!("selector must not admit")
     }
     fn version_ladder(
@@ -3584,14 +3583,14 @@ impl crate::harness::adapter::HarnessAdapter for SelectorAdapter {
     }
     fn decode(
         &self,
-        _: &(),
+        _: &crate::harness::adapter::ErasedAdmission,
         _: &crate::harness::adapter::HookInput,
     ) -> Result<crate::harness::adapter::DecodedEvent, crate::harness::adapter::DecodeFailure> {
         panic!("selector must not decode")
     }
     fn encode(
         &self,
-        _: &(),
+        _: &crate::harness::adapter::ErasedAdmission,
         _: &crate::harness::adapter::DecodedEvent,
         _: &crate::harness::adapter::NeutralOffer,
     ) -> Result<crate::harness::adapter::EncodedOutput, crate::harness::adapter::EncodeFailure>

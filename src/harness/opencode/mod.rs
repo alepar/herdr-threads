@@ -59,7 +59,6 @@ static TEXT: AdapterText = AdapterText {
 };
 
 impl HarnessAdapter for OpencodeAdapter {
-    type Admission = OpencodeAdmission;
     fn metadata(&self) -> &'static AdapterMetadata {
         &METADATA
     }
@@ -127,15 +126,11 @@ impl HarnessAdapter for OpencodeAdapter {
     fn receipt_admission_summary(&self) -> Option<String> {
         Some("declared".into())
     }
-    fn admit(
-        &self,
-        request: &AdmissionRequest,
-        _: &CallBudget,
-    ) -> AdmissionDecision<Self::Admission> {
+    fn admit(&self, request: &AdmissionRequest, _: &CallBudget) -> AdmissionDecision {
         match &request.installed {
             InstallObservation::NotRequested | InstallObservation::ExecutableAvailable { .. } => {
                 AdmissionDecision::ContractDeclared {
-                    state: OpencodeAdmission,
+                    state: ErasedAdmission::new(OpencodeAdmission),
                     recipe: RECIPE,
                 }
             }
@@ -152,17 +147,23 @@ impl HarnessAdapter for OpencodeAdapter {
     }
     fn decode(
         &self,
-        admitted: &Self::Admission,
+        admitted: &ErasedAdmission,
         input: &HookInput,
     ) -> Result<DecodedEvent, DecodeFailure> {
+        let admitted = admitted
+            .downcast_ref::<OpencodeAdmission>()
+            .ok_or(DecodeFailure::RegistrationMismatch)?;
         decode::decode(admitted, input)
     }
     fn encode(
         &self,
-        admitted: &Self::Admission,
+        admitted: &ErasedAdmission,
         event: &DecodedEvent,
         offer: &NeutralOffer,
     ) -> Result<EncodedOutput, EncodeFailure> {
+        let admitted = admitted
+            .downcast_ref::<OpencodeAdmission>()
+            .ok_or(EncodeFailure::RegistrationMismatch)?;
         decode::encode(admitted, event, offer)
     }
     fn attribute_runtime(&self, _: &HookInput, _: &CallBudget) -> RuntimeAttribution {

@@ -701,6 +701,13 @@ fn setup_status_json_has_the_d7_shape() {
             .len(),
         "agy-plugin-".len() + 32
     );
+    let manifest_json: Value =
+        serde_json::from_slice(&std::fs::read(plugin_manifest).unwrap()).unwrap();
+    assert_eq!(
+        manifest_json["plugin_dir"],
+        fx.roots.plugin_dir.display().to_string()
+    );
+    assert!(manifest_json.get("config_root").is_none());
 }
 
 #[test]

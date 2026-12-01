@@ -170,14 +170,14 @@ impl std::error::Error for LookupError {}
 /// An opaque, non-cloneable admission bound to one exact registration.
 /// ```compile_fail
 /// use herdr_threads::harness::registry::AdmittedHandle;
-/// let forged = AdmittedHandle { registration: todo!(), kind: todo!(), recipe: "x", diagnostic: None, state: Box::new(()) };
+/// let forged = AdmittedHandle { registration: todo!(), kind: todo!(), recipe: "x", diagnostic: None, state: todo!() };
 /// ```
 pub struct AdmittedHandle {
     registration: &'static Registration,
     kind: AdmissionKind,
     recipe: &'static str,
     diagnostic: Option<String>,
-    state: Box<dyn Any + Send + Sync>,
+    state: ErasedAdmission,
 }
 impl AdmittedHandle {
     pub fn metadata(&self) -> &'static AdapterMetadata {
@@ -205,419 +205,9 @@ pub struct PrelaunchHandle {
     binary: super::BinaryIdentity,
     state: Box<dyn Any + Send + Sync>,
 }
-struct ErasedAdmission {
-    kind: AdmissionKind,
-    recipe: &'static str,
-    diagnostic: Option<String>,
-    state: Box<dyn Any + Send + Sync>,
-}
-trait ErasedAdapter: Send + Sync {
-    fn receipt_admission_summary(&self) -> Option<String>;
-    fn output_policy(&self) -> OutputPolicy;
-    fn legacy_contract_id(&self) -> Option<String>;
-    fn hook_admission_policy(&self) -> HookAdmissionPolicy;
-    fn qualified_turn_policy(&self) -> super::context::QualifiedTurnPolicy;
-    fn enrollment_policy(&self) -> EnrollmentPolicy;
-    fn caller_env(&self) -> Option<CallerEnvShape>;
-    fn child_scrub_vars(&self) -> &'static [&'static str];
-    fn host_launch_argv(&self, kind: crate::ports::HostKind) -> Vec<String>;
-    fn binding_policy(&self) -> BindingPolicy;
-    fn host_agent_kind(&self) -> Option<&'static str>;
-    fn required_hook_events(&self) -> Vec<&'static str>;
-    fn rewrite_hook_output(&self, input: &[u8], existing_stdout: &[u8]) -> Option<Vec<u8>>;
-    fn compact_hook_input(&self, input: &[u8]) -> Option<Vec<u8>>;
-    fn evidence_observations(&self, input: &HookInput) -> Vec<EvidenceProjection>;
-    fn nonholding_unavailable_reasons(
-        &self,
-        descriptor: &ContractDescriptor,
-    ) -> &'static [&'static str];
-    fn contracts(&self) -> &'static [ContractDescriptor];
-    fn observe_install(&self, env: &InstallEnvironment, budget: &CallBudget) -> InstallObservation;
-    fn observation_fingerprint(&self, env: &InstallEnvironment) -> Option<String>;
-    fn observe_daemon(&self, env: &InstallEnvironment, budget: &CallBudget) -> DaemonObservation;
-    fn admit(
-        &self,
-        request: &AdmissionRequest,
-        budget: &CallBudget,
-    ) -> Result<ErasedAdmission, AdmissionFailure>;
-    fn version_ladder(&self, identity: &RuntimeIdentity) -> Ladder;
-    fn classify(&self, input: &HookInput) -> ContractObservation;
-    fn decode(
-        &self,
-        state: &(dyn Any + Send + Sync),
-        input: &HookInput,
-    ) -> Result<DecodedEvent, DecodeFailure>;
-    fn encode(
-        &self,
-        state: &(dyn Any + Send + Sync),
-        event: &DecodedEvent,
-        offer: &NeutralOffer,
-    ) -> Result<EncodedOutput, EncodeFailure>;
-    fn attribute_runtime(&self, input: &HookInput, budget: &CallBudget) -> RuntimeAttribution;
-    fn evidence_qualifications(
-        &self,
-        request: &EvidenceQualificationRequest<'_>,
-        budget: &CallBudget,
-    ) -> Result<Vec<String>, String>;
-    fn setup(
-        &self,
-        request: &SetupRequest,
-        budget: &CallBudget,
-    ) -> Result<SetupOutcome, SetupFailure>;
-    fn status(&self, request: &StatusRequest, budget: &CallBudget) -> SetupStatus;
-    fn doctor_projection(
-        &self,
-        request: &StatusRequest,
-        daemon: &serde_json::Value,
-        budget: &CallBudget,
-    ) -> Option<DoctorProjection>;
-
-    fn unsetup(
-        &self,
-        request: &UnsetupRequest,
-        budget: &CallBudget,
-    ) -> Result<RemovalOutcome, SetupFailure>;
-    fn resolve_setup_scope_for(
-        &self,
-        request: &SetupScopeResolutionRequest<'_>,
-        budget: &CallBudget,
-    ) -> Result<SetupScopeResolution, SetupFailure>;
-    fn unsetup_resolved(
-        &self,
-        request: &UnsetupRequest,
-        resolution: &SetupScopeResolution,
-        budget: &CallBudget,
-    ) -> Result<RemovalOutcome, SetupFailure>;
-    fn setup_options(&self) -> &'static [SetupOption];
-    fn setup_environment_inputs(&self) -> &'static [&'static str];
-    fn resolve_setup_scope(
-        &self,
-        request: &SetupScopeRequest,
-        environment: &SetupEnvironment,
-    ) -> Result<ResolvedSetupScope, SetupFailure>;
-    fn settle_setup_consent(
-        &self,
-        environment: &SetupEnvironment,
-        projection: &mut serde_json::Value,
-        reader: &mut dyn std::io::BufRead,
-        writer: &mut dyn std::io::Write,
-    ) -> Result<(), SetupFailure>;
-    fn installer_policy(&self) -> Option<&dyn InstallerPolicy>;
-    fn launch_policy(&self) -> Option<&dyn LaunchPolicy>;
-    fn composer_policy(&self) -> Option<&dyn ComposerPolicy>;
-    fn local_evidence(
-        &self,
-        request: &LocalEvidenceRequest<'_>,
-    ) -> Result<LocalEvidence, DecodeFailure>;
-    fn presentation_codec(&self, selector: u8) -> Option<PresentationCodec>;
-    fn hook_step(&self) -> Option<&dyn HookStep>;
-    fn turn_state_edge(&self, event: &DecodedEvent) -> Option<TurnEdge>;
-    fn delivery_policy(&self) -> Option<&dyn DeliveryPolicy>;
-    fn wake_control(&self) -> Option<&dyn super::wake::WakeControl>;
-    fn wake_replay_scope(
-        &self,
-        session: &crate::protocol::ids::NativeSessionId,
-    ) -> Option<super::wake::WakeReplayScope>;
-    fn wake_process_root(&self, candidates: &[super::adapter::RootCandidate<'_>]) -> Option<usize>;
-    fn binding_wake_text(&self, provenance: Option<&str>) -> &'static str;
-    fn binding_turn_delivery(&self, provenance: Option<&str>) -> bool;
-    fn canary_strategy(&self) -> Option<&dyn CanaryStrategy>;
-    fn text(&self) -> &'static AdapterText;
-    fn default_config_root(&self, environment: &SetupEnvironment) -> Option<std::path::PathBuf>;
-    fn settings_kind(&self) -> Option<&'static super::setup::SettingsKindSpec>;
-    fn foreground_advice(&self) -> Option<&'static ForegroundAdvice>;
-    fn setup_status_extras(&self, request: &StatusRequest, projection: &mut serde_json::Value);
-    fn setup_report_lines(&self, report: &serde_json::Value) -> Vec<String>;
-    fn doctor_text(&self, hooks: &serde_json::Value, form: DoctorTextForm) -> String;
-    fn doctor_summary_claims(&self) -> &'static [&'static str];
-    fn version_syntax(&self) -> Option<&'static VersionSyntax>;
-    fn transcript_version(&self) -> Option<&'static TranscriptVersionSpec>;
-}
-struct TypedAdapter<A: HarnessAdapter>(&'static A);
-impl<A: HarnessAdapter> ErasedAdapter for TypedAdapter<A> {
-    fn receipt_admission_summary(&self) -> Option<String> {
-        self.0.receipt_admission_summary()
-    }
-    fn observation_fingerprint(&self, env: &InstallEnvironment) -> Option<String> {
-        self.0.observation_fingerprint(env)
-    }
-    fn observe_daemon(&self, env: &InstallEnvironment, budget: &CallBudget) -> DaemonObservation {
-        self.0.observe_daemon(env, budget)
-    }
-
-    fn legacy_contract_id(&self) -> Option<String> {
-        self.0.legacy_contract_id()
-    }
-    fn output_policy(&self) -> OutputPolicy {
-        self.0.output_policy()
-    }
-    fn hook_admission_policy(&self) -> HookAdmissionPolicy {
-        self.0.hook_admission_policy()
-    }
-    fn qualified_turn_policy(&self) -> super::context::QualifiedTurnPolicy {
-        self.0.qualified_turn_policy()
-    }
-    fn enrollment_policy(&self) -> EnrollmentPolicy {
-        self.0.enrollment_policy()
-    }
-    fn caller_env(&self) -> Option<CallerEnvShape> {
-        self.0.caller_env()
-    }
-    fn child_scrub_vars(&self) -> &'static [&'static str] {
-        self.0.child_scrub_vars()
-    }
-    fn host_launch_argv(&self, kind: crate::ports::HostKind) -> Vec<String> {
-        self.0.host_launch_argv(kind)
-    }
-    fn binding_policy(&self) -> BindingPolicy {
-        self.0.binding_policy()
-    }
-    fn host_agent_kind(&self) -> Option<&'static str> {
-        self.0.host_agent_kind()
-    }
-    fn required_hook_events(&self) -> Vec<&'static str> {
-        self.0.required_hook_events()
-    }
-    fn rewrite_hook_output(&self, input: &[u8], existing_stdout: &[u8]) -> Option<Vec<u8>> {
-        self.0.rewrite_hook_output(input, existing_stdout)
-    }
-    fn compact_hook_input(&self, input: &[u8]) -> Option<Vec<u8>> {
-        self.0.compact_hook_input(input)
-    }
-    fn evidence_observations(&self, input: &HookInput) -> Vec<EvidenceProjection> {
-        self.0.evidence_observations(input)
-    }
-    fn nonholding_unavailable_reasons(
-        &self,
-        descriptor: &ContractDescriptor,
-    ) -> &'static [&'static str] {
-        self.0.nonholding_unavailable_reasons(descriptor)
-    }
-    fn contracts(&self) -> &'static [ContractDescriptor] {
-        self.0.contracts()
-    }
-    fn observe_install(&self, env: &InstallEnvironment, budget: &CallBudget) -> InstallObservation {
-        self.0.observe_install(env, budget)
-    }
-    fn admit(
-        &self,
-        request: &AdmissionRequest,
-        budget: &CallBudget,
-    ) -> Result<ErasedAdmission, AdmissionFailure> {
-        let (state, kind, recipe, diagnostic) = match self.0.admit(request, budget) {
-            AdmissionDecision::ContractDeclared { state, recipe } => {
-                (state, AdmissionKind::ContractDeclared, recipe, None)
-            }
-            AdmissionDecision::Listed { state, recipe } => {
-                (state, AdmissionKind::Listed, recipe, None)
-            }
-            AdmissionDecision::SchemaMatched { state, recipe } => {
-                (state, AdmissionKind::SchemaMatched, recipe, None)
-            }
-            AdmissionDecision::Optimistic {
-                state,
-                recipe,
-                diagnostic,
-            } => (state, AdmissionKind::Optimistic, recipe, Some(diagnostic)),
-            AdmissionDecision::Refused { diagnostic } => {
-                return Err(AdmissionFailure { diagnostic });
-            }
-        };
-        Ok(ErasedAdmission {
-            state: Box::new(state),
-            kind,
-            recipe,
-            diagnostic,
-        })
-    }
-    fn version_ladder(&self, identity: &RuntimeIdentity) -> Ladder {
-        self.0.version_ladder(identity)
-    }
-    fn classify(&self, input: &HookInput) -> ContractObservation {
-        self.0.classify(input)
-    }
-    fn decode(
-        &self,
-        state: &(dyn Any + Send + Sync),
-        input: &HookInput,
-    ) -> Result<DecodedEvent, DecodeFailure> {
-        self.0.decode(
-            state
-                .downcast_ref::<A::Admission>()
-                .ok_or(DecodeFailure::RegistrationMismatch)?,
-            input,
-        )
-    }
-    fn encode(
-        &self,
-        state: &(dyn Any + Send + Sync),
-        event: &DecodedEvent,
-        offer: &NeutralOffer,
-    ) -> Result<EncodedOutput, EncodeFailure> {
-        self.0.encode(
-            state
-                .downcast_ref::<A::Admission>()
-                .ok_or(EncodeFailure::RegistrationMismatch)?,
-            event,
-            offer,
-        )
-    }
-    fn attribute_runtime(&self, input: &HookInput, budget: &CallBudget) -> RuntimeAttribution {
-        self.0.attribute_runtime(input, budget)
-    }
-    fn evidence_qualifications(
-        &self,
-        request: &EvidenceQualificationRequest<'_>,
-        budget: &CallBudget,
-    ) -> Result<Vec<String>, String> {
-        self.0.evidence_qualifications(request, budget)
-    }
-    fn setup(
-        &self,
-        request: &SetupRequest,
-        budget: &CallBudget,
-    ) -> Result<SetupOutcome, SetupFailure> {
-        self.0.setup(request, budget)
-    }
-    fn status(&self, request: &StatusRequest, budget: &CallBudget) -> SetupStatus {
-        self.0.status(request, budget)
-    }
-    fn doctor_projection(
-        &self,
-        request: &StatusRequest,
-        daemon: &serde_json::Value,
-        budget: &CallBudget,
-    ) -> Option<DoctorProjection> {
-        self.0.doctor_projection(request, daemon, budget)
-    }
-
-    fn unsetup(
-        &self,
-        request: &UnsetupRequest,
-        budget: &CallBudget,
-    ) -> Result<RemovalOutcome, SetupFailure> {
-        self.0.unsetup(request, budget)
-    }
-    fn resolve_setup_scope_for(
-        &self,
-        request: &SetupScopeResolutionRequest<'_>,
-        budget: &CallBudget,
-    ) -> Result<SetupScopeResolution, SetupFailure> {
-        self.0.resolve_setup_scope_for(request, budget)
-    }
-    fn unsetup_resolved(
-        &self,
-        request: &UnsetupRequest,
-        resolution: &SetupScopeResolution,
-        budget: &CallBudget,
-    ) -> Result<RemovalOutcome, SetupFailure> {
-        self.0.unsetup_resolved(request, resolution, budget)
-    }
-    fn setup_options(&self) -> &'static [SetupOption] {
-        self.0.setup_options()
-    }
-    fn setup_environment_inputs(&self) -> &'static [&'static str] {
-        self.0.setup_environment_inputs()
-    }
-    fn resolve_setup_scope(
-        &self,
-        request: &SetupScopeRequest,
-        environment: &SetupEnvironment,
-    ) -> Result<ResolvedSetupScope, SetupFailure> {
-        self.0.resolve_setup_scope(request, environment)
-    }
-    fn settle_setup_consent(
-        &self,
-        environment: &SetupEnvironment,
-        projection: &mut serde_json::Value,
-        reader: &mut dyn std::io::BufRead,
-        writer: &mut dyn std::io::Write,
-    ) -> Result<(), SetupFailure> {
-        self.0
-            .settle_setup_consent(environment, projection, reader, writer)
-    }
-    fn installer_policy(&self) -> Option<&dyn InstallerPolicy> {
-        self.0.installer_policy()
-    }
-    fn launch_policy(&self) -> Option<&dyn LaunchPolicy> {
-        self.0.launch_policy()
-    }
-    fn composer_policy(&self) -> Option<&dyn ComposerPolicy> {
-        self.0.composer_policy()
-    }
-    fn local_evidence(
-        &self,
-        request: &LocalEvidenceRequest<'_>,
-    ) -> Result<LocalEvidence, DecodeFailure> {
-        self.0.local_evidence(request)
-    }
-    fn presentation_codec(&self, selector: u8) -> Option<PresentationCodec> {
-        self.0.presentation_codec(selector)
-    }
-    fn hook_step(&self) -> Option<&dyn HookStep> {
-        self.0.hook_step()
-    }
-    fn turn_state_edge(&self, event: &DecodedEvent) -> Option<TurnEdge> {
-        self.0.turn_state_edge(event)
-    }
-    fn delivery_policy(&self) -> Option<&dyn DeliveryPolicy> {
-        self.0.delivery_policy()
-    }
-    fn wake_control(&self) -> Option<&dyn super::wake::WakeControl> {
-        self.0.wake_control()
-    }
-    fn wake_replay_scope(
-        &self,
-        session: &crate::protocol::ids::NativeSessionId,
-    ) -> Option<super::wake::WakeReplayScope> {
-        self.0.wake_replay_scope(session)
-    }
-    fn wake_process_root(&self, candidates: &[super::adapter::RootCandidate<'_>]) -> Option<usize> {
-        self.0.wake_process_root(candidates)
-    }
-    fn binding_wake_text(&self, provenance: Option<&str>) -> &'static str {
-        self.0.binding_wake_text(provenance)
-    }
-    fn binding_turn_delivery(&self, provenance: Option<&str>) -> bool {
-        self.0.binding_turn_delivery(provenance)
-    }
-    fn canary_strategy(&self) -> Option<&dyn CanaryStrategy> {
-        self.0.canary_strategy()
-    }
-    fn text(&self) -> &'static AdapterText {
-        self.0.text()
-    }
-    fn default_config_root(&self, environment: &SetupEnvironment) -> Option<std::path::PathBuf> {
-        self.0.default_config_root(environment)
-    }
-    fn settings_kind(&self) -> Option<&'static super::setup::SettingsKindSpec> {
-        self.0.settings_kind()
-    }
-    fn foreground_advice(&self) -> Option<&'static ForegroundAdvice> {
-        self.0.foreground_advice()
-    }
-    fn setup_status_extras(&self, request: &StatusRequest, projection: &mut serde_json::Value) {
-        self.0.setup_status_extras(request, projection)
-    }
-    fn setup_report_lines(&self, report: &serde_json::Value) -> Vec<String> {
-        self.0.setup_report_lines(report)
-    }
-    fn doctor_text(&self, hooks: &serde_json::Value, form: DoctorTextForm) -> String {
-        self.0.doctor_text(hooks, form)
-    }
-    fn doctor_summary_claims(&self) -> &'static [&'static str] {
-        self.0.doctor_summary_claims()
-    }
-    fn version_syntax(&self) -> Option<&'static VersionSyntax> {
-        self.0.version_syntax()
-    }
-    fn transcript_version(&self) -> Option<&'static TranscriptVersionSpec> {
-        self.0.transcript_version()
-    }
-}
 pub struct Registration {
     metadata: &'static AdapterMetadata,
-    adapter: Box<dyn ErasedAdapter>,
+    adapter: &'static dyn HarnessAdapter,
     identity: OnceLock<AgentHarnessId>,
 }
 impl Registration {
@@ -635,10 +225,10 @@ impl Registration {
         self.adapter.observe_daemon(env, budget)
     }
 
-    pub fn new<A: HarnessAdapter>(adapter: &'static A) -> Self {
+    pub fn new(adapter: &'static dyn HarnessAdapter) -> Self {
         Self {
             metadata: adapter.metadata(),
-            adapter: Box::new(TypedAdapter(adapter)),
+            adapter,
             identity: OnceLock::new(),
         }
     }
@@ -1289,13 +879,31 @@ impl Registration {
                 diagnostic: "hook-only contract selection is undeclared".into(),
             });
         }
-        let row = self.adapter.admit(request, budget)?;
+        let (state, kind, recipe, diagnostic) = match self.adapter.admit(request, budget) {
+            AdmissionDecision::ContractDeclared { state, recipe } => {
+                (state, AdmissionKind::ContractDeclared, recipe, None)
+            }
+            AdmissionDecision::Listed { state, recipe } => {
+                (state, AdmissionKind::Listed, recipe, None)
+            }
+            AdmissionDecision::SchemaMatched { state, recipe } => {
+                (state, AdmissionKind::SchemaMatched, recipe, None)
+            }
+            AdmissionDecision::Optimistic {
+                state,
+                recipe,
+                diagnostic,
+            } => (state, AdmissionKind::Optimistic, recipe, Some(diagnostic)),
+            AdmissionDecision::Refused { diagnostic } => {
+                return Err(AdmissionFailure { diagnostic });
+            }
+        };
         Ok(AdmittedHandle {
             registration: self,
-            kind: row.kind,
-            recipe: row.recipe,
-            diagnostic: row.diagnostic,
-            state: row.state,
+            kind,
+            recipe,
+            diagnostic,
+            state,
         })
     }
     pub fn decode(
@@ -1306,7 +914,7 @@ impl Registration {
         if !std::ptr::eq(self, admitted.registration) {
             return Err(DecodeFailure::RegistrationMismatch);
         }
-        let event = self.adapter.decode(admitted.state.as_ref(), input)?;
+        let event = self.adapter.decode(&admitted.state, input)?;
         if self.identity.get() != Some(&event.harness) {
             return Err(DecodeFailure::RegistrationMismatch);
         }
@@ -1332,7 +940,7 @@ impl Registration {
         offer: &NeutralOffer,
     ) -> Result<EncodedOutput, EncodeFailure> {
         self.validate_event(admitted, event)?;
-        self.adapter.encode(admitted.state.as_ref(), event, offer)
+        self.adapter.encode(&admitted.state, event, offer)
     }
 }
 pub struct Registry {
@@ -2000,7 +1608,6 @@ mod tests {
         }
     }
     impl HarnessAdapter for TestAdapter {
-        type Admission = usize;
         fn metadata(&self) -> &'static AdapterMetadata {
             self.metadata
         }
@@ -2013,18 +1620,18 @@ mod tests {
         fn observe_install(&self, _: &InstallEnvironment, _: &CallBudget) -> InstallObservation {
             InstallObservation::Unsupported(unsupported(self.metadata.id, "install"))
         }
-        fn admit(&self, request: &AdmissionRequest, _: &CallBudget) -> AdmissionDecision<usize> {
+        fn admit(&self, request: &AdmissionRequest, _: &CallBudget) -> AdmissionDecision {
             match request
                 .input
                 .as_ref()
                 .and_then(|input| input.registered_event.as_deref())
             {
                 Some("schema") => AdmissionDecision::SchemaMatched {
-                    state: 17,
+                    state: ErasedAdmission::new(17usize),
                     recipe: "schema-recipe",
                 },
                 Some("optimistic") => AdmissionDecision::Optimistic {
-                    state: 17,
+                    state: ErasedAdmission::new(17usize),
                     recipe: "optimistic-recipe",
                     diagnostic: "new runtime".into(),
                 },
@@ -2032,7 +1639,7 @@ mod tests {
                     diagnostic: "test: no recipe".into(),
                 },
                 _ => AdmissionDecision::Listed {
-                    state: 17,
+                    state: ErasedAdmission::new(17usize),
                     recipe: "test-recipe",
                 },
             }
@@ -2050,7 +1657,14 @@ mod tests {
                 ),
             }
         }
-        fn decode(&self, state: &usize, input: &HookInput) -> Result<DecodedEvent, DecodeFailure> {
+        fn decode(
+            &self,
+            state: &ErasedAdmission,
+            input: &HookInput,
+        ) -> Result<DecodedEvent, DecodeFailure> {
+            let state = state
+                .downcast_ref::<usize>()
+                .ok_or(DecodeFailure::RegistrationMismatch)?;
             self.calls.fetch_add(1, Ordering::SeqCst);
             assert_eq!(*state, 17);
             let mut event = event(self.event_id);
@@ -2074,10 +1688,13 @@ mod tests {
         }
         fn encode(
             &self,
-            state: &usize,
+            state: &ErasedAdmission,
             _: &DecodedEvent,
             offer: &NeutralOffer,
         ) -> Result<EncodedOutput, EncodeFailure> {
+            let state = state
+                .downcast_ref::<usize>()
+                .ok_or(EncodeFailure::RegistrationMismatch)?;
             self.offers
                 .lock()
                 .unwrap()

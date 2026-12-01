@@ -209,7 +209,6 @@ fn foreign_hooks_created_during_prompt_are_preserved() {
 
 struct FourthInstaller;
 impl crate::harness::adapter::HarnessAdapter for FourthInstaller {
-    type Admission = ();
     fn metadata(&self) -> &'static crate::harness::adapter::AdapterMetadata {
         use crate::harness::adapter::*;
         static META: AdapterMetadata = AdapterMetadata {
@@ -274,7 +273,7 @@ impl crate::harness::adapter::HarnessAdapter for FourthInstaller {
         &self,
         _: &crate::harness::adapter::AdmissionRequest,
         _: &crate::protocol::time::CallBudget,
-    ) -> crate::harness::adapter::AdmissionDecision<()> {
+    ) -> crate::harness::adapter::AdmissionDecision {
         panic!("installer grants no runtime admission")
     }
     fn version_ladder(
@@ -291,14 +290,14 @@ impl crate::harness::adapter::HarnessAdapter for FourthInstaller {
     }
     fn decode(
         &self,
-        _: &(),
+        _: &crate::harness::adapter::ErasedAdmission,
         _: &crate::harness::adapter::HookInput,
     ) -> Result<crate::harness::adapter::DecodedEvent, crate::harness::adapter::DecodeFailure> {
         panic!("no hook input")
     }
     fn encode(
         &self,
-        _: &(),
+        _: &crate::harness::adapter::ErasedAdmission,
         _: &crate::harness::adapter::DecodedEvent,
         _: &crate::harness::adapter::NeutralOffer,
     ) -> Result<crate::harness::adapter::EncodedOutput, crate::harness::adapter::EncodeFailure>

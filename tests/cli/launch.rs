@@ -1791,7 +1791,6 @@ pub(crate) mod fourth_adapter {
         pub status_calls: AtomicUsize,
     }
     impl HarnessAdapter for Fourth {
-        type Admission = ();
         fn metadata(&self) -> &'static AdapterMetadata {
             if self.options_fixture {
                 static OPTIONS_METADATA: AdapterMetadata = AdapterMetadata {
@@ -1813,9 +1812,9 @@ pub(crate) mod fourth_adapter {
                 identity: RuntimeIdentity::stable_release("1.0.0", "installed_probe").unwrap(),
             }
         }
-        fn admit(&self, _: &AdmissionRequest, _: &CallBudget) -> AdmissionDecision<()> {
+        fn admit(&self, _: &AdmissionRequest, _: &CallBudget) -> AdmissionDecision {
             AdmissionDecision::Listed {
-                state: (),
+                state: ErasedAdmission::new(()),
                 recipe: "fourth-fixture",
             }
         }
@@ -1825,12 +1824,16 @@ pub(crate) mod fourth_adapter {
         fn classify(&self, _: &HookInput) -> ContractObservation {
             panic!("launch cannot classify hooks")
         }
-        fn decode(&self, _: &(), _: &HookInput) -> Result<DecodedEvent, DecodeFailure> {
+        fn decode(
+            &self,
+            _: &ErasedAdmission,
+            _: &HookInput,
+        ) -> Result<DecodedEvent, DecodeFailure> {
             panic!("launch cannot check in")
         }
         fn encode(
             &self,
-            _: &(),
+            _: &ErasedAdmission,
             _: &DecodedEvent,
             _: &NeutralOffer,
         ) -> Result<EncodedOutput, EncodeFailure> {
@@ -2016,7 +2019,6 @@ pub(crate) mod fourth_adapter {
     }
     struct Third;
     impl HarnessAdapter for Third {
-        type Admission = ();
         fn metadata(&self) -> &'static AdapterMetadata {
             static THIRD: AdapterMetadata = AdapterMetadata {
                 agent_env_markers: &[],
@@ -2041,7 +2043,7 @@ pub(crate) mod fourth_adapter {
         fn observe_install(&self, _: &InstallEnvironment, _: &CallBudget) -> InstallObservation {
             panic!("unselected adapter observed")
         }
-        fn admit(&self, _: &AdmissionRequest, _: &CallBudget) -> AdmissionDecision<()> {
+        fn admit(&self, _: &AdmissionRequest, _: &CallBudget) -> AdmissionDecision {
             panic!("unselected adapter admitted")
         }
         fn version_ladder(&self, _: &RuntimeIdentity) -> Ladder {
@@ -2050,12 +2052,16 @@ pub(crate) mod fourth_adapter {
         fn classify(&self, _: &HookInput) -> ContractObservation {
             unreachable!()
         }
-        fn decode(&self, _: &(), _: &HookInput) -> Result<DecodedEvent, DecodeFailure> {
+        fn decode(
+            &self,
+            _: &ErasedAdmission,
+            _: &HookInput,
+        ) -> Result<DecodedEvent, DecodeFailure> {
             unreachable!()
         }
         fn encode(
             &self,
-            _: &(),
+            _: &ErasedAdmission,
             _: &DecodedEvent,
             _: &NeutralOffer,
         ) -> Result<EncodedOutput, EncodeFailure> {

@@ -7516,7 +7516,6 @@ mod enum_callback {
 
     struct Callback(HookAdmissionPolicy);
     impl HarnessAdapter for Callback {
-        type Admission = ();
         fn metadata(&self) -> &'static AdapterMetadata {
             ADAPTER.metadata()
         }
@@ -7536,7 +7535,7 @@ mod enum_callback {
                 binary: "/synthetic/installed-runtime".into(),
             }
         }
-        fn admit(&self, request: &AdmissionRequest, _: &CallBudget) -> AdmissionDecision<()> {
+        fn admit(&self, request: &AdmissionRequest, _: &CallBudget) -> AdmissionDecision {
             if self.0 == HookAdmissionPolicy::InstalledObservation {
                 assert!(request.input.is_none());
                 assert!(matches!(
@@ -7544,7 +7543,7 @@ mod enum_callback {
                     InstallObservation::ExecutableAvailable { .. }
                 ));
                 return AdmissionDecision::ContractDeclared {
-                    state: (),
+                    state: ErasedAdmission::new(()),
                     recipe: "synthetic installed observation",
                 };
             }
@@ -7561,7 +7560,7 @@ mod enum_callback {
             ));
             assert!(request.runtime_candidate.is_none());
             AdmissionDecision::ContractDeclared {
-                state: (),
+                state: ErasedAdmission::new(()),
                 recipe: "synthetic callback",
             }
         }
@@ -7571,12 +7570,16 @@ mod enum_callback {
         fn classify(&self, i: &HookInput) -> ContractObservation {
             ADAPTER.classify(i)
         }
-        fn decode(&self, a: &(), i: &HookInput) -> Result<DecodedEvent, DecodeFailure> {
+        fn decode(
+            &self,
+            a: &ErasedAdmission,
+            i: &HookInput,
+        ) -> Result<DecodedEvent, DecodeFailure> {
             ADAPTER.decode(a, i)
         }
         fn encode(
             &self,
-            a: &(),
+            a: &ErasedAdmission,
             e: &DecodedEvent,
             o: &NeutralOffer,
         ) -> Result<EncodedOutput, EncodeFailure> {
@@ -8237,7 +8240,6 @@ mod registered_resume {
     }
     struct ResumeAdapter;
     impl HarnessAdapter for ResumeAdapter {
-        type Admission = ();
         fn metadata(&self) -> &'static AdapterMetadata {
             ADAPTER.metadata()
         }
@@ -8250,7 +8252,7 @@ mod registered_resume {
         fn observe_install(&self, e: &InstallEnvironment, b: &CallBudget) -> InstallObservation {
             ADAPTER.observe_install(e, b)
         }
-        fn admit(&self, r: &AdmissionRequest, b: &CallBudget) -> AdmissionDecision<()> {
+        fn admit(&self, r: &AdmissionRequest, b: &CallBudget) -> AdmissionDecision {
             ADAPTER.admit(r, b)
         }
         fn version_ladder(&self, r: &RuntimeIdentity) -> Ladder {
@@ -8262,7 +8264,11 @@ mod registered_resume {
                 classification: classify(&CONTRACT, i.registered_event.as_deref(), &i.bytes),
             }
         }
-        fn decode(&self, _: &(), i: &HookInput) -> Result<DecodedEvent, DecodeFailure> {
+        fn decode(
+            &self,
+            _: &ErasedAdmission,
+            i: &HookInput,
+        ) -> Result<DecodedEvent, DecodeFailure> {
             if !matches!(self.classify(i).classification, Classification::Ok { .. }) {
                 return Err(DecodeFailure::Invalid(
                     "undeclared resume fixture input".into(),
@@ -8336,7 +8342,7 @@ mod registered_resume {
         }
         fn encode(
             &self,
-            a: &(),
+            a: &ErasedAdmission,
             e: &DecodedEvent,
             o: &NeutralOffer,
         ) -> Result<EncodedOutput, EncodeFailure> {

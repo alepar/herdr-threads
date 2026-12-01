@@ -12,8 +12,20 @@ pub enum PresentationCodec {
     },
 }
 
+/// Opaque adapter-owned admission payload carried from [`HarnessAdapter::admit`] to
+/// [`HarnessAdapter::decode`] and [`HarnessAdapter::encode`].
+pub struct ErasedAdmission(Box<dyn std::any::Any + Send + Sync>);
+
+impl ErasedAdmission {
+    pub fn new<T: Send + Sync + 'static>(state: T) -> Self {
+        Self(Box::new(state))
+    }
+    pub fn downcast_ref<T: 'static>(&self) -> Option<&T> {
+        self.0.downcast_ref::<T>()
+    }
+}
+
 pub trait HarnessAdapter: Send + Sync + 'static {
-    type Admission: Send + Sync + 'static;
     /// Pure static presentation descriptor. Unsupported selectors grant no V2
     /// Hook representation; callers may retain historical delivery instead.
     fn presentation_codec(&self, _selector: u8) -> Option<PresentationCodec> {
@@ -107,21 +119,17 @@ pub trait HarnessAdapter: Send + Sync + 'static {
     fn observe_daemon(&self, env: &InstallEnvironment, budget: &CallBudget) -> DaemonObservation {
         observe_daemon_default(self, env, budget)
     }
-    fn admit(
-        &self,
-        request: &AdmissionRequest,
-        budget: &CallBudget,
-    ) -> AdmissionDecision<Self::Admission>;
+    fn admit(&self, request: &AdmissionRequest, budget: &CallBudget) -> AdmissionDecision;
     fn version_ladder(&self, identity: &RuntimeIdentity) -> Ladder;
     fn classify(&self, input: &HookInput) -> ContractObservation;
     fn decode(
         &self,
-        admitted: &Self::Admission,
+        admitted: &ErasedAdmission,
         input: &HookInput,
     ) -> Result<DecodedEvent, DecodeFailure>;
     fn encode(
         &self,
-        admitted: &Self::Admission,
+        admitted: &ErasedAdmission,
         event: &DecodedEvent,
         offer: &NeutralOffer,
     ) -> Result<EncodedOutput, EncodeFailure>;
@@ -646,21 +654,21 @@ pub struct AdmissionInstant {
     pub utc: crate::protocol::time::UtcMillis,
     pub instant: std::time::Instant,
 }
-pub enum AdmissionDecision<A> {
+pub enum AdmissionDecision {
     ContractDeclared {
-        state: A,
+        state: ErasedAdmission,
         recipe: &'static str,
     },
     Listed {
-        state: A,
+        state: ErasedAdmission,
         recipe: &'static str,
     },
     SchemaMatched {
-        state: A,
+        state: ErasedAdmission,
         recipe: &'static str,
     },
     Optimistic {
-        state: A,
+        state: ErasedAdmission,
         recipe: &'static str,
         diagnostic: String,
     },

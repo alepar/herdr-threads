@@ -34,12 +34,23 @@ impl Entry {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Manifest<M> {
     pub version: u8,
+    #[serde(alias = "plugin_dir")]
     pub config_root: String,
     pub binary_version: String,
     #[serde(flatten)]
     pub metadata: M,
     pub files: Vec<Entry>,
     pub created_dirs: Vec<String>,
+}
+#[derive(Serialize)]
+struct PluginDirManifest<'a, M> {
+    version: u8,
+    plugin_dir: &'a str,
+    binary_version: &'a str,
+    #[serde(flatten)]
+    metadata: &'a M,
+    files: &'a [Entry],
+    created_dirs: &'a [String],
 }
 fn conflict(detail: impl Into<String>) -> SetupFailure {
     SetupFailure::Api(ApiError::new(ErrorCode::Conflict, detail.into()))
@@ -50,6 +61,7 @@ pub struct FileSet<'a> {
     pub manifest: &'a Path,
     pub directories: &'static [(&'static str, bool)],
     pub invalid: fn(String) -> SetupFailure,
+    pub root_field: &'static str,
 }
 enum ReadFailure {
     Unsafe,
@@ -82,6 +94,11 @@ fn read_regular(path: &Path) -> Result<Option<Vec<u8>>, ReadFailure> {
     fs::read(path).map(Some).map_err(ReadFailure::Io)
 }
 
+/// A bounded, symlink-refusing read; `None` when the file is absent, or a described failure.
+pub(super) fn read_regular_bytes(path: &Path) -> Result<Option<Vec<u8>>, String> {
+    read_regular(path).map_err(|failure| failure.describe(path))
+}
+
 pub fn read_manifest<M: DeserializeOwned>(
     path: &Path,
     invalid: fn(String) -> SetupFailure,
@@ -107,7 +124,28 @@ pub fn write_manifest<M: Serialize>(
     manifest: &Manifest<M>,
     invalid: fn(String) -> SetupFailure,
 ) -> Result<(), SetupFailure> {
-    let bytes = serde_json::to_vec(manifest).map_err(|error| invalid(error.to_string()))?;
+    write_manifest_with_root_field(path, manifest, "config_root", invalid)
+}
+
+fn write_manifest_with_root_field<M: Serialize>(
+    path: &Path,
+    manifest: &Manifest<M>,
+    root_field: &str,
+    invalid: fn(String) -> SetupFailure,
+) -> Result<(), SetupFailure> {
+    let bytes = if root_field == "plugin_dir" {
+        serde_json::to_vec(&PluginDirManifest {
+            version: manifest.version,
+            plugin_dir: &manifest.config_root,
+            binary_version: &manifest.binary_version,
+            metadata: &manifest.metadata,
+            files: &manifest.files,
+            created_dirs: &manifest.created_dirs,
+        })
+    } else {
+        serde_json::to_vec(manifest)
+    }
+    .map_err(|error| invalid(error.to_string()))?;
     write_replacement(path, &bytes, true)
         .map_err(|error| SetupFailure::Io(io::Error::other(format!("{error:?}"))))
 }
@@ -235,7 +273,12 @@ impl FileSet<'_> {
         let mut created_dirs = Vec::new();
         if files_changed || metadata_changed || recorded.is_none() {
             for (directory, strict) in self.directories {
-                ensure_dir(&root.join(directory), *strict, &mut created_dirs)?;
+                let path = if directory.is_empty() {
+                    root.to_path_buf()
+                } else {
+                    root.join(directory)
+                };
+                ensure_dir(&path, *strict, &mut created_dirs)?;
             }
             let mut all_created = recorded
                 .as_ref()
@@ -262,7 +305,12 @@ impl FileSet<'_> {
                 created_dirs: all_created,
             };
             // Intent first: a crash mid-write leaves files the manifest still recognizes.
-            write_manifest(manifest_path, &manifest, self.invalid)?;
+            write_manifest_with_root_field(
+                manifest_path,
+                &manifest,
+                self.root_field,
+                self.invalid,
+            )?;
             for (file, action, _, _) in &plan {
                 if *action != FileAction::Unchanged {
                     write_replacement(&root.join(file.rel), &file.bytes, true).map_err(
@@ -275,7 +323,12 @@ impl FileSet<'_> {
                     entry.digest = pending;
                 }
             }
-            write_manifest(manifest_path, &manifest, self.invalid)?;
+            write_manifest_with_root_field(
+                manifest_path,
+                &manifest,
+                self.root_field,
+                self.invalid,
+            )?;
         }
         Ok(InstallReport {
             files: plan
@@ -338,7 +391,12 @@ impl FileSet<'_> {
         } else {
             manifest.files = kept;
             manifest.created_dirs.retain(|dir| Path::new(dir).exists());
-            write_manifest(manifest_path, &manifest, self.invalid)?;
+            write_manifest_with_root_field(
+                manifest_path,
+                &manifest,
+                self.root_field,
+                self.invalid,
+            )?;
         }
         Ok(report)
     }

@@ -818,7 +818,6 @@ mod sparse_discovery_fixture {
         contract: &CONTRACT,
     }];
     impl HarnessAdapter for Adapter {
-        type Admission = ();
         fn metadata(&self) -> &'static AdapterMetadata {
             &METADATA
         }
@@ -828,7 +827,7 @@ mod sparse_discovery_fixture {
         fn observe_install(&self, _: &InstallEnvironment, _: &CallBudget) -> InstallObservation {
             panic!("metadata discovery must not call observe_install")
         }
-        fn admit(&self, _: &AdmissionRequest, _: &CallBudget) -> AdmissionDecision<()> {
+        fn admit(&self, _: &AdmissionRequest, _: &CallBudget) -> AdmissionDecision {
             panic!("metadata discovery must not call admit")
         }
         fn version_ladder(&self, _: &RuntimeIdentity) -> Ladder {
@@ -837,12 +836,16 @@ mod sparse_discovery_fixture {
         fn classify(&self, _: &HookInput) -> ContractObservation {
             panic!("metadata discovery must not call classify")
         }
-        fn decode(&self, _: &(), _: &HookInput) -> Result<DecodedEvent, DecodeFailure> {
+        fn decode(
+            &self,
+            _: &ErasedAdmission,
+            _: &HookInput,
+        ) -> Result<DecodedEvent, DecodeFailure> {
             panic!("metadata discovery must not call decode")
         }
         fn encode(
             &self,
-            _: &(),
+            _: &ErasedAdmission,
             _: &DecodedEvent,
             _: &NeutralOffer,
         ) -> Result<EncodedOutput, EncodeFailure> {
@@ -1023,7 +1026,6 @@ pub(crate) mod version_fixture {
         pub(crate) transcript: Option<&'static TranscriptVersionSpec>,
     }
     impl HarnessAdapter for Adapter {
-        type Admission = ();
         fn metadata(&self) -> &'static AdapterMetadata {
             &METADATA
         }
@@ -1039,7 +1041,7 @@ pub(crate) mod version_fixture {
         fn observe_install(&self, _: &InstallEnvironment, _: &CallBudget) -> InstallObservation {
             unreachable!()
         }
-        fn admit(&self, _: &AdmissionRequest, _: &CallBudget) -> AdmissionDecision<()> {
+        fn admit(&self, _: &AdmissionRequest, _: &CallBudget) -> AdmissionDecision {
             unreachable!()
         }
         fn version_ladder(&self, _: &RuntimeIdentity) -> Ladder {
@@ -1048,12 +1050,16 @@ pub(crate) mod version_fixture {
         fn classify(&self, _: &HookInput) -> ContractObservation {
             unreachable!()
         }
-        fn decode(&self, _: &(), _: &HookInput) -> Result<DecodedEvent, DecodeFailure> {
+        fn decode(
+            &self,
+            _: &ErasedAdmission,
+            _: &HookInput,
+        ) -> Result<DecodedEvent, DecodeFailure> {
             unreachable!()
         }
         fn encode(
             &self,
-            _: &(),
+            _: &ErasedAdmission,
             _: &DecodedEvent,
             _: &NeutralOffer,
         ) -> Result<EncodedOutput, EncodeFailure> {

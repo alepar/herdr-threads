@@ -17,7 +17,6 @@ pub const ALIAS_CONTROL: &str = "synthetic_fourth\tdeclared";
 static OVERLAY: Overlay = Overlay;
 struct Overlay;
 impl HarnessAdapter for Overlay {
-    type Admission = ();
     fn metadata(&self) -> &'static AdapterMetadata {
         static METADATA: OnceLock<AdapterMetadata> = OnceLock::new();
         METADATA.get_or_init(|| {
@@ -56,7 +55,7 @@ impl HarnessAdapter for Overlay {
     fn observe_install(&self, e: &InstallEnvironment, b: &CallBudget) -> InstallObservation {
         ADAPTER.observe_install(e, b)
     }
-    fn admit(&self, r: &AdmissionRequest, b: &CallBudget) -> AdmissionDecision<()> {
+    fn admit(&self, r: &AdmissionRequest, b: &CallBudget) -> AdmissionDecision {
         ADAPTER.admit(r, b)
     }
     fn version_ladder(&self, r: &RuntimeIdentity) -> Ladder {
@@ -65,12 +64,12 @@ impl HarnessAdapter for Overlay {
     fn classify(&self, i: &HookInput) -> ContractObservation {
         ADAPTER.classify(i)
     }
-    fn decode(&self, a: &(), i: &HookInput) -> Result<DecodedEvent, DecodeFailure> {
+    fn decode(&self, a: &ErasedAdmission, i: &HookInput) -> Result<DecodedEvent, DecodeFailure> {
         ADAPTER.decode(a, i)
     }
     fn encode(
         &self,
-        a: &(),
+        a: &ErasedAdmission,
         e: &DecodedEvent,
         o: &NeutralOffer,
     ) -> Result<EncodedOutput, EncodeFailure> {

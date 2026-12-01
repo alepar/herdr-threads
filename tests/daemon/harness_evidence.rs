@@ -914,7 +914,6 @@ fn v2_codex_resumed_suppression_is_sticky_for_session() {
 
 struct FourthEvidenceAdapter;
 impl crate::harness::adapter::HarnessAdapter for FourthEvidenceAdapter {
-    type Admission = ();
     fn metadata(&self) -> &'static crate::harness::adapter::AdapterMetadata {
         use crate::harness::adapter::*;
         static META: AdapterMetadata = AdapterMetadata {
@@ -1013,7 +1012,7 @@ impl crate::harness::adapter::HarnessAdapter for FourthEvidenceAdapter {
         &self,
         _: &crate::harness::adapter::AdmissionRequest,
         _: &CallBudget,
-    ) -> crate::harness::adapter::AdmissionDecision<()> {
+    ) -> crate::harness::adapter::AdmissionDecision {
         panic!("evidence grants no admission")
     }
     fn version_ladder(
@@ -1030,14 +1029,14 @@ impl crate::harness::adapter::HarnessAdapter for FourthEvidenceAdapter {
     }
     fn decode(
         &self,
-        _: &(),
+        _: &crate::harness::adapter::ErasedAdmission,
         _: &crate::harness::adapter::HookInput,
     ) -> Result<crate::harness::adapter::DecodedEvent, crate::harness::adapter::DecodeFailure> {
         panic!("no decode")
     }
     fn encode(
         &self,
-        _: &(),
+        _: &crate::harness::adapter::ErasedAdmission,
         _: &crate::harness::adapter::DecodedEvent,
         _: &crate::harness::adapter::NeutralOffer,
     ) -> Result<crate::harness::adapter::EncodedOutput, crate::harness::adapter::EncodeFailure>
@@ -1831,7 +1830,6 @@ fn absorption_codex_creator_only_neither_holds_nor_filters_lifecycle() {
 
 struct NonholdingFixture(&'static [&'static str]);
 impl crate::harness::adapter::HarnessAdapter for NonholdingFixture {
-    type Admission = ();
     fn metadata(&self) -> &'static crate::harness::adapter::AdapterMetadata {
         FourthEvidenceAdapter.metadata()
     }
@@ -1855,7 +1853,7 @@ impl crate::harness::adapter::HarnessAdapter for NonholdingFixture {
         &self,
         r: &crate::harness::adapter::AdmissionRequest,
         b: &CallBudget,
-    ) -> crate::harness::adapter::AdmissionDecision<()> {
+    ) -> crate::harness::adapter::AdmissionDecision {
         FourthEvidenceAdapter.admit(r, b)
     }
     fn version_ladder(
@@ -1872,14 +1870,14 @@ impl crate::harness::adapter::HarnessAdapter for NonholdingFixture {
     }
     fn decode(
         &self,
-        a: &(),
+        a: &crate::harness::adapter::ErasedAdmission,
         i: &crate::harness::adapter::HookInput,
     ) -> Result<crate::harness::adapter::DecodedEvent, crate::harness::adapter::DecodeFailure> {
         FourthEvidenceAdapter.decode(a, i)
     }
     fn encode(
         &self,
-        a: &(),
+        a: &crate::harness::adapter::ErasedAdmission,
         e: &crate::harness::adapter::DecodedEvent,
         o: &crate::harness::adapter::NeutralOffer,
     ) -> Result<crate::harness::adapter::EncodedOutput, crate::harness::adapter::EncodeFailure>

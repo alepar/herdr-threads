@@ -321,7 +321,7 @@ struct Envelope {
 fn admit_candidate(
     request: &AdmissionRequest,
     manifest: &super::manifest::Manifest,
-) -> AdmissionDecision<HermesAdmission> {
+) -> AdmissionDecision {
     let Some(input) = &request.input else {
         return AdmissionDecision::Refused {
             diagnostic: "Hermes requires actual callback input captured at startup".into(),
@@ -351,12 +351,12 @@ fn admit_candidate(
                 };
             }
             AdmissionDecision::Optimistic {
-                state: HermesAdmission {
+                state: ErasedAdmission::new(HermesAdmission {
                     envelope,
                     bytes: input.bytes.clone(),
                     admitted_at,
                     anchor,
-                },
+                }),
                 recipe: "initialized-hermes-bridge-schema1",
                 diagnostic: "API candidate captured at startup; native/model acceptance unmeasured"
                     .into(),
@@ -860,7 +860,6 @@ impl HarnessAdapter for HermesAdapter {
         REQUIRED_HOOK_EVENTS.to_vec()
     }
 
-    type Admission = HermesAdmission;
     fn metadata(&self) -> &'static AdapterMetadata {
         &METADATA
     }
@@ -915,11 +914,7 @@ impl HarnessAdapter for HermesAdapter {
             ..Default::default()
         }
     }
-    fn admit(
-        &self,
-        request: &AdmissionRequest,
-        _: &CallBudget,
-    ) -> AdmissionDecision<Self::Admission> {
+    fn admit(&self, request: &AdmissionRequest, _: &CallBudget) -> AdmissionDecision {
         admit_candidate(request, super::manifest::embedded())
     }
     fn version_ladder(&self, _: &RuntimeIdentity) -> Ladder {
@@ -941,9 +936,12 @@ impl HarnessAdapter for HermesAdapter {
     }
     fn decode(
         &self,
-        state: &HermesAdmission,
+        state: &ErasedAdmission,
         input: &HookInput,
     ) -> Result<DecodedEvent, DecodeFailure> {
+        let state = state
+            .downcast_ref::<HermesAdmission>()
+            .ok_or(DecodeFailure::RegistrationMismatch)?;
         let e = parse_at(input, state.admitted_at)?;
         if state.bytes != input.bytes || e != state.envelope {
             return Err(DecodeFailure::RegistrationMismatch);
@@ -1060,10 +1058,13 @@ impl HarnessAdapter for HermesAdapter {
     }
     fn encode(
         &self,
-        state: &HermesAdmission,
+        state: &ErasedAdmission,
         event: &DecodedEvent,
         offer: &NeutralOffer,
     ) -> Result<EncodedOutput, EncodeFailure> {
+        let state = state
+            .downcast_ref::<HermesAdmission>()
+            .ok_or(EncodeFailure::RegistrationMismatch)?;
         if event.event_id != state.envelope.event_id
             || event.native_session != state.envelope.session_id
             || event.metadata.native_event != state.envelope.callback
@@ -3478,7 +3479,6 @@ mod adapter_tests {
     struct CallbackDecodeFailure;
     #[cfg(feature = "test-support")]
     impl HarnessAdapter for CallbackDecodeFailure {
-        type Admission = HermesAdmission;
         fn metadata(&self) -> &'static AdapterMetadata {
             HermesAdapter.metadata()
         }
@@ -3488,11 +3488,7 @@ mod adapter_tests {
         fn observe_install(&self, e: &InstallEnvironment, b: &CallBudget) -> InstallObservation {
             HermesAdapter.observe_install(e, b)
         }
-        fn admit(
-            &self,
-            r: &AdmissionRequest,
-            b: &CallBudget,
-        ) -> AdmissionDecision<Self::Admission> {
+        fn admit(&self, r: &AdmissionRequest, b: &CallBudget) -> AdmissionDecision {
             HermesAdapter.admit(r, b)
         }
         fn version_ladder(&self, r: &RuntimeIdentity) -> Ladder {
@@ -3506,7 +3502,7 @@ mod adapter_tests {
         }
         fn decode(
             &self,
-            _: &HermesAdmission,
+            _: &ErasedAdmission,
             _: &HookInput,
         ) -> Result<DecodedEvent, DecodeFailure> {
             Err(DecodeFailure::Native(
@@ -3515,7 +3511,7 @@ mod adapter_tests {
         }
         fn encode(
             &self,
-            a: &HermesAdmission,
+            a: &ErasedAdmission,
             e: &DecodedEvent,
             o: &NeutralOffer,
         ) -> Result<EncodedOutput, EncodeFailure> {
@@ -3618,7 +3614,6 @@ mod adapter_tests {
     }
     struct InvalidProjection(u8);
     impl HarnessAdapter for InvalidProjection {
-        type Admission = HermesAdmission;
         fn metadata(&self) -> &'static AdapterMetadata {
             HermesAdapter.metadata()
         }
@@ -3628,11 +3623,7 @@ mod adapter_tests {
         fn observe_install(&self, e: &InstallEnvironment, b: &CallBudget) -> InstallObservation {
             HermesAdapter.observe_install(e, b)
         }
-        fn admit(
-            &self,
-            r: &AdmissionRequest,
-            b: &CallBudget,
-        ) -> AdmissionDecision<Self::Admission> {
+        fn admit(&self, r: &AdmissionRequest, b: &CallBudget) -> AdmissionDecision {
             HermesAdapter.admit(r, b)
         }
         fn version_ladder(&self, r: &RuntimeIdentity) -> Ladder {
@@ -3643,14 +3634,14 @@ mod adapter_tests {
         }
         fn decode(
             &self,
-            a: &HermesAdmission,
+            a: &ErasedAdmission,
             i: &HookInput,
         ) -> Result<DecodedEvent, DecodeFailure> {
             HermesAdapter.decode(a, i)
         }
         fn encode(
             &self,
-            a: &HermesAdmission,
+            a: &ErasedAdmission,
             e: &DecodedEvent,
             o: &NeutralOffer,
         ) -> Result<EncodedOutput, EncodeFailure> {

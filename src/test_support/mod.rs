@@ -434,7 +434,6 @@ pub mod synthetic_fourth {
                 },
             )
         }
-        type Admission = ();
         fn metadata(&self) -> &'static AdapterMetadata {
             &METADATA
         }
@@ -500,13 +499,13 @@ pub mod synthetic_fourth {
                 }
             }
         }
-        fn admit(&self, request: &AdmissionRequest, _: &CallBudget) -> AdmissionDecision<()> {
+        fn admit(&self, request: &AdmissionRequest, _: &CallBudget) -> AdmissionDecision {
             if matches!(
                 request.installed,
                 InstallObservation::NotRequested | InstallObservation::ExecutableAvailable { .. }
             ) {
                 AdmissionDecision::ContractDeclared {
-                    state: (),
+                    state: ErasedAdmission::new(()),
                     recipe: "synthetic declared fixture contract",
                 }
             } else {
@@ -528,7 +527,11 @@ pub mod synthetic_fourth {
                 ),
             }
         }
-        fn decode(&self, _: &(), input: &HookInput) -> Result<DecodedEvent, DecodeFailure> {
+        fn decode(
+            &self,
+            _: &ErasedAdmission,
+            input: &HookInput,
+        ) -> Result<DecodedEvent, DecodeFailure> {
             if input.bytes.len() > MAX_PAYLOAD {
                 return Err(DecodeFailure::Invalid("synthetic payload too large".into()));
             }
@@ -593,7 +596,7 @@ pub mod synthetic_fourth {
         }
         fn encode(
             &self,
-            _: &(),
+            _: &ErasedAdmission,
             event: &DecodedEvent,
             offer: &NeutralOffer,
         ) -> Result<EncodedOutput, EncodeFailure> {

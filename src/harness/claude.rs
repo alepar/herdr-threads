@@ -1078,7 +1078,6 @@ impl HarnessAdapter for ClaudeAdapter {
     fn hook_admission_policy(&self) -> HookAdmissionPolicy {
         HookAdmissionPolicy::RegisteredContract
     }
-    type Admission = ClaudeContract;
     fn metadata(&self) -> &'static AdapterMetadata {
         static METADATA: AdapterMetadata = AdapterMetadata {
             agent_env_markers: &[AgentEnvMarker {
@@ -1214,14 +1213,17 @@ impl HarnessAdapter for ClaudeAdapter {
             },
         }
     }
-    fn admit(
-        &self,
-        request: &AdmissionRequest,
-        _: &CallBudget,
-    ) -> AdmissionDecision<Self::Admission> {
+    fn admit(&self, request: &AdmissionRequest, _: &CallBudget) -> AdmissionDecision {
         match &request.installed {
-            InstallObservation::NotRequested | InstallObservation::ExecutableAvailable { .. } => AdmissionDecision::ContractDeclared {state: ClaudeContract::registered(), recipe: RECIPES[0].id},
-            _ => AdmissionDecision::Refused {diagnostic: "registered claude contract requires executable availability or declared hook selection".into()},
+            InstallObservation::NotRequested | InstallObservation::ExecutableAvailable { .. } => {
+                AdmissionDecision::ContractDeclared {
+                    state: ErasedAdmission::new(ClaudeContract::registered()),
+                    recipe: RECIPES[0].id,
+                }
+            }
+            _ => AdmissionDecision::Refused {
+                diagnostic: "registered claude contract requires executable availability or declared hook selection".into(),
+            },
         }
     }
     fn version_ladder(&self, identity: &RuntimeIdentity) -> Ladder {
@@ -1254,9 +1256,12 @@ impl HarnessAdapter for ClaudeAdapter {
     }
     fn decode(
         &self,
-        admitted: &Self::Admission,
+        admitted: &ErasedAdmission,
         input: &HookInput,
     ) -> Result<DecodedEvent, DecodeFailure> {
+        let admitted = admitted
+            .downcast_ref::<ClaudeContract>()
+            .ok_or(DecodeFailure::RegistrationMismatch)?;
         if let Some(registered) = input.registered_event.as_deref() {
             let payload: Value = serde_json::from_slice(&input.bytes)
                 .map_err(|_| DecodeFailure::Native(ContextError::Invalid))?;
@@ -1286,10 +1291,13 @@ impl HarnessAdapter for ClaudeAdapter {
     }
     fn encode(
         &self,
-        _: &Self::Admission,
+        admitted: &ErasedAdmission,
         event: &DecodedEvent,
         offer: &NeutralOffer,
     ) -> Result<EncodedOutput, EncodeFailure> {
+        admitted
+            .downcast_ref::<ClaudeContract>()
+            .ok_or(EncodeFailure::RegistrationMismatch)?;
         if matches!(event.metadata.native_event.as_str(), "Stop" | "StopFailure") {
             return Ok(EncodedOutput::ObserverOnly { bytes: Vec::new() });
         }

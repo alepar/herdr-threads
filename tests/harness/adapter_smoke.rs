@@ -705,7 +705,6 @@ mod enum_only_callback {
     struct CallbackFourth;
     const PAYLOAD: &[u8] = br#"{"event":"SyntheticStart","event_id":"fourth-callback","session_id":"fourth-session","role":"top_level"}"#;
     impl HarnessAdapter for CallbackFourth {
-        type Admission = ();
         fn metadata(&self) -> &'static AdapterMetadata {
             ADAPTER.metadata()
         }
@@ -718,7 +717,7 @@ mod enum_only_callback {
         fn observe_install(&self, _: &InstallEnvironment, _: &CallBudget) -> InstallObservation {
             panic!("callback must not use installed observation")
         }
-        fn admit(&self, request: &AdmissionRequest, _: &CallBudget) -> AdmissionDecision<()> {
+        fn admit(&self, request: &AdmissionRequest, _: &CallBudget) -> AdmissionDecision {
             let input = request
                 .input
                 .as_ref()
@@ -731,7 +730,7 @@ mod enum_only_callback {
             ));
             assert!(request.runtime_candidate.is_none());
             AdmissionDecision::ContractDeclared {
-                state: (),
+                state: ErasedAdmission::new(()),
                 recipe: "enum-only fourth callback",
             }
         }
@@ -741,12 +740,16 @@ mod enum_only_callback {
         fn classify(&self, i: &HookInput) -> ContractObservation {
             ADAPTER.classify(i)
         }
-        fn decode(&self, a: &(), i: &HookInput) -> Result<DecodedEvent, DecodeFailure> {
+        fn decode(
+            &self,
+            a: &ErasedAdmission,
+            i: &HookInput,
+        ) -> Result<DecodedEvent, DecodeFailure> {
             ADAPTER.decode(a, i)
         }
         fn encode(
             &self,
-            a: &(),
+            a: &ErasedAdmission,
             e: &DecodedEvent,
             o: &NeutralOffer,
         ) -> Result<EncodedOutput, EncodeFailure> {

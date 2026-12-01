@@ -35,7 +35,12 @@ fn no_composer_no_local_witness_no_hook_step_no_turn_edge() {
         registered_event: Some("UserPromptSubmit".into()),
     };
     let event = OpencodeAdapter
-        .decode(&crate::harness::opencode::OpencodeAdmission, &input)
+        .decode(
+            &crate::harness::adapter::ErasedAdmission::new(
+                crate::harness::opencode::OpencodeAdmission,
+            ),
+            &input,
+        )
         .unwrap();
     assert!(OpencodeAdapter.turn_state_edge(&event).is_none());
     let request = crate::harness::adapter::LocalEvidenceRequest {

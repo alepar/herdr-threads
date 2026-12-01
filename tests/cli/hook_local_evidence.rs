@@ -75,7 +75,6 @@ struct Evidenced {
     step: Option<Step>,
 }
 impl HarnessAdapter for Evidenced {
-    type Admission = ();
     fn metadata(&self) -> &'static AdapterMetadata {
         ADAPTER.metadata()
     }
@@ -94,7 +93,7 @@ impl HarnessAdapter for Evidenced {
             ..Default::default()
         }
     }
-    fn admit(&self, r: &AdmissionRequest, b: &CallBudget) -> AdmissionDecision<()> {
+    fn admit(&self, r: &AdmissionRequest, b: &CallBudget) -> AdmissionDecision {
         if self
             .refuse_admission
             .load(std::sync::atomic::Ordering::SeqCst)
@@ -111,7 +110,7 @@ impl HarnessAdapter for Evidenced {
     fn classify(&self, i: &HookInput) -> ContractObservation {
         ADAPTER.classify(i)
     }
-    fn decode(&self, a: &(), i: &HookInput) -> Result<DecodedEvent, DecodeFailure> {
+    fn decode(&self, a: &ErasedAdmission, i: &HookInput) -> Result<DecodedEvent, DecodeFailure> {
         let mut decoded = ADAPTER.decode(a, i)?;
         if self.session_end.load(std::sync::atomic::Ordering::SeqCst) {
             decoded.intent = EventIntent::Observer;
@@ -126,7 +125,7 @@ impl HarnessAdapter for Evidenced {
     }
     fn encode(
         &self,
-        a: &(),
+        a: &ErasedAdmission,
         e: &DecodedEvent,
         o: &NeutralOffer,
     ) -> Result<EncodedOutput, EncodeFailure> {

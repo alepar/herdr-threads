@@ -1674,7 +1674,6 @@ pub(crate) fn process_hint_registry(required: bool) -> &'static crate::harness::
 }
 struct HintAdapter(bool);
 impl crate::harness::adapter::HarnessAdapter for HintAdapter {
-    type Admission = crate::harness::claude::ClaudeContract;
     fn metadata(&self) -> &'static crate::harness::adapter::AdapterMetadata {
         use crate::harness::adapter::*;
         static META: AdapterMetadata = AdapterMetadata {
@@ -1708,7 +1707,7 @@ impl crate::harness::adapter::HarnessAdapter for HintAdapter {
         &self,
         r: &crate::harness::adapter::AdmissionRequest,
         b: &CallBudget,
-    ) -> crate::harness::adapter::AdmissionDecision<Self::Admission> {
+    ) -> crate::harness::adapter::AdmissionDecision {
         crate::harness::claude::ClaudeAdapter.admit(r, b)
     }
     fn version_ladder(
@@ -1725,14 +1724,14 @@ impl crate::harness::adapter::HarnessAdapter for HintAdapter {
     }
     fn decode(
         &self,
-        a: &Self::Admission,
+        a: &crate::harness::adapter::ErasedAdmission,
         r: &crate::harness::adapter::HookInput,
     ) -> Result<crate::harness::adapter::DecodedEvent, crate::harness::adapter::DecodeFailure> {
         crate::harness::claude::ClaudeAdapter.decode(a, r)
     }
     fn encode(
         &self,
-        a: &Self::Admission,
+        a: &crate::harness::adapter::ErasedAdmission,
         r: &crate::harness::adapter::DecodedEvent,
         o: &crate::harness::adapter::NeutralOffer,
     ) -> Result<crate::harness::adapter::EncodedOutput, crate::harness::adapter::EncodeFailure>

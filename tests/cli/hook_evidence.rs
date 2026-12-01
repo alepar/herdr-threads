@@ -1321,7 +1321,6 @@ mod rich_fixture {
     use crate::protocol::time::CallBudget;
     pub struct Adapter(pub u8);
     impl HarnessAdapter for Adapter {
-        type Admission = ();
         fn legacy_contract_id(&self) -> Option<String> {
             (self.0 == 1).then(|| ClaudeAdapter.legacy_contract_id().unwrap())
         }
@@ -1404,18 +1403,22 @@ mod rich_fixture {
         fn observe_install(&self, _: &InstallEnvironment, _: &CallBudget) -> InstallObservation {
             panic!("evidence must never probe")
         }
-        fn admit(&self, _: &AdmissionRequest, _: &CallBudget) -> AdmissionDecision<()> {
+        fn admit(&self, _: &AdmissionRequest, _: &CallBudget) -> AdmissionDecision {
             panic!("evidence must never admit")
         }
         fn version_ladder(&self, _: &RuntimeIdentity) -> Ladder {
             panic!("evidence must never consult admission")
         }
-        fn decode(&self, _: &(), _: &HookInput) -> Result<DecodedEvent, DecodeFailure> {
+        fn decode(
+            &self,
+            _: &ErasedAdmission,
+            _: &HookInput,
+        ) -> Result<DecodedEvent, DecodeFailure> {
             panic!("classification independent of decode")
         }
         fn encode(
             &self,
-            _: &(),
+            _: &ErasedAdmission,
             _: &DecodedEvent,
             _: &NeutralOffer,
         ) -> Result<EncodedOutput, EncodeFailure> {

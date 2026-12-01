@@ -113,6 +113,7 @@ fn file_set<'a>(root: &'a Path, manifest: &'a Path) -> FileSet<'a> {
             ("skills/herdr-threads", true),
         ],
         invalid,
+        root_field: "config_root",
     }
 }
 fn read_manifest(path: &Path) -> Result<Option<Manifest>, SetupFailure> {

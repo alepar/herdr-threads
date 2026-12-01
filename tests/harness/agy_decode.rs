@@ -8,8 +8,9 @@ use crate::harness::agy::{
 use crate::harness::{
     adapter::{
         AdmissionDecision, AdmissionRequest, ContractDomain, DecodeFailure, DecodedEvent,
-        DeliveryEligibility, EncodeFailure, EncodedOutput, EventIntent, EventRole, HarnessAdapter,
-        HookInput, InstallObservation, NeutralOffer, RuntimeAttribution, SetupEnvironment,
+        DeliveryEligibility, EncodeFailure, EncodedOutput, ErasedAdmission, EventIntent, EventRole,
+        HarnessAdapter, HookInput, InstallObservation, NeutralOffer, RuntimeAttribution,
+        SetupEnvironment,
     },
     context::EventKind,
     contract::{Classification, Malformed},
@@ -51,10 +52,10 @@ fn input_of(value: &Value, event: &str) -> HookInput {
 fn classify(input: &HookInput) -> Classification {
     AgyAdapter.classify(input).classification
 }
-fn admitted() -> AgyAdmission {
-    AgyAdmission {
+fn admitted() -> ErasedAdmission {
+    ErasedAdmission::new(AgyAdmission {
         step: InjectionStep::SystemMessage,
-    }
+    })
 }
 fn decode_fixture(name: &str, event: &str) -> DecodedEvent {
     AgyAdapter
@@ -277,9 +278,9 @@ fn encode_bytes_are_locked_for_both_injection_steps() {
         String::from_utf8(system).unwrap(),
         r#"{"injectSteps":[{"systemMessage":{"systemMessage":"T"}}]}"#
     );
-    let user = AgyAdmission {
+    let user = ErasedAdmission::new(AgyAdmission {
         step: InjectionStep::UserMessage,
-    };
+    });
     let (_, user) = out(AgyAdapter.encode(&user, &event, &offer("T")).unwrap());
     assert_eq!(
         String::from_utf8(user).unwrap(),
@@ -451,7 +452,10 @@ fn admission_declares_the_contract_only_for_a_declared_or_available_hook() {
         let AdmissionDecision::ContractDeclared { state, recipe } = admit(installed) else {
             panic!("expected ContractDeclared");
         };
-        assert_eq!(state.step, InjectionStep::SystemMessage);
+        assert_eq!(
+            state.downcast_ref::<AgyAdmission>().unwrap().step,
+            InjectionStep::SystemMessage
+        );
         assert_eq!(recipe, "agy-hooks-v1");
     }
     assert!(matches!(

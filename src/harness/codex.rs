@@ -752,18 +752,6 @@ impl InstalledVersion {
     }
 }
 
-/// First absolute, executable `codex` on `path` (a `PATH` value).
-pub fn resolve_on_path(path: Option<&std::ffi::OsStr>) -> Option<std::path::PathBuf> {
-    use std::os::unix::fs::PermissionsExt;
-    std::env::split_paths(path?)
-        .filter(|dir| dir.is_absolute())
-        .map(|dir| dir.join("codex"))
-        .find(|candidate| {
-            std::fs::metadata(candidate)
-                .is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
-        })
-}
-
 /// Why no admitted `codex` was found on `PATH`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum InstalledRefusal {
@@ -829,7 +817,7 @@ impl InstalledAdmission {
         timeout: Duration,
         cancel: Option<&Cancellation>,
     ) -> Self {
-        let Some(binary) = resolve_on_path(path) else {
+        let Some(binary) = crate::cli::hook::resolve_on_path("codex", path) else {
             return Self {
                 binary: None,
                 result: Err(InstalledRefusal::NotFound),
@@ -1618,7 +1606,6 @@ impl HarnessAdapter for CodexAdapter {
     fn hook_admission_policy(&self) -> HookAdmissionPolicy {
         HookAdmissionPolicy::RegisteredContract
     }
-    type Admission = CodexContract;
     fn metadata(&self) -> &'static AdapterMetadata {
         static METADATA: AdapterMetadata = AdapterMetadata {
             agent_env_markers: &[
@@ -1770,14 +1757,17 @@ impl HarnessAdapter for CodexAdapter {
             },
         }
     }
-    fn admit(
-        &self,
-        request: &AdmissionRequest,
-        _: &CallBudget,
-    ) -> AdmissionDecision<Self::Admission> {
+    fn admit(&self, request: &AdmissionRequest, _: &CallBudget) -> AdmissionDecision {
         match &request.installed {
-            InstallObservation::NotRequested | InstallObservation::ExecutableAvailable { .. } => AdmissionDecision::ContractDeclared {state: CodexContract::registered(), recipe: RECIPES[0].id},
-            _ => AdmissionDecision::Refused {diagnostic: "registered codex contract requires executable availability or declared hook selection".into()},
+            InstallObservation::NotRequested | InstallObservation::ExecutableAvailable { .. } => {
+                AdmissionDecision::ContractDeclared {
+                    state: ErasedAdmission::new(CodexContract::registered()),
+                    recipe: RECIPES[0].id,
+                }
+            }
+            _ => AdmissionDecision::Refused {
+                diagnostic: "registered codex contract requires executable availability or declared hook selection".into(),
+            },
         }
     }
     fn version_ladder(&self, identity: &RuntimeIdentity) -> Ladder {
@@ -1807,9 +1797,12 @@ impl HarnessAdapter for CodexAdapter {
     }
     fn decode(
         &self,
-        admitted: &Self::Admission,
+        admitted: &ErasedAdmission,
         input: &HookInput,
     ) -> Result<DecodedEvent, DecodeFailure> {
+        let admitted = admitted
+            .downcast_ref::<CodexContract>()
+            .ok_or(DecodeFailure::RegistrationMismatch)?;
         if let Some(registered) = input.registered_event.as_deref() {
             let payload: Value = serde_json::from_slice(&input.bytes)
                 .map_err(|_| DecodeFailure::Native(ContextError::Invalid))?;
@@ -1854,10 +1847,13 @@ impl HarnessAdapter for CodexAdapter {
     }
     fn encode(
         &self,
-        _: &Self::Admission,
+        admitted: &ErasedAdmission,
         event: &DecodedEvent,
         offer: &NeutralOffer,
     ) -> Result<EncodedOutput, EncodeFailure> {
+        admitted
+            .downcast_ref::<CodexContract>()
+            .ok_or(EncodeFailure::RegistrationMismatch)?;
         if event.metadata.native_event == "Stop" {
             return encode_continuation(event, offer);
         }

@@ -3229,7 +3229,6 @@ pub(crate) mod health_v2_observer_tests {
         cancel: Mutex<Option<Cancellation>>,
     }
     impl HarnessAdapter for CountingAdapter {
-        type Admission = ();
         fn metadata(&self) -> &'static AdapterMetadata {
             self.metadata
         }
@@ -3267,7 +3266,7 @@ pub(crate) mod health_v2_observer_tests {
         fn observe_install(&self, _: &InstallEnvironment, _: &CallBudget) -> InstallObservation {
             panic!("health may only use owned observation")
         }
-        fn admit(&self, _: &AdmissionRequest, _: &CallBudget) -> AdmissionDecision<()> {
+        fn admit(&self, _: &AdmissionRequest, _: &CallBudget) -> AdmissionDecision {
             panic!("unused")
         }
         fn version_ladder(&self, _: &RuntimeIdentity) -> Ladder {
@@ -3276,12 +3275,16 @@ pub(crate) mod health_v2_observer_tests {
         fn classify(&self, _: &HookInput) -> ContractObservation {
             panic!("unused")
         }
-        fn decode(&self, _: &(), _: &HookInput) -> Result<DecodedEvent, DecodeFailure> {
+        fn decode(
+            &self,
+            _: &ErasedAdmission,
+            _: &HookInput,
+        ) -> Result<DecodedEvent, DecodeFailure> {
             panic!("unused")
         }
         fn encode(
             &self,
-            _: &(),
+            _: &ErasedAdmission,
             _: &DecodedEvent,
             _: &NeutralOffer,
         ) -> Result<EncodedOutput, EncodeFailure> {

@@ -38,7 +38,6 @@ static TEXT: AdapterText = AdapterText {
     ..AdapterText::NONE
 };
 impl HarnessAdapter for PiAdapter {
-    type Admission = PiAdmission;
     fn metadata(&self) -> &'static AdapterMetadata {
         &METADATA
     }
@@ -109,11 +108,11 @@ impl HarnessAdapter for PiAdapter {
     fn receipt_admission_summary(&self) -> Option<String> {
         Some("declared".into())
     }
-    fn admit(&self, request: &AdmissionRequest, _: &CallBudget) -> AdmissionDecision<PiAdmission> {
+    fn admit(&self, request: &AdmissionRequest, _: &CallBudget) -> AdmissionDecision {
         match request.installed {
             InstallObservation::NotRequested | InstallObservation::ExecutableAvailable { .. } => {
                 AdmissionDecision::ContractDeclared {
-                    state: PiAdmission,
+                    state: ErasedAdmission::new(PiAdmission),
                     recipe: RECIPE,
                 }
             }
@@ -130,17 +129,23 @@ impl HarnessAdapter for PiAdapter {
     }
     fn decode(
         &self,
-        admitted: &PiAdmission,
+        admitted: &ErasedAdmission,
         input: &HookInput,
     ) -> Result<DecodedEvent, DecodeFailure> {
+        let admitted = admitted
+            .downcast_ref::<PiAdmission>()
+            .ok_or(DecodeFailure::RegistrationMismatch)?;
         decode::decode(admitted, input)
     }
     fn encode(
         &self,
-        admitted: &PiAdmission,
+        admitted: &ErasedAdmission,
         event: &DecodedEvent,
         offer: &NeutralOffer,
     ) -> Result<EncodedOutput, EncodeFailure> {
+        let admitted = admitted
+            .downcast_ref::<PiAdmission>()
+            .ok_or(EncodeFailure::RegistrationMismatch)?;
         decode::encode(admitted, event, offer)
     }
     fn attribute_runtime(&self, _: &HookInput, _: &CallBudget) -> RuntimeAttribution {
