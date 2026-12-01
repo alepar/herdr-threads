@@ -230,3 +230,136 @@ fn screen_turn_running_recognizes_the_cancel_footer() {
         None
     );
 }
+
+fn right_align(width: usize, left: &str, right: &str) -> String {
+    let used = left.chars().count() + right.chars().count();
+    let pad = width.saturating_sub(used).max(2);
+    format!("{left}{}{right}", " ".repeat(pad))
+}
+
+#[test]
+fn right_aligned_artifact_and_task_hints_read_as_empty_without_hiding_drafts() {
+    let rule = "─".repeat(119);
+    for hint in [
+        "1 artifact · /artifact to review",
+        "2 artifacts · /artifact to review",
+        "1 artifact · /artifact",
+        "3 task(s) · /tasks",
+    ] {
+        let prompt = right_align(119, "> ", hint);
+        for footer in [
+            "? for shortcuts                                                                                    Gemini 3.1 Pro · low",
+            STATUSLINE,
+        ] {
+            let screen = format!("{rule}\n{prompt}\n{rule}\n{footer}\n");
+            assert_eq!(read(&screen), ComposerRead::Empty, "{hint}");
+            assert_eq!(AgyComposer.screen_blocked(&screen), Some(false), "{hint}");
+            assert_eq!(
+                AgyComposer.screen_turn_running(&screen),
+                Some(false),
+                "{hint}"
+            );
+        }
+    }
+    // Narrow pane where the right-aligned hint starts right after `> ` and fills to the rule.
+    let hint = "1 artifact · /artifact to review";
+    let narrow_width = 2 + hint.chars().count();
+    let narrow_rule = "─".repeat(narrow_width);
+    let narrow = format!("{narrow_rule}\n> {hint}\n{narrow_rule}\n{STATUSLINE}\n");
+    assert_eq!(
+        AgyComposer.read(&narrow, Some(narrow_width as u16)),
+        ComposerRead::Empty
+    );
+    // A user draft on the left beside a right-aligned hint stays a draft, never empty.
+    let draft_prompt = right_align(119, "> hello draft", "1 artifact · /artifact to review");
+    let draft_screen = format!("{rule}\n{draft_prompt}\n{rule}\n{STATUSLINE}\n");
+    assert_eq!(
+        read(&draft_screen),
+        ComposerRead::Text("hello draft".into())
+    );
+    // Text literally typed by the user at column 2 on a wide pane is NOT stripped.
+    for typed in [
+        "1 artifact · /artifact to review",
+        "check 1 artifact · /artifact to review",
+    ] {
+        let typed_screen = format!("{rule}\n> {typed}\n{rule}\n{STATUSLINE}\n");
+        assert_eq!(
+            read(&typed_screen),
+            ComposerRead::Text(typed.into()),
+            "{typed}"
+        );
+    }
+}
+
+#[test]
+fn mode_placeholders_read_as_empty_alone_and_with_artifact_hint() {
+    let rule = "─".repeat(119);
+    for placeholder in AGY_PLACEHOLDERS {
+        let alone = format!("{rule}\n> {placeholder}\n{rule}\n{STATUSLINE}\n");
+        assert_eq!(read(&alone), ComposerRead::Empty, "{placeholder}");
+        let combined_prompt = right_align(
+            119,
+            &format!("> {placeholder}"),
+            "1 artifact · /artifact to review",
+        );
+        let combined = format!("{rule}\n{combined_prompt}\n{rule}\n{STATUSLINE}\n");
+        assert_eq!(read(&combined), ComposerRead::Empty, "{placeholder}");
+    }
+}
+
+#[test]
+fn background_timer_status_box_below_composer_reads_composer_and_keeps_busy_and_subagent_guards() {
+    let rule = "─".repeat(119);
+    let timer_box =
+        format!("{rule}\n> \n{rule}\n  ● [18:21:05] 20m timer running\n{rule}\n{STATUSLINE}\n");
+    assert_eq!(read(&timer_box), ComposerRead::Empty);
+    assert_eq!(AgyComposer.screen_blocked(&timer_box), Some(false));
+    assert_eq!(AgyComposer.screen_turn_running(&timer_box), Some(false));
+
+    // Timer box + right-aligned /artifact hint + mode placeholder.
+    let combo_prompt = right_align(
+        119,
+        "> Auto mode: edits & safe commands auto-approved (shift+tab to cycle)",
+        "1 artifact · /artifact to review",
+    );
+    let combo = format!(
+        "{rule}\n{combo_prompt}\n{rule}\n  ● [16:33:37] 4h timer running\n{rule}\n{STATUSLINE}\n"
+    );
+    assert_eq!(read(&combo), ComposerRead::Empty);
+
+    // User draft inside composer above a timer box stays Text.
+    let timer_draft = format!(
+        "{rule}\n> hello draft\n{rule}\n  ● [18:21:05] 20m timer running\n{rule}\n{STATUSLINE}\n"
+    );
+    assert_eq!(read(&timer_draft), ComposerRead::Text("hello draft".into()));
+
+    // Running turn (spinner above composer or cancel footer) with a timer box stays Unreadable.
+    let timer_busy_spinner = format!(
+        "⣷  Generating...\n{rule}\n> \n{rule}\n  ● [18:21:05] 20m timer running\n{rule}\n{STATUSLINE}\n"
+    );
+    assert_eq!(read(&timer_busy_spinner), ComposerRead::Unreadable);
+    assert_eq!(
+        AgyComposer.screen_turn_running(&timer_busy_spinner),
+        Some(true)
+    );
+    let timer_busy_footer =
+        format!("{rule}\n> \n{rule}\n  ● [18:21:05] 20m timer running\n{rule}\nesc to cancel\n");
+    assert_eq!(read(&timer_busy_footer), ComposerRead::Unreadable);
+    assert_eq!(
+        AgyComposer.screen_turn_running(&timer_busy_footer),
+        Some(true)
+    );
+
+    // Mixed status box (background command + working subagent) stays Unreadable (issue #2354).
+    let mixed_subagent = format!(
+        "{rule}\n> Auto mode: edits & safe commands auto-approved (shift+tab to cycle)\n{rule}\n  ● [18:38:30] /usr/bin/cmd running\n  ● Agent(self: wf-unit) · Claude Sonnet 5.5  Reading file · 6s\n{rule}\n{STATUSLINE}\n"
+    );
+    assert_eq!(read(&mixed_subagent), ComposerRead::Unreadable);
+
+    // A multiline user draft whose continuation line mentions Agent(...) stays a draft.
+    let multiline_agent = format!("{rule}\n> first\n  Agent(x) helper\n{rule}\n{STATUSLINE}\n");
+    assert_eq!(
+        read(&multiline_agent),
+        ComposerRead::Text("first\nAgent(x) helper".into())
+    );
+}

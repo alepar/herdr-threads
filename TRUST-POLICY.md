@@ -1863,20 +1863,24 @@ an advertised read-only delivery hint lets hooks drain newly attributed and rema
 Delivery is not a wake. A built-in transition wakes the affected seat of a still-open
 condition (the hard-deadline backstop for the obligation that seat owes). An invitation deadline-missed
 open transition also wakes its originally recorded native inviter under the same host, composer and mod
-admission guards, even after that inviter leaves the thread or its informational notice was already
-carried by a committed offer. A separate bounded open-condition projection preserves this wake until
-canonical closure; the informational offer remains settled and creates no repeated delivery obligation.
+admission guards, including an inviter who left the thread. For native wake, an open origin-addressed
+condition stops waking once its projected informational notice has been carried to the current binding
+(a successor binding's notice seed still stops below open conditions, so a restarted session receives it
+once), or, for a departed origin with no projected notice, once a native wake reservation has settled for
+that condition frontier (pre-send refusals restore the frontier and keep retrying); the separate bounded
+open-condition projection still retains channel/presentation relevance until canonical closure.
 The open episode freezes its instance and original inviter address; historical
 rows use only their exact canonical invitation-creation event's recorded inviter, never a current member
 or later duplicate caller. Unknown historical/service/operator origins do not manufacture a native seat.
 A still-open receipt deadline condition also wakes every canonical native seat author of its exactly
-associated physical or published-manifest receipts, including authors who left the thread. The shared
+associated physical or published-manifest receipts, including authors who left the thread, under the same
+native-wake settlement rule above (once carried to the current binding, or once woken for a departed
+origin without a projected notice, native wake stops instead of looping on an empty inbox). The shared
 thread/recipient condition retains one open event: later associations add derived origin addresses,
-not new warning events or receipt provenance. Informational offers cannot settle this independent
-open-origin attention. The indexed origin projection persists for all associated authors while any
-required, pending, unwaived receipt remains; settling a subset cannot withdraw another author's
-warning. Final settlement clears it once, passively. Canonical closure alone removes these waking
-addresses. Unknown and programmatic authors create no native seat address. Historical projection
+not new warning events or receipt provenance. The indexed origin projection persists for all associated
+authors while any required, pending, unwaived receipt remains; settling a subset cannot withdraw another
+author's warning. Final settlement clears it once, passively. Canonical closure alone removes these
+addresses from the projection. Unknown and programmatic authors create no native seat address. Historical projection
 bootstrap and deadline repair run in bounded transactional turns; durable warning discovery remains
 independent of native wake admission, so composer drafts, active turns and host outages may defer
 key submission indefinitely.

@@ -1832,17 +1832,66 @@ pub fn open_origin_warnings(db: &Connection, seat_id: &str) -> Result<PendingSet
     Ok(gather.finish())
 }
 
+/// Open origin warnings that have not yet been offered to the current binding
+/// (for projected notices) or settled by a prior wake reservation (for departed
+/// origins with no projected notice). Prevents native-wake harnesses from
+/// re-waking an idle origin seat into an empty inbox once the warning was
+/// already delivered; a restarted binding's notice seed (`seat_seed_notice_frontier`)
+/// still stops below open conditions so a successor session sees them once.
+pub fn unoffered_open_origin_warnings(
+    db: &Connection,
+    seat_id: &str,
+) -> Result<PendingSet, ApiError> {
+    let origins = open_origin_warnings(db, seat_id)?;
+    if origins.items.is_empty() {
+        return Ok(origins);
+    }
+    let frontier = notice_frontier(db, seat_id)?;
+    let settled_wake: Option<(i64, i64)> = db
+        .prepare_cached(
+            "SELECT last_warning_seq,last_warning_offset FROM wake_work WHERE seat_id=?1 AND reservation_id IS NULL AND last_warning_seq IS NOT NULL AND last_warning_offset IS NOT NULL",
+        )
+        .map_err(store_error)?
+        .query_row([seat_id], |r| Ok((r.get(0)?, r.get(1)?)))
+        .optional()
+        .map_err(store_error)?;
+    let mut kept = Vec::with_capacity(origins.items.len());
+    for item in origins.items {
+        let projected_ordinal: Option<i64> = db
+            .prepare_cached(
+                "SELECT ordinal FROM digest_programmatic_warnings WHERE seat_id=?1 AND warning_id=?2",
+            )
+            .map_err(store_error)?
+            .query_row(params![seat_id, &item.id], |r| r.get(0))
+            .optional()
+            .map_err(store_error)?;
+        let already_handled = match projected_ordinal {
+            Some(ordinal) => ordinal <= frontier,
+            None => settled_wake.is_some_and(|last| last >= item.key),
+        };
+        if !already_handled {
+            kept.push(item);
+        }
+    }
+    Ok(PendingSet {
+        items: kept,
+        saturated: origins.saturated,
+        work_steps: origins.work_steps,
+        context_revisions: origins.context_revisions,
+    })
+}
+
 /// Narrow a seat's pending-warning set to the warnings that wake it
-/// (`warning_wakes_seat`). A saturated walk can hide an older waking notice (a
-/// service notice behind a full window of other seats' transitions).
-/// Narrowing it to nothing would turn that unknown into "no warning" and skip
-/// the conservative offer probe, so a saturated set with no waking item keeps
-/// the unnarrowed answer instead. Native wake (`wake_seat_attention`) and the
-/// mod channel's attention fingerprint (`seats::mod_binding_view`) share it.
-pub fn wake_warnings(
+/// (`warning_wakes_seat`), merging the supplied origin set. A saturated walk
+/// can hide an older waking notice (a service notice behind a full window of
+/// other seats' transitions). Narrowing it to nothing would turn that unknown
+/// into "no warning" and skip the conservative offer probe, so a saturated set
+/// with no waking item keeps the unnarrowed answer instead.
+fn wake_warnings_with_origins(
     db: &Connection,
     seat_id: &str,
     mut warnings: PendingSet,
+    origins: PendingSet,
 ) -> Result<PendingSet, ApiError> {
     let mut wakes = Vec::with_capacity(warnings.items.len());
     for item in &warnings.items {
@@ -1853,7 +1902,6 @@ pub fn wake_warnings(
     if !(wakes.is_empty() && warnings.saturated) {
         warnings.items = wakes;
     }
-    let origins = open_origin_warnings(db, seat_id)?;
     let mut gather = Gather {
         steps: warnings.work_steps + origins.work_steps,
         ..Gather::default()
@@ -1861,6 +1909,30 @@ pub fn wake_warnings(
     gather.merge(&warnings);
     gather.merge(&origins);
     Ok(gather.finish())
+}
+
+/// Narrow a seat's pending-warning set to the warnings that wake it
+/// (`warning_wakes_seat`) plus all open origin warnings (used by the mod
+/// channel's attention fingerprint `seats::mod_binding_view`).
+pub fn wake_warnings(
+    db: &Connection,
+    seat_id: &str,
+    warnings: PendingSet,
+) -> Result<PendingSet, ApiError> {
+    let origins = open_origin_warnings(db, seat_id)?;
+    wake_warnings_with_origins(db, seat_id, warnings, origins)
+}
+
+/// Native wake variant of [`wake_warnings`]: merges only open origin warnings
+/// not yet offered to the current binding (or, for departed origins without a
+/// projected notice, not yet settled by a wake reservation).
+fn native_wake_warnings(
+    db: &Connection,
+    seat_id: &str,
+    warnings: PendingSet,
+) -> Result<PendingSet, ApiError> {
+    let origins = unoffered_open_origin_warnings(db, seat_id)?;
+    wake_warnings_with_origins(db, seat_id, warnings, origins)
 }
 
 /// The wake attention of one seat, from the newest-first per-source walks
@@ -1881,7 +1953,8 @@ pub fn wake_seat_attention(db: &Connection, seat_id: &str) -> Result<WakeSeatAtt
         .ok_or_else(|| api_error(ErrorCode::NotFound, "seat missing"))?;
     let invitations = pending_confirming_invitations(db, seat_id, None, decision_seq)?;
     let receipts = pending_receipts(db, seat_id, None)?;
-    let warnings = wake_warnings(db, seat_id, seat_pending_warnings(db, seat_id, &|| Ok(()))?)?;
+    let warnings =
+        native_wake_warnings(db, seat_id, seat_pending_warnings(db, seat_id, &|| Ok(()))?)?;
     let (_, alert_key) = seat_alerts(db, seat_id)?;
     let alert_seq = alert_key.map(|key| i64::try_from(key.decision_seq).unwrap_or(i64::MAX));
     let latest_warning_seq = warnings.items.first().map(|item| item.key.0).max(alert_seq);

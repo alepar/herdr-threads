@@ -1,9 +1,10 @@
 //! Informational warning transitions (another seat's overdue receipt opening
 //! or clearing) are delivered to every member as notices on the next check-in
-//! (TRUST-POLICY A7). Unrelated observers remain passive. The recipient and
-//! canonical original sender retain independent open-condition wake attention;
-//! carrying an informational offer settles neither obligation nor sender attention.
-//! Real canonical store mutations; no daemon or global state.
+//! (TRUST-POLICY A7). Unrelated observers remain passive. The recipient keeps
+//! waking on its pending receipt; the canonical original sender wakes until its
+//! current binding has been offered the notice (or, for a departed origin with
+//! no projected notice, once per condition frontier), preventing empty-inbox
+//! wake loops. Real canonical store mutations; no daemon or global state.
 use herdr_threads::{
     ports::{
         DueScanRequest, DueScanState, DurableWorkAdmission, ReadContext, RegisterAvailableRequest,
@@ -363,8 +364,16 @@ fn other_seat_overdue_transitions_never_wake_members_who_owe_nothing() {
         std::slice::from_ref(&open)
     );
     assert!(
-        f.candidate("author").is_some(),
-        "informational delivery does not settle original-sender attention"
+        f.candidate("author").is_none(),
+        "once the original sender received the notice, native wake stops instead of looping on an empty inbox"
+    );
+    assert!(
+        f.inbox("author").is_empty(),
+        "carried open notice leaves author's inbox empty"
+    );
+    assert!(
+        f.candidate("agent").is_some(),
+        "the affected seat that owes the ACK still wakes"
     );
 
     f.ack("agent", &message, "ack-agent-late");
@@ -440,4 +449,184 @@ fn another_seats_transitions_do_not_rearm_a_carried_warning() {
     assert!(!sender.has_pending_receipt);
     assert!(sender.actionable_warning_seq.is_some());
     assert!(f.candidate("bystander").is_none());
+}
+
+/// Regression for the agy empty-inbox ~6m20s wake loop: a hook-pull delivery
+/// settles `digest_notice_offer` without writing `warning_offer`. Once the
+/// original sender's binding has carried the overdue notice, native wake must
+/// stop instead of re-waking every retry interval into an empty inbox. A new
+/// binding enrolling while the condition is still open still wakes once via
+/// `seat_seed_notice_frontier`.
+#[test]
+fn hook_pull_notice_settlement_stops_origin_wake_loop_without_warning_offer() {
+    let f = Fixture::new();
+    let _message = f.send_with_deadline();
+    f.settle();
+    f.clock.0.store(1000 + 120_000, Ordering::Relaxed);
+    f.settle();
+    assert!(
+        f.candidate("author").is_some(),
+        "origin wakes before its notice is carried"
+    );
+    let author_binding: String =
+        f.db.query_row(
+            "SELECT binding_id FROM occupant_bindings WHERE seat_id='author' AND ended_at IS NULL",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    let binding_id = BindingId::new(&author_binding);
+    let page = attention::notice_offer_page_for(&f.db, "author", &binding_id, 10).unwrap();
+    assert!(!page.is_empty(), "open overdue notice is queued for author");
+    // Simulate hook-pull delivery (`DeliveryPullV2`): settles `digest_notice_offer`
+    // only, leaving `warning_offer` absent.
+    attention::settle_offered_notices(&f.db, "author", &binding_id, &page).unwrap();
+    let warning_offers: i64 =
+        f.db.query_row(
+            "SELECT count(*) FROM warning_offer WHERE seat_id='author'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(warning_offers, 0);
+    assert!(
+        f.candidate("author").is_none(),
+        "native wake must stop once digest_notice_offer covers the origin warning"
+    );
+    assert_eq!(f.wake_warning("author"), None);
+    assert!(f.inbox("author").is_empty());
+    assert!(
+        f.candidate("agent").is_some(),
+        "the affected seat still wakes while its receipt is pending"
+    );
+    assert!(
+        !attention::open_origin_warnings(&f.db, "author")
+            .unwrap()
+            .items
+            .is_empty(),
+        "canonical open-origin projection remains intact until closure"
+    );
+
+    // A restarted binding on `author` seeds its notice frontier below open
+    // conditions (`seat_seed_notice_frontier`), so the new session wakes once.
+    f.db.execute(
+        "UPDATE occupant_bindings SET ended_at=2000,liveness='disconnected',disconnected_at=2000,disconnect_reason='restart' WHERE binding_id=?1",
+        [&author_binding],
+    )
+    .unwrap();
+    f.db.execute(
+        "INSERT INTO occupant_bindings(binding_id,seat_id,generation,target_id,host_boot,host_epoch,target_generation,harness,native_session,execution_id,observation_provenance,observed_at,registered_at,terminal_id,incarnation) VALUES('author-restarted','author',1,'author','b',1,0,'codex','session-author-2','00000000-0000-4000-8000-000000000099','cooperative_top_level',2001,2001,'term-author','inc')",
+        [],
+    )
+    .unwrap();
+    let restarted = BindingId::new("author-restarted");
+    attention::seed_notice_frontier(&f.db, &restarted).unwrap();
+    assert!(
+        f.candidate("author").is_some(),
+        "restarted binding still wakes once for the still-open condition"
+    );
+    let restarted_page = attention::notice_offer_page_for(&f.db, "author", &restarted, 10).unwrap();
+    assert!(!restarted_page.is_empty());
+    attention::settle_offered_notices(&f.db, "author", &restarted, &restarted_page).unwrap();
+    assert!(
+        f.candidate("author").is_none(),
+        "restarted binding also stops waking after carrying the notice"
+    );
+}
+
+/// A departed origin with no projected `digest_programmatic_warnings` row wakes
+/// once, keeps retrying after a pre-send refusal (which restores `wake_work`),
+/// and stops waking once a reservation settles as `Submitted`.
+#[test]
+fn departed_origin_without_projected_notice_wakes_once_and_retries_on_refusal() {
+    use herdr_threads::ports::{PriorLadder, RefusalCause, WakeOutcome};
+
+    let mut f = Fixture::new();
+    let _message = f.send_with_deadline();
+    f.settle();
+    f.clock.0.store(1000 + 120_000, Ordering::Relaxed);
+    f.settle();
+    // Drop author's projected notice row to exercise the unprojected departed-origin path.
+    f.db.execute(
+        "DELETE FROM digest_programmatic_warnings WHERE seat_id='author'",
+        [],
+    )
+    .unwrap();
+    f.db.execute("DELETE FROM warning_recipients WHERE seat_id='author'", [])
+        .unwrap();
+
+    let first = f
+        .candidate("author")
+        .expect("departed origin with no projected notice wakes once");
+    assert!(first.has_actionable_work());
+
+    let context = StoreContext::new(f._iso.path("store.db"), f.clock.clone()).with_test_host();
+    let host = herdr_threads::test_support::test_host_id();
+    let boot = uuid::Uuid::new_v4();
+    let prior = PriorLadder::from_candidate(&first);
+    let reservation = store::wake::reserve(
+        &context,
+        &mut f.db,
+        "34750f98bd59fcfc946da45aaabe933b",
+        host,
+        &first,
+        boot,
+        30_000,
+    )
+    .unwrap()
+    .expect("first wake reserves");
+    assert!(
+        store::wake::validate_reservation(&f.db, "34750f98bd59fcfc946da45aaabe933b", &reservation)
+            .unwrap(),
+        "in-flight reservation stays valid before prompt submission"
+    );
+    // A pre-send refusal restores `wake_work`, so the departed origin still retries.
+    assert!(
+        store::wake::complete(
+            &context,
+            &mut f.db,
+            host,
+            &reservation.attempt,
+            &boot,
+            WakeOutcome::Refused(RefusalCause::Unsafe),
+            Some(&prior),
+            &budget(),
+        )
+        .unwrap()
+    );
+    let retried = f
+        .candidate("author")
+        .expect("refused departed-origin wake must remain retryable");
+    assert!(retried.has_actionable_work());
+
+    // Once a wake actually submits, `wake_work` records the warning frontier and stops re-waking.
+    let second = store::wake::reserve(
+        &context,
+        &mut f.db,
+        "34750f98bd59fcfc946da45aaabe933b",
+        host,
+        &retried,
+        boot,
+        30_000,
+    )
+    .unwrap()
+    .expect("retry wake reserves");
+    assert!(
+        !store::wake::complete(
+            &context,
+            &mut f.db,
+            host,
+            &second.attempt,
+            &boot,
+            WakeOutcome::Submitted,
+            None,
+            &budget(),
+        )
+        .unwrap()
+    );
+    assert!(
+        f.candidate("author").is_none(),
+        "submitted departed-origin wake must not loop on an empty inbox"
+    );
+    assert_eq!(f.wake_warning("author"), None);
 }

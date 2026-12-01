@@ -3909,6 +3909,61 @@ fn receipt_discovery_coalesced_origins_survive_offers_departure_and_partial_ack(
     .unwrap()
     .has_more
     {}
+    // Before `a` receives the projected notice, native discovery finds `a` and admits one wake.
+    let high_before = db
+        .query_row("SELECT max(ordinal) FROM seats", [], |r| r.get::<_, i64>(0))
+        .unwrap() as u64;
+    let before_offer = crate::store::discover_wake_candidates(
+        &db,
+        "34750f98bd59fcfc946da45aaabe933b",
+        crate::test_support::test_host_id(),
+        0,
+        high_before,
+        100,
+        &|| Ok(()),
+        crate::protocol::time::UtcMillis(100),
+    )
+    .unwrap();
+    let a_before = before_offer
+        .items
+        .iter()
+        .find(|c| c.seat.as_str() == "a")
+        .expect("original sender a must be discovered before its notice is carried");
+    assert!(a_before.has_actionable_work());
+    let daemon_boot = uuid::Uuid::new_v4();
+    let a_reservation = crate::store::wake::reserve(
+        &context,
+        &mut db,
+        "34750f98bd59fcfc946da45aaabe933b",
+        crate::test_support::test_host_id(),
+        a_before,
+        daemon_boot,
+        30000,
+    )
+    .unwrap()
+    .expect("original sender a must reserve before its notice is carried");
+    assert!(
+        !crate::store::wake::complete(
+            &context,
+            &mut db,
+            crate::test_support::test_host_id(),
+            &a_reservation.attempt,
+            &daemon_boot,
+            crate::ports::WakeOutcome::Submitted,
+            None,
+            &budget
+        )
+        .unwrap()
+    );
+    assert_eq!(
+        db.query_row(
+            "SELECT reservation_id,last_outcome FROM wake_work WHERE seat_id='a'",
+            [],
+            |r| Ok((r.get::<_, Option<String>>(0)?, r.get::<_, String>(1)?))
+        )
+        .unwrap(),
+        (None, "submitted".into())
+    );
     for (seat, execution) in [
         ("a", "00000000-0000-4000-8000-0000000000aa"),
         ("b", "00000000-0000-4000-8000-0000000000bb"),
@@ -3975,14 +4030,13 @@ fn receipt_discovery_coalesced_origins_survive_offers_departure_and_partial_ack(
     )
     .unwrap();
     for seat in ["a", "b"] {
-        let candidate = found
-            .items
-            .iter()
-            .find(|c| c.seat.as_str() == seat)
-            .unwrap_or_else(|| {
-                panic!("departed original sender {seat} missing from actual discovery")
-            });
-        assert!(candidate.has_actionable_work());
+        assert!(
+            !found
+                .items
+                .iter()
+                .any(|c| c.seat.as_str() == seat && c.has_actionable_work()),
+            "origin {seat} whose warning notice was already carried must not keep waking natively into an empty inbox"
+        );
         assert_eq!(
             crate::store::seats::mod_binding_view(
                 &db,
@@ -3995,61 +4049,6 @@ fn receipt_discovery_coalesced_origins_survive_offers_departure_and_partial_ack(
             .fingerprint
             .other_pending,
             1
-        );
-        let refreshed = crate::store::discover_wake_candidates(
-            &db,
-            "34750f98bd59fcfc946da45aaabe933b",
-            crate::test_support::test_host_id(),
-            0,
-            high,
-            100,
-            &|| Ok(()),
-            crate::protocol::time::UtcMillis(100),
-        )
-        .unwrap();
-        let refreshed = refreshed
-            .items
-            .iter()
-            .find(|c| c.seat.as_str() == seat)
-            .unwrap();
-        let daemon_boot = uuid::Uuid::new_v4();
-        let reservation = crate::store::wake::reserve(
-            &context,
-            &mut db,
-            "34750f98bd59fcfc946da45aaabe933b",
-            crate::test_support::test_host_id(),
-            refreshed,
-            daemon_boot,
-            30000,
-        )
-        .unwrap();
-        assert!(
-            reservation.is_some(),
-            "each actual discovered original sender must reserve independently"
-        );
-        let reservation = reservation.unwrap();
-        // The bool reports refused-ladder restoration, not completion.
-        assert!(
-            !crate::store::wake::complete(
-                &context,
-                &mut db,
-                crate::test_support::test_host_id(),
-                &reservation.attempt,
-                &daemon_boot,
-                crate::ports::WakeOutcome::Submitted,
-                None,
-                &budget
-            )
-            .unwrap()
-        );
-        assert_eq!(
-            db.query_row(
-                "SELECT reservation_id,last_outcome FROM wake_work WHERE seat_id=?1",
-                [seat],
-                |r| Ok((r.get::<_, Option<String>>(0)?, r.get::<_, String>(1)?))
-            )
-            .unwrap(),
-            (None, "submitted".into())
         );
     }
     // Preserve every column of the preexisting immutable source/warning rows.
@@ -4147,12 +4146,23 @@ fn receipt_discovery_coalesced_origins_survive_offers_departure_and_partial_ack(
         )
         .unwrap();
         for seat in ["a", "b"] {
+            assert_eq!(
+                !attention::open_origin_warnings(&db, seat)
+                    .unwrap()
+                    .items
+                    .is_empty(),
+                remaining > 0,
+                "canonical open-origin projection after ACK{n}: {seat}"
+            );
             let waking = attention::wake_seat_attention(&db, seat).unwrap();
             assert!(
                 !waking.attention.has_pending_invitation && !waking.attention.has_pending_receipt,
                 "no unrelated waking source may mask warning lifetime"
             );
-            assert_eq!(waking.attention.latest_warning_seq.is_some(), remaining > 0);
+            assert!(
+                waking.attention.latest_warning_seq.is_none(),
+                "already-carried origin must stay natively quiet after ACK{n}: {seat}"
+            );
             let loaded = crate::store::wake::load_candidate(
                 &db,
                 "34750f98bd59fcfc946da45aaabe933b",
@@ -4162,18 +4172,16 @@ fn receipt_discovery_coalesced_origins_survive_offers_departure_and_partial_ack(
                 crate::protocol::time::UtcMillis(100),
             )
             .unwrap();
-            assert_eq!(
-                loaded.has_actionable_work(),
-                remaining > 0,
+            assert!(
+                !loaded.has_actionable_work(),
                 "actual loader after ACK{n}: {seat}"
             );
-            assert_eq!(
-                found
+            assert!(
+                !found
                     .items
                     .iter()
                     .any(|candidate| candidate.seat.as_str() == seat
                         && candidate.has_actionable_work()),
-                remaining > 0,
                 "actual upstream discovery after ACK{n}: {seat}"
             );
             let view = crate::store::seats::mod_binding_view(

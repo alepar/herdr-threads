@@ -3951,6 +3951,14 @@ fn departed_receipt_origins_survive_pull_offers_late_association_and_partial_ack
     .unwrap()
     .has_more
     {}
+    assert!(
+        crate::store::attention::wake_seat_attention(&f.db, a.seat.as_str())
+            .unwrap()
+            .attention
+            .latest_warning_seq
+            .is_some(),
+        "departed origin wakes before its pull carries the warning notice"
+    );
     let first_a = page(pull(&f, &a, None));
     assert!(first_a.text.contains("] attention "), "{}", first_a.text);
     assert!(
@@ -4008,8 +4016,8 @@ fn departed_receipt_origins_survive_pull_offers_late_association_and_partial_ack
     .with_hook_pull(f.state.as_ref());
     scheduler.drive_wakes(&budget()).unwrap();
     assert!(
-        notifier.0.lock().unwrap().contains(&a.seat),
-        "actual canonical scheduler must retain an open origin warning after whole offer despite NextPull::Nothing"
+        !notifier.0.lock().unwrap().contains(&a.seat),
+        "canonical scheduler must not re-wake an origin into an empty inbox after its notice was carried"
     );
 
     let first_b = pull(&f, &b, None);

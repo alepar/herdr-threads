@@ -13532,7 +13532,72 @@ fn invitation_origin_wake_after_notice_offer(mod_path: bool, discovery_path: boo
             "discovery must not depend on attribution backlog"
         );
     }
+    let origin = SeatId::new("s1");
     let origin_binding = invitation_policy_binding(&conn, "s1");
+    let discovery_high = u64::try_from(
+        conn.query_row("SELECT MAX(ordinal) FROM seats", [], |r| r.get::<_, i64>(0))
+            .unwrap(),
+    )
+    .unwrap();
+    // Before the notice is carried to the current binding, the departed inviter wakes natively.
+    if discovery_path {
+        let before = crate::store::discover_wake_candidates(
+            &conn,
+            "34750f98bd59fcfc946da45aaabe933b",
+            crate::test_support::test_host_id(),
+            0,
+            discovery_high,
+            100,
+            &|| Ok(()),
+            crate::protocol::time::UtcMillis(100),
+        )
+        .unwrap();
+        assert!(
+            before
+                .items
+                .iter()
+                .any(|candidate| candidate.seat == origin && candidate.has_actionable_work()),
+            "departed inviter must wake natively before its notice is carried"
+        );
+    } else if !mod_path {
+        let scan = attention::wake_seat_attention(&conn, "s1").unwrap();
+        assert!(
+            scan.attention.latest_warning_seq.is_some(),
+            "native attention includes the unoffered inviter open condition"
+        );
+        let candidate = crate::store::wake::load_candidate(
+            &conn,
+            "34750f98bd59fcfc946da45aaabe933b",
+            &origin,
+            &scan.attention,
+            scan.decision_seq,
+            crate::protocol::time::UtcMillis(100),
+        )
+        .unwrap();
+        assert!(candidate.has_actionable_work());
+        let reserved = crate::store::wake::reserve(
+            &context,
+            &mut conn,
+            "34750f98bd59fcfc946da45aaabe933b",
+            crate::test_support::test_host_id(),
+            &candidate,
+            uuid::Uuid::new_v4(),
+            30_000,
+        )
+        .unwrap()
+        .expect("existing cooperative authority admits the unoffered open condition wake");
+        let _ = crate::store::wake::complete(
+            &context,
+            &mut conn,
+            crate::test_support::test_host_id(),
+            &reserved.attempt,
+            &reserved.daemon_boot,
+            crate::ports::WakeOutcome::Submitted,
+            None,
+            &budget,
+        )
+        .unwrap();
+    }
     let carried: Vec<_> = attention::notice_offer_page_for(&conn, "s1", &origin_binding, 10)
         .unwrap()
         .into_iter()
@@ -13556,12 +13621,6 @@ fn invitation_origin_wake_after_notice_offer(mod_path: bool, discovery_path: boo
             .is_empty(),
         "open waking condition must not revive informational delivery"
     );
-    let origin = SeatId::new("s1");
-    let discovery_high = u64::try_from(
-        conn.query_row("SELECT MAX(ordinal) FROM seats", [], |r| r.get::<_, i64>(0))
-            .unwrap(),
-    )
-    .unwrap();
     if discovery_path {
         let discovery = crate::store::discover_wake_candidates(
             &conn,
@@ -13575,11 +13634,11 @@ fn invitation_origin_wake_after_notice_offer(mod_path: bool, discovery_path: boo
         )
         .unwrap();
         assert!(
-            discovery
+            !discovery
                 .items
                 .iter()
                 .any(|candidate| candidate.seat == origin && candidate.has_actionable_work()),
-            "actual native discovery must retain the otherwise-idle left inviter after committed notice offer and completed attribution"
+            "native discovery must stop waking the inviter once its notice is carried"
         );
     }
     if mod_path {
@@ -13599,8 +13658,8 @@ fn invitation_origin_wake_after_notice_offer(mod_path: bool, discovery_path: boo
     } else {
         let scan = attention::wake_seat_attention(&conn, "s1").unwrap();
         assert!(
-            scan.attention.latest_warning_seq.is_some(),
-            "native attention retains original inviter open condition after notice offer"
+            scan.attention.latest_warning_seq.is_none(),
+            "native attention stops waking the original inviter once its notice is carried"
         );
         let candidate = crate::store::wake::load_candidate(
             &conn,
@@ -13612,22 +13671,8 @@ fn invitation_origin_wake_after_notice_offer(mod_path: bool, discovery_path: boo
         )
         .unwrap();
         assert!(
-            candidate.has_actionable_work(),
-            "committed notice offer cannot gate open condition wake"
-        );
-        assert!(
-            crate::store::wake::reserve(
-                &context,
-                &mut conn,
-                "34750f98bd59fcfc946da45aaabe933b",
-                crate::test_support::test_host_id(),
-                &candidate,
-                uuid::Uuid::new_v4(),
-                30_000
-            )
-            .unwrap()
-            .is_some(),
-            "existing cooperative authority admits the open condition wake"
+            !candidate.has_actionable_work(),
+            "carried origin notice must not loop native wake on an empty inbox"
         );
     }
     clock.0.store(200, Ordering::SeqCst);

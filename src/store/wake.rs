@@ -248,12 +248,14 @@ pub fn load_candidate(
                 }
             }
         }
-        // An open origin-addressed condition remains waking after its
-        // informational delivery was carried. Delivery settlement is separate.
-        let open_origin = !super::attention::open_origin_warnings(db, seat.as_str())?
-            .items
-            .is_empty();
-        if unoffered || open_origin {
+        // An open origin-addressed condition stays waking only while still
+        // unoffered to the current binding (or, for a departed origin with no
+        // projected notice, until a wake reservation has settled for it).
+        let unoffered_origin =
+            !super::attention::unoffered_open_origin_warnings(db, seat.as_str())?
+                .items
+                .is_empty();
+        if unoffered || unoffered_origin {
             warning_offer = None;
         }
     }
