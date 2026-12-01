@@ -100,6 +100,230 @@ pub(crate) struct EmptyComposerWindow {
     last: u64,
 }
 
+/// Typed host socket RPCs for `NativeCli`. `NativeCli::run` parses legacy
+/// CLI-style `&[&str]` routes into this enum for external callers/tests.
+enum HostRpc<'a> {
+    PaneCurrent {
+        caller: &'a str,
+    },
+    PaneGet {
+        target: &'a str,
+    },
+    PaneProcessInfo {
+        target: &'a str,
+    },
+    PaneRead {
+        target: &'a str,
+    },
+    PaneSendKeys {
+        target: &'a str,
+        keys: &'a [&'a str],
+    },
+    PaneSendText {
+        target: &'a str,
+        text: &'a str,
+    },
+    SessionSnapshot,
+    AgentGet {
+        target: &'a str,
+    },
+    AgentRead {
+        target: &'a str,
+        source: &'a str,
+        format: Option<&'a str>,
+    },
+    AgentPrompt {
+        target: &'a str,
+        text: &'a str,
+    },
+    AgentSendKey {
+        target: &'a str,
+        key: &'a str,
+    },
+    AgentStart {
+        name: &'a str,
+        kind: &'a str,
+        target: &'a str,
+        timeout_ms: u64,
+        args: &'a [&'a str],
+    },
+}
+
+impl<'a> HostRpc<'a> {
+    fn parse(args: &'a [&'a str]) -> Result<Self, ApiError> {
+        match args {
+            ["pane", "current", "--current", caller] => Ok(Self::PaneCurrent { caller }),
+            ["pane", "get", target] => Ok(Self::PaneGet { target }),
+            ["pane", "process-info", target] => Ok(Self::PaneProcessInfo { target }),
+            ["api", "snapshot"] => Ok(Self::SessionSnapshot),
+            ["agent", "get", target] => Ok(Self::AgentGet { target }),
+            ["agent", "read", target, "--source", source] => Ok(Self::AgentRead {
+                target,
+                source,
+                format: None,
+            }),
+            [
+                "agent",
+                "read",
+                target,
+                "--source",
+                source,
+                "--format",
+                format,
+            ] => Ok(Self::AgentRead {
+                target,
+                source,
+                format: Some(format),
+            }),
+            ["pane", "send-keys", target, keys @ ..] if !keys.is_empty() => {
+                Ok(Self::PaneSendKeys { target, keys })
+            }
+            ["pane", "send-text", target, text] => Ok(Self::PaneSendText { target, text }),
+            ["pane", "read", target] => Ok(Self::PaneRead { target }),
+            ["agent", "prompt", target, text] => Ok(Self::AgentPrompt { target, text }),
+            ["agent", "send-keys", target, key] => Ok(Self::AgentSendKey { target, key }),
+            [
+                "agent",
+                "start",
+                name,
+                "--kind",
+                kind,
+                "--pane",
+                target,
+                "--timeout",
+                timeout,
+                "--",
+                rest @ ..,
+            ] => {
+                let timeout_ms = timeout
+                    .parse::<u64>()
+                    .map_err(|_| error(ErrorCode::InvalidRequest, "invalid start timeout"))?;
+                Ok(Self::AgentStart {
+                    name,
+                    kind,
+                    target,
+                    timeout_ms,
+                    args: rest,
+                })
+            }
+            _ => Err(error(
+                ErrorCode::InvalidRequest,
+                "unsupported host API route",
+            )),
+        }
+    }
+
+    fn payload_bytes(&self) -> usize {
+        match self {
+            Self::PaneCurrent { caller } => caller.len(),
+            Self::PaneGet { target }
+            | Self::PaneProcessInfo { target }
+            | Self::PaneRead { target }
+            | Self::AgentGet { target } => target.len(),
+            Self::PaneSendKeys { target, keys } => keys
+                .iter()
+                .fold(target.len(), |n, k| n.saturating_add(k.len())),
+            Self::PaneSendText { target, text } | Self::AgentPrompt { target, text } => {
+                target.len().saturating_add(text.len())
+            }
+            Self::SessionSnapshot => 0,
+            Self::AgentRead {
+                target,
+                source,
+                format,
+            } => target
+                .len()
+                .saturating_add(source.len())
+                .saturating_add(format.map_or(0, str::len)),
+            Self::AgentSendKey { target, key } => target.len().saturating_add(key.len()),
+            Self::AgentStart {
+                name,
+                kind,
+                target,
+                args,
+                ..
+            } => args.iter().fold(
+                name.len()
+                    .saturating_add(kind.len())
+                    .saturating_add(target.len()),
+                |n, a| n.saturating_add(a.len()),
+            ),
+        }
+    }
+
+    fn into_wire(self) -> (&'static str, serde_json::Value) {
+        match self {
+            Self::PaneCurrent { caller } => (
+                "pane.current",
+                serde_json::json!({ "caller_pane_id": caller }),
+            ),
+            Self::PaneGet { target } => ("pane.get", serde_json::json!({ "pane_id": target })),
+            Self::PaneProcessInfo { target } => (
+                "pane.process_info",
+                serde_json::json!({ "pane_id": target }),
+            ),
+            Self::PaneRead { target } => (
+                "pane.read",
+                serde_json::json!({
+                    "pane_id": target,
+                    "source": "recent_unwrapped",
+                    "lines": EARLY_EXIT_PANE_LINES,
+                }),
+            ),
+            Self::PaneSendKeys { target, keys } => (
+                "pane.send_keys",
+                serde_json::json!({ "pane_id": target, "keys": keys }),
+            ),
+            Self::PaneSendText { target, text } => (
+                "pane.send_text",
+                serde_json::json!({ "pane_id": target, "text": text }),
+            ),
+            Self::SessionSnapshot => ("session.snapshot", serde_json::json!({})),
+            Self::AgentGet { target } => ("agent.get", serde_json::json!({ "target": target })),
+            Self::AgentRead {
+                target,
+                source,
+                format: None,
+            } => (
+                "agent.read",
+                serde_json::json!({ "target": target, "source": source }),
+            ),
+            Self::AgentRead {
+                target,
+                source,
+                format: Some(format),
+            } => (
+                "agent.read",
+                serde_json::json!({ "target": target, "source": source, "format": format }),
+            ),
+            Self::AgentPrompt { target, text } => (
+                "agent.prompt",
+                serde_json::json!({ "target": target, "text": text }),
+            ),
+            Self::AgentSendKey { target, key } => (
+                "agent.send_keys",
+                serde_json::json!({ "target": target, "keys": [key] }),
+            ),
+            Self::AgentStart {
+                name,
+                kind,
+                target,
+                timeout_ms,
+                args,
+            } => (
+                "agent.start",
+                serde_json::json!({
+                    "name": name,
+                    "kind": kind,
+                    "pane_id": target,
+                    "args": args,
+                    "timeout_ms": timeout_ms,
+                }),
+            ),
+        }
+    }
+}
+
 pub struct NativeCli {
     registry: &'static Registry,
     socket: PathBuf,
@@ -196,8 +420,23 @@ impl ports::BootstrapObserver for NativeCli {
     }
 }
 
-impl ports::CreateTabPort for NativeCli {
-    fn create_tab(
+impl ports::CreateTargetPort for NativeCli {
+    fn create_target(
+        &self,
+        request: &ports::CreateTargetRequest,
+        context: &HostCallContext,
+    ) -> ports::CreateTargetOutcome {
+        let tab_request = match request.as_tab_request() {
+            Ok(tab_request) => tab_request,
+            Err(err) => return ports::CreateTargetOutcome::NotSubmitted(err),
+        };
+        self.create_tab_inner(&tab_request, context)
+            .into_target(&request.placement)
+    }
+}
+
+impl NativeCli {
+    fn create_tab_inner(
         &self,
         request: &ports::CreateTabRequest,
         context: &HostCallContext,
@@ -287,9 +526,7 @@ impl ports::CreateTabPort for NativeCli {
             )),
         }
     }
-}
 
-impl NativeCli {
     /// Herdr's guarded start (`agent.start`): Herdr itself checks that the
     /// pane is at its interactive shell prompt before it starts the agent, and
     /// answers as soon as the command is submitted (`launch_pending`); this
@@ -413,20 +650,7 @@ impl NativeCli {
                     "insufficient native startup budget",
                 ));
             }
-            let timeout = remaining.to_string();
-            let mut args = vec![
-                "agent",
-                "start",
-                name.as_str(),
-                "--kind",
-                kind,
-                "--pane",
-                request.target.as_str(),
-                "--timeout",
-                timeout.as_str(),
-                "--",
-            ];
-            args.extend(request.argv.iter().map(String::as_str));
+            let argv_refs: Vec<&str> = request.argv.iter().map(String::as_str).collect();
             let submitted_at_mono = self.clock.monotonic_now();
             let started = Instant::now();
             let response = if request.process_hint {
@@ -490,15 +714,17 @@ impl NativeCli {
                     }
                 }
             } else {
-                self.dispatch(
-                    &args,
+                self.rpc_start(
+                    HostRpc::AgentStart {
+                        name: name.as_str(),
+                        kind,
+                        target: request.target.as_str(),
+                        timeout_ms: remaining,
+                        args: &argv_refs,
+                    },
                     &context.budget,
                     Duration::from_millis(remaining),
-                    false,
-                    true,
-                    true,
                 )
-                .map(|(body, _)| body)
             };
             let (refusal, name_taken, pane_busy) = match response {
                 Err(_) => return Ok(unconfirmed(request, process_hint_sent)),
@@ -668,27 +894,39 @@ impl NativeCli {
             let limit = left.min(Duration::from_millis(750));
             // Stays fenced: a failure here is the launch's `OutcomeUnknown` outcome.
             let response = if request.process_hint {
-                self.run_witnessed(&["agent", "get", name.as_str()], &context.budget, limit)
-                    .and_then(|(body, witness)| {
-                        let incarnation = witness
-                            .as_ref()
-                            .map(ServerIncarnation::from_witness)
-                            .transpose()?;
-                        self.check_boot(context, incarnation.as_ref())?;
-                        if incarnation
-                            .as_ref()
-                            .map(|incarnation| &incarnation.identity)
-                            != Some(&request.expected_incarnation)
-                        {
-                            return Err(error(
-                                ErrorCode::StaleHostObservation,
-                                "native startup polling peer changed",
-                            ));
-                        }
-                        Ok(body)
-                    })
+                self.rpc_witnessed(
+                    HostRpc::AgentGet {
+                        target: name.as_str(),
+                    },
+                    &context.budget,
+                    limit,
+                )
+                .and_then(|(body, witness)| {
+                    let incarnation = witness
+                        .as_ref()
+                        .map(ServerIncarnation::from_witness)
+                        .transpose()?;
+                    self.check_boot(context, incarnation.as_ref())?;
+                    if incarnation
+                        .as_ref()
+                        .map(|incarnation| &incarnation.identity)
+                        != Some(&request.expected_incarnation)
+                    {
+                        return Err(error(
+                            ErrorCode::StaleHostObservation,
+                            "native startup polling peer changed",
+                        ));
+                    }
+                    Ok(body)
+                })
             } else {
-                self.run(&["agent", "get", name.as_str()], &context.budget, limit)
+                self.rpc_fenced(
+                    HostRpc::AgentGet {
+                        target: name.as_str(),
+                    },
+                    &context.budget,
+                    limit,
+                )
             };
             let polled = match response {
                 Ok(raw) => raw,
@@ -765,8 +1003,10 @@ impl NativeCli {
             cancellation: launch_budget.cancellation.clone(),
         };
         let raw = self
-            .run_unfenced(
-                &["pane", "process-info", target.as_str()],
+            .rpc_unfenced(
+                HostRpc::PaneProcessInfo {
+                    target: target.as_str(),
+                },
                 &budget,
                 Duration::from_millis(750),
             )
@@ -787,8 +1027,10 @@ impl NativeCli {
         budget: &CallBudget,
     ) -> Option<String> {
         let raw = self
-            .run_unfenced(
-                &["pane", "read", request.target.as_str()],
+            .rpc_unfenced(
+                HostRpc::PaneRead {
+                    target: request.target.as_str(),
+                },
                 budget,
                 Duration::from_millis(750),
             )
@@ -862,8 +1104,11 @@ impl NativeCli {
         budget: &CallBudget,
     ) -> Result<(NativePane, Option<LocalEndpointWitness>), ApiError> {
         let started = Instant::now();
-        let (raw, witness) =
-            self.run_witnessed(&["pane", "get", target], budget, Duration::from_millis(750))?;
+        let (raw, witness) = self.rpc_witnessed(
+            HostRpc::PaneGet { target },
+            budget,
+            Duration::from_millis(750),
+        )?;
         let pane = normalize_pane(&raw, target)?;
         self.check_after_parse(budget, started, Duration::from_millis(750))?;
         Ok((pane, witness))
@@ -876,7 +1121,7 @@ impl NativeCli {
         &self,
         budget: &CallBudget,
     ) -> Result<Vec<crate::host::observation::PaneName>, ApiError> {
-        let raw = self.run_unfenced(&["api", "snapshot"], budget, Duration::from_secs(2))?;
+        let raw = self.rpc_unfenced(HostRpc::SessionSnapshot, budget, Duration::from_secs(2))?;
         crate::host::observation::normalize_pane_names(&raw)
     }
 
@@ -885,7 +1130,7 @@ impl NativeCli {
         &self,
         budget: &CallBudget,
     ) -> Result<crate::host::observation::HostTopology, ApiError> {
-        let raw = self.run_unfenced(&["api", "snapshot"], budget, Duration::from_secs(2))?;
+        let raw = self.rpc_unfenced(HostRpc::SessionSnapshot, budget, Duration::from_secs(2))?;
         crate::host::observation::normalize_topology(&raw)
     }
 
@@ -895,8 +1140,8 @@ impl NativeCli {
         caller: &str,
         budget: &CallBudget,
     ) -> Result<HostTargetId, ApiError> {
-        let raw = self.run_unfenced(
-            &["pane", "current", "--current", caller],
+        let raw = self.rpc_unfenced(
+            HostRpc::PaneCurrent { caller },
             budget,
             Duration::from_millis(750),
         )?;
@@ -908,7 +1153,7 @@ impl NativeCli {
         &self,
         budget: &CallBudget,
     ) -> Result<Vec<crate::host::observation::SeatHostLabels>, ApiError> {
-        let raw = self.run_unfenced(&["api", "snapshot"], budget, Duration::from_secs(2))?;
+        let raw = self.rpc_unfenced(HostRpc::SessionSnapshot, budget, Duration::from_secs(2))?;
         crate::host::observation::normalize_seat_labels(&raw)
     }
 
@@ -918,14 +1163,8 @@ impl NativeCli {
         &self,
         budget: &CallBudget,
     ) -> Result<Vec<crate::host::observation::SeatHostLabels>, ApiError> {
-        let (raw, witness) = self.dispatch(
-            &["api", "snapshot"],
-            budget,
-            Duration::from_secs(2),
-            super::continuity::PEER_WITNESS_SUPPORTED,
-            false,
-            false,
-        )?;
+        let (raw, witness) =
+            self.rpc_witnessed_unfenced(HostRpc::SessionSnapshot, budget, Duration::from_secs(2))?;
         let incarnation = witness
             .as_ref()
             .map(ServerIncarnation::from_witness)
@@ -949,7 +1188,7 @@ impl NativeCli {
     ) -> Result<(NativeSnapshot, Option<LocalEndpointWitness>), ApiError> {
         let started = Instant::now();
         let (raw, witness) =
-            self.run_witnessed(&["api", "snapshot"], budget, Duration::from_secs(2))?;
+            self.rpc_witnessed(HostRpc::SessionSnapshot, budget, Duration::from_secs(2))?;
         let snapshot = normalize_snapshot(&raw)?;
         self.check_after_parse(budget, started, Duration::from_secs(2))?;
         Ok((snapshot, witness))
@@ -967,7 +1206,7 @@ impl NativeCli {
         limit: Duration,
     ) -> PromptOutcome {
         let started = Instant::now();
-        let raw = match self.run(&["agent", "prompt", target, text], budget, limit) {
+        let raw = match self.rpc_fenced(HostRpc::AgentPrompt { target, text }, budget, limit) {
             Ok(raw) => raw,
             Err(error)
                 if matches!(
@@ -1015,33 +1254,54 @@ impl NativeCli {
         budget: &CallBudget,
         limit: Duration,
     ) -> Result<String, ApiError> {
-        self.dispatch(args, budget, limit, false, true, false)
+        self.check_request_limits(args)?;
+        let rpc = HostRpc::parse(args)?;
+        self.rpc_fenced(rpc, budget, limit)
+    }
+
+    fn rpc_fenced(
+        &self,
+        rpc: HostRpc<'_>,
+        budget: &CallBudget,
+        limit: Duration,
+    ) -> Result<String, ApiError> {
+        self.send_rpc(rpc, budget, limit, false, true, false)
+            .map(|(body, _)| body)
+    }
+
+    fn rpc_start(
+        &self,
+        rpc: HostRpc<'_>,
+        budget: &CallBudget,
+        limit: Duration,
+    ) -> Result<String, ApiError> {
+        self.send_rpc(rpc, budget, limit, false, true, true)
             .map(|(body, _)| body)
     }
 
     /// A diagnostic/advisory read: it carries no fence and never invalidates
     /// the connection epoch, however it fails.
-    fn run_unfenced(
+    fn rpc_unfenced(
         &self,
-        args: &[&str],
+        rpc: HostRpc<'_>,
         budget: &CallBudget,
         limit: Duration,
     ) -> Result<String, ApiError> {
-        self.dispatch(args, budget, limit, false, false, false)
+        self.send_rpc(rpc, budget, limit, false, false, false)
             .map(|(body, _)| body)
     }
 
     /// Identity reads carry the server-process witness of their own response
     /// connections where the platform supports it (macOS, Linux). Elsewhere the
     /// witness is absent and incarnation stays Unknown.
-    fn run_witnessed(
+    fn rpc_witnessed(
         &self,
-        args: &[&str],
+        rpc: HostRpc<'_>,
         budget: &CallBudget,
         limit: Duration,
     ) -> Result<(String, Option<LocalEndpointWitness>), ApiError> {
-        self.dispatch(
-            args,
+        self.send_rpc(
+            rpc,
             budget,
             limit,
             super::continuity::PEER_WITNESS_SUPPORTED,
@@ -1050,15 +1310,15 @@ impl NativeCli {
         )
     }
 
-    /// A witnessed read that, like [`Self::run_unfenced`], never invalidates the connection epoch.
-    fn run_witnessed_unfenced(
+    /// A witnessed read that, like [`Self::rpc_unfenced`], never invalidates the connection epoch.
+    fn rpc_witnessed_unfenced(
         &self,
-        args: &[&str],
+        rpc: HostRpc<'_>,
         budget: &CallBudget,
         limit: Duration,
     ) -> Result<(String, Option<LocalEndpointWitness>), ApiError> {
-        self.dispatch(
-            args,
+        self.send_rpc(
+            rpc,
             budget,
             limit,
             super::continuity::PEER_WITNESS_SUPPORTED,
@@ -1074,15 +1334,7 @@ impl NativeCli {
         }
     }
 
-    fn dispatch(
-        &self,
-        args: &[&str],
-        budget: &CallBudget,
-        limit: Duration,
-        witnessed: bool,
-        fenced: bool,
-        preserve_start_refusal: bool,
-    ) -> Result<(String, Option<LocalEndpointWitness>), ApiError> {
+    fn check_request_limits(&self, args: &[&str]) -> Result<(), ApiError> {
         if !self.socket.is_absolute() {
             return Err(error(
                 ErrorCode::InvalidRequest,
@@ -1099,86 +1351,31 @@ impl NativeCli {
                 "host API request exceeds byte limit",
             ));
         }
-        let (method, params) = match args {
-            ["pane", "current", "--current", caller] => {
-                ("pane.current", serde_json::json!({"caller_pane_id":caller}))
-            }
-            ["pane", "get", target] => ("pane.get", serde_json::json!({"pane_id":target})),
-            ["pane", "process-info", target] => {
-                ("pane.process_info", serde_json::json!({"pane_id":target}))
-            }
-            ["api", "snapshot"] => ("session.snapshot", serde_json::json!({})),
-            ["agent", "get", target] => ("agent.get", serde_json::json!({"target":target})),
-            ["agent", "read", target, "--source", source] => (
-                "agent.read",
-                serde_json::json!({"target":target,"source":source}),
-            ),
-            [
-                "agent",
-                "read",
-                target,
-                "--source",
-                source,
-                "--format",
-                format,
-            ] => (
-                "agent.read",
-                serde_json::json!({"target":target,"source":source,"format":format}),
-            ),
-            ["pane", "send-keys", target, keys @ ..] if !keys.is_empty() => (
-                "pane.send_keys",
-                serde_json::json!({"pane_id":target,"keys":keys}),
-            ),
-            ["pane", "send-text", target, text] => (
-                "pane.send_text",
-                serde_json::json!({"pane_id":target,"text":text}),
-            ),
-            ["pane", "read", target] => (
-                "pane.read",
-                serde_json::json!({
-                    "pane_id":target,"source":"recent_unwrapped",
-                    "lines":EARLY_EXIT_PANE_LINES
-                }),
-            ),
-            ["agent", "prompt", target, text] => (
-                "agent.prompt",
-                serde_json::json!({"target":target,"text":text}),
-            ),
-            ["agent", "send-keys", target, key] => (
-                "agent.send_keys",
-                serde_json::json!({"target":target,"keys":[key]}),
-            ),
-            [
-                "agent",
-                "start",
-                name,
-                "--kind",
-                kind,
-                "--pane",
-                target,
-                "--timeout",
-                timeout,
-                "--",
-                rest @ ..,
-            ] => {
-                let timeout_ms = timeout
-                    .parse::<u64>()
-                    .map_err(|_| error(ErrorCode::InvalidRequest, "invalid start timeout"))?;
-                (
-                    "agent.start",
-                    serde_json::json!({
-                        "name":name,"kind":kind,"pane_id":target,
-                        "args":rest,"timeout_ms":timeout_ms
-                    }),
-                )
-            }
-            _ => {
-                return Err(error(
-                    ErrorCode::InvalidRequest,
-                    "unsupported host API route",
-                ));
-            }
-        };
+        Ok(())
+    }
+
+    fn send_rpc(
+        &self,
+        rpc: HostRpc<'_>,
+        budget: &CallBudget,
+        limit: Duration,
+        witnessed: bool,
+        fenced: bool,
+        preserve_start_refusal: bool,
+    ) -> Result<(String, Option<LocalEndpointWitness>), ApiError> {
+        if !self.socket.is_absolute() {
+            return Err(error(
+                ErrorCode::InvalidRequest,
+                "host API endpoint must be absolute",
+            ));
+        }
+        if rpc.payload_bytes() > 1024 * 1024 {
+            return Err(error(
+                ErrorCode::InvalidRequest,
+                "host API request exceeds byte limit",
+            ));
+        }
+        let (method, params) = rpc.into_wire();
         let id = format!("ht-{}", CALL_ID.fetch_add(1, Ordering::Relaxed));
         // Every answered ping updates the observed release, even when the
         // operation after it fails (an operation this Herdr no longer serves
@@ -1280,7 +1477,13 @@ impl NativeCli {
     ) -> Result<Option<ports::PaneAgentObservation>, ApiError> {
         self.check_context(context)?;
         let started = Instant::now();
-        match self.run_unfenced(&["agent", "get", target.as_str()], &context.budget, limit) {
+        match self.rpc_unfenced(
+            HostRpc::AgentGet {
+                target: target.as_str(),
+            },
+            &context.budget,
+            limit,
+        ) {
             Err(failure) if failure.code == ErrorCode::NotFound => Ok(None),
             Err(failure) => Err(failure),
             Ok(raw) => {
@@ -1365,8 +1568,10 @@ impl HostPort for NativeCli {
         context: &HostCallContext,
     ) -> Result<Option<u32>, ApiError> {
         self.check_context(context)?;
-        let raw = self.run_unfenced(
-            &["pane", "process-info", target.as_str()],
+        let raw = self.rpc_unfenced(
+            HostRpc::PaneProcessInfo {
+                target: target.as_str(),
+            },
             &context.budget,
             Duration::from_millis(750),
         )?;
@@ -1455,11 +1660,13 @@ impl HostPort for NativeCli {
         context: &HostCallContext,
     ) -> Result<Option<u32>, ApiError> {
         self.check_context(context)?;
-        let args = ["pane", "process-info", target.as_str()];
+        let rpc = HostRpc::PaneProcessInfo {
+            target: target.as_str(),
+        };
         let limit = Duration::from_millis(750);
         let raw = if context.expected_boot.is_some() {
             let epoch = self.epoch();
-            let (raw, witness) = self.run_witnessed_unfenced(&args, &context.budget, limit)?;
+            let (raw, witness) = self.rpc_witnessed_unfenced(rpc, &context.budget, limit)?;
             self.check_epoch(epoch)?;
             let incarnation = witness
                 .as_ref()
@@ -1468,7 +1675,7 @@ impl HostPort for NativeCli {
             self.check_boot(context, incarnation.as_ref())?;
             raw
         } else {
-            self.run_unfenced(&args, &context.budget, limit)?
+            self.rpc_unfenced(rpc, &context.budget, limit)?
         };
         Ok(serde_json::from_str(&raw)
             .ok()
@@ -1735,8 +1942,12 @@ impl HostPort for NativeCli {
             match self.read_composer(&target.target, harness, context)? {
                 ComposerRead::Empty => return Ok(press > 0),
                 ComposerRead::Text(held) if held == text && press < WAKE_CLEAR_PRESSES => {
-                    self.composer_call(
-                        &["pane", "send-keys", target.target.as_str(), clear_key],
+                    let keys = [clear_key];
+                    self.composer_rpc(
+                        HostRpc::PaneSendKeys {
+                            target: target.target.as_str(),
+                            keys: &keys,
+                        },
                         context,
                     )?;
                 }
@@ -1776,8 +1987,11 @@ impl HostPort for NativeCli {
                 "composer restore changed saved text",
             ));
         }
-        self.composer_call(
-            &["pane", "send-text", target.target.as_str(), &restored],
+        self.composer_rpc(
+            HostRpc::PaneSendText {
+                target: target.target.as_str(),
+                text: &restored,
+            },
             context,
         )
         .map(|_| ())
@@ -1812,8 +2026,10 @@ impl HostPort for NativeCli {
             .deadline
             .0
             .saturating_sub(self.clock.monotonic_now().0);
-        let read = self.run_unfenced(
-            &["pane", "read", target.target.as_str()],
+        let read = self.rpc_unfenced(
+            HostRpc::PaneRead {
+                target: target.target.as_str(),
+            },
             budget,
             Duration::from_millis(left.min(PROMPT_RECHECK_MILLIS)),
         );
@@ -1866,8 +2082,11 @@ impl HostPort for NativeCli {
                 "insufficient submit key budget",
             ));
         }
-        let (_, witness) = self.run_witnessed(
-            &["agent", "send-keys", target.target.as_str(), "enter"],
+        let (_, witness) = self.rpc_witnessed(
+            HostRpc::AgentSendKey {
+                target: target.target.as_str(),
+                key: "enter",
+            },
             budget,
             Duration::from_millis(left.min(PROMPT_SUBMIT_MILLIS)),
         )?;
@@ -2093,8 +2312,10 @@ impl NativeCli {
     ) -> Result<crate::ports::PaneForeground, ApiError> {
         use crate::ports::ProcessInfo as _;
         self.check_context(context)?;
-        let raw = self.run_unfenced(
-            &["pane", "process-info", target.as_str()],
+        let raw = self.rpc_unfenced(
+            HostRpc::PaneProcessInfo {
+                target: target.as_str(),
+            },
             &context.budget,
             Duration::from_millis(750),
         )?;
@@ -2145,6 +2366,100 @@ impl NativeCli {
         blocks.insert(seat.clone(), (block, now));
     }
 
+    fn verify_cooperative_target_context(
+        &self,
+        target: &SafeWakeTarget,
+        context: &HostCallContext,
+        refuse: impl Fn(&str) -> ApiError,
+    ) -> Result<(), ApiError> {
+        if target.basis != WakeTargetBasis::CooperativeAgent {
+            return Err(refuse("native execution is unverified"));
+        }
+        if self.safe_prompt_capability() != CapabilityState::Supported {
+            return Err(refuse("no server incarnation witness on this platform"));
+        }
+        if context.expected_boot.as_ref() != Some(&target.host_boot)
+            || context.expected_epoch != Some(target.epoch)
+            || self.epoch() != target.epoch
+        {
+            return Err(refuse("host context changed"));
+        }
+        Ok(())
+    }
+
+    fn bound_harness(
+        &self,
+        target: &SafeWakeTarget,
+        refuse: impl Fn(&str) -> ApiError,
+    ) -> Result<Harness, ApiError> {
+        target
+            .bound_harness
+            .as_deref()
+            .and_then(|id| self.registry.agent(id).ok())
+            .map(Harness::Agent)
+            .ok_or_else(|| refuse("no bound harness for composer read"))
+    }
+
+    /// Shared preflight for native and queue wake admission: verifies target
+    /// context, budget, witnessed `agent.get`, server incarnation and epoch,
+    /// returning the `/result/agent` JSON object.
+    fn wake_admission_preflight(
+        &self,
+        target: &SafeWakeTarget,
+        context: &HostCallContext,
+        refuse_prefix: &str,
+    ) -> Result<serde_json::Value, ApiError> {
+        let refuse = |detail: &str| {
+            error(
+                ErrorCode::TargetUnsafe,
+                format!("{refuse_prefix}: {detail}"),
+            )
+        };
+        self.verify_cooperative_target_context(target, context, refuse)?;
+        let budget = &context.budget;
+        if budget.cancellation.is_cancelled() {
+            return Err(error(ErrorCode::Cancelled, "wake prompt cancelled"));
+        }
+        let left = budget
+            .deadline
+            .0
+            .saturating_sub(self.clock.monotonic_now().0);
+        if left <= 2 * MIN_PROMPT_MILLIS {
+            return Err(error(
+                ErrorCode::DeadlineExceeded,
+                "insufficient wake prompt budget",
+            ));
+        }
+        let recheck_limit = Duration::from_millis(
+            left.saturating_sub(MIN_PROMPT_MILLIS)
+                .min(PROMPT_RECHECK_MILLIS),
+        );
+        let (raw, witness) = match self.rpc_witnessed(
+            HostRpc::AgentGet {
+                target: target.target.as_str(),
+            },
+            budget,
+            recheck_limit,
+        ) {
+            Ok(response) => response,
+            Err(failure) => {
+                return Err(match failure.code {
+                    ErrorCode::Cancelled
+                    | ErrorCode::DeadlineExceeded
+                    | ErrorCode::HostUnavailable => failure,
+                    _ => refuse(&failure.detail),
+                });
+            }
+        };
+        if !self.same_incarnation(witness.as_ref(), target) || self.epoch() != target.epoch {
+            return Err(refuse("host server incarnation or epoch changed"));
+        }
+        serde_json::from_str::<serde_json::Value>(&raw)
+            .ok()
+            .and_then(|value| value.pointer("/result/agent").cloned())
+            .ok_or_else(|| refuse("unreadable agent recheck"))
+    }
+
     /// The final native wake recheck, shared by prompt and queue admission. It observes
     /// identity, idle status, composer and focus without sending or clearing input.
     fn idle_wake_gate(
@@ -2170,70 +2485,15 @@ impl NativeCli {
                 format!("wake prompt refused before submission: {detail}"),
             )
         };
-        if target.basis != WakeTargetBasis::CooperativeAgent {
-            return Err(refuse("native execution is unverified"));
-        }
-        if self.safe_prompt_capability() != CapabilityState::Supported {
-            return Err(refuse("no server incarnation witness on this platform"));
-        }
-        if context.expected_boot.as_ref() != Some(&target.host_boot)
-            || context.expected_epoch != Some(target.epoch)
-            || self.epoch() != target.epoch
-        {
-            return Err(refuse("host context changed"));
-        }
-        let budget = &context.budget;
-        let remaining = |this: &Self| {
-            budget
-                .deadline
-                .0
-                .saturating_sub(this.clock.monotonic_now().0)
-        };
-        if budget.cancellation.is_cancelled() {
-            return Err(error(ErrorCode::Cancelled, "wake prompt cancelled"));
-        }
-        let left = remaining(self);
-        if left <= 2 * MIN_PROMPT_MILLIS {
-            return Err(error(
-                ErrorCode::DeadlineExceeded,
-                "insufficient wake prompt budget",
-            ));
-        }
-        let recheck_limit = Duration::from_millis(
-            left.saturating_sub(MIN_PROMPT_MILLIS)
-                .min(PROMPT_RECHECK_MILLIS),
-        );
-        let (raw, witness) = match self.run_witnessed(
-            &["agent", "get", target.target.as_str()],
-            budget,
-            recheck_limit,
-        ) {
-            Ok(response) => response,
-            Err(failure) => {
-                return Err(match failure.code {
-                    ErrorCode::Cancelled
-                    | ErrorCode::DeadlineExceeded
-                    | ErrorCode::HostUnavailable => failure,
-                    _ => refuse(&failure.detail),
-                });
-            }
-        };
-        if !self.same_incarnation(witness.as_ref(), target) || self.epoch() != target.epoch {
-            return Err(refuse("host server incarnation or epoch changed"));
-        }
-        let agent = serde_json::from_str::<serde_json::Value>(&raw)
-            .ok()
-            .and_then(|value| value.pointer("/result/agent").cloned())
-            .ok_or_else(|| refuse("unreadable agent recheck"))?;
+        let agent = self.wake_admission_preflight(
+            target,
+            context,
+            "wake prompt refused before submission",
+        )?;
         if let Err(detail) = cooperative_wake_ready(&agent, target, self.registry) {
             return Err(refuse(&detail));
         }
-        let harness = target
-            .bound_harness
-            .as_deref()
-            .and_then(|id| self.registry.agent(id).ok())
-            .map(Harness::Agent)
-            .ok_or_else(|| refuse("no bound harness for composer read"))?;
+        let harness = self.bound_harness(target, refuse)?;
         let focused = agent
             .get("focused")
             .and_then(serde_json::Value::as_bool)
@@ -2258,7 +2518,7 @@ impl NativeCli {
             ));
         }
         self.note_wake_block(&target.seat, None);
-        if budget.cancellation.is_cancelled() {
+        if context.budget.cancellation.is_cancelled() {
             return Err(error(ErrorCode::Cancelled, "wake prompt cancelled"));
         }
         Ok(())
@@ -2282,58 +2542,8 @@ impl NativeCli {
                 format!("queue wake refused before arm: {detail}"),
             )
         };
-        if target.basis != WakeTargetBasis::CooperativeAgent {
-            return Err(refuse("native execution is unverified"));
-        }
-        if self.safe_prompt_capability() != CapabilityState::Supported {
-            return Err(refuse("no server incarnation witness on this platform"));
-        }
-        if context.expected_boot.as_ref() != Some(&target.host_boot)
-            || context.expected_epoch != Some(target.epoch)
-            || self.epoch() != target.epoch
-        {
-            return Err(refuse("host context changed"));
-        }
-        let budget = &context.budget;
-        if budget.cancellation.is_cancelled() {
-            return Err(error(ErrorCode::Cancelled, "wake prompt cancelled"));
-        }
-        let left = budget
-            .deadline
-            .0
-            .saturating_sub(self.clock.monotonic_now().0);
-        if left <= 2 * MIN_PROMPT_MILLIS {
-            return Err(error(
-                ErrorCode::DeadlineExceeded,
-                "insufficient wake prompt budget",
-            ));
-        }
-        let recheck_limit = Duration::from_millis(
-            left.saturating_sub(MIN_PROMPT_MILLIS)
-                .min(PROMPT_RECHECK_MILLIS),
-        );
-        let (raw, witness) = match self.run_witnessed(
-            &["agent", "get", target.target.as_str()],
-            budget,
-            recheck_limit,
-        ) {
-            Ok(response) => response,
-            Err(failure) => {
-                return Err(match failure.code {
-                    ErrorCode::Cancelled
-                    | ErrorCode::DeadlineExceeded
-                    | ErrorCode::HostUnavailable => failure,
-                    _ => refuse(&failure.detail),
-                });
-            }
-        };
-        if !self.same_incarnation(witness.as_ref(), target) || self.epoch() != target.epoch {
-            return Err(refuse("host server incarnation or epoch changed"));
-        }
-        let agent = serde_json::from_str::<serde_json::Value>(&raw)
-            .ok()
-            .and_then(|value| value.pointer("/result/agent").cloned())
-            .ok_or_else(|| refuse("unreadable agent recheck"))?;
+        let agent =
+            self.wake_admission_preflight(target, context, "queue wake refused before arm")?;
         cooperative_wake_identity(&agent, target, self.registry)
             .map_err(|detail| refuse(&detail))?;
         let status = agent
@@ -2349,12 +2559,7 @@ impl NativeCli {
         if !admitted {
             return Err(refuse(&not_awaiting_input(status)));
         }
-        let harness = target
-            .bound_harness
-            .as_deref()
-            .and_then(|id| self.registry.agent(id).ok())
-            .map(Harness::Agent)
-            .ok_or_else(|| refuse("no bound harness for composer read"))?;
+        let harness = self.bound_harness(target, refuse)?;
         // A draft never blocks the queue (it types nothing into, and submits nothing from, the
         // composer); typed text the harness does not recognize as its own composer's draft (a
         // picker row, an overlay) still refuses, as does an unreadable screen (ht-162h).
@@ -2372,7 +2577,7 @@ impl NativeCli {
         }
         self.check_epoch(target.epoch)?;
         self.check_context(context)?;
-        if budget.cancellation.is_cancelled() {
+        if context.budget.cancellation.is_cancelled() {
             return Err(error(ErrorCode::Cancelled, "wake prompt cancelled"));
         }
         Ok(())
@@ -2420,8 +2625,11 @@ impl NativeCli {
         }
         // A slow owed check must end in a pre-send refusal, never an ambiguous submission.
         let limit = self.wake_submit_limit(context)?;
-        let (raw, witness) = match self.run_witnessed(
-            &["agent", "prompt", target.target.as_str(), text],
+        let (raw, witness) = match self.rpc_witnessed(
+            HostRpc::AgentPrompt {
+                target: target.target.as_str(),
+                text,
+            },
             budget,
             limit,
         ) {
@@ -2653,8 +2861,12 @@ impl NativeCli {
         }
         let limit = composer_limit(self, context)?;
         let started = Instant::now();
-        let raw = self.run_unfenced(
-            &["agent", "read", target.as_str(), "--source", "detection"],
+        let raw = self.rpc_unfenced(
+            HostRpc::AgentRead {
+                target: target.as_str(),
+                source: "detection",
+                format: None,
+            },
             &context.budget,
             limit,
         )?;
@@ -2691,16 +2903,12 @@ impl NativeCli {
     ) -> Result<Option<Vec<crate::harness::sgr::StyledLine>>, ApiError> {
         let limit = composer_limit(self, context)?;
         let started = Instant::now();
-        let raw = match self.run_unfenced(
-            &[
-                "agent",
-                "read",
-                target.as_str(),
-                "--source",
-                "recent",
-                "--format",
-                "ansi",
-            ],
+        let raw = match self.rpc_unfenced(
+            HostRpc::AgentRead {
+                target: target.as_str(),
+                source: "recent",
+                format: Some("ansi"),
+            },
             &context.budget,
             limit,
         ) {
@@ -2745,11 +2953,15 @@ impl NativeCli {
                 "composer clear key unsupported".into(),
             ));
         }
+        let keys = [clear_key];
         let attempts = text.lines().count() + COMPOSER_CLEAR_SLACK;
         for _ in 0..attempts {
             let cleared = self
-                .composer_call(
-                    &["pane", "send-keys", target.target.as_str(), clear_key],
+                .composer_rpc(
+                    HostRpc::PaneSendKeys {
+                        target: target.target.as_str(),
+                        keys: &keys,
+                    },
                     context,
                 )
                 .and_then(|_| self.read_composer(&target.target, harness, context));
@@ -2782,9 +2994,13 @@ impl NativeCli {
 
     /// A composer key or text send, fenced like a prompt: a timeout or a
     /// stale host invalidates the connection epoch.
-    fn composer_call(&self, args: &[&str], context: &HostCallContext) -> Result<String, ApiError> {
+    fn composer_rpc(
+        &self,
+        rpc: HostRpc<'_>,
+        context: &HostCallContext,
+    ) -> Result<String, ApiError> {
         let limit = composer_limit(self, context)?;
-        self.run(args, &context.budget, limit)
+        self.rpc_fenced(rpc, &context.budget, limit)
     }
 
     /// The identity fence of a composer stash or restore, as a prompt's: the
@@ -2801,19 +3017,7 @@ impl NativeCli {
                 format!("{what} refused before any input: {detail}"),
             )
         };
-        if target.basis != WakeTargetBasis::CooperativeAgent {
-            return Err(refuse("native execution is unverified"));
-        }
-        if self.safe_prompt_capability() != CapabilityState::Supported {
-            return Err(refuse("no server incarnation witness on this platform"));
-        }
-        if context.expected_boot.as_ref() != Some(&target.host_boot)
-            || context.expected_epoch != Some(target.epoch)
-            || self.epoch() != target.epoch
-        {
-            return Err(refuse("host context changed"));
-        }
-        Ok(())
+        self.verify_cooperative_target_context(target, context, refuse)
     }
 
     fn same_incarnation(
@@ -3380,8 +3584,10 @@ pub(crate) mod tests {
         ) {
             let (_, witness) = self
                 .cli
-                .run_witnessed(
-                    &["pane", "get", request.target.as_str()],
+                .rpc_witnessed(
+                    HostRpc::PaneGet {
+                        target: request.target.as_str(),
+                    },
                     &context.budget,
                     Duration::from_millis(750),
                 )

@@ -199,10 +199,7 @@ impl Fixture {
         argv.extend(args.iter().copied().filter(|arg| *arg != "human"));
         run_cooperative(
             parse_argv_exact_seats(argv)?,
-            journal,
-            &self.contexts,
-            None,
-            Role::TopLevel,
+            &herdr_threads::cli::CooperativeContext::top_level(journal, &self.contexts),
             &self.client,
             &SlowMonotonicClock::new(),
             writer,
@@ -1378,13 +1375,10 @@ fn changed_retry_namespace_refuses_before_any_client_call() {
     assert!(
         run_cooperative(
             parsed,
-            &f.journal,
-            &f.contexts,
-            None,
-            Role::TopLevel,
+            &herdr_threads::cli::CooperativeContext::top_level(&f.journal, &f.contexts),
             &f.client,
             &SlowMonotonicClock::new(),
-            &mut vec![]
+            &mut vec![],
         )
         .is_err()
     );

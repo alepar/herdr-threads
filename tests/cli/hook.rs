@@ -1640,26 +1640,14 @@ fn compact_restates_the_fixed_section_and_hermes_keeps_it_every_turn() {
         &tool,
         &hermes,
         false,
-        text.as_bytes(),
-        &[],
-        None,
-        None,
-        None,
-        None,
-        None,
+        &ContextPayload::text_only(text.as_bytes()),
     );
     assert!(every_turn.starts_with(&instruction), "{every_turn}");
     let once = compose_context(
         &tool,
         &OutputPolicy::default(),
         false,
-        text.as_bytes(),
-        &[],
-        None,
-        None,
-        None,
-        None,
-        None,
+        &ContextPayload::text_only(text.as_bytes()),
     );
     assert!(!once.contains(instruction.trim_end()), "{once}");
     assert!(once.starts_with(PEER_DATA_NOTICE), "{once}");
@@ -3968,15 +3956,19 @@ mod continuity_gate {
             let pane = Pane::new();
             let daemon = Daemon::new(vec![reattached("saved", 2)]).keyed();
             assert!(watch_continuity(
-                &pane.context,
-                &pane.paths,
-                &daemon,
-                pane.instance,
-                &pane.target,
-                WireHarness::Claude,
-                "S-1",
-                clock(),
-                env,
+                WatchContinuityTarget {
+                    context: &pane.context,
+                    paths: &pane.paths,
+                    client: &daemon,
+                    instance: pane.instance,
+                    target: &pane.target,
+                    clock: clock(),
+                },
+                WatchContinuityClaim {
+                    harness: WireHarness::Claude,
+                    session: "S-1",
+                    caller: env,
+                },
             ));
             let requests = daemon.continuity_requests();
             assert_eq!(requests.len(), 1, "{expected:?}");
@@ -5898,13 +5890,15 @@ fn concise_native_context_explains_verified_recipient_routing() {
         );
         let encoded = encode_native_for_routing(
             &event(CLAUDE_START),
-            instruction.as_bytes(),
-            &fallback,
-            None,
-            Some(&actions),
-            None,
-            None,
-            routing.as_ref(),
+            &ContextPayload {
+                text: instruction.as_bytes(),
+                fallback: &fallback,
+                summary: None,
+                actions: Some(&actions),
+                overview: None,
+                recovery: None,
+                command_routing: routing.as_ref(),
+            },
         );
         let value: serde_json::Value = serde_json::from_slice(&encoded).unwrap();
         let context = additional_context(&encoded);
@@ -6069,13 +6063,15 @@ fn two_installed_state_targets_share_endpoint_but_have_distinct_command_routing_
         let routing = CommandRouting::from_context(id, &target);
         let encoded = encode_native_for_routing(
             &event(CLAUDE_START),
-            instruction.as_bytes(),
-            &fallback,
-            None,
-            Some(&actions),
-            None,
-            None,
-            routing.as_ref(),
+            &ContextPayload {
+                text: instruction.as_bytes(),
+                fallback: &fallback,
+                summary: None,
+                actions: Some(&actions),
+                overview: None,
+                recovery: None,
+                command_routing: routing.as_ref(),
+            },
         );
         let text = additional_context(&encoded);
         let record = text
@@ -6129,13 +6125,15 @@ fn two_installed_state_targets_share_endpoint_but_have_distinct_command_routing_
     .concat();
     let matching = additional_context(&encode_native_for_routing(
         &event(CLAUDE_START),
-        instruction.as_bytes(),
-        &fallback_b,
-        None,
-        Some(&actions_b),
-        None,
-        None,
-        Some(&b_routing),
+        &ContextPayload {
+            text: instruction.as_bytes(),
+            fallback: &fallback_b,
+            summary: None,
+            actions: Some(&actions_b),
+            overview: None,
+            recovery: None,
+            command_routing: Some(&b_routing),
+        },
     ));
     let record = matching
         .lines()
@@ -6196,13 +6194,15 @@ fn unresolved_or_oversized_routing_metadata_never_claims_a_matching_group() {
     for routing in [None, Some(&long)] {
         let bytes = encode_native_for_routing(
             &event(CLAUDE_START),
-            instruction.as_bytes(),
-            &fallback,
-            None,
-            Some(&actions),
-            None,
-            None,
-            routing,
+            &ContextPayload {
+                text: instruction.as_bytes(),
+                fallback: &fallback,
+                summary: None,
+                actions: Some(&actions),
+                overview: None,
+                recovery: None,
+                command_routing: routing,
+            },
         );
         let context = additional_context(&bytes);
         assert!(context.len() <= MAX_CONTEXT);
@@ -6263,13 +6263,15 @@ fn routing_metadata_yields_to_escaped_main_thread_commands() {
             let encode = |routing| {
                 additional_context(&encode_native_for_routing(
                     &ev,
-                    offer.as_bytes(),
-                    &prefix,
-                    Some(&digest.summary()),
-                    Some(&actions),
-                    Some(&overview),
-                    None,
-                    routing,
+                    &ContextPayload {
+                        text: offer.as_bytes(),
+                        fallback: &prefix,
+                        summary: Some(&digest.summary()),
+                        actions: Some(&actions),
+                        overview: Some(&overview),
+                        recovery: None,
+                        command_routing: routing,
+                    },
                 ))
             };
             let baseline = encode(None);
@@ -6513,13 +6515,15 @@ mod mod_channel_live {
     fn stdout(event: &LifecycleEvent, done: &CheckedIn) -> String {
         let bytes = encode_native_for_routing(
             event,
-            &done.text,
-            &done.fallback,
-            done.summary.as_deref(),
-            done.actions.as_ref(),
-            done.overview.as_ref(),
-            done.recovery.as_ref(),
-            done.command_routing.as_ref(),
+            &ContextPayload {
+                text: &done.text,
+                fallback: &done.fallback,
+                summary: done.summary.as_deref(),
+                actions: done.actions.as_ref(),
+                overview: done.overview.as_ref(),
+                recovery: done.recovery.as_ref(),
+                command_routing: done.command_routing.as_ref(),
+            },
         );
         if bytes.is_empty() {
             String::new()
@@ -7319,13 +7323,10 @@ fn hermes_codec_keeps_canonical_routing_and_immutable_prepared_kind() {
         &event,
         &registration.output_policy(),
         decoded.metadata.skill_pointer,
-        standing.as_bytes(),
-        &[],
-        None,
-        None,
-        None,
-        None,
-        Some(&routing),
+        &ContextPayload {
+            command_routing: Some(&routing),
+            ..ContextPayload::text_only(standing.as_bytes())
+        },
     );
     let (bytes, consumes, diagnostic) = encode_prepared_result(
         registration,
@@ -7813,15 +7814,18 @@ mod enum_callback {
         let registration = registry
             .by_id(registry.agent("synthetic_fourth").unwrap())
             .unwrap();
+        let env = herdr();
+        let test_clock = Arc::new(SystemClock::new()) as Arc<dyn Clock>;
         let outcome = run_hook_registered(
             registration,
-            &args,
-            &InstalledHarness::Claude("unrelated-invalid-runtime".into()),
             &payload(),
-            &herdr(),
-            Instant::now() + LIFECYCLE_BUDGET,
-            Arc::new(SystemClock::new()),
-            None,
+            HookCall {
+                args: &args,
+                env: &env,
+                deadline: Instant::now() + LIFECYCLE_BUDGET,
+                clock: &test_clock,
+                ensure_executable: None,
+            },
         );
         assert_eq!(
             outcome.diagnostic,
@@ -7913,15 +7917,17 @@ mod enum_callback {
                     registration.decode(&handle, &input).unwrap().runtime,
                     RuntimeAttribution::Unavailable { .. }
                 ));
+                let env = herdr();
                 let replay = run_hook_registered(
                     registration,
-                    &args,
-                    &InstalledHarness::Claude("unrelated-invalid-runtime".into()),
                     &payload(),
-                    &herdr(),
-                    started + TOOL_BUDGET,
-                    Arc::clone(&environment.clock),
-                    None,
+                    HookCall {
+                        args: &args,
+                        env: &env,
+                        deadline: started + TOOL_BUDGET,
+                        clock: &environment.clock,
+                        ensure_executable: None,
+                    },
                 );
                 assert_eq!(replay.diagnostic, None);
                 assert!(!replay.stdout.is_empty());
@@ -7931,21 +7937,24 @@ mod enum_callback {
             |_| {},
         );
         assert!(journal.current().unwrap().is_none());
+        let outside_env = HookEnv {
+            herdr_env: true,
+            pane: None,
+            ambiguous: None,
+            named: None,
+            caller: Default::default(),
+        };
+        let outside_clock = clock();
         let outside = run_hook_registered(
             registration,
-            &args,
-            &claude(),
             &payload(),
-            &HookEnv {
-                herdr_env: true,
-                pane: None,
-                ambiguous: None,
-                named: None,
-                caller: Default::default(),
+            HookCall {
+                args: &args,
+                env: &outside_env,
+                deadline: Instant::now() + TOOL_BUDGET,
+                clock: &outside_clock,
+                ensure_executable: None,
             },
-            Instant::now() + TOOL_BUDGET,
-            clock(),
-            None,
         );
         assert!(outside.stdout.is_empty());
         assert!(outside.attention.is_none());
@@ -9021,22 +9030,23 @@ mod registered_resume {
             let mut a = args(&self.root);
             a.harness = OccupantHarness::Agent(builtins().agent(r.metadata().id).unwrap()).into();
             a.event = i.registered_event.clone();
-            let clock = fixture_clock();
+            let clock: Arc<dyn Clock> = fixture_clock();
             let outcome = run_hook_registered(
                 r,
-                &a,
-                &claude(),
                 &i.bytes,
-                env,
-                // The fixture service is a spawned child; on a loaded machine
-                // it can miss the 5 s production lifecycle budget and the
-                // hook (correctly) reports UnknownOutcome. These tests assert
-                // eligibility and replay, not that budget, so the fixture
-                // grants four times it. Every bound is measured on the
-                // fixture clock (see `FixtureClock`).
-                clock.instant_now() + LIFECYCLE_BUDGET * 4,
-                clock,
-                None,
+                HookCall {
+                    args: &a,
+                    env,
+                    // The fixture service is a spawned child; on a loaded machine
+                    // it can miss the 5 s production lifecycle budget and the
+                    // hook (correctly) reports UnknownOutcome. These tests assert
+                    // eligibility and replay, not that budget, so the fixture
+                    // grants four times it. Every bound is measured on the
+                    // fixture clock (see `FixtureClock`).
+                    deadline: clock.instant_now() + LIFECYCLE_BUDGET * 4,
+                    clock: &clock,
+                    ensure_executable: None,
+                },
             );
             *self.service.seen.lock().unwrap() =
                 read_fixture_json(&self.root.join("transcript.json"), 1024 * 1024).unwrap();
@@ -10155,15 +10165,19 @@ mod registered_resume {
         let f = Fixture::new(false);
         let mut a = args(&f.root);
         a.harness = OccupantHarness::Agent(d.harness).into();
+        let env = herdr();
+        let test_clock: Arc<dyn Clock> = Arc::new(SystemClock::new());
         let outcome = run_admitted_hook(
-            &a,
             r,
             &h,
             &d,
-            &herdr(),
-            Instant::now() + LIFECYCLE_BUDGET,
-            Arc::new(SystemClock::new()),
-            None,
+            HookCall {
+                args: &a,
+                env: &env,
+                deadline: Instant::now() + LIFECYCLE_BUDGET,
+                clock: &test_clock,
+                ensure_executable: None,
+            },
         );
         assert!(f.service.requests().is_empty());
         assert!(f.saved().is_none());
@@ -10766,21 +10780,24 @@ mod registered_resume {
                 let mut a = args(&f.root);
                 a.harness = OccupantHarness::Agent(builtins().agent("hermes").unwrap()).into();
                 a.event = reset.registered_event.clone();
+                let env = HookEnv {
+                    herdr_env: true,
+                    pane: Some("w9:p2".into()),
+                    ambiguous: None,
+                    named: None,
+                    caller: Default::default(),
+                };
+                let test_clock: Arc<dyn Clock> = Arc::new(SystemClock::new());
                 let outcome = run_hook_registered(
                     r,
-                    &a,
-                    &claude(),
                     &reset.bytes,
-                    &HookEnv {
-                        herdr_env: true,
-                        pane: Some("w9:p2".into()),
-                        ambiguous: None,
-                        named: None,
-                        caller: Default::default(),
+                    HookCall {
+                        args: &a,
+                        env: &env,
+                        deadline: Instant::now() + LIFECYCLE_BUDGET,
+                        clock: &test_clock,
+                        ensure_executable: None,
                     },
-                    Instant::now() + LIFECYCLE_BUDGET,
-                    Arc::new(SystemClock::new()),
-                    None,
                 );
                 assert!(outcome.attention.is_none());
             } else {
@@ -12156,15 +12173,19 @@ fn watch_continuity_sends_nothing_to_an_older_daemon() {
     let client = Legacy(std::sync::Mutex::new(Vec::new()));
     let clock = clock();
     assert!(!watch_continuity(
-        &context,
-        &paths,
-        &client,
-        crate::node::NodeUuid::from_bytes([7; 16]),
-        &HostTargetId::new("w1:p1"),
-        crate::protocol::authority::Harness::Claude,
-        "sess-1",
-        clock,
-        Default::default(),
+        WatchContinuityTarget {
+            context: &context,
+            paths: &paths,
+            client: &client,
+            instance: crate::node::NodeUuid::from_bytes([7; 16]),
+            target: &HostTargetId::new("w1:p1"),
+            clock,
+        },
+        WatchContinuityClaim {
+            harness: crate::protocol::authority::Harness::Claude,
+            session: "sess-1",
+            caller: Default::default(),
+        },
     ));
     let sent = client.0.lock().unwrap();
     assert!(
@@ -12611,15 +12632,18 @@ mod two_family_guard {
         args: &HookArgs,
         payload: &[u8],
     ) -> HookOutcome {
+        let env = ambiguous_env();
+        let test_clock: Arc<dyn Clock> = Arc::new(SystemClock::new());
         run_hook_registered(
             registration,
-            args,
-            &InstalledHarness::Claude("unused".into()),
             payload,
-            &ambiguous_env(),
-            Instant::now() + LIFECYCLE_BUDGET,
-            Arc::new(SystemClock::new()),
-            None,
+            HookCall {
+                args,
+                env: &env,
+                deadline: Instant::now() + LIFECYCLE_BUDGET,
+                clock: &test_clock,
+                ensure_executable: None,
+            },
         )
     }
 
@@ -12966,17 +12990,24 @@ mod terminal_turn_edge {
             native_capability: true,
         };
         let mut target = HostTargetId::new("t3");
+        let event = decoded();
+        let test_clock = clock();
         report_turn_edge_on(
-            &daemon,
-            &runtime,
-            crate::node::NodeUuid::from_bytes([7; 16]),
-            &mut target,
-            &args,
-            &decoded(),
+            &mut TurnEdgeTarget {
+                client: &daemon,
+                runtime: &runtime,
+                instance: crate::node::NodeUuid::from_bytes([7; 16]),
+                target: &mut target,
+            },
+            HookCall {
+                args: &args,
+                env: &swapped,
+                deadline: Instant::now() + Duration::from_secs(5),
+                clock: &test_clock,
+                ensure_executable: None,
+            },
+            &event,
             TurnEdge::Idle,
-            &swapped,
-            Instant::now() + Duration::from_secs(5),
-            &clock(),
         )
         .unwrap_or_else(|_| panic!("the terminal's turn is reported"));
         let reports = daemon.reports.lock().unwrap();
@@ -12989,16 +13020,21 @@ mod terminal_turn_edge {
         // The original env, as the hook used to report with, finds no seat for the pane.
         let mut pane_target = HostTargetId::new("w1:p1");
         let stale = report_turn_edge_on(
-            &daemon,
-            &runtime,
-            crate::node::NodeUuid::from_bytes([7; 16]),
-            &mut pane_target,
-            &args,
-            &decoded(),
+            &mut TurnEdgeTarget {
+                client: &daemon,
+                runtime: &runtime,
+                instance: crate::node::NodeUuid::from_bytes([7; 16]),
+                target: &mut pane_target,
+            },
+            HookCall {
+                args: &args,
+                env: &original,
+                deadline: Instant::now() + Duration::from_secs(5),
+                clock: &test_clock,
+                ensure_executable: None,
+            },
+            &event,
             TurnEdge::Idle,
-            &original,
-            Instant::now() + Duration::from_secs(5),
-            &clock(),
         );
         assert!(stale.is_err(), "the Herdr pane has no seat on that core");
         assert_eq!(daemon.reports.lock().unwrap().len(), 1);
@@ -13061,17 +13097,24 @@ mod terminal_turn_edge {
             let mut event = decoded();
             event.metadata.native_turn_id =
                 Some(crate::protocol::ids::NativeTurnId::new("native-id"));
+            let mut t3 = HostTargetId::new("t3");
+            let test_clock = clock();
             report_turn_edge_on(
-                &daemon,
-                &runtime,
-                crate::node::NodeUuid::from_bytes([7; 16]),
-                &mut HostTargetId::new("t3"),
-                &args,
+                &mut TurnEdgeTarget {
+                    client: &daemon,
+                    runtime: &runtime,
+                    instance: crate::node::NodeUuid::from_bytes([7; 16]),
+                    target: &mut t3,
+                },
+                HookCall {
+                    args: &args,
+                    env: &env,
+                    deadline: Instant::now() + Duration::from_secs(5),
+                    clock: &test_clock,
+                    ensure_executable: None,
+                },
                 &event,
                 TurnEdge::Busy,
-                &env,
-                Instant::now() + Duration::from_secs(5),
-                &clock(),
             )
             .unwrap_or_else(|_| panic!("native turn report"));
             let reports = daemon.reports.lock().unwrap();

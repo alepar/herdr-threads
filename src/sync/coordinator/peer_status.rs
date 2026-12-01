@@ -83,16 +83,16 @@ impl Actor {
     /// holds of our active log against its head, and what we hold of the
     /// peer's active log against the head it advertises.
     pub(super) fn link_positions(&self, entry: &LinkEntry) -> (Position, Position) {
-        if entry.mode != LinkMode::Active || !entry.vector_known {
+        let Some(active) = entry.active().filter(|a| a.vector_known) else {
             return (None, None);
-        }
+        };
         let tx = self.own_head().map(|(log, head)| Direction {
             log,
-            held: entry.peer_vector.0.get(&log).map_or(0, |h| h.counter),
+            held: active.peer_vector.0.get(&log).map_or(0, |h| h.counter),
             head,
         });
         let peer = entry.handle.peer().node;
-        let rx = entry
+        let rx = active
             .peer_vector
             .0
             .iter()
@@ -114,9 +114,10 @@ impl Actor {
         let ids: Vec<u64> = self.links.keys().copied().collect();
         for id in ids {
             let (tx, rx) = self.link_positions(&self.links[&id]);
-            let entry = self.links.get_mut(&id).expect("listed above");
-            step(tx, &mut entry.tx_mark, &mut entry.tx_progress_at, now);
-            step(rx, &mut entry.rx_mark, &mut entry.rx_progress_at, now);
+            if let Some(active) = self.links.get_mut(&id).and_then(LinkEntry::active_mut) {
+                step(tx, &mut active.tx_mark, &mut active.tx_progress_at, now);
+                step(rx, &mut active.rx_mark, &mut active.rx_progress_at, now);
+            }
         }
 
         fn step(
@@ -150,9 +151,9 @@ impl Actor {
         rx: Position,
         now: MonoInstant,
     ) -> Stall {
-        if entry.mode != LinkMode::Active || entry.closing || !entry.ranked {
+        let Some(active) = entry.active() else {
             return Stall::default();
-        }
+        };
         let over = |at: MonoInstant, limit: u64| now.0.saturating_sub(at.0) > limit;
         // Stalled only while the held counter of the same log is still the
         // one the last tick recorded: progress (or a catch-up) since that
@@ -163,8 +164,8 @@ impl Actor {
         };
         Stall {
             app: over(entry.app_rx, self.timings.app_silent_after_ms),
-            tx: stuck(tx, entry.tx_mark, entry.tx_progress_at),
-            rx: stuck(rx, entry.rx_mark, entry.rx_progress_at),
+            tx: stuck(tx, active.tx_mark, active.tx_progress_at),
+            rx: stuck(rx, active.rx_mark, active.rx_progress_at),
         }
     }
 
@@ -201,7 +202,7 @@ impl Actor {
             let entries: Vec<&LinkEntry> = ids.iter().filter_map(|id| self.links.get(id)).collect();
             let Some(entry) = entries
                 .iter()
-                .find(|l| l.mode == LinkMode::Active && !l.closing)
+                .find(|l| l.is_active())
                 .or_else(|| entries.first())
             else {
                 continue;

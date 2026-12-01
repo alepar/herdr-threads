@@ -1,7 +1,7 @@
 use herdr_threads::{
     app::SystemClock,
     cli::{commands::parse_argv, journal::Journal, output::PresentationGuard, run_cooperative},
-    harness::context::{ContextJournal, Role},
+    harness::context::ContextJournal,
     ports::LocalClient,
     protocol::{
         capabilities::MESSAGE_DELIVERY_MODES,
@@ -184,10 +184,7 @@ fn execute<C: LocalClient>(
     let mut out = vec![];
     run_cooperative(
         parsed,
-        &journal,
-        &contexts,
-        None,
-        Role::TopLevel,
+        &herdr_threads::cli::CooperativeContext::top_level(&journal, &contexts),
         client,
         &SystemClock::new(),
         &mut out,

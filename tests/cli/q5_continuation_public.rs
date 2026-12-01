@@ -270,10 +270,7 @@ fn execute_owned(argv: &[String], client: &impl LocalClient) -> (Result<(), RunE
     let mut out = Vec::new();
     let result = run_cooperative(
         parsed,
-        &journal,
-        &contexts,
-        None,
-        Role::TopLevel,
+        &herdr_threads::cli::CooperativeContext::top_level(&journal, &contexts),
         client,
         &SystemClock::new(),
         &mut out,

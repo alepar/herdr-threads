@@ -437,15 +437,19 @@ where
             Some(seat) => seat.clone(),
             None => {
                 let seat = super::allocate_recipient_seat(
-                    context,
-                    paths,
-                    instance,
-                    client,
-                    clock.as_ref(),
-                    &parsed.herdr_output(),
-                    parsed.caller_site.as_ref(),
-                    entry.pane.clone(),
-                    entry.host.clone(),
+                    &super::RecipientNode {
+                        context,
+                        paths,
+                        instance,
+                        client,
+                        clock: clock.as_ref(),
+                    },
+                    super::RecipientAllocation {
+                        output: &parsed.herdr_output(),
+                        site: parsed.caller_site.as_ref(),
+                        target: entry.pane.clone(),
+                        host: entry.host.clone(),
+                    },
                 )?;
                 allocated.insert(key, seat.clone());
                 seat

@@ -968,15 +968,20 @@ fn interrupted_saved_inspection_refuses_after_original_normal_retry_unknown_crea
         id: &'a BootstrapIdentity,
         calls: AtomicUsize,
     }
-    impl CreateTabPort for Unknown<'_> {
-        fn create_tab(&self, request: &CreateTabRequest, _: &HostCallContext) -> CreateTabOutcome {
+    impl CreateTargetPort for Unknown<'_> {
+        fn create_target(
+            &self,
+            request: &CreateTargetRequest,
+            _: &HostCallContext,
+        ) -> CreateTargetOutcome {
+            let request = request.as_tab_request().unwrap();
             assert_eq!(request.workspace, self.id.payload.workspace);
             assert_eq!(request.cwd, self.id.payload.cwd);
             assert_eq!(request.label, self.id.payload.label);
             assert_eq!(request.focus, self.id.payload.focus);
             assert_eq!(request.env, self.id.payload.env);
             self.calls.fetch_add(1, Ordering::Relaxed);
-            CreateTabOutcome::OutcomeUnknown(ApiError::new(
+            CreateTargetOutcome::OutcomeUnknown(ApiError::new(
                 ErrorCode::HostUnavailable,
                 "typed native unknown",
             ))

@@ -271,10 +271,12 @@ pub(crate) fn run_me_init<W: Write>(
     let mut sink: &mut dyn Write = if human { &mut buffered } else { writer };
     run_selected(
         parsed,
-        &selection,
-        paths,
-        instance,
-        &host,
+        &super::SelectedTarget {
+            selection: &selection,
+            paths,
+            instance,
+            host: &host,
+        },
         &client,
         clock.as_ref(),
         &mut sink,

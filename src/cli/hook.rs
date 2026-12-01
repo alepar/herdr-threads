@@ -635,6 +635,30 @@ impl CommandRouting {
 /// On the native SessionStart event only, the one-line skill pointer
 /// (`skill::HOOK_SKILL_HINT`) follows the instruction whenever the result
 /// still fits; it gives way first.
+pub(crate) struct ContextPayload<'a> {
+    pub text: &'a [u8],
+    pub fallback: &'a [String],
+    pub summary: Option<&'a str>,
+    pub actions: Option<&'a NextActions>,
+    pub overview: Option<&'a OverviewRows>,
+    pub recovery: Option<&'a RecoveryRows>,
+    pub command_routing: Option<&'a CommandRouting>,
+}
+
+impl<'a> ContextPayload<'a> {
+    pub(crate) fn text_only(text: &'a [u8]) -> Self {
+        Self {
+            text,
+            fallback: &[],
+            summary: None,
+            actions: None,
+            overview: None,
+            recovery: None,
+            command_routing: None,
+        }
+    }
+}
+
 pub fn encode_native(
     event: &LifecycleEvent,
     text: &[u8],
@@ -645,20 +669,22 @@ pub fn encode_native(
     recovery: Option<&RecoveryRows>,
 ) -> Vec<u8> {
     encode_native_for_routing(
-        event, text, fallback, summary, actions, overview, recovery, None,
+        event,
+        &ContextPayload {
+            text,
+            fallback,
+            summary,
+            actions,
+            overview,
+            recovery,
+            command_routing: None,
+        },
     )
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn encode_native_for_routing(
     event: &LifecycleEvent,
-    text: &[u8],
-    fallback: &[String],
-    summary: Option<&str>,
-    actions: Option<&NextActions>,
-    overview: Option<&OverviewRows>,
-    recovery: Option<&RecoveryRows>,
-    command_routing: Option<&CommandRouting>,
+    payload: &ContextPayload<'_>,
 ) -> Vec<u8> {
     let Ok(registration) = registration_for(event.harness) else {
         return vec![];
@@ -668,13 +694,7 @@ pub(crate) fn encode_native_for_routing(
         event,
         &registration.output_policy(),
         decoded.metadata.skill_pointer,
-        text,
-        fallback,
-        summary,
-        actions,
-        overview,
-        recovery,
-        command_routing,
+        payload,
     );
     output_bytes(crate::harness::adapter::encode_context(
         &decoded,
@@ -683,23 +703,24 @@ pub(crate) fn encode_native_for_routing(
     .0
 }
 
-#[allow(clippy::too_many_arguments)]
 fn compose_context(
     event: &LifecycleEvent,
     policy: &OutputPolicy,
     skill_pointer: bool,
-    text: &[u8],
-    fallback: &[String],
-    summary: Option<&str>,
-    actions: Option<&NextActions>,
-    overview: Option<&OverviewRows>,
-    recovery: Option<&RecoveryRows>,
-    command_routing: Option<&CommandRouting>,
+    payload: &ContextPayload<'_>,
 ) -> String {
-    compose_context_limited(
-        event,
-        policy,
-        skill_pointer,
+    compose_context_limited(event, policy, skill_pointer, payload, MAX_CONTEXT, false)
+}
+
+fn compose_context_limited(
+    event: &LifecycleEvent,
+    policy: &OutputPolicy,
+    skill_pointer: bool,
+    payload: &ContextPayload<'_>,
+    context_budget: usize,
+    continuation_managed: bool,
+) -> String {
+    let ContextPayload {
         text,
         fallback,
         summary,
@@ -707,26 +728,7 @@ fn compose_context(
         overview,
         recovery,
         command_routing,
-        MAX_CONTEXT,
-        false,
-    )
-}
-
-#[allow(clippy::too_many_arguments)]
-fn compose_context_limited(
-    event: &LifecycleEvent,
-    policy: &OutputPolicy,
-    skill_pointer: bool,
-    text: &[u8],
-    fallback: &[String],
-    summary: Option<&str>,
-    actions: Option<&NextActions>,
-    overview: Option<&OverviewRows>,
-    recovery: Option<&RecoveryRows>,
-    command_routing: Option<&CommandRouting>,
-    context_budget: usize,
-    continuation_managed: bool,
-) -> String {
+    } = *payload;
     let (text, summary, actions, overview, recovery) = if policy.channel_owned_delivery {
         (&[][..], None, None, None, None)
     } else {
@@ -1992,20 +1994,32 @@ fn enrollment_key(
     }
 }
 
+/// Shared per-invocation inputs for running an admitted or registered hook.
+#[derive(Clone, Copy)]
+pub struct HookCall<'a> {
+    pub args: &'a HookArgs,
+    pub env: &'a HookEnv,
+    pub deadline: Instant,
+    pub clock: &'a Arc<dyn Clock>,
+    pub ensure_executable: Option<&'a Path>,
+}
+
 /// Composition over the existing daemon/client/bridge APIs. Returns bridge text.
-#[allow(clippy::too_many_arguments)]
 fn check_in(
-    args: &HookArgs,
+    call_env: HookCall<'_>,
     event: &LifecycleEvent,
     turn: Option<&crate::harness::context::QualifiedTurn>,
     enroll: Enroll,
     turn_end: bool,
-    env: &HookEnv,
-    deadline: Instant,
     current_deadline: CurrentDeadline,
-    clock: Arc<dyn Clock>,
-    ensure_executable: Option<&Path>,
 ) -> Result<CheckedIn, Failure> {
+    let HookCall {
+        args,
+        env,
+        deadline,
+        clock,
+        ensure_executable,
+    } = call_env;
     if let Some(order) = turn.and_then(|turn| turn.ordering.as_ref()) {
         order
             .validate_deadline(clock.utc_now().0)
@@ -2022,7 +2036,7 @@ fn check_in(
         mut target,
         client,
         link,
-    } = connect_pane(args, env, deadline, &clock, ensure)?;
+    } = connect_pane(args, env, deadline, clock, ensure)?;
     let located = locate_seat_for(
         event.harness,
         &client,
@@ -2030,7 +2044,7 @@ fn check_in(
         &context,
         &mut target,
         deadline,
-        &clock,
+        clock,
     )?;
     let pane = env
         .target()
@@ -2059,7 +2073,7 @@ fn check_in(
         target: &target,
         deadline,
         current_deadline,
-        clock: Arc::clone(&clock),
+        clock: Arc::clone(clock),
         retry: Arc::new(HookDeadline(deadline)),
         turn_end,
         caller: env.caller.clone(),
@@ -2267,6 +2281,14 @@ enum ContinuityOutcome {
 }
 
 /// What a hook's C1 attempt came to.
+struct ContinuityIntentRequest<'a> {
+    event: &'a LifecycleEvent,
+    harness: crate::protocol::authority::Harness,
+    session: &'a crate::protocol::ids::NativeSessionId,
+    liveness: crate::protocol::authority::LivenessFingerprint,
+    key: Option<crate::protocol::ids::ContinuityKey>,
+    reuse: bool,
+}
 enum Reattach {
     /// The daemon reattached the pane's seat; the check-in is complete
     /// (boxed: the check-in output dwarfs the other variants).
@@ -2292,6 +2314,21 @@ enum Reattach {
 fn key_unread() -> Failure {
     Failure::Quiet(super::site_capability::KEY_CAPABILITY_UNREAD.into())
 }
+pub(super) struct WatchContinuityTarget<'a> {
+    pub context: &'a RuntimeContext,
+    pub paths: &'a NodePaths,
+    pub client: &'a dyn LocalClient,
+    pub instance: crate::node::NodeUuid,
+    pub target: &'a HostTargetId,
+    pub clock: Arc<dyn Clock>,
+}
+
+pub(super) struct WatchContinuityClaim<'a> {
+    pub harness: crate::protocol::authority::Harness,
+    pub session: &'a str,
+    pub caller: super::caller_location::CallerEnv,
+}
+
 /// ht-dtx0 (TRUST-POLICY C1): the claim a push-channel `watch` makes for its own
 /// session when its pane has no seat it can register on. The watch runs inside
 /// the harness process, so the claim is that session's own (its id, the harness
@@ -2300,43 +2337,34 @@ fn key_unread() -> Failure {
 /// session (a resume the daemon kept) is replayed under its operation key. One
 /// submission, no retry loop (the mod's restart backoff paces it) and no
 /// presentation (the channel delivers). True when the seat was reattached.
-// Allowed: a PaneCall's dependencies plus the claim's own three values.
-#[allow(clippy::too_many_arguments)]
 pub(super) fn watch_continuity(
-    context: &RuntimeContext,
-    paths: &NodePaths,
-    client: &dyn LocalClient,
-    instance: crate::node::NodeUuid,
-    target: &HostTargetId,
-    harness: crate::protocol::authority::Harness,
-    session: &str,
-    clock: Arc<dyn Clock>,
-    caller: super::caller_location::CallerEnv,
+    pane: WatchContinuityTarget<'_>,
+    claim: WatchContinuityClaim<'_>,
 ) -> bool {
     let deadline = Instant::now() + WATCH_CONTINUITY_BUDGET;
     let call = PaneCall {
-        context,
-        paths,
-        client,
-        instance,
-        target,
+        context: pane.context,
+        paths: pane.paths,
+        client: pane.client,
+        instance: pane.instance,
+        target: pane.target,
         deadline,
         current_deadline: CurrentDeadline {
             at: deadline,
             watchdog: None,
         },
-        clock,
+        clock: pane.clock,
         retry: Arc::new(HookDeadline(deadline)),
         turn_end: false,
-        caller,
+        caller: claim.caller,
         key_capability: std::cell::OnceCell::new(),
     };
     let event = LifecycleEvent {
         auxiliary_session: false,
-        harness: harness.into(),
+        harness: claim.harness.into(),
         source: crate::protocol::commands::ContinuityCheckIn::SAME_SESSION_SOURCE.into(),
         kind: EventKind::Tool,
-        native_session: Some(session.to_owned()),
+        native_session: Some(claim.session.to_owned()),
         role: Role::TopLevel,
         event_id: format!("watch-{}", uuid::Uuid::new_v4()),
         capability: crate::harness::Capability::ObservedInput,
@@ -2532,18 +2560,19 @@ impl PaneCall<'_> {
     /// whether the intent is a reused one: its replay must then be confirmed
     /// current before it is installed (`replay_is_current`). `key` is the one
     /// the event presents, read before the journal is touched.
-    // Allowed: the intent's identity (journal, event, harness, session, fingerprint, key) and the flag.
-    #[allow(clippy::too_many_arguments)]
     fn continuity_intent(
         &self,
         journal: &super::journal::Journal,
-        event: &LifecycleEvent,
-        harness: crate::protocol::authority::Harness,
-        session: &crate::protocol::ids::NativeSessionId,
-        liveness: crate::protocol::authority::LivenessFingerprint,
-        key: Option<crate::protocol::ids::ContinuityKey>,
-        reuse: bool,
+        request: ContinuityIntentRequest<'_>,
     ) -> Option<(super::journal::IntentRef, uuid::Uuid, bool)> {
+        let ContinuityIntentRequest {
+            event,
+            harness,
+            session,
+            liveness,
+            key,
+            reuse,
+        } = request;
         let instance = self.instance.to_string();
         while let Ok(Some(pending)) = journal.pending_continuity(&instance, self.target) {
             let reference = pending.header.reference.clone();
@@ -2742,12 +2771,14 @@ impl PaneCall<'_> {
         };
         let Some((mut reference, _, reused)) = self.continuity_intent(
             &journal,
-            event,
-            harness,
-            &session,
-            liveness,
-            key.clone(),
-            !pane_resolved,
+            ContinuityIntentRequest {
+                event,
+                harness,
+                session: &session,
+                liveness,
+                key: key.clone(),
+                reuse: !pane_resolved,
+            },
         ) else {
             return Err(Reattach::Pending);
         };
@@ -2767,7 +2798,15 @@ impl PaneCall<'_> {
                     // key, which the daemon cannot answer from a replay.
                     let _ = journal.complete(&reference);
                     let Some((fresh, _, _)) = self.continuity_intent(
-                        &journal, event, harness, &session, liveness, key, false,
+                        &journal,
+                        ContinuityIntentRequest {
+                            event,
+                            harness,
+                            session: &session,
+                            liveness,
+                            key,
+                            reuse: false,
+                        },
                     ) else {
                         return Err(Reattach::Pending);
                     };
@@ -2859,7 +2898,7 @@ impl PaneCall<'_> {
         seat: &SeatId,
         generation: u64,
     ) -> Result<CheckedIn, Failure> {
-        let (context, paths, client) = (self.context, self.paths, self.client);
+        let (context, client) = (self.context, self.client);
         let deadline = self.deadline;
         let clock = Arc::clone(&self.clock);
         let lifecycle = event.kind.mode() == crate::harness::context::CheckInMode::Lifecycle;
@@ -3020,20 +3059,17 @@ impl PaneCall<'_> {
                 link: None,
             });
         }
-        let mut done = lifecycle_check_in(
+        let mut done = self.lifecycle_check_in(
             event,
             turn,
             contexts,
-            paths,
-            client,
             seat,
-            &output,
-            deadline,
-            &self.current_deadline,
-            clock,
-            fallback,
-            prefix,
-            &routing,
+            LifecycleRender {
+                output: &output,
+                fallback,
+                prefix,
+                routing: &routing,
+            },
         )?;
         let recovery_event = LifecycleEvent {
             kind: done.prepared_kind.unwrap_or(event.kind),
@@ -3410,235 +3446,251 @@ impl LocalClient for DeadlineClient<'_> {
     }
 }
 
-/// Lifecycle class (startup, clear, resume): the durable Lifecycle CheckIn
-/// through the context journal, with exact replay on response loss.
-#[allow(clippy::too_many_arguments)]
-fn lifecycle_check_in(
-    event: &LifecycleEvent,
-    turn: Option<&crate::harness::context::QualifiedTurn>,
-    contexts: crate::harness::context::ContextJournal,
-    paths: &NodePaths,
-    client: &dyn LocalClient,
-    seat: &SeatId,
-    output: &OutputSpec,
-    deadline: Instant,
-    current_deadline: &CurrentDeadline,
-    clock: Arc<dyn Clock>,
+struct LifecycleRender<'a> {
+    output: &'a OutputSpec,
     fallback: Vec<String>,
     prefix: Vec<String>,
-    routing: &bridge::RecipientRouting<'_>,
-) -> Result<CheckedIn, Failure> {
-    let journal = super::journal::Journal::open(paths.node_dir.join("intents"))
-        .map_err(|e| Failure::Unavailable(format!("intent journal: {:?}", e.kind())))?;
-    let owned = contexts;
-    let contexts = &owned;
-    let bounded = DeadlineClient {
-        inner: client,
-        deadline: AtomicU64::new(budget(deadline, clock.as_ref()).deadline.0),
-        clock: clock.as_ref(),
-    };
-    if let Some(turn) = turn {
-        // Hints only shorten timing. Locked preparation below and the daemon
-        // still select and authorize the immutable ordinary request.
-        let replay = contexts
-            .request_for_event(&turn.event_key)
-            .map_err(|e| Failure::Unavailable(format!("seat context: {e:?}")))?;
-        // The session this journal already checked in continues as a Current turn.
-        let matching = turn.reset.is_none()
-            && contexts
-                .session_known(&turn.session)
+    routing: &'a bridge::RecipientRouting<'a>,
+}
+
+impl PaneCall<'_> {
+    /// Lifecycle class (startup, clear, resume): the durable Lifecycle CheckIn
+    /// through the context journal, with exact replay on response loss.
+    fn lifecycle_check_in(
+        &self,
+        event: &LifecycleEvent,
+        turn: Option<&crate::harness::context::QualifiedTurn>,
+        contexts: crate::harness::context::ContextJournal,
+        seat: &SeatId,
+        render: LifecycleRender<'_>,
+    ) -> Result<CheckedIn, Failure> {
+        let LifecycleRender {
+            output,
+            fallback,
+            prefix,
+            routing,
+        } = render;
+        let paths = self.paths;
+        let client = self.client;
+        let deadline = self.deadline;
+        let current_deadline = &self.current_deadline;
+        let clock = Arc::clone(&self.clock);
+        let journal = super::journal::Journal::open(paths.node_dir.join("intents"))
+            .map_err(|e| Failure::Unavailable(format!("intent journal: {:?}", e.kind())))?;
+        let owned = contexts;
+        let contexts = &owned;
+        let bounded = DeadlineClient {
+            inner: client,
+            deadline: AtomicU64::new(budget(deadline, clock.as_ref()).deadline.0),
+            clock: clock.as_ref(),
+        };
+        if let Some(turn) = turn {
+            // Hints only shorten timing. Locked preparation below and the daemon
+            // still select and authorize the immutable ordinary request.
+            let replay = contexts
+                .request_for_event(&turn.event_key)
                 .map_err(|e| Failure::Unavailable(format!("seat context: {e:?}")))?;
-        if replay.as_ref().map_or(matching, |request| {
-            request.mode == crate::harness::context::CheckInMode::Current
-        }) {
-            bounded.shorten(current_deadline);
+            // The session this journal already checked in continues as a Current turn.
+            let matching = turn.reset.is_none()
+                && contexts
+                    .session_known(&turn.session)
+                    .map_err(|e| Failure::Unavailable(format!("seat context: {e:?}")))?;
+            if replay.as_ref().map_or(matching, |request| {
+                request.mode == crate::harness::context::CheckInMode::Current
+            }) {
+                bounded.shorten(current_deadline);
+            }
         }
-    }
-    let client: &dyn LocalClient = if turn.is_some() { &bounded } else { client };
-    // What the latest offer presented: the notice page it carried (and so
-    // settled), shown on the `offered notices:` line that survives the hook's
-    // oversize fallback, and the directory overview rows the fallback trims
-    // per thread.
-    let carried = std::cell::RefCell::new(None);
-    let run = |event: &LifecycleEvent,
-               initial: Option<&OccupantContext>,
-               writer: &mut Vec<u8>|
-     -> Result<(), bridge::BridgeError> {
-        if let Some(turn) = turn.filter(|turn| event.event_id == turn.event_key) {
-            return bridge::run_qualified_hook_event_reporting_notices(
+        let client: &dyn LocalClient = if turn.is_some() { &bounded } else { client };
+        // What the latest offer presented: the notice page it carried (and so
+        // settled), shown on the `offered notices:` line that survives the hook's
+        // oversize fallback, and the directory overview rows the fallback trims
+        // per thread.
+        let carried = std::cell::RefCell::new(None);
+        let run = |event: &LifecycleEvent,
+                   initial: Option<&OccupantContext>,
+                   writer: &mut Vec<u8>|
+         -> Result<(), bridge::BridgeError> {
+            if let Some(turn) = turn.filter(|turn| event.event_id == turn.event_key) {
+                return bridge::run_qualified_hook_event_reporting_notices(
+                    &journal,
+                    contexts,
+                    event,
+                    turn,
+                    initial,
+                    clock.utc_now().0,
+                    client,
+                    clock.as_ref(),
+                    output,
+                    writer,
+                    &mut carried.borrow_mut(),
+                    Some(routing),
+                );
+            }
+            bridge::run_hook_event_reporting_notices(
                 &journal,
                 contexts,
                 event,
-                turn,
                 initial,
                 clock.utc_now().0,
                 client,
                 clock.as_ref(),
                 output,
+                bridge::OverviewReason::None,
                 writer,
                 &mut carried.borrow_mut(),
                 Some(routing),
-            );
+            )
+        };
+        // A request left pending by an earlier interrupted hook keeps its operation
+        // key; finish it first. A definitive rejection is terminal and must not
+        // wedge this fresh lifecycle event.
+        let mut replayed = Vec::new();
+        let pending = contexts
+            .pending()
+            .map_err(|e| Failure::Unavailable(format!("seat context: {e:?}")))?;
+        if let Some(pending) = pending {
+            match run(&pending_event(&pending), None, &mut replayed) {
+                Ok(()) => (),
+                Err(error) if definitive(&error) => {
+                    replayed.clear();
+                    abandon(&journal, contexts, &pending.event_id)?;
+                }
+                Err(error) => return Err(bridge_failure(error)),
+            }
         }
-        bridge::run_hook_event_reporting_notices(
-            &journal,
+        if let Some(turn) = turn {
+            let request = bridge::prepare_qualified_turn(
+                &journal,
+                contexts,
+                event,
+                turn,
+                None,
+                clock.utc_now().0,
+            )
+            .map_err(|e| bridge_failure(e.into()))?;
+            if request.is_some_and(|request| {
+                request.mode == crate::harness::context::CheckInMode::Current
+            }) {
+                bounded.shorten(current_deadline);
+            }
+        }
+        let mut text = Vec::new();
+        // The lifecycle offer and the tool boundary share one producer: the digest
+        // read strictly before the fresh lifecycle CheckIn seeds the mark (joined
+        // with any mark this execution already holds), so the next routine tool
+        // call does not repeat this offer, and its summary is the startup stat
+        // overview. Best effort: without a digest the next tool call re-presents,
+        // never suppresses.
+        let seeded = bridge::seeded_lifecycle(
             contexts,
-            event,
-            initial,
-            clock.utc_now().0,
+            &event.event_id,
             client,
-            clock.as_ref(),
-            output,
-            bridge::OverviewReason::None,
-            writer,
-            &mut carried.borrow_mut(),
-            Some(routing),
-        )
-    };
-    // A request left pending by an earlier interrupted hook keeps its operation
-    // key; finish it first. A definitive rejection is terminal and must not
-    // wedge this fresh lifecycle event.
-    let mut replayed = Vec::new();
-    let pending = contexts
-        .pending()
-        .map_err(|e| Failure::Unavailable(format!("seat context: {e:?}")))?;
-    if let Some(pending) = pending {
-        match run(&pending_event(&pending), None, &mut replayed) {
-            Ok(()) => (),
-            Err(error) if definitive(&error) => {
-                replayed.clear();
-                abandon(&journal, contexts, &pending.event_id)?;
-            }
-            Err(error) => return Err(bridge_failure(error)),
-        }
-    }
-    if let Some(turn) = turn {
-        let request = bridge::prepare_qualified_turn(
-            &journal,
-            contexts,
-            event,
-            turn,
-            None,
-            clock.utc_now().0,
-        )
-        .map_err(|e| bridge_failure(e.into()))?;
-        if request
-            .is_some_and(|request| request.mode == crate::harness::context::CheckInMode::Current)
-        {
-            bounded.shorten(current_deadline);
-        }
-    }
-    let mut text = Vec::new();
-    // The lifecycle offer and the tool boundary share one producer: the digest
-    // read strictly before the fresh lifecycle CheckIn seeds the mark (joined
-    // with any mark this execution already holds), so the next routine tool
-    // call does not repeat this offer, and its summary is the startup stat
-    // overview. Best effort: without a digest the next tool call re-presents,
-    // never suppresses.
-    let seeded = bridge::seeded_lifecycle(
-        contexts,
-        &event.event_id,
-        client,
-        seat,
-        &budget(deadline, clock.as_ref()),
-        || run(event, None, &mut text),
-    );
-    let seeded = match seeded {
-        Ok(seeded) => seeded,
-        Err(error) => {
-            if definitive(&error) {
-                abandon(&journal, contexts, &event.event_id)?;
-            }
-            return Err(bridge_failure(error));
-        }
-    };
-    if text.is_empty() {
-        text = replayed;
-    }
-    let carried = carried.into_inner();
-    let notices = carried
-        .as_ref()
-        .and_then(|presented| presented.notices.summary());
-    let history = carried
-        .as_ref()
-        .map(|presented| presented.history.clone())
-        .unwrap_or_default();
-    let overview = carried.and_then(|presented| presented.overview);
-    let prepared_kind = if turn.is_some()
-        && registration_for(event.harness)
-            .is_ok_and(|registration| registration.callback_admission())
-    {
-        Some(
-            contexts
-                .prepared_kind_for_event(&event.event_id)
-                .map_err(|e| {
-                    Failure::Unavailable(format!("qualified result kind unavailable: {e:?}"))
-                })?,
-        )
-    } else {
-        None
-    };
-    // Spec D7: while a mod channel is live for the seat the mod delivers
-    // attention, so the digest line, the ready commands and the mark seed are
-    // omitted; the offered notices still show. The lifecycle CheckIn itself
-    // has already run (enrollment and rotation are unaffected).
-    // A hook-pull harness keeps the lifecycle digest (delivery-policy DP7).
-    let channel_live = seeded
-        .as_ref()
-        .is_some_and(|(_, digest)| digest.mod_channel_live);
-    let mod_live = crate::delivery::routing::omit_digest(
-        crate::harness::registry::builtins().delivery_policy(event.harness.as_str()),
-        channel_live,
-        crate::delivery::routing::Boundary::Lifecycle,
-    );
-    let (summary, actions, attention) = if mod_live {
-        (
-            with_history(&history, bridge::join_summaries(None, notices)),
-            None,
-            None,
-        )
-    } else {
-        let summary = with_history(
-            &history,
-            bridge::join_summaries(seeded.as_ref().map(|(_, digest)| digest.summary()), notices),
+            seat,
+            &budget(deadline, clock.as_ref()),
+            || run(event, None, &mut text),
         );
-        let actions = next_actions(&prefix, seeded.as_ref().map(|(_, digest)| digest));
-        let attention = seeded.map(|(key, digest)| {
-            let token = owned
-                .attention_mark(&key)
-                .map_or(digest.token, |mark| mark.join(&digest.token));
-            AttentionCommit {
-                contexts: owned,
-                key,
-                token,
+        let seeded = match seeded {
+            Ok(seeded) => seeded,
+            Err(error) => {
+                if definitive(&error) {
+                    abandon(&journal, contexts, &event.event_id)?;
+                }
+                return Err(bridge_failure(error));
             }
-        });
-        (summary, Some(actions), attention)
-    };
-    Ok(CheckedIn {
-        coverage: if mod_live
-            || crate::harness::registry::builtins().channel_owned_delivery(event.harness.as_str())
-            || !crate::delivery::routing::hook_inbox_page(
-                crate::harness::registry::builtins().delivery_policy(event.harness.as_str()),
-                false,
-            ) {
-            super::hook_inbox::DeliveryCoverage::Delegated
+        };
+        if text.is_empty() {
+            text = replayed;
+        }
+        let carried = carried.into_inner();
+        let notices = carried
+            .as_ref()
+            .and_then(|presented| presented.notices.summary());
+        let history = carried
+            .as_ref()
+            .map(|presented| presented.history.clone())
+            .unwrap_or_default();
+        let overview = carried.and_then(|presented| presented.overview);
+        let prepared_kind = if turn.is_some()
+            && registration_for(event.harness)
+                .is_ok_and(|registration| registration.callback_admission())
+        {
+            Some(
+                contexts
+                    .prepared_kind_for_event(&event.event_id)
+                    .map_err(|e| {
+                        Failure::Unavailable(format!("qualified result kind unavailable: {e:?}"))
+                    })?,
+            )
         } else {
-            super::hook_inbox::DeliveryCoverage::Unavailable
-        },
-        prepared_kind,
-        command_routing: None,
-        text,
-        fallback,
-        summary,
-        actions,
-        overview,
-        recovery: None,
-        attention,
-        lazy: None,
-        page_failure: None,
-        link: None,
-    })
+            None
+        };
+        // Spec D7: while a mod channel is live for the seat the mod delivers
+        // attention, so the digest line, the ready commands and the mark seed are
+        // omitted; the offered notices still show. The lifecycle CheckIn itself
+        // has already run (enrollment and rotation are unaffected).
+        // A hook-pull harness keeps the lifecycle digest (delivery-policy DP7).
+        let channel_live = seeded
+            .as_ref()
+            .is_some_and(|(_, digest)| digest.mod_channel_live);
+        let mod_live = crate::delivery::routing::omit_digest(
+            crate::harness::registry::builtins().delivery_policy(event.harness.as_str()),
+            channel_live,
+            crate::delivery::routing::Boundary::Lifecycle,
+        );
+        let (summary, actions, attention) = if mod_live {
+            (
+                with_history(&history, bridge::join_summaries(None, notices)),
+                None,
+                None,
+            )
+        } else {
+            let summary = with_history(
+                &history,
+                bridge::join_summaries(
+                    seeded.as_ref().map(|(_, digest)| digest.summary()),
+                    notices,
+                ),
+            );
+            let actions = next_actions(&prefix, seeded.as_ref().map(|(_, digest)| digest));
+            let attention = seeded.map(|(key, digest)| {
+                let token = owned
+                    .attention_mark(&key)
+                    .map_or(digest.token, |mark| mark.join(&digest.token));
+                AttentionCommit {
+                    contexts: owned,
+                    key,
+                    token,
+                }
+            });
+            (summary, Some(actions), attention)
+        };
+        Ok(CheckedIn {
+            coverage: if mod_live
+                || crate::harness::registry::builtins()
+                    .channel_owned_delivery(event.harness.as_str())
+                || !crate::delivery::routing::hook_inbox_page(
+                    crate::harness::registry::builtins().delivery_policy(event.harness.as_str()),
+                    false,
+                ) {
+                super::hook_inbox::DeliveryCoverage::Delegated
+            } else {
+                super::hook_inbox::DeliveryCoverage::Unavailable
+            },
+            prepared_kind,
+            command_routing: None,
+            text,
+            fallback,
+            summary,
+            actions,
+            overview,
+            recovery: None,
+            attention,
+            lazy: None,
+            page_failure: None,
+            link: None,
+        })
+    }
 }
 
 /// Both entrypoints use the same policy projection for observation bypass.
@@ -3686,11 +3738,31 @@ fn callback_install_observation(registration: &Registration) -> InstallObservati
     })
 }
 
+#[derive(Clone, Copy)]
+struct AdmittedEvent<'a> {
+    registration: &'static Registration,
+    admitted: &'a AdmittedHandle,
+    decoded: &'a DecodedEvent,
+    input: Option<&'a HookInput>,
+}
+
+struct HookTiming {
+    started: Instant,
+    watchdog: Option<Arc<AtomicU64>>,
+}
+
+struct TurnEdgeTarget<'a> {
+    client: &'a dyn LocalClient,
+    runtime: &'a RuntimeContext,
+    instance: crate::node::NodeUuid,
+    target: &'a mut HostTargetId,
+}
+
 /// Pure hook decision for one invocation. Never panics into the caller's exit
 /// status; `run_process` owns the process boundary.
 pub fn run_hook(
     args: &HookArgs,
-    installed: &InstalledHarness,
+    _installed: &InstalledHarness,
     stdin: &[u8],
     env: &HookEnv,
     deadline: Instant,
@@ -3703,27 +3775,29 @@ pub fn run_hook(
     };
     run_hook_registered(
         registration,
-        args,
-        installed,
         stdin,
-        env,
-        deadline,
-        clock,
-        ensure_executable,
+        HookCall {
+            args,
+            env,
+            deadline,
+            clock: &clock,
+            ensure_executable,
+        },
     )
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn run_hook_registered(
     registration: &'static Registration,
-    args: &HookArgs,
-    _installed: &InstalledHarness,
     stdin: &[u8],
-    env: &HookEnv,
-    deadline: Instant,
-    clock: Arc<dyn Clock>,
-    ensure_executable: Option<&Path>,
+    call: HookCall<'_>,
 ) -> HookOutcome {
+    let HookCall {
+        args,
+        env,
+        deadline,
+        clock,
+        ensure_executable: _,
+    } = call;
     let outcome = (|| {
         if registration.callback_admission() && !env.located() {
             return HookOutcome::default();
@@ -3762,7 +3836,7 @@ pub(crate) fn run_hook_registered(
                         &native_decode_error(&error),
                         env,
                         deadline,
-                        clock,
+                        Arc::clone(clock),
                     );
                 }
                 return quiet_outcome(format!(
@@ -3772,17 +3846,17 @@ pub(crate) fn run_hook_registered(
             }
         };
         run_admitted_hook_since(
-            args,
-            registration,
-            &admitted,
-            &decoded,
-            Some(&input),
-            env,
-            deadline,
-            clock.instant_now(),
-            None,
-            clock,
-            ensure_executable,
+            AdmittedEvent {
+                registration,
+                admitted: &admitted,
+                decoded: &decoded,
+                input: Some(&input),
+            },
+            call,
+            HookTiming {
+                started: clock.instant_now(),
+                watchdog: None,
+            },
         )
     })();
     channel_owned_outcome(registration.output_policy().channel_owned_delivery, outcome)
@@ -3871,17 +3945,21 @@ impl HookStepDaemon for HookStepClient<'_> {
     }
 }
 /// Run the adapter's declared step for a top-level `Observer` event. It never starts a daemon.
-#[allow(clippy::too_many_arguments)]
 fn run_hook_step(
     step: &dyn HookStep,
-    args: &HookArgs,
     registration: &Registration,
     decoded: &DecodedEvent,
     input: &HookInput,
-    env: &HookEnv,
-    deadline: Instant,
-    clock: &dyn Clock,
+    call: HookCall<'_>,
 ) -> HookOutcome {
+    let HookCall {
+        args,
+        env,
+        deadline,
+        clock,
+        ..
+    } = call;
+    let clock = clock.as_ref();
     let harness: Harness = crate::harness::registry::OccupantHarness::Agent(decoded.harness).into();
     let claim = pane_context_snapshot(args, env, harness, deadline, clock)
         .filter(|context| {
@@ -4260,60 +4338,59 @@ fn caller_env(
 }
 
 /// Executes adapter-normalized intent. Ineligible callbacks never reach seat resolution.
-#[allow(clippy::too_many_arguments)]
 pub fn run_admitted_hook(
-    args: &HookArgs,
     registration: &'static Registration,
     admitted: &AdmittedHandle,
     decoded: &DecodedEvent,
-    env: &HookEnv,
-    deadline: Instant,
-    clock: Arc<dyn Clock>,
-    ensure_executable: Option<&Path>,
+    call: HookCall<'_>,
 ) -> HookOutcome {
     let outcome = run_admitted_hook_since(
-        args,
-        registration,
-        admitted,
-        decoded,
-        None,
-        env,
-        deadline,
-        clock.instant_now(),
-        None,
-        clock,
-        ensure_executable,
+        AdmittedEvent {
+            registration,
+            admitted,
+            decoded,
+            input: None,
+        },
+        call,
+        HookTiming {
+            started: call.clock.instant_now(),
+            watchdog: None,
+        },
     );
     channel_owned_outcome(registration.output_policy().channel_owned_delivery, outcome)
 }
 /// [`admitted_hook_outcome`], then the event's turn edge to the daemon (N2-turn). A `Stop` the hook
 /// answered with a continuation (non-empty stdout) did not end the turn, so it reports nothing and
 /// the binding stays busy; every other turn-ending event reports idle.
-#[allow(clippy::too_many_arguments)]
 fn run_admitted_hook_since(
-    args: &HookArgs,
-    registration: &'static Registration,
-    admitted: &AdmittedHandle,
-    decoded: &DecodedEvent,
-    input: Option<&HookInput>,
-    env: &HookEnv,
-    deadline: Instant,
-    started: Instant,
-    watchdog: Option<Arc<AtomicU64>>,
-    clock: Arc<dyn Clock>,
-    ensure_executable: Option<&Path>,
+    event: AdmittedEvent<'_>,
+    call: HookCall<'_>,
+    timing: HookTiming,
 ) -> HookOutcome {
-    let bounded = match admitted_deadline(registration, admitted, decoded, &clock, env, deadline) {
+    let HookCall {
+        args,
+        mut env,
+        deadline,
+        clock,
+        ensure_executable,
+    } = call;
+    let bounded = match admitted_deadline(
+        event.registration,
+        event.admitted,
+        event.decoded,
+        clock,
+        env,
+        deadline,
+    ) {
         Ok(bounded) => bounded,
         Err(outcome) => return *outcome,
     };
     // The one decision of this hook: a two-family caller is verified here, once, and the swapped
     // env (the terminal's `tN` and site) goes to every later use, the turn edge included.
     let verified;
-    let mut env = env;
     if let Some(candidates) = &env.ambiguous {
-        let guard = two_family_guard(args, env, candidates, bounded, &clock, ensure_executable);
-        match caller_env(env, decoded, guard) {
+        let guard = two_family_guard(args, env, candidates, bounded, clock, ensure_executable);
+        match caller_env(env, event.decoded, guard) {
             Ok(Some(swapped)) => {
                 verified = swapped;
                 env = &verified;
@@ -4322,28 +4399,23 @@ fn run_admitted_hook_since(
             Err(outcome) => return *outcome,
         }
     }
-    let outcome = admitted_hook_outcome(
+    let call = HookCall {
         args,
-        registration,
-        admitted,
-        decoded,
-        input,
         env,
-        bounded,
-        started,
-        watchdog,
-        Arc::clone(&clock),
+        deadline: bounded,
+        clock,
         ensure_executable,
-    );
-    if matches!(decoded.role, EventRole::TopLevel)
-        && let Some(edge) = registration.turn_state_edge(decoded)
+    };
+    let outcome = admitted_hook_outcome(event, call, timing);
+    if matches!(event.decoded.role, EventRole::TopLevel)
+        && let Some(edge) = event.registration.turn_state_edge(event.decoded)
         && !(edge == crate::harness::adapter::TurnEdge::Idle && !outcome.stdout.is_empty())
         && env.located()
         && deadline > clock.instant_now()
     {
         // Best effort: an unreachable or older daemon keeps no turn state. A missed Idle only
         // delays a wake; a missed Busy is covered by the wake gate's screen read.
-        let _ = report_turn_edge(args, decoded, edge, env, deadline, &clock);
+        let _ = report_turn_edge(HookCall { deadline, ..call }, event.decoded, edge);
     }
     outcome
 }
@@ -4352,12 +4424,9 @@ fn run_admitted_hook_since(
 /// report carries the named caller's tmux hint and the harness fingerprint, so every turn edge
 /// (also the first after a daemon restart) re-establishes the binding's wake hint.
 fn report_turn_edge(
-    args: &HookArgs,
+    call: HookCall<'_>,
     decoded: &DecodedEvent,
     edge: crate::harness::adapter::TurnEdge,
-    env: &HookEnv,
-    deadline: Instant,
-    clock: &Arc<dyn Clock>,
 ) -> Result<(), Failure> {
     let Connected {
         context: runtime,
@@ -4365,36 +4434,41 @@ fn report_turn_edge(
         mut target,
         client,
         ..
-    } = connect_pane(args, env, deadline, clock, None)?;
+    } = connect_pane(call.args, call.env, call.deadline, call.clock, None)?;
     report_turn_edge_on(
-        &client,
-        &runtime,
-        instance,
-        &mut target,
-        args,
+        &mut TurnEdgeTarget {
+            client: &client,
+            runtime: &runtime,
+            instance,
+            target: &mut target,
+        },
+        call,
         decoded,
         edge,
-        env,
-        deadline,
-        clock,
     )
 }
 
 /// [`report_turn_edge`] after the connection: `env` is the one the hook decided, so a verified
 /// terminal's turn is reported against the terminal's seat on its core.
-#[allow(clippy::too_many_arguments)]
 fn report_turn_edge_on(
-    client: &dyn LocalClient,
-    runtime: &RuntimeContext,
-    instance: crate::node::NodeUuid,
-    target: &mut HostTargetId,
-    args: &HookArgs,
+    pane_target: &mut TurnEdgeTarget<'_>,
+    call: HookCall<'_>,
     decoded: &DecodedEvent,
     edge: crate::harness::adapter::TurnEdge,
-    env: &HookEnv,
-    deadline: Instant,
-    clock: &Arc<dyn Clock>,
 ) -> Result<(), Failure> {
+    let TurnEdgeTarget {
+        client,
+        runtime,
+        instance,
+        target,
+    } = pane_target;
+    let HookCall {
+        args,
+        env,
+        deadline,
+        clock,
+        ..
+    } = call;
     use crate::protocol::commands::TurnStateReport;
     if !client.supports_capability(
         crate::protocol::capabilities::TURN_STATE_EDGE,
@@ -4406,7 +4480,7 @@ fn report_turn_edge_on(
         .target()
         .ok_or_else(|| Failure::Quiet("HERDR_PANE_ID missing".into()))?;
     let (seat, generation) =
-        match locate_seat_for(args.harness, client, env, runtime, target, deadline, clock)? {
+        match locate_seat_for(args.harness, *client, env, runtime, target, deadline, clock)? {
             PaneSeat::Resolved(seat, generation) => (seat, generation),
             other => return Err(other.refusal(pane)),
         };
@@ -4417,13 +4491,13 @@ fn report_turn_edge_on(
         .ok_or_else(|| invalid("session"))?;
     let context = OccupantContext {
         format_version: 1,
-        instance,
+        instance: *instance,
         seat: seat.as_str().into(),
         target: target.as_str().into(),
         harness: args.harness,
         binding_generation: generation,
         execution: crate::harness::context::session_execution(
-            instance,
+            *instance,
             args.harness,
             session,
             None,
@@ -4513,20 +4587,25 @@ fn admitted_deadline(
 
 /// The hook after the caller is decided: `env` is the swapped env of a verified terminal, and
 /// `deadline` the bounded one of [`admitted_deadline`].
-#[allow(clippy::too_many_arguments)]
 fn admitted_hook_outcome(
-    args: &HookArgs,
-    registration: &'static Registration,
-    admitted: &AdmittedHandle,
-    decoded: &DecodedEvent,
-    input: Option<&HookInput>,
-    env: &HookEnv,
-    deadline: Instant,
-    started: Instant,
-    watchdog: Option<Arc<AtomicU64>>,
-    clock: Arc<dyn Clock>,
-    ensure_executable: Option<&Path>,
+    event: AdmittedEvent<'_>,
+    call: HookCall<'_>,
+    timing: HookTiming,
 ) -> HookOutcome {
+    let AdmittedEvent {
+        registration,
+        admitted,
+        decoded,
+        input,
+    } = event;
+    let HookCall {
+        args,
+        env,
+        deadline,
+        clock,
+        ensure_executable,
+    } = call;
+    let HookTiming { started, watchdog } = timing;
     if matches!(decoded.intent, EventIntent::DeclaredReset(_)) {
         record_observer_reset(args, decoded, env, deadline, clock.as_ref());
         return HookOutcome::default();
@@ -4542,7 +4621,7 @@ fn admitted_hook_outcome(
         } else {
             deadline
         };
-        report_binding_event(args, decoded, event, env, report_deadline, &clock)
+        report_binding_event(args, decoded, event, env, report_deadline, clock)
             .err()
             .map(|failure| match failure {
                 Failure::Quiet(detail) | Failure::Unavailable(detail) => detail,
@@ -4566,7 +4645,7 @@ fn admitted_hook_outcome(
     if enrollment == Some(EnrollmentKind::SessionStart) {
         // Enroll only: no check-in, no context, empty output (the host ignores
         // a start callback's return value).
-        let diagnostic = enroll_pane(args, env, deadline, clock, ensure_executable)
+        let diagnostic = enroll_pane(args, env, deadline, Arc::clone(clock), ensure_executable)
             .err()
             .map(|failure| match failure {
                 Failure::Quiet(detail) | Failure::Unavailable(detail) => detail,
@@ -4588,16 +4667,7 @@ fn admitted_hook_outcome(
         registration.hook_step(),
         input,
     ) {
-        return run_hook_step(
-            step,
-            args,
-            registration,
-            decoded,
-            input,
-            env,
-            deadline,
-            clock.as_ref(),
-        );
+        return run_hook_step(step, registration, decoded, input, call);
     }
     // A subagent's routine tool call reads its own binding's notices (ht-54r.9); nothing else
     // of a subagent event checks in.
@@ -4622,13 +4692,7 @@ fn admitted_hook_outcome(
                     &event,
                     &registration.output_policy(),
                     decoded.metadata.skill_pointer,
-                    text.as_bytes(),
-                    &[],
-                    None,
-                    None,
-                    None,
-                    None,
-                    None,
+                    &ContextPayload::text_only(text.as_bytes()),
                 )
             })
         } else {
@@ -4658,13 +4722,11 @@ fn admitted_hook_outcome(
         _ => Enroll::No,
     };
     match check_in(
-        args,
+        call,
         &event,
         turn,
         enroll,
         decoded.metadata.turn_end,
-        env,
-        deadline,
         CurrentDeadline {
             at: deadline.min(started + TOOL_BUDGET),
             watchdog: watchdog.map(|watchdog| {
@@ -4677,8 +4739,6 @@ fn admitted_hook_outcome(
                 )
             }),
         },
-        clock,
-        ensure_executable,
     ) {
         Ok(CheckedIn {
             coverage,
@@ -4699,20 +4759,22 @@ fn admitted_hook_outcome(
                 kind: prepared_kind.unwrap_or(event.kind),
                 ..event.clone()
             };
+            let trimmed_actions = actions
+                .as_ref()
+                .map(|actions| actions.clone().without_inbox());
             let context = compose_context_limited(
                 &composition_event,
                 &registration.output_policy(),
                 decoded.metadata.skill_pointer,
-                &text,
-                &fallback,
-                summary.as_deref(),
-                actions
-                    .as_ref()
-                    .map(|actions| actions.clone().without_inbox())
-                    .as_ref(),
-                overview.as_ref(),
-                recovery.as_ref(),
-                command_routing.as_ref(),
+                &ContextPayload {
+                    text: &text,
+                    fallback: &fallback,
+                    summary: summary.as_deref(),
+                    actions: trimmed_actions.as_ref(),
+                    overview: overview.as_ref(),
+                    recovery: recovery.as_ref(),
+                    command_routing: command_routing.as_ref(),
+                },
                 MAX_CONTEXT.saturating_sub(
                     crate::protocol::output::format_command_argv(&fallback).len() + 80,
                 ),
@@ -4834,13 +4896,7 @@ fn admitted_hook_outcome(
                             &event,
                             &policy,
                             false,
-                            fixed.as_bytes(),
-                            &[],
-                            None,
-                            None,
-                            None,
-                            None,
-                            None,
+                            &ContextPayload::text_only(fixed.as_bytes()),
                         );
                         format!("{fixed}\n{unavailable}")
                     } else {
@@ -5250,17 +5306,23 @@ fn run_hook_process(
                 let executable = std::env::current_exe().ok();
                 std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                     run_admitted_hook_since(
-                        &args,
-                        registration,
-                        &admitted,
-                        &event,
-                        Some(&input),
-                        env,
-                        deadline,
-                        started,
-                        Some(Arc::clone(&deadline_ms)),
-                        Arc::clone(&clock),
-                        executable.as_deref(),
+                        AdmittedEvent {
+                            registration,
+                            admitted: &admitted,
+                            decoded: &event,
+                            input: Some(&input),
+                        },
+                        HookCall {
+                            args: &args,
+                            env,
+                            deadline,
+                            clock: &clock,
+                            ensure_executable: executable.as_deref(),
+                        },
+                        HookTiming {
+                            started,
+                            watchdog: Some(Arc::clone(&deadline_ms)),
+                        },
                     )
                 }))
                 .unwrap_or_else(|_| quiet_outcome("internal error".into()))

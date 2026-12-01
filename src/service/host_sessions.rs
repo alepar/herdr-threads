@@ -10,7 +10,7 @@ use crate::host::probe::PROBE_BUDGET;
 use crate::identity::repair::OrdinaryIdentity;
 use crate::ports::{
     BootstrapObserver, HookPullOutlook, HostId, HostKind, HostPort, ModChannels,
-    NativeLaunchCapability, PokeCapabilitySource, StorePort, WakeCapability,
+    NativeLaunchCapability, StorePort, WakeCapability,
 };
 use crate::protocol::{
     handoff::HandoffNamespace,
@@ -119,7 +119,6 @@ pub struct SessionDeps {
     pub retry: crate::notification::policy::RetryConfig,
     pub liveness: Option<Arc<LivenessWorker>>,
     pub mod_channels: Arc<dyn ModChannels>,
-    pub poke_capabilities: Arc<dyn PokeCapabilitySource>,
     pub hook_pull: Arc<dyn HookPullOutlook>,
     /// Where worker handles go; the daemon joins this slot at shutdown.
     pub worker_slot: Arc<Mutex<Vec<JoinHandle<()>>>>,
@@ -160,7 +159,6 @@ impl SessionDeps {
             retry: Default::default(),
             liveness: None,
             mod_channels: Arc::new(crate::ports::NoModChannels),
-            poke_capabilities: Arc::new(crate::ports::NoPokeCapabilities),
             hook_pull: Arc::new(crate::ports::NoHookPullOutlook),
             worker_slot: Arc::new(Mutex::new(Vec::new())),
             stop: Cancellation::default(),
@@ -989,7 +987,6 @@ impl HostSessions {
                     Arc::clone(wake_pacer),
                     stop.clone(),
                     Arc::clone(&wake_status),
-                    Arc::clone(&deps.poke_capabilities),
                     Arc::clone(&reachability),
                     Arc::clone(&deps.mod_channels),
                     Arc::clone(&deps.hook_pull),
@@ -1562,7 +1559,6 @@ mod tests {
                 retry: Default::default(),
                 liveness: None,
                 mod_channels: Arc::new(crate::ports::NoModChannels),
-                poke_capabilities: Arc::new(crate::ports::NoPokeCapabilities),
                 hook_pull: Arc::new(crate::ports::NoHookPullOutlook),
                 worker_slot: Arc::clone(&slot),
                 stop: stop.clone(),

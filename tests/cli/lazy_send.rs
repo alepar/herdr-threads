@@ -81,10 +81,7 @@ impl Fixture {
     ) -> Result<(), RunError> {
         run_cooperative(
             parse_argv_exact_seats(argv.iter().copied()).unwrap(),
-            &self.journal,
-            &self.contexts,
-            None,
-            Role::TopLevel,
+            &herdr_threads::cli::CooperativeContext::top_level(&self.journal, &self.contexts),
             client,
             &SystemClock::new(),
             writer,

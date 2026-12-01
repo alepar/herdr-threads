@@ -8,16 +8,13 @@
 //! catch-up row on the thread moves both through `receipts::effective_deadline`.
 use super::{Scheduler, WakePort};
 use crate::{
-    harness::{
-        composer,
-        recipe::{NativeSupport, PokeCapabilities},
-    },
+    harness::composer,
     notification::{dispatch::NativeWakeDispatcher, policy::RetryConfig},
     ports::{
         ComposerStash, EvidenceKind, ExecutionEvidence, HostCallContext, HostObservation, HostPort,
         HostSnapshot, HostUiState, IncarnationEvidence, NativeLaunchCapability,
-        NativeLaunchOutcome, NativeLaunchRequest, ObservationProvenance, PokeCapabilitySource,
-        PromptOutcome, SafeWakeTarget, StructuralOccupancy, WakeTargetBasis,
+        NativeLaunchOutcome, NativeLaunchRequest, ObservationProvenance, PromptOutcome,
+        SafeWakeTarget, StructuralOccupancy, WakeTargetBasis,
     },
     protocol::{
         authority::Harness,
@@ -268,18 +265,6 @@ impl HostPort for RecordingHost {
     }
 }
 
-/// Test-only capability evidence, declared for every harness.
-struct Declared(PokeCapabilities);
-impl PokeCapabilitySource for Declared {
-    fn capabilities(&self, _: Harness) -> PokeCapabilities {
-        self.0
-    }
-}
-const NO_CAPS: Declared = Declared(PokeCapabilities::NONE);
-const STASH_CAPS: Declared = Declared(PokeCapabilities {
-    composer_stash: NativeSupport::Supported,
-});
-
 struct RemoveOnDrop(PathBuf);
 impl Drop for RemoveOnDrop {
     fn drop(&mut self) {
@@ -444,7 +429,6 @@ type Flow<'a, H> =
 fn scheduler<'a, H: HostPort>(
     fixture: &'a Fixture,
     dispatcher: &'a NativeWakeDispatcher<'a, H, ScheduledStore>,
-    caps: &'a dyn PokeCapabilitySource,
 ) -> Flow<'a, H> {
     Scheduler::new(
         "34750f98bd59fcfc946da45aaabe933b".into(),
@@ -454,7 +438,6 @@ fn scheduler<'a, H: HostPort>(
         RetryConfig::default(),
         uuid::Uuid::parse_str("00000000-0000-0000-0000-000000000001").unwrap(),
     )
-    .with_poke_capabilities(caps)
 }
 
 fn budget(fixture: &Fixture) -> CallBudget {
@@ -480,7 +463,7 @@ fn one_coalesced_poke_after_the_soft_point() {
     let fx = Fixture::new(&["t1", "t2"]);
     let host = RecordingHost::new(HostUiState::Idle, false);
     let dispatcher = NativeWakeDispatcher::new(&host, &fx.store, fx.clock.as_ref());
-    let flow = scheduler(&fx, &dispatcher, &NO_CAPS);
+    let flow = scheduler(&fx, &dispatcher);
 
     // Before the soft point nothing is examined and the host is not touched.
     assert_eq!(tick(&fx, &flow, SOFT - 1), (0, 0));
@@ -522,7 +505,7 @@ fn extension_moves_the_soft_point_later() {
     let new_soft = 150_000 - 40_000;
     let host = RecordingHost::new(HostUiState::Idle, false);
     let dispatcher = NativeWakeDispatcher::new(&host, &fx.store, fx.clock.as_ref());
-    let flow = scheduler(&fx, &dispatcher, &NO_CAPS);
+    let flow = scheduler(&fx, &dispatcher);
 
     // The frozen soft point and the frozen deadline pass without a poke.
     for at in [SOFT, WINDOW - 1, WINDOW, new_soft - 1] {
@@ -541,7 +524,7 @@ fn poked_receipt_is_not_rearmed_by_a_later_extension() {
     let fx = Fixture::new(&["t1"]);
     let host = RecordingHost::new(HostUiState::Idle, false);
     let dispatcher = NativeWakeDispatcher::new(&host, &fx.store, fx.clock.as_ref());
-    let flow = scheduler(&fx, &dispatcher, &NO_CAPS);
+    let flow = scheduler(&fx, &dispatcher);
     assert_eq!(tick(&fx, &flow, SOFT), (1, 1));
     assert_eq!(host.prompts().len(), 1);
     host.clear();
@@ -573,7 +556,7 @@ fn skips_leave_the_receipt_unpoked_and_the_next_idle_evaluation_pokes() {
         let fx = Fixture::new(&["t1"]);
         let host = RecordingHost::new(ui, focused);
         let dispatcher = NativeWakeDispatcher::new(&host, &fx.store, fx.clock.as_ref());
-        let flow = scheduler(&fx, &dispatcher, &NO_CAPS);
+        let flow = scheduler(&fx, &dispatcher);
         assert_eq!(tick(&fx, &flow, SOFT), (1, 1), "{ui:?} focused={focused}");
         assert_eq!(
             host.log(),
@@ -604,7 +587,7 @@ fn active_turn_pokes_remain_pending_until_idle() {
     let fx = Fixture::new(&["t1"]);
     let host = RecordingHost::new(HostUiState::ActiveTurn, false);
     let dispatcher = NativeWakeDispatcher::new(&host, &fx.store, fx.clock.as_ref());
-    let flow = scheduler(&fx, &dispatcher, &STASH_CAPS);
+    let flow = scheduler(&fx, &dispatcher);
     assert_eq!(tick(&fx, &flow, SOFT), (1, 1));
     assert_eq!(host.log(), [Call::Observe]);
     assert!(host.prompts().is_empty());
@@ -628,7 +611,7 @@ fn drafts_never_stash_even_with_test_only_capabilities() {
     let host = RecordingHost::new(HostUiState::HumanInput, false);
     *host.stash.lock().unwrap() = ComposerStash::Saved("draft".into());
     let dispatcher = NativeWakeDispatcher::new(&host, &fx.store, fx.clock.as_ref());
-    let flow = scheduler(&fx, &dispatcher, &STASH_CAPS);
+    let flow = scheduler(&fx, &dispatcher);
     assert_eq!(tick(&fx, &flow, SOFT), (1, 1));
     assert_eq!(host.log(), [Call::Observe]);
     assert_eq!(fx.poked(), [("t1".into(), None)]);
@@ -638,7 +621,7 @@ fn drafts_never_stash_even_with_test_only_capabilities() {
     let host = RecordingHost::new(HostUiState::HumanInput, false);
     *host.stash.lock().unwrap() = ComposerStash::Failed("no composer".into());
     let dispatcher = NativeWakeDispatcher::new(&host, &fx.store, fx.clock.as_ref());
-    let flow = scheduler(&fx, &dispatcher, &STASH_CAPS);
+    let flow = scheduler(&fx, &dispatcher);
     assert_eq!(tick(&fx, &flow, SOFT), (1, 1));
     assert_eq!(host.log(), [Call::Observe]);
     assert_eq!(fx.poked(), [("t1".into(), None)]);
@@ -648,7 +631,7 @@ fn drafts_never_stash_even_with_test_only_capabilities() {
     let host = RecordingHost::new(HostUiState::HumanInput, false);
     *host.stash.lock().unwrap() = ComposerStash::Saved("draft".into());
     let dispatcher = NativeWakeDispatcher::new(&host, &fx.store, fx.clock.as_ref());
-    let flow = scheduler(&fx, &dispatcher, &NO_CAPS);
+    let flow = scheduler(&fx, &dispatcher);
     assert_eq!(tick(&fx, &flow, SOFT), (1, 1));
     assert_eq!(host.log(), [Call::Observe]);
 }
@@ -660,7 +643,7 @@ fn hard_deadline_warning_fires_on_the_effective_deadline_after_skips() {
     fx.catch_up("t1", 10_000, 30_000, 120_000);
     let host = RecordingHost::new(HostUiState::Idle, true);
     let dispatcher = NativeWakeDispatcher::new(&host, &fx.store, fx.clock.as_ref());
-    let flow = scheduler(&fx, &dispatcher, &NO_CAPS);
+    let flow = scheduler(&fx, &dispatcher);
     let due = |at: i64| {
         fx.clock.set(at);
         let out = flow.drive_deadlines(&budget(&fx)).unwrap();
@@ -707,7 +690,7 @@ fn production_shaped_idle_observation_is_poked() {
     let fx = Fixture::new(&["t1"]);
     let host = RecordingHost::production_shaped("idle", Harness::Codex, CODEX_EMPTY);
     let dispatcher = NativeWakeDispatcher::new(&host, &fx.store, fx.clock.as_ref());
-    let flow = scheduler(&fx, &dispatcher, &NO_CAPS);
+    let flow = scheduler(&fx, &dispatcher);
     assert_eq!(tick(&fx, &flow, SOFT), (1, 1));
     assert!(
         matches!(host.log().as_slice(), [Call::Observe, Call::Submit(text)] if text.contains("t1")),
@@ -723,7 +706,7 @@ fn production_shaped_draft_observation_always_defers_with_the_capability() {
     let fx = Fixture::new(&["t1"]);
     let host = RecordingHost::production_shaped("idle", Harness::Codex, CODEX_DRAFT);
     let dispatcher = NativeWakeDispatcher::new(&host, &fx.store, fx.clock.as_ref());
-    let flow = scheduler(&fx, &dispatcher, &NO_CAPS);
+    let flow = scheduler(&fx, &dispatcher);
     assert_eq!(tick(&fx, &flow, SOFT), (1, 1));
     assert_eq!(host.log(), [Call::Observe], "skipped: typed input");
     assert_eq!(fx.poked(), [("t1".into(), None)]);
@@ -732,7 +715,7 @@ fn production_shaped_draft_observation_always_defers_with_the_capability() {
     let host = RecordingHost::production_shaped("idle", Harness::Codex, CODEX_DRAFT);
     *host.stash.lock().unwrap() = ComposerStash::Saved("hello world one".into());
     let dispatcher = NativeWakeDispatcher::new(&host, &fx.store, fx.clock.as_ref());
-    let flow = scheduler(&fx, &dispatcher, &STASH_CAPS);
+    let flow = scheduler(&fx, &dispatcher);
     assert_eq!(tick(&fx, &flow, SOFT), (1, 1));
     assert_eq!(host.log(), [Call::Observe]);
     assert_eq!(fx.poked(), [("t1".into(), None)]);
@@ -747,7 +730,7 @@ fn unknown_observation_backs_off() {
     let fx = Fixture::new(&["t1"]);
     let host = RecordingHost::new(HostUiState::Unknown, false);
     let dispatcher = NativeWakeDispatcher::new(&host, &fx.store, fx.clock.as_ref());
-    let flow = scheduler(&fx, &dispatcher, &NO_CAPS);
+    let flow = scheduler(&fx, &dispatcher);
     let spacing = i64::try_from(RetryConfig::default().minimum_delay_ms()).unwrap();
     let observes = |host: &RecordingHost| {
         host.log()
@@ -875,7 +858,6 @@ fn counting_scheduler<'a, H: HostPort>(
         RetryConfig::default(),
         uuid::Uuid::parse_str("00000000-0000-0000-0000-000000000001").unwrap(),
     )
-    .with_poke_capabilities(&NO_CAPS)
 }
 
 /// A reservation the store refuses (the observation's epoch no longer matches
@@ -971,7 +953,6 @@ fn frozen_wake_lane_neither_reads_nor_pokes_until_recovery() {
         pacer.clone(),
         cancel.clone(),
         Arc::new(WorkerStatus::default()),
-        Arc::new(Declared(PokeCapabilities::NONE)),
         reachability.clone(),
         Arc::new(crate::ports::NoModChannels),
         Arc::new(crate::ports::NoHookPullOutlook),
@@ -1025,7 +1006,7 @@ fn receipt_discovery_original_senders_use_actual_native_guard_and_recovery_path(
         let host = RecordingHost::new(ui, false);
         *host.outage.lock().unwrap() = outage;
         let dispatcher = NativeWakeDispatcher::new(&host, &fx.store, fx.clock.as_ref());
-        let flow = scheduler(&fx, &dispatcher, &NO_CAPS);
+        let flow = scheduler(&fx, &dispatcher);
         flow.drive_deadlines(&budget(&fx)).unwrap();
         let db = fx.conn();
         assert_eq!(db.query_row("SELECT count(*) FROM warning_conditions WHERE condition_kind='receipt' AND clear_warning_id IS NULL",[],|r|r.get::<_,i64>(0)).unwrap(),1);

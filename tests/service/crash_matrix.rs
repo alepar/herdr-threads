@@ -2089,10 +2089,12 @@ impl Matrix {
         let mut output = Vec::new();
         crate::cli::run_selected(
             parsed,
-            &seat.selection,
-            &seat.paths,
-            seat.instance,
-            &crate::test_support::test_host_locator(),
+            &crate::cli::SelectedTarget {
+                selection: &seat.selection,
+                paths: &seat.paths,
+                instance: seat.instance,
+                host: &crate::test_support::test_host_locator(),
+            },
             &MatrixClient(self),
             self.clock.as_ref(),
             &mut output,

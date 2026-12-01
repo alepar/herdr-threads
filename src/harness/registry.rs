@@ -2859,21 +2859,26 @@ mod tests {
                     },
                 )
                 .unwrap();
+            let env = crate::cli::hook::HookEnv {
+                herdr_env: true,
+                pane: Some("w1:p1".into()),
+                ambiguous: None,
+                named: None,
+                caller: Default::default(),
+            };
+            let clock: std::sync::Arc<dyn crate::protocol::time::Clock> =
+                std::sync::Arc::new(crate::app::SystemClock::new());
             let outcome = crate::cli::hook::run_admitted_hook(
-                &args,
                 registration,
                 &admitted,
                 &decoded,
-                &crate::cli::hook::HookEnv {
-                    herdr_env: true,
-                    pane: Some("w1:p1".into()),
-                    ambiguous: None,
-                    named: None,
-                    caller: Default::default(),
+                crate::cli::hook::HookCall {
+                    args: &args,
+                    env: &env,
+                    deadline: std::time::Instant::now() + std::time::Duration::from_secs(1),
+                    clock: &clock,
+                    ensure_executable: None,
                 },
-                std::time::Instant::now() + std::time::Duration::from_secs(1),
-                std::sync::Arc::new(crate::app::SystemClock::new()),
-                None,
             );
             assert_eq!(outcome.stdout, expected_bytes, "{role}");
             assert_eq!(
@@ -2893,21 +2898,26 @@ mod tests {
         decoded.metadata.callback_deadline =
             Some(std::time::Instant::now() - std::time::Duration::from_millis(1));
         a.calls.store(0, Ordering::SeqCst);
+        let env = crate::cli::hook::HookEnv {
+            herdr_env: true,
+            pane: Some("w1:p1".into()),
+            ambiguous: None,
+            named: None,
+            caller: Default::default(),
+        };
+        let clock: std::sync::Arc<dyn crate::protocol::time::Clock> =
+            std::sync::Arc::new(crate::app::SystemClock::new());
         let outcome = crate::cli::hook::run_admitted_hook(
-            &args,
             registration,
             &admitted,
             &decoded,
-            &crate::cli::hook::HookEnv {
-                herdr_env: true,
-                pane: Some("w1:p1".into()),
-                ambiguous: None,
-                named: None,
-                caller: Default::default(),
+            crate::cli::hook::HookCall {
+                args: &args,
+                env: &env,
+                deadline: std::time::Instant::now() + std::time::Duration::from_secs(1),
+                clock: &clock,
+                ensure_executable: None,
             },
-            std::time::Instant::now() + std::time::Duration::from_secs(1),
-            std::sync::Arc::new(crate::app::SystemClock::new()),
-            None,
         );
         assert!(outcome.stdout.is_empty());
         assert!(outcome.diagnostic.unwrap().contains("budget expired"));
@@ -2958,23 +2968,28 @@ mod tests {
             host_endpoint: None,
             event: None,
         };
+        let env = crate::cli::hook::HookEnv {
+            herdr_env: true,
+            pane: Some("w1:p1".into()),
+            ambiguous: None,
+            named: None,
+            caller: Default::default(),
+        };
+        let clock: std::sync::Arc<dyn crate::protocol::time::Clock> =
+            std::sync::Arc::new(crate::app::SystemClock::new());
         let outcome = crate::cli::hook::run_admitted_hook(
-            &args,
             builtins()
                 .by_id(builtins().agent("claude").unwrap())
                 .unwrap(),
             &admitted,
             &decoded,
-            &crate::cli::hook::HookEnv {
-                herdr_env: true,
-                pane: Some("w1:p1".into()),
-                ambiguous: None,
-                named: None,
-                caller: Default::default(),
+            crate::cli::hook::HookCall {
+                args: &args,
+                env: &env,
+                deadline: std::time::Instant::now() + std::time::Duration::from_secs(1),
+                clock: &clock,
+                ensure_executable: None,
             },
-            std::time::Instant::now() + std::time::Duration::from_secs(1),
-            std::sync::Arc::new(crate::app::SystemClock::new()),
-            None,
         );
         assert!(
             outcome

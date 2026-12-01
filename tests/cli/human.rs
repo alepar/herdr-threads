@@ -554,10 +554,12 @@ impl HumanLifecycle {
         }
         crate::cli::run_selected(
             parsed,
-            &self.selection,
-            &self.paths,
-            self.instance,
-            &crate::test_support::test_host_locator(),
+            &crate::cli::SelectedTarget {
+                selection: &self.selection,
+                paths: &self.paths,
+                instance: self.instance,
+                host: &crate::test_support::test_host_locator(),
+            },
             &self.client,
             &crate::app::SystemClock::new(),
             &mut Vec::new(),

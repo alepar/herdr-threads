@@ -788,12 +788,10 @@ fn cli_inbox_prints_first_contact_once() {
         crate::cli::run_display_inbox(
             &query,
             spec,
-            &journal,
-            &contexts,
+            &crate::cli::CooperativeContext::top_level(&journal, &contexts),
             daemon,
             &StepClock,
             &mut out,
-            crate::harness::context::Role::TopLevel,
         )
         .unwrap();
         String::from_utf8(out).unwrap()

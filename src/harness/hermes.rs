@@ -2144,21 +2144,24 @@ mod adapter_tests {
                 host_endpoint: None,
                 event: None,
             };
+            let env = crate::cli::hook::HookEnv {
+                herdr_env: true,
+                pane: Some("w1:p1".into()),
+                ambiguous: None,
+                named: None,
+                caller: Default::default(),
+            };
             let outcome = crate::cli::hook::run_admitted_hook(
-                &args,
                 r,
                 &h,
                 &event,
-                &crate::cli::hook::HookEnv {
-                    herdr_env: true,
-                    pane: Some("w1:p1".into()),
-                    ambiguous: None,
-                    named: None,
-                    caller: Default::default(),
+                crate::cli::hook::HookCall {
+                    args: &args,
+                    env: &env,
+                    deadline: Instant::now() + Duration::from_secs(1),
+                    clock: &clock,
+                    ensure_executable: None,
                 },
-                Instant::now() + Duration::from_secs(1),
-                Arc::clone(&clock),
-                None,
             );
             assert!(outcome.attention.is_none());
             assert!(outcome.diagnostic.is_none());
@@ -2356,21 +2359,24 @@ mod adapter_tests {
             host_endpoint: Some(host),
             event: None,
         };
+        let env = crate::cli::hook::HookEnv {
+            herdr_env: true,
+            pane: Some("w1:p1".into()),
+            ambiguous: None,
+            named: None,
+            caller: Default::default(),
+        };
         let outcome = crate::cli::hook::run_admitted_hook(
-            &args,
             r,
             &h,
             &event,
-            &crate::cli::hook::HookEnv {
-                herdr_env: true,
-                pane: Some("w1:p1".into()),
-                ambiguous: None,
-                named: None,
-                caller: Default::default(),
+            crate::cli::hook::HookCall {
+                args: &args,
+                env: &env,
+                deadline: Instant::now() + Duration::from_secs(1),
+                clock: &clock,
+                ensure_executable: None,
             },
-            Instant::now() + Duration::from_secs(1),
-            clock,
-            None,
         );
         assert!(outcome.attention.is_none());
         assert!(outcome.stdout.is_empty());
@@ -3579,21 +3585,24 @@ mod adapter_tests {
         let registration = registry.by_id(registry.agent("hermes").unwrap()).unwrap();
         // Reintroducing the optional-compatibility unwrap must panic here;
         // refusal before admission would fail the decode diagnostic assertion.
+        let env = crate::cli::hook::HookEnv {
+            herdr_env: true,
+            pane: Some("w1:p1".into()),
+            ambiguous: None,
+            named: None,
+            caller: Default::default(),
+        };
+        let path = iso.path("must-not-start-daemon");
         let outcome = crate::cli::hook::run_hook_registered(
             registration,
-            &args,
-            &crate::cli::hook::InstalledHarness::Claude("9.9.9".into()),
             &input.bytes,
-            &crate::cli::hook::HookEnv {
-                herdr_env: true,
-                pane: Some("w1:p1".into()),
-                ambiguous: None,
-                named: None,
-                caller: Default::default(),
+            crate::cli::hook::HookCall {
+                args: &args,
+                env: &env,
+                deadline: Instant::now() + Duration::from_secs(1),
+                clock: &clock,
+                ensure_executable: Some(&path),
             },
-            Instant::now() + Duration::from_secs(1),
-            clock,
-            Some(&iso.path("must-not-start-daemon")),
         );
         assert!(
             outcome.stdout.is_empty(),

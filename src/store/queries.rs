@@ -809,111 +809,110 @@ fn retirement_jobs(
         },
         |c| Ok(c.high_water_ordinal),
     )?;
-    let mut last = cursor.as_ref().map_or(0, |c| c.after_ordinal);
-    let mut items = Vec::new();
-    let mut examined = 0usize;
-    let mut stop = StopReason::Complete;
-    while examined < CANDIDATE_LIMIT {
-        if items.len() == q.page.limit as usize {
-            stop = StopReason::Rows;
-            break;
-        }
-        type Row = (
-            i64,
-            String,
-            String,
-            i64,
-            String,
-            i64,
-            String,
-            Option<String>,
-            String,
-        );
-        let sql = if pending_only {
-            "SELECT r.ordinal,r.id,r.seat_id,r.cutover_at,r.phase,r.processed_units,r.status,r.last_error,s.instance_id FROM retirements r INDEXED BY retirements_status_ordinal JOIN seats s ON s.id=r.seat_id WHERE r.status='pending' AND r.ordinal>?1 AND r.ordinal<=?2 ORDER BY r.ordinal LIMIT 1"
-        } else {
-            "SELECT r.ordinal,r.id,r.seat_id,r.cutover_at,r.phase,r.processed_units,r.status,r.last_error,s.instance_id FROM retirements r JOIN seats s ON s.id=r.seat_id WHERE r.ordinal>?1 AND r.ordinal<=?2 ORDER BY r.ordinal LIMIT 1"
-        };
-        let row: Option<Row> = db
-            .query_row(sql, params![last as i64, high as i64], |r| {
-                Ok((
-                    r.get(0)?,
-                    r.get(1)?,
-                    r.get(2)?,
-                    r.get(3)?,
-                    r.get(4)?,
-                    r.get(5)?,
-                    r.get(6)?,
-                    r.get(7)?,
-                    r.get(8)?,
-                ))
-            })
-            .optional()
-            .map_err(|e| db.map_error(e))?;
-        let Some((ordinal, id, seat, at, phase, processed, status, error, owner)) = row else {
-            break;
-        };
-        examined += 1;
-        if owner == instance {
-            let cleanup_state = if status == "complete" {
-                CleanupState::Complete
-            } else if error.is_some() {
-                CleanupState::Failed
-            } else if processed > 0 {
-                CleanupState::Running
+    let pag = paginate_candidates(
+        PaginateConfig {
+            limit: q.page.limit as usize,
+            max_examined: CANDIDATE_LIMIT,
+            initial_examined: 0,
+            high,
+            output,
+            max_bytes: q.page.max_bytes,
+            oversize_detail: "retirement job cannot fit",
+            work_at_limit: true,
+        },
+        cursor.as_ref().map_or(0, |c| c.after_ordinal),
+        Vec::new(),
+        |last, _| {
+            type Row = (
+                i64,
+                String,
+                String,
+                i64,
+                String,
+                i64,
+                String,
+                Option<String>,
+                String,
+            );
+            let sql = if pending_only {
+                "SELECT r.ordinal,r.id,r.seat_id,r.cutover_at,r.phase,r.processed_units,r.status,r.last_error,s.instance_id FROM retirements r INDEXED BY retirements_status_ordinal JOIN seats s ON s.id=r.seat_id WHERE r.status='pending' AND r.ordinal>?1 AND r.ordinal<=?2 ORDER BY r.ordinal LIMIT 1"
             } else {
-                CleanupState::Pending
+                "SELECT r.ordinal,r.id,r.seat_id,r.cutover_at,r.phase,r.processed_units,r.status,r.last_error,s.instance_id FROM retirements r JOIN seats s ON s.id=r.seat_id WHERE r.ordinal>?1 AND r.ordinal<=?2 ORDER BY r.ordinal LIMIT 1"
             };
-            let item = RetirementStatus {
-                job: RetirementJobId::new(id),
-                seat: SeatId::new(seat),
-                effective_retired: true,
-                retired_at: UtcMillis(at),
-                cleanup_state,
-                warning_history_complete: status == "complete",
-                phase,
-                processed_units: processed as u64,
-                remaining_estimate: None,
-                last_error: error
-                    .map(BoundedError::parse)
-                    .transpose()
-                    .map_err(|e| api_error(ErrorCode::StoreCorrupt, e))?,
+            let row: Option<Row> = db
+                .query_row(sql, params![*last as i64, high as i64], |r| {
+                    Ok((
+                        r.get(0)?,
+                        r.get(1)?,
+                        r.get(2)?,
+                        r.get(3)?,
+                        r.get(4)?,
+                        r.get(5)?,
+                        r.get(6)?,
+                        r.get(7)?,
+                        r.get(8)?,
+                    ))
+                })
+                .optional()
+                .map_err(|e| db.map_error(e))?;
+            let Some((ordinal, id, seat, at, phase, processed, status, error, owner)) = row else {
+                return Ok(WalkStep::Stop(StopReason::Complete));
             };
-            let raw = cursor_for(
-                instance,
-                CursorScope::RetirementJobs,
-                "*",
-                &filter,
-                CursorDirection::Ascending,
-                ordinal as u64,
-                high,
-            )
-            .encode()
-            .map_err(|e| api_error(ErrorCode::InvalidCursor, e))?;
-            items.push(Cand {
-                item,
-                argv: retirement_jobs_argv(&raw, &q.page),
-                raw,
-                before: last,
-            });
-        }
-        last = ordinal as u64;
-    }
-    let (items, cut) = fit_candidates(
-        items,
-        high,
-        output,
-        q.page.max_bytes,
-        "retirement job cannot fit",
+            let mut batch = Vec::new();
+            if owner == instance {
+                let cleanup_state = if status == "complete" {
+                    CleanupState::Complete
+                } else if error.is_some() {
+                    CleanupState::Failed
+                } else if processed > 0 {
+                    CleanupState::Running
+                } else {
+                    CleanupState::Pending
+                };
+                let item = RetirementStatus {
+                    job: RetirementJobId::new(id),
+                    seat: SeatId::new(seat),
+                    effective_retired: true,
+                    retired_at: UtcMillis(at),
+                    cleanup_state,
+                    warning_history_complete: status == "complete",
+                    phase,
+                    processed_units: processed as u64,
+                    remaining_estimate: None,
+                    last_error: error
+                        .map(BoundedError::parse)
+                        .transpose()
+                        .map_err(|e| api_error(ErrorCode::StoreCorrupt, e))?,
+                };
+                let raw = cursor_for(
+                    instance,
+                    CursorScope::RetirementJobs,
+                    "*",
+                    &filter,
+                    CursorDirection::Ascending,
+                    ordinal as u64,
+                    high,
+                )
+                .encode()
+                .map_err(|e| api_error(ErrorCode::InvalidCursor, e))?;
+                batch.push(Cand {
+                    item,
+                    argv: retirement_jobs_argv(&raw, &q.page),
+                    raw,
+                    before: *last,
+                });
+            }
+            *last = ordinal as u64;
+            Ok(WalkStep::Continue {
+                cands: batch,
+                examined: 1,
+                has_more: true,
+            })
+        },
         |page, _| CommandResult::RetirementJobs(page),
+        |last, before| *last = before,
     )?;
-    if let Some(before) = cut {
-        last = before;
-        stop = StopReason::Bytes;
-    }
-    if examined == CANDIDATE_LIMIT && stop == StopReason::Complete {
-        stop = StopReason::Work;
-    }
+    let (items, last, stop) = (pag.items, pag.pos, pag.stop);
     let next = if stop == StopReason::Complete {
         None
     } else {
@@ -1324,7 +1323,7 @@ fn seat_inspect(
         &filter,
         CursorDirection::Ascending,
     )?;
-    let (binding_high, repair_high, mut last, mut last_kind) = if let Some(c) = cursor.as_ref() {
+    let (binding_high, repair_high, last, last_kind) = if let Some(c) = cursor.as_ref() {
         let raw = c
             .last_examined_key
             .as_deref()
@@ -1368,139 +1367,145 @@ fn seat_inspect(
         (binding_high as u64, repair_high as u64, 0, 1)
     };
     let high = binding_high.max(repair_high);
-    let mut items = Vec::new();
-    let mut stop = StopReason::Complete;
-    for _ in 0..CANDIDATE_LIMIT {
-        if items.len() == q.page.limit as usize {
-            stop = StopReason::Rows;
-            break;
-        }
-        type BindingRow = (
-            i64,
-            i64,
-            String,
-            Option<String>,
-            Option<String>,
-            String,
-            i64,
-            String,
-            String,
-            i64,
-            Option<i64>,
-            Option<i64>,
-            String,
-            Option<String>,
-        );
-        let binding:Option<BindingRow>=db.query_row("SELECT ordinal,generation,target_id,terminal_id,incarnation,host_boot,host_epoch,native_session,execution_id,observed_at,registered_at,ended_at,observation_provenance,locator_hint FROM occupant_bindings WHERE seat_id=?1 AND ordinal>?2 AND ordinal<=?3 ORDER BY ordinal LIMIT 1",params![q.seat.as_str(),last as i64,binding_high as i64],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?,r.get(5)?,r.get(6)?,r.get(7)?,r.get(8)?,r.get(9)?,r.get(10)?,r.get(11)?,r.get(12)?,r.get(13)?))).optional().map_err(|e|db.map_error(e))?;
-        type RepairRow = (
-            i64,
-            String,
-            String,
-            i64,
-            String,
-            i64,
-            i64,
-            Option<String>,
-            Option<String>,
-        );
-        let repair:Option<RepairRow>=db.query_row("SELECT ordinal,target_id,kind,decided_at,host_boot,epoch,generation,operator_label,continuity_diagnostic FROM allocation_decisions WHERE seat_id=?1 AND (ordinal>?2 OR (ordinal=?2 AND ?4=0)) AND ordinal<=?3 ORDER BY ordinal LIMIT 1",params![q.seat.as_str(),last as i64,repair_high as i64,last_kind],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?,r.get(5)?,r.get(6)?,r.get(7)?,r.get(8)?))).optional().map_err(|e|db.map_error(e))?;
-        let pick_binding = match (&binding, &repair) {
-            (Some(b), Some(r)) => b.0 <= r.0,
-            (Some(_), None) => true,
-            _ => false,
-        };
-        if binding.is_none() && repair.is_none() {
-            break;
-        }
-        let (ordinal, kind, item) = if pick_binding {
-            let (
-                ordinal,
-                generation,
-                target,
-                terminal,
-                incarnation,
-                boot,
-                epoch,
-                native,
-                execution,
-                observed,
-                registered,
-                ended,
-                provenance,
-                locator_hint,
-            ) = binding.unwrap();
-            (
-                ordinal as u64,
-                0,
-                SeatHistoryItem::Binding(BindingHistory {
-                    ordinal: ordinal as u64,
-                    generation: generation as u64,
-                    target: HostTargetId::new(target),
-                    terminal: terminal.map(TerminalId::new),
+    let pag = paginate_candidates(
+        PaginateConfig {
+            limit: q.page.limit as usize,
+            max_examined: CANDIDATE_LIMIT,
+            initial_examined: 0,
+            high,
+            output,
+            max_bytes: q.page.max_bytes,
+            oversize_detail: "seat history item cannot fit",
+            work_at_limit: true,
+        },
+        (last, last_kind),
+        Vec::new(),
+        |(last, last_kind), _| {
+            type BindingRow = (
+                i64,
+                i64,
+                String,
+                Option<String>,
+                Option<String>,
+                String,
+                i64,
+                String,
+                String,
+                i64,
+                Option<i64>,
+                Option<i64>,
+                String,
+                Option<String>,
+            );
+            let binding:Option<BindingRow>=db.query_row("SELECT ordinal,generation,target_id,terminal_id,incarnation,host_boot,host_epoch,native_session,execution_id,observed_at,registered_at,ended_at,observation_provenance,locator_hint FROM occupant_bindings WHERE seat_id=?1 AND ordinal>?2 AND ordinal<=?3 ORDER BY ordinal LIMIT 1",params![q.seat.as_str(),*last as i64,binding_high as i64],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?,r.get(5)?,r.get(6)?,r.get(7)?,r.get(8)?,r.get(9)?,r.get(10)?,r.get(11)?,r.get(12)?,r.get(13)?))).optional().map_err(|e|db.map_error(e))?;
+            type RepairRow = (
+                i64,
+                String,
+                String,
+                i64,
+                String,
+                i64,
+                i64,
+                Option<String>,
+                Option<String>,
+            );
+            let repair:Option<RepairRow>=db.query_row("SELECT ordinal,target_id,kind,decided_at,host_boot,epoch,generation,operator_label,continuity_diagnostic FROM allocation_decisions WHERE seat_id=?1 AND (ordinal>?2 OR (ordinal=?2 AND ?4=0)) AND ordinal<=?3 ORDER BY ordinal LIMIT 1",params![q.seat.as_str(),*last as i64,repair_high as i64,*last_kind],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?,r.get(5)?,r.get(6)?,r.get(7)?,r.get(8)?))).optional().map_err(|e|db.map_error(e))?;
+            let pick_binding = match (&binding, &repair) {
+                (Some(b), Some(r)) => b.0 <= r.0,
+                (Some(_), None) => true,
+                _ => false,
+            };
+            if binding.is_none() && repair.is_none() {
+                return Ok(WalkStep::Stop(StopReason::Complete));
+            }
+            let (ordinal, kind, item) = if pick_binding {
+                let (
+                    ordinal,
+                    generation,
+                    target,
+                    terminal,
                     incarnation,
-                    host_boot: HostBootId::new(boot),
-                    host_epoch: epoch as u64,
-                    native_session: NativeSessionId::new(native),
-                    execution: ExecutionId::new(execution),
-                    observed_at: UtcMillis(observed),
-                    registered_at: registered.map(UtcMillis),
-                    ended_at: ended.map(UtcMillis),
+                    boot,
+                    epoch,
+                    native,
+                    execution,
+                    observed,
+                    registered,
+                    ended,
                     provenance,
                     locator_hint,
-                }),
-            )
-        } else {
-            let (
-                ordinal,
-                target,
-                decision_kind,
-                decided,
-                boot,
-                epoch,
-                generation,
-                operator_label,
-                continuity_diagnostic,
-            ) = repair.unwrap();
-            (
-                ordinal as u64,
-                1,
-                SeatHistoryItem::Repair(RepairHistory {
-                    ordinal: ordinal as u64,
-                    target: HostTargetId::new(evidence_or_none(target)),
+                ) = binding.unwrap();
+                (
+                    ordinal as u64,
+                    0,
+                    SeatHistoryItem::Binding(BindingHistory {
+                        ordinal: ordinal as u64,
+                        generation: generation as u64,
+                        target: HostTargetId::new(target),
+                        terminal: terminal.map(TerminalId::new),
+                        incarnation,
+                        host_boot: HostBootId::new(boot),
+                        host_epoch: epoch as u64,
+                        native_session: NativeSessionId::new(native),
+                        execution: ExecutionId::new(execution),
+                        observed_at: UtcMillis(observed),
+                        registered_at: registered.map(UtcMillis),
+                        ended_at: ended.map(UtcMillis),
+                        provenance,
+                        locator_hint,
+                    }),
+                )
+            } else {
+                let (
+                    ordinal,
+                    target,
                     decision_kind,
-                    decided_at: UtcMillis(decided),
-                    host_boot: HostBootId::new(evidence_or_none(boot)),
-                    host_epoch: epoch as u64,
-                    generation: generation as u64,
+                    decided,
+                    boot,
+                    epoch,
+                    generation,
                     operator_label,
                     continuity_diagnostic,
-                }),
-            )
-        };
-        let raw = seat_inspect_cursor(
-            instance,
-            q.seat.as_str(),
-            &filter,
-            ordinal,
-            kind,
-            binding_high,
-            repair_high,
-        )?;
-        items.push(Cand {
-            item,
-            argv: seat_inspect_argv(q, &raw, binding_details),
-            raw,
-            before: (last, last_kind),
-        });
-        last = ordinal;
-        last_kind = kind;
-    }
-    let (items, cut) = fit_candidates(
-        items,
-        high,
-        output,
-        q.page.max_bytes,
-        "seat history item cannot fit",
+                ) = repair.unwrap();
+                (
+                    ordinal as u64,
+                    1,
+                    SeatHistoryItem::Repair(RepairHistory {
+                        ordinal: ordinal as u64,
+                        target: HostTargetId::new(evidence_or_none(target)),
+                        decision_kind,
+                        decided_at: UtcMillis(decided),
+                        host_boot: HostBootId::new(evidence_or_none(boot)),
+                        host_epoch: epoch as u64,
+                        generation: generation as u64,
+                        operator_label,
+                        continuity_diagnostic,
+                    }),
+                )
+            };
+            let raw = seat_inspect_cursor(
+                instance,
+                q.seat.as_str(),
+                &filter,
+                ordinal,
+                kind,
+                binding_high,
+                repair_high,
+            )?;
+            let cand = Cand {
+                item,
+                argv: seat_inspect_argv(q, &raw, binding_details),
+                raw,
+                before: (*last, *last_kind),
+            };
+            *last = ordinal;
+            *last_kind = kind;
+            Ok(WalkStep::Continue {
+                cands: vec![cand],
+                examined: 1,
+                has_more: true,
+            })
+        },
         |history, _| {
             CommandResult::SeatInspect(SeatInspection {
                 summary: summary.clone(),
@@ -1514,15 +1519,9 @@ fn seat_inspect(
                 retirement_state,
             })
         },
+        |pos, before| *pos = before,
     )?;
-    if let Some((before_last, before_kind)) = cut {
-        last = before_last;
-        last_kind = before_kind;
-        stop = StopReason::Bytes;
-    }
-    if items.len() == CANDIDATE_LIMIT && stop == StopReason::Complete {
-        stop = StopReason::Work;
-    }
+    let (items, (last, last_kind), stop) = (pag.items, pag.pos, pag.stop);
     let next = if stop == StopReason::Complete {
         None
     } else {
@@ -1605,11 +1604,9 @@ fn seats(
         },
         |c| Ok(c.high_water_ordinal),
     )?;
-    let mut last = cursor
+    let initial_last = cursor
         .as_ref()
         .map_or_else(|| high.saturating_add(1), |c| c.after_ordinal);
-    let mut items = Vec::new();
-    let mut stop = StopReason::Complete;
     type Row = (i64, String, String, Option<String>, i64, i64, Option<i64>);
     let map_row = |r: &rusqlite::Row<'_>| {
         Ok((
@@ -1659,102 +1656,117 @@ fn seats(
         };
         row.map_err(|error| db.map_error(error))
     };
-    let mut examined = 0usize;
-    while examined < CANDIDATE_LIMIT {
-        if items.len() == q.page.limit as usize {
-            stop = StopReason::Rows;
-            break;
-        }
-        let row = next_row(last)?;
-        let Some((ordinal, id, state, target, generation, created_at, retired_at)) = row else {
-            break;
-        };
-        examined += 1;
-        // The directory entry belongs to listings; a pane lookup (`target`,
-        // the hook's and caller resolution's path) never pays for one.
-        // Locality by the column, not the state word: a retired remote seat
-        // is `retired` too.
-        let local: bool = db
-            .query_row("SELECT is_local FROM seats WHERE id=?1", [&id], |r| {
-                r.get(0)
-            })
-            .map_err(|e| db.map_error(e))?;
-        // Host scope (F9): a seat on another host is skipped like a directory mismatch.
-        if let Some(host) = &q.host
-            && !seat_on_host(db, &id, host)?
-        {
-            last = ordinal as u64;
-            continue;
-        }
-        let mut directory = if q.target.is_none() && !(q.filter.local && !local) {
-            super::seat_directory::directory(db, &id, now)?
-        } else {
-            None
-        };
-        let host_labels = match local_labels {
-            Some(labels) if local => super::local_seat_status::labels_of(db, &id, labels)?,
-            _ => None,
-        };
-        // A local seat's entry carries its target's current labels, read
-        // from its own host (F6).
-        if let (Some(entry), Some(labels)) = (directory.as_mut(), host_labels) {
-            super::seat_directory::set_labels(entry, labels);
-        }
-        if !super::seat_directory::matches(&q.filter, directory.as_deref(), local, host_labels) {
-            last = ordinal as u64;
-            continue;
-        }
-        let mut item = seat_summary(
-            &id,
-            &state,
-            target.as_deref(),
-            generation,
-            created_at,
-            retired_at,
-        )?;
-        (item.active, item.bindings) = presence(db, &id)?;
-        // A remote seat's state column already says `remote`; it has no availability.
-        item.availability = if state == "remote" {
-            None
-        } else {
-            Some(availability_label(db, &id)?)
-        };
-        item.directory = directory;
-        let raw = cursor_for(
-            instance,
-            CursorScope::Seats,
-            "*",
-            &filter,
-            CursorDirection::Descending,
-            ordinal as u64,
+    let pag = paginate_candidates(
+        PaginateConfig {
+            limit: q.page.limit as usize,
+            max_examined: CANDIDATE_LIMIT,
+            initial_examined: 0,
             high,
-        )
-        .encode()
-        .map_err(|e| api_error(ErrorCode::InvalidCursor, e))?;
-        items.push(Cand {
-            item,
-            argv: seats_argv(&raw, q),
-            raw,
-            before: last,
-        });
-        last = ordinal as u64;
-    }
+            output,
+            max_bytes: q.page.max_bytes,
+            oversize_detail: "seat cannot fit",
+            work_at_limit: false,
+        },
+        initial_last,
+        Vec::new(),
+        |last, _| {
+            let Some((ordinal, id, state, target, generation, created_at, retired_at)) =
+                next_row(*last)?
+            else {
+                return Ok(WalkStep::Stop(StopReason::Complete));
+            };
+            // The directory entry belongs to listings; a pane lookup (`target`,
+            // the hook's and caller resolution's path) never pays for one.
+            // Locality by the column, not the state word: a retired remote seat
+            // is `retired` too.
+            let local: bool = db
+                .query_row("SELECT is_local FROM seats WHERE id=?1", [&id], |r| {
+                    r.get(0)
+                })
+                .map_err(|e| db.map_error(e))?;
+            // Host scope (F9): a seat on another host is skipped like a directory mismatch.
+            if let Some(host) = &q.host
+                && !seat_on_host(db, &id, host)?
+            {
+                *last = ordinal as u64;
+                return Ok(WalkStep::Continue {
+                    cands: Vec::new(),
+                    examined: 1,
+                    has_more: true,
+                });
+            }
+            let mut directory = if q.target.is_none() && !(q.filter.local && !local) {
+                super::seat_directory::directory(db, &id, now)?
+            } else {
+                None
+            };
+            let host_labels = match local_labels {
+                Some(labels) if local => super::local_seat_status::labels_of(db, &id, labels)?,
+                _ => None,
+            };
+            // A local seat's entry carries its target's current labels, read
+            // from its own host (F6).
+            if let (Some(entry), Some(labels)) = (directory.as_mut(), host_labels) {
+                super::seat_directory::set_labels(entry, labels);
+            }
+            if !super::seat_directory::matches(&q.filter, directory.as_deref(), local, host_labels)
+            {
+                *last = ordinal as u64;
+                return Ok(WalkStep::Continue {
+                    cands: Vec::new(),
+                    examined: 1,
+                    has_more: true,
+                });
+            }
+            let mut item = seat_summary(
+                &id,
+                &state,
+                target.as_deref(),
+                generation,
+                created_at,
+                retired_at,
+            )?;
+            (item.active, item.bindings) = presence(db, &id)?;
+            // A remote seat's state column already says `remote`; it has no availability.
+            item.availability = if state == "remote" {
+                None
+            } else {
+                Some(availability_label(db, &id)?)
+            };
+            item.directory = directory;
+            let raw = cursor_for(
+                instance,
+                CursorScope::Seats,
+                "*",
+                &filter,
+                CursorDirection::Descending,
+                ordinal as u64,
+                high,
+            )
+            .encode()
+            .map_err(|e| api_error(ErrorCode::InvalidCursor, e))?;
+            let cand = Cand {
+                item,
+                argv: seats_argv(&raw, q),
+                raw,
+                before: *last,
+            };
+            *last = ordinal as u64;
+            Ok(WalkStep::Continue {
+                cands: vec![cand],
+                examined: 1,
+                has_more: true,
+            })
+        },
+        |page, _| CommandResult::Seats(page),
+        |last, before| *last = before,
+    )?;
+    let (items, last, mut stop) = (pag.items, pag.pos, pag.stop);
     if stop == StopReason::Rows && next_row(last)?.is_none() {
         stop = StopReason::Complete;
     }
-    let (items, cut) = fit_candidates(
-        items,
-        high,
-        output,
-        q.page.max_bytes,
-        "seat cannot fit",
-        |page, _| CommandResult::Seats(page),
-    )?;
-    if let Some(before) = cut {
-        last = before;
-        stop = StopReason::Bytes;
-    }
-    if examined == CANDIDATE_LIMIT && stop == StopReason::Complete && next_row(last)?.is_some() {
+    if pag.examined == CANDIDATE_LIMIT && stop == StopReason::Complete && next_row(last)?.is_some()
+    {
         stop = StopReason::Work;
     }
     let next = if stop == StopReason::Complete {
@@ -1977,173 +1989,176 @@ fn participants(
         },
         |c| Ok(c.high_water_ordinal),
     )?;
-    let mut last = cursor.as_ref().map_or(0, |c| c.after_ordinal);
-    let mut items = Vec::new();
     let mut unreachable_seen = std::collections::HashSet::new();
-    let mut examined = 0usize;
-    let mut stop = StopReason::Complete;
-    while examined < CANDIDATE_LIMIT {
-        if items.len() == q.page.limit as usize {
-            stop = StopReason::Rows;
-            break;
-        }
-        type Row = (
-            i64,
-            String,
-            i64,
-            String,
-            Option<i64>,
-            Option<i64>,
-            Option<i64>,
-            String,
-            Option<i64>,
-        );
-        let row:Option<Row>=db.query_row("SELECT m.ordinal,m.seat_id,m.episode,m.state,m.joined_at,m.left_at,m.retired_at,s.state,s.retired_at FROM memberships m JOIN seats s ON s.id=m.seat_id WHERE m.thread_id=?1 AND m.ordinal>?2 AND m.ordinal<=?3 ORDER BY m.ordinal LIMIT 1",params![q.thread.as_str(),last as i64,high as i64],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?,r.get(5)?,r.get(6)?,r.get(7)?,r.get(8)?))).optional().map_err(|e|db.map_error(e))?;
-        let Some((
-            ordinal,
-            seat,
-            episode,
-            _state,
-            joined_at,
-            left_at,
-            materialized_retired,
-            seat_state,
-            retired_at,
-        )) = row
-        else {
-            break;
-        };
-        examined += 1;
-        let projection =
-            super::service_substrate::effective_membership(db, &q.thread, &SeatId::new(&seat))?;
-        let before_last = last;
-        last = ordinal as u64;
-        let Some(native_state) = projection.native_state else {
-            continue;
-        };
-        let effective = membership_status(native_state)?;
-        let physical = match projection.voluntary {
-            crate::protocol::service::VoluntaryMembershipState::Absent => effective,
-            crate::protocol::service::VoluntaryMembershipState::Invited => {
-                MembershipStatus::Invited
-            }
-            crate::protocol::service::VoluntaryMembershipState::Joined => MembershipStatus::Joined,
-            crate::protocol::service::VoluntaryMembershipState::Left => MembershipStatus::Left,
-            crate::protocol::service::VoluntaryMembershipState::Retired => {
-                MembershipStatus::Retired
-            }
-        };
-        let job: Option<(String, i64, Option<String>)> = db
-            .query_row(
-                "SELECT status,processed_units,last_error FROM retirements WHERE seat_id=?1",
-                [&seat],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-            )
-            .optional()
-            .map_err(|e| db.map_error(e))?;
-        let cleanup_state = job.map(|(status, processed, error)| {
-            if status == "complete" {
-                CleanupState::Complete
-            } else if error.is_some() {
-                CleanupState::Failed
-            } else if processed > 0 {
-                CleanupState::Running
-            } else {
-                CleanupState::Pending
-            }
-        });
-        let accepted:Option<(String,String,i64,String,i64)>=db.query_row("SELECT id,accepted_actor_seat_id,accepted_generation,accepted_observation,accepted_at FROM invitations WHERE thread_id=?1 AND seat_id=?2 AND episode=?3 AND state='accepted'",params![q.thread.as_str(),seat,episode],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?))).optional().map_err(|e|db.map_error(e))?;
-        let accepted_invitation =
-            accepted.map(
-                |(id, actor, generation, observation, at)| InvitationAcceptance {
-                    invitation: crate::protocol::ids::InvitationId::new(id),
-                    actor: SeatId::new(actor),
-                    generation: generation as u64,
-                    native_observation: super::control::canonical_observation(&observation),
-                    accepted_at: UtcMillis(at),
-                },
-            );
-        let (active, bindings) = presence(db, &seat)?;
-        let item = Participant {
-            is_self: q
-                .caller
-                .as_ref()
-                .is_some_and(|caller| caller.as_str() == seat),
-            seat: SeatId::new(&seat),
-            requirement: {
-                let mut required = super::service_substrate::current_requirement(
-                    db,
-                    &q.thread,
-                    &SeatId::new(&seat),
-                )?;
-                if seat_state == "retired"
-                    && let Some(episode) = &mut required
-                {
-                    episode.state = crate::protocol::service::RequirementState::Retired;
-                }
-                required
-            },
-            episode: episode as u64,
-            joined: effective == MembershipStatus::Joined,
-            retired: seat_state == "retired",
-            physical_state: physical,
-            effective_state: effective,
-            joined_at: joined_at.map(UtcMillis),
-            left_at: left_at.map(UtcMillis),
-            retirement_cutover: retired_at.or(materialized_retired).map(UtcMillis),
-            cleanup_state,
-            accepted_invitation,
-            active,
-            bindings,
-            // A remote seat has no bindings here: its state slot reads `remote`.
-            availability: Some(if seat_state == "remote" {
-                PresenceAvailability::Remote
-            } else {
-                availability_label(db, &seat)?
-            }),
-            home_unreachable: unreachable_home(db, &seat, now, &mut unreachable_seen)?,
-            directory: if seat_state == "remote" {
-                super::seat_directory::directory(db, &seat, now)?
-            } else {
-                None
-            },
-        };
-        let mut next_cursor = cursor_for(
-            instance,
-            CursorScope::Participants,
-            q.thread.as_str(),
-            &filter,
-            CursorDirection::Ascending,
-            ordinal as u64,
+    let pag = paginate_candidates(
+        PaginateConfig {
+            limit: q.page.limit as usize,
+            max_examined: CANDIDATE_LIMIT,
+            initial_examined: 0,
             high,
-        );
-        next_cursor.scope_revision = Some(scope.0 as u64);
-        next_cursor.filter_revision = Some(scope.1 as u64);
-        let raw = next_cursor
-            .encode()
-            .map_err(|e| api_error(ErrorCode::InvalidCursor, e))?;
-        items.push(Cand {
-            item,
-            argv: thread_participants_argv(q.thread.as_str(), &raw, &q.page),
-            raw,
-            before: before_last,
-        });
-    }
-    let (items, cut) = fit_candidates(
-        items,
-        high,
-        output,
-        q.page.max_bytes,
-        "participant cannot fit",
+            output,
+            max_bytes: q.page.max_bytes,
+            oversize_detail: "participant cannot fit",
+            work_at_limit: true,
+        },
+        cursor.as_ref().map_or(0, |c| c.after_ordinal),
+        Vec::new(),
+        |last, _| {
+            type Row = (
+                i64,
+                String,
+                i64,
+                String,
+                Option<i64>,
+                Option<i64>,
+                Option<i64>,
+                String,
+                Option<i64>,
+            );
+            let row:Option<Row>=db.query_row("SELECT m.ordinal,m.seat_id,m.episode,m.state,m.joined_at,m.left_at,m.retired_at,s.state,s.retired_at FROM memberships m JOIN seats s ON s.id=m.seat_id WHERE m.thread_id=?1 AND m.ordinal>?2 AND m.ordinal<=?3 ORDER BY m.ordinal LIMIT 1",params![q.thread.as_str(),*last as i64,high as i64],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?,r.get(5)?,r.get(6)?,r.get(7)?,r.get(8)?))).optional().map_err(|e|db.map_error(e))?;
+            let Some((
+                ordinal,
+                seat,
+                episode,
+                _state,
+                joined_at,
+                left_at,
+                materialized_retired,
+                seat_state,
+                retired_at,
+            )) = row
+            else {
+                return Ok(WalkStep::Stop(StopReason::Complete));
+            };
+            let projection =
+                super::service_substrate::effective_membership(db, &q.thread, &SeatId::new(&seat))?;
+            let before_last = *last;
+            *last = ordinal as u64;
+            let Some(native_state) = projection.native_state else {
+                return Ok(WalkStep::Continue {
+                    cands: Vec::new(),
+                    examined: 1,
+                    has_more: true,
+                });
+            };
+            let effective = membership_status(native_state)?;
+            let physical = match projection.voluntary {
+                crate::protocol::service::VoluntaryMembershipState::Absent => effective,
+                crate::protocol::service::VoluntaryMembershipState::Invited => {
+                    MembershipStatus::Invited
+                }
+                crate::protocol::service::VoluntaryMembershipState::Joined => {
+                    MembershipStatus::Joined
+                }
+                crate::protocol::service::VoluntaryMembershipState::Left => MembershipStatus::Left,
+                crate::protocol::service::VoluntaryMembershipState::Retired => {
+                    MembershipStatus::Retired
+                }
+            };
+            let job: Option<(String, i64, Option<String>)> = db
+                .query_row(
+                    "SELECT status,processed_units,last_error FROM retirements WHERE seat_id=?1",
+                    [&seat],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                )
+                .optional()
+                .map_err(|e| db.map_error(e))?;
+            let cleanup_state = job.map(|(status, processed, error)| {
+                if status == "complete" {
+                    CleanupState::Complete
+                } else if error.is_some() {
+                    CleanupState::Failed
+                } else if processed > 0 {
+                    CleanupState::Running
+                } else {
+                    CleanupState::Pending
+                }
+            });
+            let accepted:Option<(String,String,i64,String,i64)>=db.query_row("SELECT id,accepted_actor_seat_id,accepted_generation,accepted_observation,accepted_at FROM invitations WHERE thread_id=?1 AND seat_id=?2 AND episode=?3 AND state='accepted'",params![q.thread.as_str(),seat,episode],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?))).optional().map_err(|e|db.map_error(e))?;
+            let accepted_invitation =
+                accepted.map(
+                    |(id, actor, generation, observation, at)| InvitationAcceptance {
+                        invitation: crate::protocol::ids::InvitationId::new(id),
+                        actor: SeatId::new(actor),
+                        generation: generation as u64,
+                        native_observation: super::control::canonical_observation(&observation),
+                        accepted_at: UtcMillis(at),
+                    },
+                );
+            let (active, bindings) = presence(db, &seat)?;
+            let item = Participant {
+                is_self: q
+                    .caller
+                    .as_ref()
+                    .is_some_and(|caller| caller.as_str() == seat),
+                seat: SeatId::new(&seat),
+                requirement: {
+                    let mut required = super::service_substrate::current_requirement(
+                        db,
+                        &q.thread,
+                        &SeatId::new(&seat),
+                    )?;
+                    if seat_state == "retired"
+                        && let Some(episode) = &mut required
+                    {
+                        episode.state = crate::protocol::service::RequirementState::Retired;
+                    }
+                    required
+                },
+                episode: episode as u64,
+                joined: effective == MembershipStatus::Joined,
+                retired: seat_state == "retired",
+                physical_state: physical,
+                effective_state: effective,
+                joined_at: joined_at.map(UtcMillis),
+                left_at: left_at.map(UtcMillis),
+                retirement_cutover: retired_at.or(materialized_retired).map(UtcMillis),
+                cleanup_state,
+                accepted_invitation,
+                active,
+                bindings,
+                // A remote seat has no bindings here: its state slot reads `remote`.
+                availability: Some(if seat_state == "remote" {
+                    PresenceAvailability::Remote
+                } else {
+                    availability_label(db, &seat)?
+                }),
+                home_unreachable: unreachable_home(db, &seat, now, &mut unreachable_seen)?,
+                directory: if seat_state == "remote" {
+                    super::seat_directory::directory(db, &seat, now)?
+                } else {
+                    None
+                },
+            };
+            let mut next_cursor = cursor_for(
+                instance,
+                CursorScope::Participants,
+                q.thread.as_str(),
+                &filter,
+                CursorDirection::Ascending,
+                ordinal as u64,
+                high,
+            );
+            next_cursor.scope_revision = Some(scope.0 as u64);
+            next_cursor.filter_revision = Some(scope.1 as u64);
+            let raw = next_cursor
+                .encode()
+                .map_err(|e| api_error(ErrorCode::InvalidCursor, e))?;
+            Ok(WalkStep::Continue {
+                cands: vec![Cand {
+                    item,
+                    argv: thread_participants_argv(q.thread.as_str(), &raw, &q.page),
+                    raw,
+                    before: before_last,
+                }],
+                examined: 1,
+                has_more: true,
+            })
+        },
         |page, _| CommandResult::Participants(page),
+        |last, before| *last = before,
     )?;
-    if let Some(before) = cut {
-        last = before;
-        stop = StopReason::Bytes;
-    }
-    if examined == CANDIDATE_LIMIT && stop == StopReason::Complete {
-        stop = StopReason::Work;
-    }
+    let (items, last, stop) = (pag.items, pag.pos, pag.stop);
     let next = if stop == StopReason::Complete {
         None
     } else {
@@ -2295,128 +2310,128 @@ fn directory(
         },
         |c| Ok(c.high_water_ordinal),
     )?;
-    let mut last = cursor.as_ref().map_or(0, |c| c.after_ordinal);
-    let mut items = Vec::new();
-    let mut examined = 0usize;
-    let mut stop = StopReason::Complete;
-    while examined < CANDIDATE_LIMIT {
-        if items.len() == q.page.limit as usize {
-            stop = StopReason::Rows;
-            break;
-        }
-        type Row = (i64, String, String, i64, i64, i64, Option<String>);
-        let row: Option<Row> = if q.recent {
-            // Seek the materialized index; never sort or scan the inventory.
-            let activity: i64 = if last == 0 {
-                i64::MAX
-            } else {
-                db.query_row(
-                    "SELECT last_activity FROM threads WHERE ordinal=?1",
-                    [last as i64],
-                    |r| r.get(0),
-                )
-                .map_err(|e| db.map_error(e))?
-            };
-            let sql = if last == 0 {
-                "SELECT ordinal,id,topic,archived,created_at,next_sequence,name FROM threads INDEXED BY threads_recent_activity WHERE instance_id=?1 AND last_activity<=?4 AND ordinal<=?3 ORDER BY last_activity DESC,ordinal DESC LIMIT 1"
-            } else {
-                "SELECT ordinal,id,topic,archived,created_at,next_sequence,name FROM threads INDEXED BY threads_recent_activity WHERE instance_id=?1 AND (last_activity,ordinal)<(?4,?2) AND ordinal<=?3 ORDER BY last_activity DESC,ordinal DESC LIMIT 1"
-            };
-            db.query_row(
-                sql,
-                params![instance, last as i64, high as i64, activity],
-                |r| {
-                    Ok((
-                        r.get(0)?,
-                        r.get(1)?,
-                        r.get(2)?,
-                        r.get(3)?,
-                        r.get(4)?,
-                        r.get(5)?,
-                        r.get(6)?,
-                    ))
-                },
-            )
-            .optional()
-            .map_err(|e| db.map_error(e))?
-        } else {
-            db.query_row("SELECT ordinal,id,topic,archived,created_at,next_sequence,name FROM threads WHERE instance_id=?1 AND ordinal>?2 AND ordinal<=?3 ORDER BY ordinal LIMIT 1",params![instance,last as i64,high as i64],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?,r.get(5)?,r.get(6)?))).optional().map_err(|e|db.map_error(e))?
-        };
-        let Some((ordinal, id, topic, archived, created_at, next_sequence, name)) = row else {
-            break;
-        };
-        examined += 1;
-        let text_match = q.topic_contains.as_ref().is_none_or(|needle| {
-            topic.contains(needle) || name.as_ref().is_some_and(|name| name.contains(needle))
-        });
-        let membership_match = if let Some(seat) = &q.membership {
-            let state =
-                super::service_substrate::effective_membership(db, &ThreadId::new(&id), seat)?
-                    .native_state;
-            match q.membership_filter {
-                DirectoryMembership::All => true,
-                DirectoryMembership::Joined => state == Some("joined"),
-                DirectoryMembership::Invited => state == Some("invited"),
-                DirectoryMembership::Default => matches!(state, Some("joined" | "invited")),
-            }
-        } else {
-            true
-        };
-        if text_match && membership_match {
-            let mut item = thread_summary(db, &id, &topic, archived, created_at, next_sequence)?;
-            if q.recent {
-                item.last_activity = Some(UtcMillis(
+    let pag = paginate_candidates(
+        PaginateConfig {
+            limit: q.page.limit as usize,
+            max_examined: CANDIDATE_LIMIT,
+            initial_examined: 0,
+            high,
+            output,
+            max_bytes: q.page.max_bytes,
+            oversize_detail: "directory item cannot fit",
+            work_at_limit: true,
+        },
+        cursor.as_ref().map_or(0, |c| c.after_ordinal),
+        Vec::new(),
+        |last, _| {
+            type Row = (i64, String, String, i64, i64, i64, Option<String>);
+            let row: Option<Row> = if q.recent {
+                // Seek the materialized index; never sort or scan the inventory.
+                let activity: i64 = if *last == 0 {
+                    i64::MAX
+                } else {
                     db.query_row(
                         "SELECT last_activity FROM threads WHERE ordinal=?1",
-                        [ordinal],
+                        [*last as i64],
                         |r| r.get(0),
                     )
-                    .map_err(|e| db.map_error(e))?,
-                ));
-            }
-            let mut next_cursor = cursor_for(
-                instance,
-                CursorScope::Directory,
-                scope_key,
-                &filter,
-                if q.recent {
-                    CursorDirection::Descending
+                    .map_err(|e| db.map_error(e))?
+                };
+                let sql = if *last == 0 {
+                    "SELECT ordinal,id,topic,archived,created_at,next_sequence,name FROM threads INDEXED BY threads_recent_activity WHERE instance_id=?1 AND last_activity<=?4 AND ordinal<=?3 ORDER BY last_activity DESC,ordinal DESC LIMIT 1"
                 } else {
-                    CursorDirection::Ascending
-                },
-                ordinal as u64,
-                high,
-            );
-            next_cursor.scope_revision = Some(recent_revision as u64);
-            next_cursor.filter_revision = Some(topic_revision as u64);
-            next_cursor.last_examined_key = Some(key(ordinal as u64)?);
-            let next = next_cursor
-                .encode()
-                .map_err(|e| api_error(ErrorCode::InvalidCursor, e))?;
-            items.push(Cand {
-                item,
-                argv: directory_argv(q, Some(&next)),
-                raw: next,
-                before: last,
+                    "SELECT ordinal,id,topic,archived,created_at,next_sequence,name FROM threads INDEXED BY threads_recent_activity WHERE instance_id=?1 AND (last_activity,ordinal)<(?4,?2) AND ordinal<=?3 ORDER BY last_activity DESC,ordinal DESC LIMIT 1"
+                };
+                db.query_row(
+                    sql,
+                    params![instance, *last as i64, high as i64, activity],
+                    |r| {
+                        Ok((
+                            r.get(0)?,
+                            r.get(1)?,
+                            r.get(2)?,
+                            r.get(3)?,
+                            r.get(4)?,
+                            r.get(5)?,
+                            r.get(6)?,
+                        ))
+                    },
+                )
+                .optional()
+                .map_err(|e| db.map_error(e))?
+            } else {
+                db.query_row("SELECT ordinal,id,topic,archived,created_at,next_sequence,name FROM threads WHERE instance_id=?1 AND ordinal>?2 AND ordinal<=?3 ORDER BY ordinal LIMIT 1",params![instance,*last as i64,high as i64],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?,r.get(5)?,r.get(6)?))).optional().map_err(|e|db.map_error(e))?
+            };
+            let Some((ordinal, id, topic, archived, created_at, next_sequence, name)) = row else {
+                return Ok(WalkStep::Stop(StopReason::Complete));
+            };
+            let text_match = q.topic_contains.as_ref().is_none_or(|needle| {
+                topic.contains(needle) || name.as_ref().is_some_and(|name| name.contains(needle))
             });
-        }
-        last = ordinal as u64;
-    }
-    let (items, cut) = fit_candidates(
-        items,
-        high,
-        output,
-        q.page.max_bytes,
-        "directory item cannot fit",
+            let membership_match = if let Some(seat) = &q.membership {
+                let state =
+                    super::service_substrate::effective_membership(db, &ThreadId::new(&id), seat)?
+                        .native_state;
+                match q.membership_filter {
+                    DirectoryMembership::All => true,
+                    DirectoryMembership::Joined => state == Some("joined"),
+                    DirectoryMembership::Invited => state == Some("invited"),
+                    DirectoryMembership::Default => matches!(state, Some("joined" | "invited")),
+                }
+            } else {
+                true
+            };
+            let mut batch = Vec::new();
+            if text_match && membership_match {
+                let mut item =
+                    thread_summary(db, &id, &topic, archived, created_at, next_sequence)?;
+                if q.recent {
+                    item.last_activity = Some(UtcMillis(
+                        db.query_row(
+                            "SELECT last_activity FROM threads WHERE ordinal=?1",
+                            [ordinal],
+                            |r| r.get(0),
+                        )
+                        .map_err(|e| db.map_error(e))?,
+                    ));
+                }
+                let mut next_cursor = cursor_for(
+                    instance,
+                    CursorScope::Directory,
+                    scope_key,
+                    &filter,
+                    if q.recent {
+                        CursorDirection::Descending
+                    } else {
+                        CursorDirection::Ascending
+                    },
+                    ordinal as u64,
+                    high,
+                );
+                next_cursor.scope_revision = Some(recent_revision as u64);
+                next_cursor.filter_revision = Some(topic_revision as u64);
+                next_cursor.last_examined_key = Some(key(ordinal as u64)?);
+                let next = next_cursor
+                    .encode()
+                    .map_err(|e| api_error(ErrorCode::InvalidCursor, e))?;
+                batch.push(Cand {
+                    item,
+                    argv: directory_argv(q, Some(&next)),
+                    raw: next,
+                    before: *last,
+                });
+            }
+            *last = ordinal as u64;
+            Ok(WalkStep::Continue {
+                cands: batch,
+                examined: 1,
+                has_more: true,
+            })
+        },
         |page, _| CommandResult::Directory(page),
+        |last, before| *last = before,
     )?;
-    if let Some(before) = cut {
-        last = before;
-        stop = StopReason::Bytes;
-    }
-    if examined == CANDIDATE_LIMIT && stop == StopReason::Complete {
-        stop = StopReason::Work;
-    }
+    let (items, last, stop) = (pag.items, pag.pos, pag.stop);
     let next = if stop == StopReason::Complete {
         None
     } else {
@@ -3540,6 +3555,89 @@ fn fit_candidates<T: Clone, P: Clone>(
     Ok((items, cut))
 }
 
+struct PaginateConfig<'a> {
+    limit: usize,
+    max_examined: usize,
+    initial_examined: usize,
+    high: u64,
+    output: &'a OutputSpec,
+    max_bytes: u32,
+    oversize_detail: &'static str,
+    work_at_limit: bool,
+}
+
+enum WalkStep<T, P> {
+    Continue {
+        cands: Vec<Cand<T, P>>,
+        examined: usize,
+        has_more: bool,
+    },
+    Stop(StopReason),
+}
+
+struct Paginated<T, Pos> {
+    items: Vec<T>,
+    pos: Pos,
+    stop: StopReason,
+    examined: usize,
+}
+
+fn paginate_candidates<T: Clone, P: Clone, Pos>(
+    config: PaginateConfig<'_>,
+    mut pos: Pos,
+    mut cands: Vec<Cand<T, P>>,
+    mut step: impl FnMut(&mut Pos, usize) -> Result<WalkStep<T, P>, ApiError>,
+    wrap: impl Fn(Page<T>, &Cand<T, P>) -> CommandResult,
+    apply_cut: impl FnOnce(&mut Pos, P),
+) -> Result<Paginated<T, Pos>, ApiError> {
+    let mut examined = config.initial_examined;
+    let mut stop = StopReason::Complete;
+    while examined < config.max_examined {
+        if cands.len() == config.limit {
+            stop = StopReason::Rows;
+            break;
+        }
+        match step(&mut pos, examined)? {
+            WalkStep::Continue {
+                cands: batch,
+                examined: delta,
+                has_more,
+            } => {
+                cands.extend(batch);
+                examined += delta;
+                if !has_more {
+                    break;
+                }
+            }
+            WalkStep::Stop(reason) => {
+                stop = reason;
+                break;
+            }
+        }
+    }
+    let (items, cut) = fit_candidates(
+        cands,
+        config.high,
+        config.output,
+        config.max_bytes,
+        config.oversize_detail,
+        wrap,
+    )?;
+    if let Some(before) = cut {
+        apply_cut(&mut pos, before);
+        stop = StopReason::Bytes;
+    }
+    if config.work_at_limit && stop == StopReason::Complete && examined == config.max_examined {
+        stop = StopReason::Work;
+    }
+    Ok(Paginated {
+        items,
+        pos,
+        stop,
+        examined,
+    })
+}
+
 fn history(
     db: &QueryConnection,
     instance: &str,
@@ -4064,69 +4162,66 @@ where
         &filter,
         CursorDirection::Ascending,
     )?;
-    let mut position = cursor
-        .as_ref()
-        .map(receipt_position_from_cursor)
-        .transpose()?;
-    let mut items = Vec::new();
-    let mut visited = 0usize;
-    let mut stop = StopReason::Complete;
-    while visited < CANDIDATE_LIMIT {
-        if items.len() == request.limit as usize {
-            stop = StopReason::Rows;
-            break;
-        }
-        let before = position.clone();
-        let slice = scan_effective_receipts(
-            db,
-            &ReceiptScanScope::Message(message.as_str().into()),
-            position.clone(),
-            1,
-        )?;
-        if slice.visited == 0 {
-            position = Some(slice.position);
-            break;
-        }
-        visited += slice.visited as usize;
-        for receipt in &slice.items {
-            let item = recipient_item(db, receipt, now)?;
-            let raw = receipt_cursor(instance, scope, message.as_str(), &filter, &slice.position)?;
-            let high = slice
-                .position
-                .physical_high_water
-                .max(slice.position.manifest_high_water) as u64;
-            items.push(Cand {
-                item,
-                argv: argv(&raw),
-                raw,
-                before: (before.clone(), high),
-            });
-        }
-        position = Some(slice.position);
-        if !slice.has_more {
-            break;
-        }
-    }
-    let (items, cut) = fit_candidates(
-        items,
-        0,
-        output,
-        request.max_bytes,
-        "recipient cannot fit",
+    let pag = paginate_candidates(
+        PaginateConfig {
+            limit: request.limit as usize,
+            max_examined: CANDIDATE_LIMIT,
+            initial_examined: 0,
+            high: 0,
+            output,
+            max_bytes: request.max_bytes,
+            oversize_detail: "recipient cannot fit",
+            work_at_limit: true,
+        },
+        cursor
+            .as_ref()
+            .map(receipt_position_from_cursor)
+            .transpose()?,
+        Vec::new(),
+        |position, _| {
+            let before = position.clone();
+            let slice = scan_effective_receipts(
+                db,
+                &ReceiptScanScope::Message(message.as_str().into()),
+                position.clone(),
+                1,
+            )?;
+            if slice.visited == 0 {
+                *position = Some(slice.position);
+                return Ok(WalkStep::Stop(StopReason::Complete));
+            }
+            let mut batch = Vec::new();
+            for receipt in &slice.items {
+                let item = recipient_item(db, receipt, now)?;
+                let raw =
+                    receipt_cursor(instance, scope, message.as_str(), &filter, &slice.position)?;
+                let high = slice
+                    .position
+                    .physical_high_water
+                    .max(slice.position.manifest_high_water) as u64;
+                batch.push(Cand {
+                    item,
+                    argv: argv(&raw),
+                    raw,
+                    before: (before.clone(), high),
+                });
+            }
+            *position = Some(slice.position);
+            Ok(WalkStep::Continue {
+                cands: batch,
+                examined: slice.visited as usize,
+                has_more: slice.has_more,
+            })
+        },
         |mut recipients, at| {
             recipients.high_water_ordinal = at.before.1;
             wrap(recipients)
         },
+        |position, (before, _)| *position = before,
     )?;
-    if let Some((before, _)) = cut {
-        position = before;
-        stop = StopReason::Bytes;
-    }
+    let (items, position, stop) = (pag.items, pag.pos, pag.stop);
     let position = position
         .ok_or_else(|| api_error(ErrorCode::StoreCorrupt, "recipient scan did not initialize"))?;
-    if stop == StopReason::Complete && visited == CANDIDATE_LIMIT {
-        stop = StopReason::Work;
-    }
     let high = position
         .physical_high_water
         .max(position.manifest_high_water) as u64;
@@ -4200,7 +4295,7 @@ fn warning_recipients(
         &filter,
         CursorDirection::Ascending,
     )?;
-    let mut position = cursor.as_ref().map(|c| {
+    let position = cursor.as_ref().map(|c| {
         let ledger = c.last_examined_key.as_deref() == Some("ledger");
         WarningRecipientPosition {
             warning_id: q.message.as_str().to_owned(),
@@ -4219,60 +4314,58 @@ fn warning_recipients(
             },
         }
     });
-    let mut items = Vec::new();
-    let mut visited = 0usize;
-    let mut stop = StopReason::Complete;
-    while visited < CANDIDATE_LIMIT {
-        if items.len() == q.page.limit as usize {
-            stop = StopReason::Rows;
-            break;
-        }
-        let before = position.clone();
-        let slice = scan_effective_warning_recipients(db, q.message.as_str(), position.clone(), 1)?;
-        visited += slice.visited as usize;
-        position = Some(slice.position.clone());
-        for seat in slice.seats {
-            let item = WarningRecipient {
-                seat: SeatId::new(seat),
-            };
-            let raw = warning_recipient_cursor(instance, q, &slice.position, &filter)?;
-            items.push(Cand {
-                item,
-                argv: delivery_recipients_argv(q.message.as_str(), &raw, &q.page),
-                raw,
-                before: (
-                    before.clone(),
-                    slice
-                        .position
-                        .interval_high_water
-                        .max(slice.position.ledger_high_water) as u64,
-                ),
-            });
-        }
-        if !slice.has_more {
-            break;
-        }
-    }
-    let (items, cut) = fit_candidates(
-        items,
-        0,
-        output,
-        q.page.max_bytes,
-        "warning recipient cannot fit",
+    let pag = paginate_candidates(
+        PaginateConfig {
+            limit: q.page.limit as usize,
+            max_examined: CANDIDATE_LIMIT,
+            initial_examined: 0,
+            high: 0,
+            output,
+            max_bytes: q.page.max_bytes,
+            oversize_detail: "warning recipient cannot fit",
+            work_at_limit: true,
+        },
+        position,
+        Vec::new(),
+        |position, _| {
+            let before = position.clone();
+            let slice =
+                scan_effective_warning_recipients(db, q.message.as_str(), position.clone(), 1)?;
+            *position = Some(slice.position.clone());
+            let mut batch = Vec::new();
+            for seat in slice.seats {
+                let item = WarningRecipient {
+                    seat: SeatId::new(seat),
+                };
+                let raw = warning_recipient_cursor(instance, q, &slice.position, &filter)?;
+                batch.push(Cand {
+                    item,
+                    argv: delivery_recipients_argv(q.message.as_str(), &raw, &q.page),
+                    raw,
+                    before: (
+                        before.clone(),
+                        slice
+                            .position
+                            .interval_high_water
+                            .max(slice.position.ledger_high_water) as u64,
+                    ),
+                });
+            }
+            Ok(WalkStep::Continue {
+                cands: batch,
+                examined: slice.visited as usize,
+                has_more: slice.has_more,
+            })
+        },
         |mut recipients, at| {
             recipients.high_water_ordinal = at.before.1;
             CommandResult::WarningRecipients(recipients)
         },
+        |position, (before, _)| *position = before,
     )?;
-    if let Some((before, _)) = cut {
-        position = before;
-        stop = StopReason::Bytes;
-    }
+    let (items, position, stop) = (pag.items, pag.pos, pag.stop);
     let position = position
         .ok_or_else(|| api_error(ErrorCode::StoreCorrupt, "warning scan did not initialize"))?;
-    if stop == StopReason::Complete && visited == CANDIDATE_LIMIT {
-        stop = StopReason::Work;
-    }
     let next = if stop == StopReason::Complete {
         None
     } else {
@@ -4516,7 +4609,7 @@ fn diagnostics(
         &filter,
         CursorDirection::Ascending,
     )?;
-    let (mut phase, mut recovery_done, mut invitation_after, invitation_high, mut receipts) =
+    let (phase, mut recovery_done, invitation_after, invitation_high, receipts) =
         if let Some(c) = cursor.as_ref() {
             let phase = c
                 .search
@@ -4576,9 +4669,7 @@ fn diagnostics(
             "invitation position outside high water",
         ));
     }
-    let mut items = Vec::new();
-    let mut examined = 0usize;
-    let mut stop = StopReason::Complete;
+    let mut initial_items = Vec::new();
     if !recovery_done {
         // Instance-wide diagnostics only; a scoped receipt/invitation query keeps
         // its existing scope. One compact recovery row per walk, including when
@@ -4601,7 +4692,7 @@ fn diagnostics(
                     invitation_high,
                     &receipts,
                 )?;
-                items.push(Cand {
+                initial_items.push(Cand {
                     item: Diagnostic { subject: "restore_holds".into(), detail_data: format!("held_targets={} sample={targets}; a hold lifts when the seat saved at its pane is restored or retires; inspect `herdr-threads daemon health`; fresh-seat repair: `herdr-threads human seat resolve --pane PANE --new-seat --operator`", holds.count) },
                     argv: diagnostics_argv(q, &raw), raw,
                     before: DiagnosticsWalk { phase, recovery_done: false, invitation_after, receipts: receipts.clone(), high: invitation_high.max(receipts.physical_high_water.max(receipts.manifest_high_water) as u64) },
@@ -4610,20 +4701,31 @@ fn diagnostics(
         }
         recovery_done = true;
     }
-    while examined < CANDIDATE_LIMIT {
-        if items.len() == q.page.limit as usize {
-            stop = StopReason::Rows;
-            break;
-        }
-        match phase {
+    let pag = paginate_candidates(
+        PaginateConfig {
+            limit: q.page.limit as usize,
+            max_examined: CANDIDATE_LIMIT,
+            initial_examined: 0,
+            high: 0,
+            output,
+            max_bytes: q.page.max_bytes,
+            oversize_detail: "diagnostic cannot fit",
+            work_at_limit: true,
+        },
+        (phase, recovery_done, invitation_after, receipts),
+        initial_items,
+        |(phase, recovery_done, invitation_after, receipts), _| match *phase {
             SearchPhase::Topic => {
                 type Row = (i64, String, String, String, String, Option<i64>);
-                let row:Option<Row>=db.query_row("SELECT i.ordinal,i.id,i.thread_id,i.seat_id,CASE WHEN EXISTS(SELECT 1 FROM invitation_rejections rejection WHERE rejection.invitation_id=i.id) THEN 'rejected' WHEN c.invitation_id IS NOT NULL THEN 'cancelled' ELSE i.state END,CASE WHEN i.confirmation='lazy' THEN NULL ELSE i.deadline_at END FROM invitations i LEFT JOIN invitation_cancellations c ON c.invitation_id=i.id WHERE i.ordinal>?1 AND i.ordinal<=?2 ORDER BY i.ordinal LIMIT 1",params![invitation_after as i64,invitation_high as i64],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?,r.get(5)?))).optional().map_err(|e|db.map_error(e))?;
+                let row:Option<Row>=db.query_row("SELECT i.ordinal,i.id,i.thread_id,i.seat_id,CASE WHEN EXISTS(SELECT 1 FROM invitation_rejections rejection WHERE rejection.invitation_id=i.id) THEN 'rejected' WHEN c.invitation_id IS NOT NULL THEN 'cancelled' ELSE i.state END,CASE WHEN i.confirmation='lazy' THEN NULL ELSE i.deadline_at END FROM invitations i LEFT JOIN invitation_cancellations c ON c.invitation_id=i.id WHERE i.ordinal>?1 AND i.ordinal<=?2 ORDER BY i.ordinal LIMIT 1",params![*invitation_after as i64,invitation_high as i64],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?,r.get(5)?))).optional().map_err(|e|db.map_error(e))?;
                 let Some((ordinal, id, thread, seat, state, deadline)) = row else {
-                    phase = SearchPhase::Body;
-                    continue;
+                    *phase = SearchPhase::Body;
+                    return Ok(WalkStep::Continue {
+                        cands: Vec::new(),
+                        examined: 0,
+                        has_more: true,
+                    });
                 };
-                examined += 1;
                 let belongs: bool = db
                     .query_row(
                         "SELECT EXISTS(SELECT 1 FROM threads WHERE id=?1 AND instance_id=?2)",
@@ -4631,6 +4733,7 @@ fn diagnostics(
                         |r| r.get(0),
                     )
                     .map_err(|e| db.map_error(e))?;
+                let mut batch = Vec::new();
                 if belongs
                     && state == "pending"
                     && deadline.is_some_and(|deadline| deadline <= now.0)
@@ -4655,20 +4758,20 @@ fn diagnostics(
                         let raw = diagnostics_cursor(
                             instance,
                             &filter,
-                            phase,
-                            recovery_done,
+                            *phase,
+                            *recovery_done,
                             ordinal as u64,
                             invitation_high,
-                            &receipts,
+                            receipts,
                         )?;
-                        items.push(Cand {
+                        batch.push(Cand {
                             item,
                             argv: diagnostics_argv(q, &raw),
                             raw,
                             before: DiagnosticsWalk {
-                                phase,
-                                recovery_done,
-                                invitation_after,
+                                phase: *phase,
+                                recovery_done: *recovery_done,
+                                invitation_after: *invitation_after,
                                 receipts: receipts.clone(),
                                 high: invitation_high.max(
                                     receipts
@@ -4680,7 +4783,12 @@ fn diagnostics(
                         });
                     }
                 }
-                invitation_after = ordinal as u64;
+                *invitation_after = ordinal as u64;
+                Ok(WalkStep::Continue {
+                    cands: batch,
+                    examined: 1,
+                    has_more: true,
+                })
             }
             SearchPhase::Body => {
                 let before = receipts.clone();
@@ -4691,9 +4799,9 @@ fn diagnostics(
                     1,
                 )?;
                 if slice.visited == 0 {
-                    break;
+                    return Ok(WalkStep::Stop(StopReason::Complete));
                 }
-                examined += slice.visited as usize;
+                let mut batch = Vec::new();
                 for receipt in &slice.items {
                     if receipt.state != EffectiveReceiptState::Pending
                         || super::receipts::effective_deadline(db, receipt)?
@@ -4723,20 +4831,20 @@ fn diagnostics(
                     let raw = diagnostics_cursor(
                         instance,
                         &filter,
-                        phase,
-                        recovery_done,
-                        invitation_after,
+                        *phase,
+                        *recovery_done,
+                        *invitation_after,
                         invitation_high,
                         &slice.position,
                     )?;
-                    items.push(Cand {
+                    batch.push(Cand {
                         item,
                         argv: diagnostics_argv(q, &raw),
                         raw,
                         before: DiagnosticsWalk {
-                            phase,
-                            recovery_done,
-                            invitation_after,
+                            phase: *phase,
+                            recovery_done: *recovery_done,
+                            invitation_after: *invitation_after,
                             receipts: before.clone(),
                             high: invitation_high.max(
                                 slice
@@ -4748,34 +4856,27 @@ fn diagnostics(
                         },
                     });
                 }
-                receipts = slice.position;
-                if !slice.has_more {
-                    break;
-                }
+                *receipts = slice.position;
+                Ok(WalkStep::Continue {
+                    cands: batch,
+                    examined: slice.visited as usize,
+                    has_more: slice.has_more,
+                })
             }
-        }
-    }
-    let (items, cut) = fit_candidates(
-        items,
-        0,
-        output,
-        q.page.max_bytes,
-        "diagnostic cannot fit",
+        },
         |mut diagnostics, at| {
             diagnostics.high_water_ordinal = at.before.high;
             CommandResult::Diagnostics(diagnostics)
         },
+        |(phase, recovery_done, invitation_after, receipts), before| {
+            *phase = before.phase;
+            *recovery_done = before.recovery_done;
+            *invitation_after = before.invitation_after;
+            *receipts = before.receipts;
+        },
     )?;
-    if let Some(before) = cut {
-        phase = before.phase;
-        recovery_done = before.recovery_done;
-        invitation_after = before.invitation_after;
-        receipts = before.receipts;
-        stop = StopReason::Bytes;
-    }
-    if examined == CANDIDATE_LIMIT && stop == StopReason::Complete {
-        stop = StopReason::Work;
-    }
+    let (items, (phase, recovery_done, invitation_after, receipts), stop) =
+        (pag.items, pag.pos, pag.stop);
     let high = invitation_high.max(
         receipts
             .physical_high_water
@@ -4947,8 +5048,8 @@ pub fn warnings_in_transaction(
         },
         |c| Ok(c.high_water_ordinal),
     )?;
-    let mut thread_after = cursor.as_ref().map_or(0, |c| c.after_ordinal);
-    let mut timeline = cursor
+    let thread_after = cursor.as_ref().map_or(0, |c| c.after_ordinal);
+    let timeline = cursor
         .as_ref()
         .and_then(|c| c.last_examined_key.as_ref())
         .map(|s| {
@@ -4965,80 +5066,89 @@ pub fn warnings_in_transaction(
             })
         })
         .transpose()?;
-    let mut items = Vec::new();
-    let mut visited = 0usize;
-    let mut stop = StopReason::Complete;
-    while visited < CANDIDATE_LIMIT {
-        if items.len() == q.page.limit as usize {
-            stop = StopReason::Rows;
-            break;
-        }
-        let row: Option<(i64, String, i64)> = if timeline.is_some() {
-            db.query_row(
-                "SELECT ordinal,id,next_sequence FROM threads WHERE instance_id=?1 AND ordinal=?2",
-                params![instance, thread_after as i64],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-            )
-            .optional()
-            .map_err(store_error)?
-        } else {
-            db.query_row("SELECT ordinal,id,next_sequence FROM threads WHERE instance_id=?1 AND ordinal>?2 AND ordinal<=?3 ORDER BY ordinal LIMIT 1",params![instance,thread_after as i64,high as i64],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?))).optional().map_err(store_error)?
-        };
-        let Some((ordinal, thread, next_sequence)) = row else {
-            break;
-        };
-        if timeline.is_none() {
-            thread_after = ordinal as u64;
-            timeline = Some(TimelinePosition {
-                after_sequence: 0,
-                high_water_sequence: next_sequence - 1,
-            });
-            visited += 1;
-            if visited == CANDIDATE_LIMIT {
-                stop = StopReason::Work;
-                break;
-            }
-        }
-        let before = timeline.clone();
-        let slice =
-            scan_effective_warnings_for_seat(db, &thread, q.seat.as_str(), timeline.clone(), 1)?;
-        visited += slice.visited as usize;
-        timeline = Some(slice.position.clone());
-        for warning in slice.warnings {
-            let item = WarningRef {
-                warning: MessageId::new(&warning.id),
-                thread: ThreadId::new(&thread),
-                sequence: warning.sequence as u64,
-                event_seq: warning.event_seq as u64,
+    let pag = paginate_candidates(
+        PaginateConfig {
+            limit: q.page.limit as usize,
+            max_examined: CANDIDATE_LIMIT,
+            initial_examined: 0,
+            high,
+            output,
+            max_bytes: q.page.max_bytes,
+            oversize_detail: "warning cannot fit",
+            work_at_limit: true,
+        },
+        (thread_after, timeline),
+        Vec::new(),
+        |(thread_after, timeline), visited| {
+            let row: Option<(i64, String, i64)> = if timeline.is_some() {
+                db.query_row(
+                    "SELECT ordinal,id,next_sequence FROM threads WHERE instance_id=?1 AND ordinal=?2",
+                    params![instance, *thread_after as i64],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                )
+                .optional()
+                .map_err(store_error)?
+            } else {
+                db.query_row("SELECT ordinal,id,next_sequence FROM threads WHERE instance_id=?1 AND ordinal>?2 AND ordinal<=?3 ORDER BY ordinal LIMIT 1",params![instance,*thread_after as i64,high as i64],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?))).optional().map_err(store_error)?
             };
-            let raw = warning_cursor(instance, q, thread_after, high, timeline.as_ref(), &filter)?;
-            items.push(Cand {
-                item,
-                argv: warning_argv(q, &raw),
-                raw,
-                before: (thread_after, before.clone()),
-            });
-        }
-        if !slice.has_more {
-            timeline = None;
-        }
-    }
-    let (items, cut) = fit_candidates(
-        items,
-        high,
-        output,
-        q.page.max_bytes,
-        "warning cannot fit",
+            let Some((ordinal, thread, next_sequence)) = row else {
+                return Ok(WalkStep::Stop(StopReason::Complete));
+            };
+            let mut delta = 0usize;
+            if timeline.is_none() {
+                *thread_after = ordinal as u64;
+                *timeline = Some(TimelinePosition {
+                    after_sequence: 0,
+                    high_water_sequence: next_sequence - 1,
+                });
+                delta += 1;
+                if visited + delta == CANDIDATE_LIMIT {
+                    return Ok(WalkStep::Stop(StopReason::Work));
+                }
+            }
+            let before = timeline.clone();
+            let slice = scan_effective_warnings_for_seat(
+                db,
+                &thread,
+                q.seat.as_str(),
+                timeline.clone(),
+                1,
+            )?;
+            delta += slice.visited as usize;
+            *timeline = Some(slice.position.clone());
+            let mut batch = Vec::new();
+            for warning in slice.warnings {
+                let item = WarningRef {
+                    warning: MessageId::new(&warning.id),
+                    thread: ThreadId::new(&thread),
+                    sequence: warning.sequence as u64,
+                    event_seq: warning.event_seq as u64,
+                };
+                let raw =
+                    warning_cursor(instance, q, *thread_after, high, timeline.as_ref(), &filter)?;
+                batch.push(Cand {
+                    item,
+                    argv: warning_argv(q, &raw),
+                    raw,
+                    before: (*thread_after, before.clone()),
+                });
+            }
+            if !slice.has_more {
+                *timeline = None;
+            }
+            Ok(WalkStep::Continue {
+                cands: batch,
+                examined: delta,
+                has_more: true,
+            })
+        },
         |page, _| CommandResult::Warnings(page),
+        |(thread_after, timeline), (before_after, before_timeline)| {
+            *thread_after = before_after;
+            *timeline = before_timeline;
+        },
     )?;
-    if let Some((before_after, before_timeline)) = cut {
-        thread_after = before_after;
-        timeline = before_timeline;
-        stop = StopReason::Bytes;
-    }
-    if stop == StopReason::Complete && visited == CANDIDATE_LIMIT {
-        stop = StopReason::Work;
-    }
+    let (items, (thread_after, timeline), mut stop) = (pag.items, pag.pos, pag.stop);
     let more_threads: bool = if timeline.is_some() {
         true
     } else {
@@ -5592,88 +5702,97 @@ pub fn inbox_in_transaction(
     // The projection backlog is read once per page; every other source is a
     // per-thread `LIMIT cap+1` walk (bounded-walk invariant).
     let backlog = super::attention::warning_backlog(db, seat.as_str(), &check)?;
-    let mut last = cursor.as_ref().map_or(0, |c| c.after_ordinal);
-    let mut items = Vec::new();
-    let mut visited = validation_visits;
-    let mut stop = StopReason::Complete;
-    while visited < CANDIDATE_LIMIT {
-        if budget.is_exhausted(clock) {
-            return Err(api_error(
-                ErrorCode::ReadBudgetExhausted,
-                "inbox count budget exhausted",
-            ));
-        }
-        if items.len() == request.limit as usize {
-            stop = StopReason::Rows;
-            break;
-        }
-        let row:Option<(i64,String)>=db.query_row("SELECT ordinal,id FROM threads WHERE instance_id=?1 AND ordinal>?2 AND ordinal<=?3 ORDER BY ordinal LIMIT 1",params![instance,last as i64,high as i64],|r|Ok((r.get(0)?,r.get(1)?))).optional().map_err(store_error)?;
-        let Some((ordinal, thread)) = row else { break };
-        visited += 1;
-        // Pending only, per source at most `cap+1` rows (wave-2 fix1 (a)).
-        let (invitations, invitations_has_more) =
-            super::attention::pending_invitations(db, seat.as_str(), Some(&thread), i64::MAX)?
-                .count();
-        check()?;
-        let (pending, pending_receipts_has_more) =
-            super::attention::pending_receipts(db, seat.as_str(), Some(&thread))?.count();
-        check()?;
-        let (warnings, warnings_has_more) =
-            super::attention::pending_warnings(db, seat.as_str(), Some(&thread), &backlog, &check)?
-                .count();
-        if invitations > 0 || pending > 0 || warnings > 0 {
-            let pending_requirement =
-                super::service_substrate::current_requirement(db, &ThreadId::new(&thread), seat)?
-                    .filter(|r| r.state == crate::protocol::service::RequirementState::Pending);
-            let item = InboxItem {
-                thread: ThreadId::new(&thread),
-                invitations,
-                invitations_has_more,
-                pending_receipts: pending,
-                pending_receipts_has_more,
-                warnings,
-                warnings_has_more,
-                pending_requirement,
+    let pag = paginate_candidates(
+        PaginateConfig {
+            limit: request.limit as usize,
+            max_examined: CANDIDATE_LIMIT,
+            initial_examined: validation_visits,
+            high,
+            output,
+            max_bytes: request.max_bytes,
+            oversize_detail: "inbox item cannot fit",
+            work_at_limit: true,
+        },
+        cursor.as_ref().map_or(0, |c| c.after_ordinal),
+        Vec::new(),
+        |last, _| {
+            if budget.is_exhausted(clock) {
+                return Err(api_error(
+                    ErrorCode::ReadBudgetExhausted,
+                    "inbox count budget exhausted",
+                ));
+            }
+            let row:Option<(i64,String)>=db.query_row("SELECT ordinal,id FROM threads WHERE instance_id=?1 AND ordinal>?2 AND ordinal<=?3 ORDER BY ordinal LIMIT 1",params![instance,*last as i64,high as i64],|r|Ok((r.get(0)?,r.get(1)?))).optional().map_err(store_error)?;
+            let Some((ordinal, thread)) = row else {
+                return Ok(WalkStep::Stop(StopReason::Complete));
             };
-            let mut trial_cursor = cursor_for(
-                instance,
-                CursorScope::Inbox,
+            // Pending only, per source at most `cap+1` rows (wave-2 fix1 (a)).
+            let (invitations, invitations_has_more) =
+                super::attention::pending_invitations(db, seat.as_str(), Some(&thread), i64::MAX)?
+                    .count();
+            check()?;
+            let (pending, pending_receipts_has_more) =
+                super::attention::pending_receipts(db, seat.as_str(), Some(&thread))?.count();
+            check()?;
+            let (warnings, warnings_has_more) = super::attention::pending_warnings(
+                db,
                 seat.as_str(),
-                &filter,
-                CursorDirection::Ascending,
-                ordinal as u64,
-                high,
-            );
-            let mut trial_token = token.clone();
-            trial_token.reset_for_next_thread_prefix();
-            trial_cursor.inbox = Some(trial_token.to_cursor_state());
-            let raw = trial_cursor
-                .encode()
-                .map_err(|e| api_error(ErrorCode::InvalidCursor, e))?;
-            items.push(Cand {
-                item,
-                argv: inbox_argv(seat, &raw, request),
-                raw,
-                before: last,
-            });
-        }
-        last = ordinal as u64;
-    }
-    let (items, cut) = fit_candidates(
-        items,
-        high,
-        output,
-        request.max_bytes,
-        "inbox item cannot fit",
+                Some(&thread),
+                &backlog,
+                &check,
+            )?
+            .count();
+            let mut batch = Vec::new();
+            if invitations > 0 || pending > 0 || warnings > 0 {
+                let pending_requirement = super::service_substrate::current_requirement(
+                    db,
+                    &ThreadId::new(&thread),
+                    seat,
+                )?
+                .filter(|r| r.state == crate::protocol::service::RequirementState::Pending);
+                let item = InboxItem {
+                    thread: ThreadId::new(&thread),
+                    invitations,
+                    invitations_has_more,
+                    pending_receipts: pending,
+                    pending_receipts_has_more,
+                    warnings,
+                    warnings_has_more,
+                    pending_requirement,
+                };
+                let mut trial_cursor = cursor_for(
+                    instance,
+                    CursorScope::Inbox,
+                    seat.as_str(),
+                    &filter,
+                    CursorDirection::Ascending,
+                    ordinal as u64,
+                    high,
+                );
+                let mut trial_token = token.clone();
+                trial_token.reset_for_next_thread_prefix();
+                trial_cursor.inbox = Some(trial_token.to_cursor_state());
+                let raw = trial_cursor
+                    .encode()
+                    .map_err(|e| api_error(ErrorCode::InvalidCursor, e))?;
+                batch.push(Cand {
+                    item,
+                    argv: inbox_argv(seat, &raw, request),
+                    raw,
+                    before: *last,
+                });
+            }
+            *last = ordinal as u64;
+            Ok(WalkStep::Continue {
+                cands: batch,
+                examined: 1,
+                has_more: true,
+            })
+        },
         |page, _| CommandResult::Inbox(page),
+        |last, before| *last = before,
     )?;
-    if let Some(before) = cut {
-        last = before;
-        stop = StopReason::Bytes;
-    }
-    if stop == StopReason::Complete && visited == CANDIDATE_LIMIT {
-        stop = StopReason::Work;
-    }
+    let (items, last, stop) = (pag.items, pag.pos, pag.stop);
     let next = if stop == StopReason::Complete {
         None
     } else {
@@ -6391,116 +6510,112 @@ fn pending_receipts(
         &filter,
         CursorDirection::Ascending,
     )?;
-    let mut position = cursor
-        .as_ref()
-        .map(receipt_position_from_cursor)
-        .transpose()?;
-    let mut items = Vec::new();
-    let mut visited = 0usize;
-    let mut stop = StopReason::Complete;
-    while visited < CANDIDATE_LIMIT {
-        if items.len() == q.page.limit as usize {
-            stop = StopReason::Rows;
-            break;
-        }
-        let before = position.clone();
-        let slice = scan_effective_receipts(
-            db,
-            &if q.seat.is_some() {
-                ReceiptScanScope::Seat(scope_key.into())
-            } else {
-                ReceiptScanScope::Thread(scope_key.into())
-            },
-            position.clone(),
-            1,
-        )?;
-        if slice.visited == 0 {
-            position = Some(slice.position);
-            break;
-        }
-        visited += slice.visited as usize;
-        let has_more = slice.has_more;
-        for receipt in &slice.items {
-            if receipt.state != EffectiveReceiptState::Pending
-                || q.thread
-                    .as_ref()
-                    .is_some_and(|t| t.as_str() != receipt.thread_id)
-            {
-                continue;
-            }
-            let (sender, sender_author) = match super::service_substrate::message_author(
+    let pag = paginate_candidates(
+        PaginateConfig {
+            limit: q.page.limit as usize,
+            max_examined: CANDIDATE_LIMIT,
+            initial_examined: 0,
+            high: 0,
+            output,
+            max_bytes: q.page.max_bytes,
+            oversize_detail: "pending receipt cannot fit",
+            work_at_limit: true,
+        },
+        cursor
+            .as_ref()
+            .map(receipt_position_from_cursor)
+            .transpose()?,
+        Vec::new(),
+        |position, _| {
+            let before = position.clone();
+            let slice = scan_effective_receipts(
                 db,
-                &MessageId::new(&receipt.message_id),
-            )? {
-                EventAuthor::Native(seat) => (Some(seat), None),
-                author @ EventAuthor::Programmatic(_) => (None, Some(author)),
-                EventAuthor::BuiltIn => {
-                    return Err(api_error(ErrorCode::StoreCorrupt, "receipt sender missing"));
-                }
-            };
-            let display = deadline_display(db, receipt, now)?;
-            let item = PendingReceipt {
-                message: MessageId::new(&receipt.message_id),
-                thread: ThreadId::new(&receipt.thread_id),
-                seat: SeatId::new(&receipt.seat_id),
-                sequence: receipt.sequence as u64,
-                sender,
-                sender_author,
-                decision_at: UtcMillis(receipt.decision_at),
-                available_at: receipt.available_at.map(UtcMillis),
-                deadline: receipt.deadline_at.map(UtcMillis),
-                overdue: display.overdue,
-                effective_deadline: display.effective,
-                deferred_until: display.deferred_until,
-            };
-            let raw = receipt_cursor(
-                instance,
-                CursorScope::PendingReceipts,
-                scope_key,
-                &filter,
-                &slice.position,
+                &if q.seat.is_some() {
+                    ReceiptScanScope::Seat(scope_key.into())
+                } else {
+                    ReceiptScanScope::Thread(scope_key.into())
+                },
+                position.clone(),
+                1,
             )?;
-            items.push(Cand {
-                item,
-                argv: pending_receipts_argv(q, &raw),
-                raw,
-                before: (
-                    before.clone(),
-                    slice
-                        .position
-                        .physical_high_water
-                        .max(slice.position.manifest_high_water) as u64,
-                ),
-            });
-        }
-        position = Some(slice.position);
-        if !has_more {
-            break;
-        }
-    }
-    let (items, cut) = fit_candidates(
-        items,
-        0,
-        output,
-        q.page.max_bytes,
-        "pending receipt cannot fit",
+            if slice.visited == 0 {
+                *position = Some(slice.position);
+                return Ok(WalkStep::Stop(StopReason::Complete));
+            }
+            let has_more = slice.has_more;
+            let mut batch = Vec::new();
+            for receipt in &slice.items {
+                if receipt.state != EffectiveReceiptState::Pending
+                    || q.thread
+                        .as_ref()
+                        .is_some_and(|t| t.as_str() != receipt.thread_id)
+                {
+                    continue;
+                }
+                let (sender, sender_author) = match super::service_substrate::message_author(
+                    db,
+                    &MessageId::new(&receipt.message_id),
+                )? {
+                    EventAuthor::Native(seat) => (Some(seat), None),
+                    author @ EventAuthor::Programmatic(_) => (None, Some(author)),
+                    EventAuthor::BuiltIn => {
+                        return Err(api_error(ErrorCode::StoreCorrupt, "receipt sender missing"));
+                    }
+                };
+                let display = deadline_display(db, receipt, now)?;
+                let item = PendingReceipt {
+                    message: MessageId::new(&receipt.message_id),
+                    thread: ThreadId::new(&receipt.thread_id),
+                    seat: SeatId::new(&receipt.seat_id),
+                    sequence: receipt.sequence as u64,
+                    sender,
+                    sender_author,
+                    decision_at: UtcMillis(receipt.decision_at),
+                    available_at: receipt.available_at.map(UtcMillis),
+                    deadline: receipt.deadline_at.map(UtcMillis),
+                    overdue: display.overdue,
+                    effective_deadline: display.effective,
+                    deferred_until: display.deferred_until,
+                };
+                let raw = receipt_cursor(
+                    instance,
+                    CursorScope::PendingReceipts,
+                    scope_key,
+                    &filter,
+                    &slice.position,
+                )?;
+                batch.push(Cand {
+                    item,
+                    argv: pending_receipts_argv(q, &raw),
+                    raw,
+                    before: (
+                        before.clone(),
+                        slice
+                            .position
+                            .physical_high_water
+                            .max(slice.position.manifest_high_water) as u64,
+                    ),
+                });
+            }
+            *position = Some(slice.position);
+            Ok(WalkStep::Continue {
+                cands: batch,
+                examined: slice.visited as usize,
+                has_more,
+            })
+        },
         |mut receipts, at| {
             receipts.high_water_ordinal = at.before.1;
             CommandResult::PendingReceipts(receipts)
         },
+        |position, (before, _)| *position = before,
     )?;
-    if let Some((before, _)) = cut {
-        position = before;
-        stop = StopReason::Bytes;
-    }
+    let (items, position, stop) = (pag.items, pag.pos, pag.stop);
     let position = position
         .ok_or_else(|| api_error(ErrorCode::StoreCorrupt, "receipt scan did not initialize"))?;
     let high = position
         .physical_high_water
         .max(position.manifest_high_water) as u64;
-    if stop == StopReason::Complete && visited == CANDIDATE_LIMIT {
-        stop = StopReason::Work;
-    }
     let next = if stop == StopReason::Complete {
         None
     } else {

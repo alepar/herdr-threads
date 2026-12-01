@@ -170,11 +170,7 @@ impl Actor {
     /// A link that takes `seat_status` frames now: active, ranked, open,
     /// announced and with the capability.
     fn seat_ready(entry: &LinkEntry) -> bool {
-        entry.mode == LinkMode::Active
-            && entry.ranked
-            && !entry.closing
-            && entry.announced
-            && entry.seat_status_cap()
+        entry.active().is_some_and(|a| a.announced) && entry.seat_status_cap()
     }
 
     /// Send `frame` on `link_id`, dropping seats from the end until it fits
@@ -218,7 +214,7 @@ impl Actor {
                 Some(**id) != except
                     && l.handle.peer().node != origin
                     && Self::seat_ready(l)
-                    && l.seat_status_sent
+                    && l.active().is_some_and(|a| a.seat_status_sent)
             })
             .map(|(id, _)| *id)
             .collect()
@@ -335,7 +331,7 @@ impl Actor {
         let fresh: Vec<u64> = self
             .links
             .iter()
-            .filter(|(_, l)| Self::seat_ready(l) && !l.seat_status_sent)
+            .filter(|(_, l)| Self::seat_ready(l) && !l.active().is_some_and(|a| a.seat_status_sent))
             .map(|(id, _)| *id)
             .collect();
         for id in fresh {
@@ -356,8 +352,8 @@ impl Actor {
             for frame in frames {
                 self.send_seat_frame(id, frame);
             }
-            if let Some(entry) = self.links.get_mut(&id) {
-                entry.seat_status_sent = true;
+            if let Some(active) = self.links.get_mut(&id).and_then(LinkEntry::active_mut) {
+                active.seat_status_sent = true;
             }
         }
         self.write_seat_status();

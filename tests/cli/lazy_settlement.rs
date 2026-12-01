@@ -85,10 +85,7 @@ impl Fixture {
         };
         run_cooperative(
             parse_argv(argv).unwrap(),
-            &self.journal,
-            &self.contexts,
-            None,
-            Role::TopLevel,
+            &herdr_threads::cli::CooperativeContext::top_level(&self.journal, &self.contexts),
             client,
             &herdr_threads::app::SystemClock::new(),
             &mut Vec::new(),
@@ -585,10 +582,7 @@ fn lazy_agent_retry_uses_saved_actor_after_binding_change() {
     let c = Client::new(&f, false, false);
     run_cooperative(
         parse_argv(["ht", "retry", "local:2"]).unwrap(),
-        &f.journal,
-        &f.contexts,
-        None,
-        Role::TopLevel,
+        &herdr_threads::cli::CooperativeContext::top_level(&f.journal, &f.contexts),
         &c,
         &herdr_threads::app::SystemClock::new(),
         &mut Vec::new(),
@@ -605,10 +599,7 @@ fn lazy_direct_human_retry_root_preflight_zero_calls() {
     let c = Client::new(&f, false, false);
     let error = run_cooperative(
         parse_argv(["ht", "retry", "local:1"]).unwrap(),
-        &f.journal,
-        &f.contexts,
-        None,
-        Role::TopLevel,
+        &herdr_threads::cli::CooperativeContext::top_level(&f.journal, &f.contexts),
         &c,
         &herdr_threads::app::SystemClock::new(),
         &mut Vec::new(),
@@ -626,10 +617,7 @@ fn lazy_direct_human_retry_root_preflight_zero_calls() {
     );
     run_cooperative(
         parse_argv(["ht", "human", "retry", "local:1"]).unwrap(),
-        &f.journal,
-        &f.contexts,
-        None,
-        Role::TopLevel,
+        &herdr_threads::cli::CooperativeContext::top_level(&f.journal, &f.contexts),
         &c,
         &herdr_threads::app::SystemClock::new(),
         &mut Vec::new(),

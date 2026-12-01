@@ -186,11 +186,11 @@ fn fit_frame(mut reply: AddrResolved, max: usize) -> AddrResolved {
 
 impl Actor {
     fn addr_link(&self, node: &NodeUuid) -> Option<u64> {
-        self.by_node.get(node)?.iter().copied().find(|id| {
-            self.links
-                .get(id)
-                .is_some_and(|l| l.mode == LinkMode::Active && l.ranked && !l.closing)
-        })
+        self.by_node
+            .get(node)?
+            .iter()
+            .copied()
+            .find(|id| self.links.get(id).is_some_and(LinkEntry::is_active))
     }
 
     /// Send `target` to `node` and answer `reply` when it answers.

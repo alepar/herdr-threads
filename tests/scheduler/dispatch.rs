@@ -1934,7 +1934,6 @@ fn sqlite_actual_wake_worker_retries_completion_and_yields_to_foreground() {
         pacer.clone(),
         cancellation.clone(),
         status.clone(),
-        Arc::new(crate::ports::NoPokeCapabilities),
         Arc::new(crate::service::host_reachability::HostReachability::default()),
         Arc::new(crate::ports::NoModChannels),
         Arc::new(crate::ports::NoHookPullOutlook),
@@ -6277,7 +6276,6 @@ fn ordinary_wake_never_reads_the_composer_but_a_poke_does() {
             cooperative(poke_reservation("seat", "a")),
             &poke_plan_for_tests(),
             PokeMode::PokeOnly,
-            &STASH,
             &dispatch_context(),
         )
         .unwrap();
@@ -6291,11 +6289,7 @@ fn ordinary_wake_never_reads_the_composer_but_a_poke_does() {
 // Soft-deadline pokes (spec §10): fake host and store matrix.
 // ---------------------------------------------------------------------------
 use crate::{
-    harness::recipe::{NativeSupport, PokeCapabilities},
-    ports::{
-        ComposerStash, PokeCapabilitySource, PokeDue, PokeMode, PokePlan, PokeReceipt,
-        PokeReservation, PokeSource,
-    },
+    ports::{ComposerStash, PokeDue, PokeMode, PokePlan, PokeReceipt, PokeReservation, PokeSource},
     protocol::ids::{MessageId, ThreadId},
 };
 use std::collections::HashMap;
@@ -6776,17 +6770,6 @@ impl HostPort for StashingHost {
     }
 }
 
-/// Capability evidence the test declares for every harness.
-struct Declared(PokeCapabilities);
-impl PokeCapabilitySource for Declared {
-    fn capabilities(&self, _: Harness) -> PokeCapabilities {
-        self.0
-    }
-}
-const STASH: Declared = Declared(PokeCapabilities {
-    composer_stash: NativeSupport::Supported,
-});
-
 fn poke_budget() -> CallBudget {
     CallBudget {
         deadline: MonoInstant(10_000),
@@ -6815,7 +6798,6 @@ fn pass_retry_spacing(store: &PokeStore) {
 fn with_scheduler<H: HostPort, R>(
     store: &PokeStore,
     host: &H,
-    caps: &dyn PokeCapabilitySource,
     f: impl FnOnce(
         &Scheduler<
             '_,
@@ -6841,8 +6823,7 @@ fn with_scheduler<H: HostPort, R>(
         &dispatcher,
         RetryConfig::default(),
         daemon_boot(),
-    )
-    .with_poke_capabilities(caps);
+    );
     f(&scheduler)
 }
 
@@ -6863,22 +6844,17 @@ fn idle_unfocused_target_gets_one_coalesced_poke() {
     let clock = Arc::new(FakeClock(AtomicU64::new(0)));
     let store = PokeStore::new(clock, one_seat_due());
     let host = PokeHost::new(HostUiState::Idle, false);
-    with_scheduler(
-        &store,
-        &host,
-        &crate::ports::NoPokeCapabilities,
-        |scheduler| {
-            let outcome = scheduler.drive_pokes(&poke_budget()).unwrap();
-            assert_eq!((outcome.examined, outcome.attempted), (1, 1));
-            assert_eq!(host.prompts(), [POKE_TEXT]);
-            // soft_poked_at is set for every coalesced receipt, and only those.
-            assert_eq!(*store.marked.lock().unwrap(), ["m1", "m2", "m3"]);
-            // The next tick finds nothing due: one poke per soft point.
-            let outcome = scheduler.drive_pokes(&poke_budget()).unwrap();
-            assert_eq!((outcome.examined, outcome.attempted), (0, 0));
-            assert_eq!(host.prompts().len(), 1);
-        },
-    );
+    with_scheduler(&store, &host, |scheduler| {
+        let outcome = scheduler.drive_pokes(&poke_budget()).unwrap();
+        assert_eq!((outcome.examined, outcome.attempted), (1, 1));
+        assert_eq!(host.prompts(), [POKE_TEXT]);
+        // soft_poked_at is set for every coalesced receipt, and only those.
+        assert_eq!(*store.marked.lock().unwrap(), ["m1", "m2", "m3"]);
+        // The next tick finds nothing due: one poke per soft point.
+        let outcome = scheduler.drive_pokes(&poke_budget()).unwrap();
+        assert_eq!((outcome.examined, outcome.attempted), (0, 0));
+        assert_eq!(host.prompts().len(), 1);
+    });
     assert_eq!(
         store.log(),
         ["reserve_poke", "complete_poke:Submitted:3"],
@@ -6893,14 +6869,9 @@ fn soft_poke_rechecks_liveness_before_reserving() {
     let clock = Arc::new(FakeClock(AtomicU64::new(0)));
     let store = PokeStore::new(clock, one_seat_due());
     let host = PokeHost::new(HostUiState::Idle, false);
-    with_scheduler(
-        &store,
-        &host,
-        &crate::ports::NoPokeCapabilities,
-        |scheduler| {
-            scheduler.drive_pokes(&poke_budget()).unwrap();
-        },
-    );
+    with_scheduler(&store, &host, |scheduler| {
+        scheduler.drive_pokes(&poke_budget()).unwrap();
+    });
     assert_eq!(
         *store.rechecked.lock().unwrap(),
         [("seat".to_owned(), 0)],
@@ -6914,41 +6885,36 @@ fn focused_or_unsafe_states_skip_and_retry_after_the_spacing() {
     let clock = Arc::new(FakeClock(AtomicU64::new(0)));
     let store = PokeStore::new(clock, one_seat_due());
     let host = PokeHost::new(HostUiState::Idle, true);
-    with_scheduler(
-        &store,
-        &host,
-        &crate::ports::NoPokeCapabilities,
-        |scheduler| {
-            // Focused, then each state the recipe does not allow: nothing is sent,
-            // nothing is marked, and the seat is re-evaluated once the wake
-            // retry spacing has passed (a skip does not advance the wake guard).
-            for (ui, focused) in [
-                (HostUiState::Idle, true),
-                (HostUiState::ActiveTurn, false),
-                (HostUiState::HumanInput, false),
-                (HostUiState::ApprovalOrQuestion, false),
-                (HostUiState::Unknown, false),
-            ] {
-                host.set(ui, focused);
-                let outcome = scheduler.drive_pokes(&long_poke_budget()).unwrap();
-                assert_eq!(
-                    outcome.attempted, 1,
-                    "{ui:?} focused={focused} re-evaluated"
-                );
-                assert!(host.prompts().is_empty(), "{ui:?} focused={focused}");
-                assert!(store.marked.lock().unwrap().is_empty());
-                // Before the spacing passes the seat is not attempted again.
-                let outcome = scheduler.drive_pokes(&long_poke_budget()).unwrap();
-                assert_eq!(outcome.attempted, 0, "{ui:?} backs off");
-                pass_retry_spacing(&store);
-            }
-            // Focus leaves: the next evaluation sends.
-            host.set(HostUiState::Idle, false);
-            scheduler.drive_pokes(&long_poke_budget()).unwrap();
-            assert_eq!(host.prompts(), [POKE_TEXT]);
-            assert_eq!(store.marked.lock().unwrap().len(), 3);
-        },
-    );
+    with_scheduler(&store, &host, |scheduler| {
+        // Focused, then each state the recipe does not allow: nothing is sent,
+        // nothing is marked, and the seat is re-evaluated once the wake
+        // retry spacing has passed (a skip does not advance the wake guard).
+        for (ui, focused) in [
+            (HostUiState::Idle, true),
+            (HostUiState::ActiveTurn, false),
+            (HostUiState::HumanInput, false),
+            (HostUiState::ApprovalOrQuestion, false),
+            (HostUiState::Unknown, false),
+        ] {
+            host.set(ui, focused);
+            let outcome = scheduler.drive_pokes(&long_poke_budget()).unwrap();
+            assert_eq!(
+                outcome.attempted, 1,
+                "{ui:?} focused={focused} re-evaluated"
+            );
+            assert!(host.prompts().is_empty(), "{ui:?} focused={focused}");
+            assert!(store.marked.lock().unwrap().is_empty());
+            // Before the spacing passes the seat is not attempted again.
+            let outcome = scheduler.drive_pokes(&long_poke_budget()).unwrap();
+            assert_eq!(outcome.attempted, 0, "{ui:?} backs off");
+            pass_retry_spacing(&store);
+        }
+        // Focus leaves: the next evaluation sends.
+        host.set(HostUiState::Idle, false);
+        scheduler.drive_pokes(&long_poke_budget()).unwrap();
+        assert_eq!(host.prompts(), [POKE_TEXT]);
+        assert_eq!(store.marked.lock().unwrap().len(), 3);
+    });
     let log = store.log();
     assert_eq!(
         log.iter().filter(|l| *l == "complete_wake:Unsafe").count(),
@@ -6962,30 +6928,25 @@ fn failed_submission_leaves_soft_poked_at_unset() {
     let clock = Arc::new(FakeClock(AtomicU64::new(0)));
     let store = PokeStore::new(clock, one_seat_due());
     let host = PokeHost::new(HostUiState::Idle, false);
-    with_scheduler(
-        &store,
-        &host,
-        &crate::ports::NoPokeCapabilities,
-        |scheduler| {
-            for failure in [
-                Err(ErrorCode::TargetUnsafe),
-                Err(ErrorCode::HostUnavailable),
-                Ok(PromptOutcome::OutcomeUnknown),
-            ] {
-                *host.submit.lock().unwrap() = failure;
-                scheduler.drive_pokes(&long_poke_budget()).unwrap();
-                assert!(
-                    store.marked.lock().unwrap().is_empty(),
-                    "a prompt the host did not accept is never marked"
-                );
-                pass_retry_spacing(&store);
-            }
-            *host.submit.lock().unwrap() = Ok(PromptOutcome::Submitted);
-            // The receipts were never lost: the next evaluation pokes them.
+    with_scheduler(&store, &host, |scheduler| {
+        for failure in [
+            Err(ErrorCode::TargetUnsafe),
+            Err(ErrorCode::HostUnavailable),
+            Ok(PromptOutcome::OutcomeUnknown),
+        ] {
+            *host.submit.lock().unwrap() = failure;
             scheduler.drive_pokes(&long_poke_budget()).unwrap();
-            assert_eq!(store.marked.lock().unwrap().len(), 3);
-        },
-    );
+            assert!(
+                store.marked.lock().unwrap().is_empty(),
+                "a prompt the host did not accept is never marked"
+            );
+            pass_retry_spacing(&store);
+        }
+        *host.submit.lock().unwrap() = Ok(PromptOutcome::Submitted);
+        // The receipts were never lost: the next evaluation pokes them.
+        scheduler.drive_pokes(&long_poke_budget()).unwrap();
+        assert_eq!(store.marked.lock().unwrap().len(), 3);
+    });
 }
 
 #[test]
@@ -6997,7 +6958,7 @@ fn human_input_with_stash_capability_skips_without_hook() {
         PokeHost::new(HostUiState::HumanInput, false),
         ComposerStash::Unsupported,
     );
-    with_scheduler(&store, &host, &STASH, |scheduler| {
+    with_scheduler(&store, &host, |scheduler| {
         scheduler.drive_pokes(&poke_budget()).unwrap();
     });
     assert_eq!(host.stash_calls.load(Ordering::SeqCst), 0);
@@ -7006,7 +6967,7 @@ fn human_input_with_stash_capability_skips_without_hook() {
 
     // The same state through the unmodified default hook (no override at all).
     let plain = PokeHost::new(HostUiState::HumanInput, false);
-    with_scheduler(&store, &plain, &STASH, |scheduler| {
+    with_scheduler(&store, &plain, |scheduler| {
         scheduler.drive_pokes(&poke_budget()).unwrap();
     });
     assert!(plain.prompts().is_empty());
@@ -7017,14 +6978,9 @@ fn human_input_with_stash_capability_skips_without_hook() {
         PokeHost::new(HostUiState::HumanInput, false),
         ComposerStash::Saved("typed".into()),
     );
-    with_scheduler(
-        &store,
-        &host,
-        &crate::ports::NoPokeCapabilities,
-        |scheduler| {
-            scheduler.drive_pokes(&poke_budget()).unwrap();
-        },
-    );
+    with_scheduler(&store, &host, |scheduler| {
+        scheduler.drive_pokes(&poke_budget()).unwrap();
+    });
     assert_eq!(host.stash_calls.load(Ordering::SeqCst), 0);
     assert!(host.inner.prompts().is_empty());
 }
@@ -7050,7 +7006,6 @@ fn active_attention_is_always_deferred_then_idle_delivers() {
         current: true,
         calls: AtomicU64::new(0),
     };
-    let caps = STASH;
     for mode in [PokeMode::PokeOnly, PokeMode::WithWake] {
         let host = PokeHost::new(HostUiState::ActiveTurn, false);
         let dispatcher = NativeWakeDispatcher::new(&host, &check, &clock);
@@ -7059,7 +7014,6 @@ fn active_attention_is_always_deferred_then_idle_delivers() {
                 poke_reservation("seat", "a"),
                 &poke_plan_for_tests(),
                 mode,
-                &caps,
                 &dispatch_context(),
             )
             .unwrap();
@@ -7082,7 +7036,6 @@ fn active_attention_is_always_deferred_then_idle_delivers() {
                 poke_reservation("seat", "b"),
                 &poke_plan_for_tests(),
                 mode,
-                &caps,
                 &dispatch_context(),
             )
             .unwrap();
@@ -7109,62 +7062,56 @@ fn nudge_safety_pokes_never_stash_user_input() {
     let mut cases = 0;
     for ui in states {
         for focused in [false, true] {
-            for stash in [NativeSupport::Unsupported, NativeSupport::Supported] {
-                let caps = Declared(PokeCapabilities {
-                    composer_stash: stash,
-                });
-                let host = StashingHost::new(
-                    PokeHost::new(ui, focused),
-                    ComposerStash::Saved("typed".into()),
-                );
-                let dispatcher = NativeWakeDispatcher::new(&host, &check, &clock);
-                let attempt = dispatcher
-                    .attempt_poke(
-                        poke_reservation("seat", "a"),
-                        &poke_plan_for_tests(),
-                        PokeMode::PokeOnly,
-                        &caps,
-                        &dispatch_context(),
-                    )
-                    .unwrap();
-                let (submits, stashes) = match (ui, focused) {
-                    (_, true) => (false, false),
-                    (HostUiState::Idle, _) => (true, false),
-                    (HostUiState::ActiveTurn, _) => (false, false),
-                    (HostUiState::HumanInput, _) => (false, false),
-                    _ => (false, false),
-                };
-                let label = format!("{ui:?} focused={focused} stash={stash:?}");
-                assert_eq!(host.inner.prompts().len(), usize::from(submits), "{label}");
-                assert_eq!(
-                    host.stash_calls.load(Ordering::SeqCst),
-                    u64::from(stashes),
-                    "{label}"
-                );
-                assert_eq!(
-                    *host.restored.lock().unwrap(),
-                    if stashes {
-                        vec!["typed".to_owned()]
-                    } else {
-                        vec![]
-                    },
-                    "{label}"
-                );
-                assert_eq!(attempt.poked, submits, "{label}");
-                assert_eq!(
-                    attempt.outcome,
-                    if submits {
-                        WakeOutcome::Submitted
-                    } else {
-                        WakeOutcome::Unsafe
-                    },
-                    "{label}"
-                );
-                cases += 1;
-            }
+            let host = StashingHost::new(
+                PokeHost::new(ui, focused),
+                ComposerStash::Saved("typed".into()),
+            );
+            let dispatcher = NativeWakeDispatcher::new(&host, &check, &clock);
+            let attempt = dispatcher
+                .attempt_poke(
+                    poke_reservation("seat", "a"),
+                    &poke_plan_for_tests(),
+                    PokeMode::PokeOnly,
+                    &dispatch_context(),
+                )
+                .unwrap();
+            let (submits, stashes) = match (ui, focused) {
+                (_, true) => (false, false),
+                (HostUiState::Idle, _) => (true, false),
+                (HostUiState::ActiveTurn, _) => (false, false),
+                (HostUiState::HumanInput, _) => (false, false),
+                _ => (false, false),
+            };
+            let label = format!("{ui:?} focused={focused}");
+            assert_eq!(host.inner.prompts().len(), usize::from(submits), "{label}");
+            assert_eq!(
+                host.stash_calls.load(Ordering::SeqCst),
+                u64::from(stashes),
+                "{label}"
+            );
+            assert_eq!(
+                *host.restored.lock().unwrap(),
+                if stashes {
+                    vec!["typed".to_owned()]
+                } else {
+                    vec![]
+                },
+                "{label}"
+            );
+            assert_eq!(attempt.poked, submits, "{label}");
+            assert_eq!(
+                attempt.outcome,
+                if submits {
+                    WakeOutcome::Submitted
+                } else {
+                    WakeOutcome::Unsafe
+                },
+                "{label}"
+            );
+            cases += 1;
         }
     }
-    assert_eq!(cases, 20);
+    assert_eq!(cases, 10);
 }
 
 #[test]
@@ -7185,7 +7132,6 @@ fn nonempty_composer_skips_before_stash_or_restore() {
             poke_reservation("seat", "a"),
             &poke_plan_for_tests(),
             PokeMode::PokeOnly,
-            &STASH,
             &dispatch_context(),
         )
         .unwrap();
@@ -7206,7 +7152,6 @@ fn nonempty_composer_skips_before_stash_or_restore() {
             poke_reservation("seat", "a"),
             &poke_plan_for_tests(),
             PokeMode::PokeOnly,
-            &STASH,
             &dispatch_context(),
         )
         .unwrap();
@@ -7235,7 +7180,6 @@ fn unbound_target_is_not_poked() {
             hint,
             &poke_plan_for_tests(),
             PokeMode::PokeOnly,
-            &crate::ports::NoPokeCapabilities,
             &dispatch_context(),
         )
         .unwrap();
@@ -7254,16 +7198,11 @@ fn poke_and_wake_due_send_one_prompt_with_poke_text() {
     let clock = Arc::new(FakeClock(AtomicU64::new(0)));
     let store = wake_and_poke_store(clock);
     let host = PokeHost::new(HostUiState::Idle, false);
-    with_scheduler(
-        &store,
-        &host,
-        &crate::ports::NoPokeCapabilities,
-        |scheduler| {
-            assert_eq!(scheduler.drive_wakes(&poke_budget()).unwrap().attempted, 1);
-            // Pokes run right after the wake in the same tick: nothing is left.
-            assert_eq!(scheduler.drive_pokes(&poke_budget()).unwrap().attempted, 0);
-        },
-    );
+    with_scheduler(&store, &host, |scheduler| {
+        assert_eq!(scheduler.drive_wakes(&poke_budget()).unwrap().attempted, 1);
+        // Pokes run right after the wake in the same tick: nothing is left.
+        assert_eq!(scheduler.drive_pokes(&poke_budget()).unwrap().attempted, 0);
+    });
     assert_eq!(
         host.prompts(),
         [POKE_TEXT],
@@ -7306,14 +7245,9 @@ fn a_due_poke_does_not_ride_a_wake_to_a_dormant_target() {
         observation.occupancy = StructuralOccupancy::Unknown;
         observation.execution = ExecutionEvidence::Unknown;
     }
-    with_scheduler(
-        &store,
-        &host,
-        &crate::ports::NoPokeCapabilities,
-        |scheduler| {
-            assert_eq!(scheduler.drive_wakes(&poke_budget()).unwrap().attempted, 1);
-        },
-    );
+    with_scheduler(&store, &host, |scheduler| {
+        assert_eq!(scheduler.drive_wakes(&poke_budget()).unwrap().attempted, 1);
+    });
     // The ordinary wake text: this store double has no hook evidence, so the marker.
     assert_eq!(host.prompts(), [crate::notification::policy::MARKER]);
     assert!(store.marked.lock().unwrap().is_empty(), "no soft_poked_at");
@@ -7327,14 +7261,9 @@ fn wake_without_an_eligible_poke_keeps_the_plain_marker_and_marks_nothing() {
     // A focused pane still gets the ordinary wake marker (as before), but the
     // poke is not eligible, so no receipt is marked.
     let host = PokeHost::new(HostUiState::Idle, true);
-    with_scheduler(
-        &store,
-        &host,
-        &crate::ports::NoPokeCapabilities,
-        |scheduler| {
-            assert_eq!(scheduler.drive_wakes(&poke_budget()).unwrap().attempted, 1);
-        },
-    );
+    with_scheduler(&store, &host, |scheduler| {
+        assert_eq!(scheduler.drive_wakes(&poke_budget()).unwrap().attempted, 1);
+    });
     assert_eq!(host.prompts(), [crate::notification::policy::MARKER]);
     assert!(store.marked.lock().unwrap().is_empty());
     assert_eq!(store.log(), ["reserve_wake", "complete_wake:Submitted"]);
@@ -7512,41 +7441,36 @@ fn seat_in_wake_backoff_past_its_soft_point_is_poked() {
     candidate.last_reservation_boot = Some(HostBootId::new("old-boot"));
     *store.wake.lock().unwrap() = vec![candidate];
     let host = PokeHost::new(HostUiState::Idle, false);
-    with_scheduler(
-        &store,
-        &host,
-        &crate::ports::NoPokeCapabilities,
-        |scheduler| {
-            // The wake loop restores the seat's guard: backed off until 300 s.
-            assert_eq!(
-                scheduler
-                    .drive_wakes(&long_poke_budget())
-                    .unwrap()
-                    .attempted,
-                0
-            );
-            store.clock.0.store(30_000, Ordering::SeqCst);
-            assert_eq!(
-                scheduler
-                    .drive_wakes(&long_poke_budget())
-                    .unwrap()
-                    .attempted,
-                0
-            );
-            let outcome = scheduler.drive_pokes(&long_poke_budget()).unwrap();
-            assert_eq!((outcome.examined, outcome.attempted), (1, 1));
-            assert_eq!(host.prompts(), [POKE_TEXT]);
-            assert_eq!(*store.marked.lock().unwrap(), ["m1", "m2", "m3"]);
-            // The wake is still refused by its own backoff.
-            assert_eq!(
-                scheduler
-                    .drive_wakes(&long_poke_budget())
-                    .unwrap()
-                    .attempted,
-                0
-            );
-        },
-    );
+    with_scheduler(&store, &host, |scheduler| {
+        // The wake loop restores the seat's guard: backed off until 300 s.
+        assert_eq!(
+            scheduler
+                .drive_wakes(&long_poke_budget())
+                .unwrap()
+                .attempted,
+            0
+        );
+        store.clock.0.store(30_000, Ordering::SeqCst);
+        assert_eq!(
+            scheduler
+                .drive_wakes(&long_poke_budget())
+                .unwrap()
+                .attempted,
+            0
+        );
+        let outcome = scheduler.drive_pokes(&long_poke_budget()).unwrap();
+        assert_eq!((outcome.examined, outcome.attempted), (1, 1));
+        assert_eq!(host.prompts(), [POKE_TEXT]);
+        assert_eq!(*store.marked.lock().unwrap(), ["m1", "m2", "m3"]);
+        // The wake is still refused by its own backoff.
+        assert_eq!(
+            scheduler
+                .drive_wakes(&long_poke_budget())
+                .unwrap()
+                .attempted,
+            0
+        );
+    });
     assert_eq!(store.log(), ["reserve_poke", "complete_poke:Submitted:3"]);
 }
 
@@ -7563,24 +7487,19 @@ fn ineligible_seats_do_not_crowd_out_an_eligible_one() {
     };
     let store = PokeStore::new(clock, (0..16).map(seat_due).collect());
     let host = PokeHost::new(HostUiState::Idle, true);
-    with_scheduler(
-        &store,
-        &host,
-        &crate::ports::NoPokeCapabilities,
-        |scheduler| {
-            // All 16 are skipped (focused) and held by the skip spacing.
-            let outcome = scheduler.drive_pokes(&poke_budget()).unwrap();
-            assert_eq!((outcome.examined, outcome.attempted), (16, 16));
-            assert!(host.prompts().is_empty());
-            // A 17th seat, later in deadline order, becomes due and eligible.
-            store.due.lock().unwrap().push(seat_due(16));
-            host.set(HostUiState::Idle, false);
-            let outcome = scheduler.drive_pokes(&poke_budget()).unwrap();
-            assert_eq!((outcome.examined, outcome.attempted), (1, 1));
-            assert_eq!(host.prompts().len(), 1);
-            assert_eq!(*store.marked.lock().unwrap(), ["m16"]);
-        },
-    );
+    with_scheduler(&store, &host, |scheduler| {
+        // All 16 are skipped (focused) and held by the skip spacing.
+        let outcome = scheduler.drive_pokes(&poke_budget()).unwrap();
+        assert_eq!((outcome.examined, outcome.attempted), (16, 16));
+        assert!(host.prompts().is_empty());
+        // A 17th seat, later in deadline order, becomes due and eligible.
+        store.due.lock().unwrap().push(seat_due(16));
+        host.set(HostUiState::Idle, false);
+        let outcome = scheduler.drive_pokes(&poke_budget()).unwrap();
+        assert_eq!((outcome.examined, outcome.attempted), (1, 1));
+        assert_eq!(host.prompts().len(), 1);
+        assert_eq!(*store.marked.lock().unwrap(), ["m16"]);
+    });
     assert!(
         store.asked_limit.load(Ordering::SeqCst) > 16,
         "the store was asked for more than the per-tick cap"
@@ -7598,14 +7517,9 @@ fn a_seat_with_an_active_wake_reservation_gets_no_poke() {
         .unwrap()
         .insert("wake-attempt".into(), SeatId::new("seat"));
     let host = PokeHost::new(HostUiState::Idle, false);
-    with_scheduler(
-        &store,
-        &host,
-        &crate::ports::NoPokeCapabilities,
-        |scheduler| {
-            assert_eq!(scheduler.drive_pokes(&poke_budget()).unwrap().attempted, 0);
-        },
-    );
+    with_scheduler(&store, &host, |scheduler| {
+        assert_eq!(scheduler.drive_pokes(&poke_budget()).unwrap().attempted, 0);
+    });
     assert!(host.prompts().is_empty());
     assert!(store.log().is_empty());
 }
@@ -7676,16 +7590,11 @@ fn active_turn_pokes_always_defer_receipts_until_idle() {
     let clock = Arc::new(FakeClock(AtomicU64::new(0)));
     let store = PokeStore::new(clock, one_seat_due());
     let host = PokeHost::new(HostUiState::ActiveTurn, false);
-    with_scheduler(
-        &store,
-        &host,
-        &crate::ports::NoPokeCapabilities,
-        |scheduler| {
-            scheduler.drive_pokes(&poke_budget()).unwrap();
-        },
-    );
+    with_scheduler(&store, &host, |scheduler| {
+        scheduler.drive_pokes(&poke_budget()).unwrap();
+    });
     assert!(host.prompts().is_empty(), "undeclared: skipped");
-    with_scheduler(&store, &host, &STASH, |scheduler| {
+    with_scheduler(&store, &host, |scheduler| {
         scheduler.drive_pokes(&poke_budget()).unwrap();
     });
     assert!(
@@ -7694,7 +7603,7 @@ fn active_turn_pokes_always_defer_receipts_until_idle() {
     );
     assert!(store.marked.lock().unwrap().is_empty());
     host.set(HostUiState::Idle, false);
-    with_scheduler(&store, &host, &STASH, |scheduler| {
+    with_scheduler(&store, &host, |scheduler| {
         scheduler.drive_pokes(&poke_budget()).unwrap();
     });
     assert_eq!(host.prompts(), [POKE_TEXT]);
@@ -8010,123 +7919,12 @@ impl HostPort for RegisteredPokeHost {
     }
 }
 
-struct RegisteredPokeCaps {
-    selected: Harness,
-    calls: Mutex<Vec<Harness>>,
-    declared: PokeCapabilities,
-}
-impl PokeCapabilitySource for RegisteredPokeCaps {
-    fn capabilities(&self, harness: Harness) -> PokeCapabilities {
-        self.calls.lock().unwrap().push(harness);
-        if harness == self.selected {
-            self.declared
-        } else {
-            PokeCapabilities::NONE
-        }
-    }
-}
-
-/// Kills: dropping a registered cooperative bound identity before capability
-/// selection. This injected seam is not proof of any shipped native capability.
-#[test]
-fn cooperative_registered_poke_identity_reaches_capability_source() {
-    let ids = vec![
-        "hermes",
-        #[cfg(feature = "test-support")]
-        "synthetic_fourth",
-        "codex",
-        "claude",
-    ];
-    let mut cases = Vec::new();
-    for bound in ids {
-        let selected = Harness::Agent(crate::harness::registry::builtins().agent(bound).unwrap());
-        let caps = RegisteredPokeCaps {
-            selected,
-            calls: Mutex::new(Vec::new()),
-            declared: STASH.0,
-        };
-        let host = RegisteredPokeHost::new(HostUiState::Idle);
-        let clock = FakeClock(AtomicU64::new(0));
-        let check = FakeReservationCheck {
-            current: true,
-            calls: AtomicU64::new(0),
-        };
-        let dispatcher = NativeWakeDispatcher::new(&host, &check, &clock);
-        let mut reservation = cooperative_reservation();
-        if let ReservedWakeAuthority::Cooperative { harness, .. } = &mut reservation.authority {
-            *harness = Some(bound.into());
-        }
-        let attempt = dispatcher
-            .attempt_poke(
-                reservation,
-                &poke_plan_for_tests(),
-                PokeMode::PokeOnly,
-                &caps,
-                &dispatch_context(),
-            )
-            .unwrap();
-        let calls = caps.calls.lock().unwrap().clone();
-        let submitted = host.submissions.lock().unwrap().clone();
-        assert!(host.during_turn.lock().unwrap().is_empty());
-        eprintln!(
-            "registered-poke case={bound} source={calls:?} outcome={:?} poked={} ordinary_submit={}",
-            attempt.outcome,
-            attempt.poked,
-            submitted.len()
-        );
-        assert!(host.inner.observation.occupant.is_none());
-        assert_eq!(
-            host.inner.observation.occupancy,
-            StructuralOccupancy::Unknown
-        );
-        assert!(matches!(
-            host.inner.observation.execution,
-            ExecutionEvidence::Unknown
-        ));
-        assert_eq!(host.inner.stash_calls.load(Ordering::SeqCst), 0);
-        assert!(host.inner.restored.lock().unwrap().is_empty());
-        assert_eq!(host.submit_keys.load(Ordering::SeqCst), 0);
-        cases.push((
-            bound,
-            selected,
-            calls,
-            submitted,
-            attempt,
-            host.inner.prompts.lock().unwrap().clone(),
-        ));
-    }
-    for (bound, selected, calls, submitted, attempt, prompts) in cases {
-        assert_eq!(
-            calls,
-            [selected],
-            "{bound}: exact registered identity reaches source once"
-        );
-        assert_eq!(attempt.outcome, WakeOutcome::Submitted, "{bound}");
-        assert!(attempt.poked, "{bound}");
-        assert_eq!(prompts, [POKE_TEXT], "{bound}");
-        assert_eq!(submitted.len(), 1, "{bound}: idle submission");
-        assert_eq!(submitted[0].0.bound_harness.as_deref(), Some(bound));
-        assert_eq!(submitted[0].1, POKE_TEXT);
-        assert_eq!(submitted[0].2.budget.deadline, MonoInstant(2_000));
-        assert_eq!(submitted[0].2.expected_boot, Some(HostBootId::new("boot")));
-        assert_eq!(submitted[0].2.expected_epoch, Some(1));
-    }
-}
-
 fn registered_poke_reservation(bound: Option<&str>) -> WakeReservation {
     let mut reservation = cooperative_reservation();
     if let ReservedWakeAuthority::Cooperative { harness, .. } = &mut reservation.authority {
         *harness = bound.map(str::to_owned);
     }
     reservation
-}
-
-fn registered_poke_caps(bound: &str, declared: PokeCapabilities) -> RegisteredPokeCaps {
-    RegisteredPokeCaps {
-        selected: Harness::Agent(crate::harness::registry::builtins().agent(bound).unwrap()),
-        calls: Mutex::new(Vec::new()),
-        declared,
-    }
 }
 
 fn assert_no_registered_poke_effects(host: &RegisteredPokeHost) {
@@ -8148,11 +7946,10 @@ fn cooperative_registered_poke_none_stays_conservative() {
     };
     for registration in crate::harness::registry::builtins().registrations() {
         let bound = registration.metadata().id;
-        for (ui, mode, declared, outcome, poked, prompt, stash) in [
+        for (ui, mode, outcome, poked, prompt, stash) in [
             (
                 HostUiState::ActiveTurn,
                 PokeMode::PokeOnly,
-                STASH.0,
                 WakeOutcome::Unsafe,
                 false,
                 None,
@@ -8161,17 +7958,7 @@ fn cooperative_registered_poke_none_stays_conservative() {
             (
                 HostUiState::ActiveTurn,
                 PokeMode::WithWake,
-                STASH.0,
                 WakeOutcome::Refused(RefusalCause::Unsafe),
-                false,
-                None,
-                false,
-            ),
-            (
-                HostUiState::ActiveTurn,
-                PokeMode::PokeOnly,
-                PokeCapabilities::NONE,
-                WakeOutcome::Unsafe,
                 false,
                 None,
                 false,
@@ -8179,7 +7966,6 @@ fn cooperative_registered_poke_none_stays_conservative() {
             (
                 HostUiState::HumanInput,
                 PokeMode::PokeOnly,
-                PokeCapabilities::NONE,
                 WakeOutcome::Unsafe,
                 false,
                 None,
@@ -8188,7 +7974,6 @@ fn cooperative_registered_poke_none_stays_conservative() {
             (
                 HostUiState::Idle,
                 PokeMode::PokeOnly,
-                PokeCapabilities::NONE,
                 WakeOutcome::Submitted,
                 true,
                 Some(POKE_TEXT),
@@ -8197,40 +7982,19 @@ fn cooperative_registered_poke_none_stays_conservative() {
             (
                 HostUiState::HumanInput,
                 PokeMode::WithWake,
-                PokeCapabilities::NONE,
                 WakeOutcome::Refused(RefusalCause::Unsafe),
-                false,
-                None,
-                false,
-            ),
-            (
-                HostUiState::HumanInput,
-                PokeMode::WithWake,
-                STASH.0,
-                WakeOutcome::Refused(RefusalCause::Unsafe),
-                false,
-                None,
-                false,
-            ),
-            (
-                HostUiState::HumanInput,
-                PokeMode::PokeOnly,
-                STASH.0,
-                WakeOutcome::Unsafe,
                 false,
                 None,
                 false,
             ),
         ] {
             let host = RegisteredPokeHost::new(ui);
-            let caps = registered_poke_caps(bound, declared);
             let dispatcher = NativeWakeDispatcher::new(&host, &check, &clock);
             let attempt = dispatcher
                 .attempt_poke(
                     registered_poke_reservation(Some(bound)),
                     &poke_plan_for_tests(),
                     mode,
-                    &caps,
                     &dispatch_context(),
                 )
                 .unwrap();
@@ -8238,14 +8002,6 @@ fn cooperative_registered_poke_none_stays_conservative() {
                 (attempt.outcome, attempt.poked),
                 (outcome, poked),
                 "{bound} {ui:?} {mode:?}"
-            );
-            assert_eq!(
-                *caps.calls.lock().unwrap(),
-                if ui == HostUiState::Idle {
-                    vec![caps.selected]
-                } else {
-                    vec![]
-                }
             );
             assert_eq!(
                 *host.inner.prompts.lock().unwrap(),
@@ -8271,7 +8027,7 @@ fn cooperative_registered_poke_none_stays_conservative() {
             }
             assert!(host.inner.observation.occupant.is_none());
             eprintln!(
-                "none-control case={bound} ui={ui:?} mode={mode:?} declared={declared:?} outcome={outcome:?} poked={poked} stash={stash}"
+                "none-control case={bound} ui={ui:?} mode={mode:?} outcome={outcome:?} poked={poked} stash={stash}"
             );
         }
     }
@@ -8280,7 +8036,7 @@ fn cooperative_registered_poke_none_stays_conservative() {
 /// Kills: string presence, Human or a child being promoted to recognized
 /// agent; also kills bound fallback overriding the verified occupant identity.
 #[test]
-fn cooperative_poke_invalid_identity_never_calls_capability_source() {
+fn cooperative_poke_invalid_identity_refuses_submission() {
     let clock = FakeClock(AtomicU64::new(0));
     let check = FakeReservationCheck {
         current: true,
@@ -8306,22 +8062,19 @@ fn cooperative_poke_invalid_identity_never_calls_capability_source() {
             session: NativeSessionId::new("session"),
             execution: ExecutionId::new("execution"),
         });
-        let caps = registered_poke_caps("hermes", STASH.0);
         let dispatcher = NativeWakeDispatcher::new(&host, &check, &clock);
         let attempt = dispatcher
             .attempt_poke(
                 registered_poke_reservation(bound),
                 &poke_plan_for_tests(),
                 PokeMode::PokeOnly,
-                &caps,
                 &dispatch_context(),
             )
             .unwrap();
         assert_eq!(attempt.outcome, WakeOutcome::Unsafe, "{label}");
         assert!(!attempt.poked);
-        assert!(caps.calls.lock().unwrap().is_empty(), "{label}");
         assert_no_registered_poke_effects(&host);
-        eprintln!("invalid-identity case={label} source=0 prompts=0");
+        eprintln!("invalid-identity case={label} prompts=0");
     }
     // Registered-basis evidence uses the observed occupant, even when the
     // injected target carries a different bound hint.
@@ -8345,18 +8098,15 @@ fn cooperative_poke_invalid_identity_never_calls_capability_source() {
         },
         ..test_reservation()
     };
-    let caps = registered_poke_caps("codex", STASH.0);
     let dispatcher = NativeWakeDispatcher::new(&host, &check, &clock);
     let attempt = dispatcher
         .attempt_poke(
             reservation,
             &poke_plan_for_tests(),
             PokeMode::PokeOnly,
-            &caps,
             &dispatch_context(),
         )
         .unwrap();
-    assert_eq!(*caps.calls.lock().unwrap(), [Harness::Codex]);
     assert_eq!(
         (attempt.outcome, attempt.poked),
         (WakeOutcome::Submitted, true)
@@ -8475,14 +8225,12 @@ fn cooperative_registered_poke_preserves_fences_and_budget() {
             };
             let mut host = RegisteredPokeHost::new(HostUiState::Idle);
             change(&mut host);
-            let caps = registered_poke_caps("hermes", STASH.0);
             let dispatcher = NativeWakeDispatcher::new(&host, &check, &clock);
             let attempt = dispatcher
                 .attempt_poke(
                     registered_poke_reservation(Some("hermes")),
                     &poke_plan_for_tests(),
                     mode,
-                    &caps,
                     &dispatch_context(),
                 )
                 .unwrap();
@@ -8496,10 +8244,9 @@ fn cooperative_registered_poke_preserves_fences_and_budget() {
                 "{label} {mode:?}"
             );
             assert!(!attempt.poked);
-            assert!(caps.calls.lock().unwrap().is_empty());
             assert_eq!(check.calls.load(Ordering::SeqCst), 0);
             assert_no_registered_poke_effects(&host);
-            eprintln!("fence case={label} mode={mode:?} source=0 prompts=0");
+            eprintln!("fence case={label} mode={mode:?} prompts=0");
         }
     }
     for (ui, focused) in [
@@ -8514,14 +8261,12 @@ fn cooperative_registered_poke_preserves_fences_and_budget() {
         };
         let mut host = RegisteredPokeHost::new(ui);
         host.inner.observation.focused = focused;
-        let caps = registered_poke_caps("hermes", STASH.0);
         let dispatcher = NativeWakeDispatcher::new(&host, &check, &clock);
         let attempt = dispatcher
             .attempt_poke(
                 registered_poke_reservation(Some("hermes")),
                 &poke_plan_for_tests(),
                 PokeMode::PokeOnly,
-                &caps,
                 &dispatch_context(),
             )
             .unwrap();
@@ -8529,9 +8274,8 @@ fn cooperative_registered_poke_preserves_fences_and_budget() {
             (attempt.outcome, attempt.poked),
             (WakeOutcome::Unsafe, false)
         );
-        assert_eq!(*caps.calls.lock().unwrap(), [caps.selected]);
         assert_no_registered_poke_effects(&host);
-        eprintln!("ui-fence ui={ui:?} focused={focused} source=1 prompts=0");
+        eprintln!("ui-fence ui={ui:?} focused={focused} prompts=0");
     }
     for mode in [PokeMode::PokeOnly, PokeMode::WithWake] {
         for case in [
@@ -8576,13 +8320,11 @@ fn cooperative_registered_poke_preserves_fences_and_budget() {
                 }
                 _ => unreachable!(),
             }
-            let caps = registered_poke_caps("hermes", STASH.0);
             let dispatcher = NativeWakeDispatcher::new(&host, &check, clock.as_ref());
             let result = dispatcher.attempt_poke(
                 registered_poke_reservation(Some("hermes")),
                 &poke_plan_for_tests(),
                 mode,
-                &caps,
                 &context,
             );
             if (case == "current error" || case == "rejected send") && mode == PokeMode::PokeOnly {
@@ -8617,11 +8359,6 @@ fn cooperative_registered_poke_preserves_fences_and_budget() {
                 assert_eq!(attempt.outcome, expected, "{case} {mode:?}");
                 assert_eq!(attempt.poked, case == "decreasing");
             }
-            let before_source = matches!(case, "exhausted" | "cancelled" | "read deadline");
-            assert_eq!(
-                caps.calls.lock().unwrap().len(),
-                usize::from(!before_source)
-            );
             if !matches!(case, "decreasing" | "unknown send") {
                 assert_no_registered_poke_effects(&host);
             }
@@ -8652,8 +8389,7 @@ fn cooperative_registered_poke_preserves_fences_and_budget() {
                 assert!(prompt_context.budget.cancellation.is_cancelled());
             }
             eprintln!(
-                "budget-fence case={case} mode={mode:?} source={} prompts={}",
-                caps.calls.lock().unwrap().len(),
+                "budget-fence case={case} mode={mode:?} prompts={}",
                 host.inner.prompts.lock().unwrap().len()
             );
         }
@@ -8685,7 +8421,7 @@ fn typed_draft_defers_poke_and_ordinary_wake() {
     assert!(host.prompts.lock().unwrap().is_empty());
     assert_eq!(host.stash_calls.load(Ordering::SeqCst), 0);
 
-    // The poke over the same draft: its stash is refused, nothing is sent.
+    // The poke over the same draft: skipped, nothing is sent.
     let host = stash_failed();
     let dispatcher = NativeWakeDispatcher::new(&host, &check, &clock);
     let attempt = dispatcher
@@ -8693,28 +8429,11 @@ fn typed_draft_defers_poke_and_ordinary_wake() {
             cooperative_reservation(),
             &poke_plan_for_tests(),
             PokeMode::PokeOnly,
-            &STASH,
             &dispatch_context(),
         )
         .unwrap();
     assert_eq!(attempt.outcome, WakeOutcome::Unsafe);
     assert!(!attempt.poked);
-    assert!(host.prompts.lock().unwrap().is_empty());
-    assert_eq!(host.stash_calls.load(Ordering::SeqCst), 0);
-
-    // Without a declared stash the hook is not consulted: still skipped.
-    let host = stash_failed();
-    let dispatcher = NativeWakeDispatcher::new(&host, &check, &clock);
-    let attempt = dispatcher
-        .attempt_poke(
-            cooperative_reservation(),
-            &poke_plan_for_tests(),
-            PokeMode::PokeOnly,
-            &crate::ports::NoPokeCapabilities,
-            &dispatch_context(),
-        )
-        .unwrap();
-    assert_eq!(attempt.outcome, WakeOutcome::Unsafe);
     assert!(host.prompts.lock().unwrap().is_empty());
     assert_eq!(host.stash_calls.load(Ordering::SeqCst), 0);
 }
@@ -8735,7 +8454,6 @@ fn with_wake_over_typed_input_refuses_without_stash() {
             cooperative_reservation(),
             &poke_plan_for_tests(),
             PokeMode::WithWake,
-            &STASH,
             &dispatch_context(),
         )
         .unwrap();

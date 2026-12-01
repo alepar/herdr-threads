@@ -1303,17 +1303,22 @@ fn run_parsed_in_pane<W: Write>(
         CliAction::PendingOps(page) => page.max_bytes,
         _ => crate::protocol::pagination::MAX_PAGE_BYTES,
     };
+    let deps = CallerScopeDeps {
+        context: &context,
+        paths: &paths,
+        connection: &connection,
+        clock: &clock,
+        budget: &budget,
+    };
     let run = || {
         run_caller_scoped_deferred(
             parsed,
-            deferred,
-            caller_pane,
-            site,
-            &context,
-            &paths,
-            &connection,
-            &clock,
-            &budget,
+            CallerScopeTarget {
+                caller_pane,
+                site,
+                deferred,
+            },
+            &deps,
             writer,
         )
     };
@@ -1692,20 +1697,29 @@ impl<C, F: Fn() -> Result<(crate::node::NodeUuid, C), RunError>> LazyConnection<
     }
 }
 
+struct CallerScopeDeps<'a, C, F> {
+    context: &'a RuntimeContext,
+    paths: &'a NodePaths,
+    connection: &'a LazyConnection<C, F>,
+    clock: &'a Arc<dyn Clock>,
+    budget: &'a dyn Fn() -> CallBudget,
+}
+
+struct CallerScopeTarget<'a> {
+    caller_pane: Option<&'a str>,
+    site: Option<&'a caller_location::CallerLocator>,
+    deferred: seat_resolution::DeferredSeats,
+}
+
 /// Derive the caller, then run the seat-acting action or the wire read on the
 /// one shared connection. Returns the action back, unrun, when it is neither.
 /// [`run_caller_scoped_deferred`] for a command with no deferred seat allocation (the read
 /// seams' tests).
 #[cfg(test)]
-#[allow(clippy::too_many_arguments)]
 fn run_caller_scoped<C, F, W>(
     parsed: commands::ParsedCli,
     caller_pane: Option<&str>,
-    context: &RuntimeContext,
-    paths: &NodePaths,
-    connection: &LazyConnection<C, F>,
-    clock: &Arc<dyn Clock>,
-    budget: &dyn Fn() -> CallBudget,
+    deps: &CallerScopeDeps<'_, C, F>,
     writer: &mut W,
 ) -> Result<Option<commands::ParsedCli>, RunError>
 where
@@ -1715,31 +1729,20 @@ where
 {
     run_caller_scoped_deferred(
         parsed,
-        seat_resolution::DeferredSeats::none(),
-        caller_pane,
-        None,
-        context,
-        paths,
-        connection,
-        clock,
-        budget,
+        CallerScopeTarget {
+            caller_pane,
+            site: None,
+            deferred: seat_resolution::DeferredSeats::none(),
+        },
+        deps,
         writer,
     )
 }
 
-// Allowed: the parsed action, the seat stage's deferred allocations and the caller plus the
-// runtime context (B5 agent evidence), paths, shared connection, clock, budget and writer.
-#[allow(clippy::too_many_arguments)]
 fn run_caller_scoped_deferred<C, F, W>(
     mut parsed: commands::ParsedCli,
-    deferred: seat_resolution::DeferredSeats,
-    caller_pane: Option<&str>,
-    site: Option<&caller_location::CallerLocator>,
-    context: &RuntimeContext,
-    paths: &NodePaths,
-    connection: &LazyConnection<C, F>,
-    clock: &Arc<dyn Clock>,
-    budget: &dyn Fn() -> CallBudget,
+    target: CallerScopeTarget<'_>,
+    deps: &CallerScopeDeps<'_, C, F>,
     writer: &mut W,
 ) -> Result<Option<commands::ParsedCli>, RunError>
 where
@@ -1747,6 +1750,18 @@ where
     F: Fn() -> Result<(crate::node::NodeUuid, C), RunError>,
     W: Write,
 {
+    let CallerScopeTarget {
+        caller_pane,
+        site,
+        deferred,
+    } = target;
+    let CallerScopeDeps {
+        context,
+        paths,
+        connection,
+        clock,
+        budget,
+    } = *deps;
     if matches!(
         &parsed.action,
         CliAction::Wire(Command::Inbox(_) | Command::InboxBatch(_) | Command::InboxBatchV2(_))
@@ -1830,10 +1845,12 @@ where
         let host = context.claim_host().map_err(context_error)?;
         run_selected(
             parsed,
-            &selection,
-            paths,
-            *instance,
-            &host,
+            &SelectedTarget {
+                selection: &selection,
+                paths,
+                instance: *instance,
+                host: &host,
+            },
             client,
             clock.as_ref(),
             writer,
@@ -2704,17 +2721,20 @@ fn role_claim(
     Ok(claim)
 }
 
-#[allow(clippy::too_many_arguments)]
 fn run_display_inbox<C: LocalClient + ?Sized, W: Write>(
     query: &crate::protocol::commands::InboxQuery,
     output_spec: &OutputSpec,
-    journal: &journal::Journal,
-    contexts: &crate::harness::context::ContextJournal,
+    coop: &CooperativeContext<'_>,
     client: &C,
     clock: &dyn Clock,
     writer: &mut W,
-    role: crate::harness::context::Role,
 ) -> Result<(), RunError> {
+    let CooperativeContext {
+        journal,
+        contexts,
+        role,
+        ..
+    } = *coop;
     use crate::protocol::{ids::MessageId, results::InboxBatchItem};
     let context = contexts
         .current()
@@ -3079,6 +3099,15 @@ fn replay_selection(
     })
 }
 
+/// Resolved seat selection and host paths for running a selected CLI command.
+#[derive(Clone, Copy)]
+pub(crate) struct SelectedTarget<'a> {
+    pub selection: &'a CooperativeSelection,
+    pub paths: &'a NodePaths,
+    pub instance: crate::node::NodeUuid,
+    pub host: &'a crate::protocol::ids::HostLocator,
+}
+
 /// D3 on a plain path: a seat-acting call under `HERDR_THREADS_SEAT_READONLY=1` first sends the
 /// check-in that records it, so nothing this call displays can settle a receipt. A failure refuses
 /// the call: a readonly caller must not fall back to writable. A subagent (its role already
@@ -3086,33 +3115,24 @@ fn replay_selection(
 /// stamps the marker itself) are skipped.
 pub(crate) fn mark_readonly_caller<C: LocalClient + ?Sized>(
     parsed: &commands::ParsedCli,
-    selection: &CooperativeSelection,
-    paths: &NodePaths,
-    instance: crate::node::NodeUuid,
-    host: &crate::protocol::ids::HostLocator,
+    target: &SelectedTarget<'_>,
     client: &C,
     clock: &dyn Clock,
 ) -> Result<(), RunError> {
     let readonly = caller_location::CallerEnv::from_process().readonly();
-    mark_readonly(
-        readonly, parsed, selection, paths, instance, host, client, clock,
-    )
+    mark_readonly(readonly, parsed, target, client, clock)
 }
 
-#[allow(clippy::too_many_arguments)]
 fn mark_readonly<C: LocalClient + ?Sized>(
     readonly: bool,
     parsed: &commands::ParsedCli,
-    selection: &CooperativeSelection,
-    paths: &NodePaths,
-    instance: crate::node::NodeUuid,
-    host: &crate::protocol::ids::HostLocator,
+    target: &SelectedTarget<'_>,
     client: &C,
     clock: &dyn Clock,
 ) -> Result<(), RunError> {
     if !readonly
-        || selection.role != crate::harness::context::Role::TopLevel
-        || selection.harness == crate::harness::context::Harness::Human
+        || target.selection.role != crate::harness::context::Role::TopLevel
+        || target.selection.harness == crate::harness::context::Harness::Human
         || matches!(
             &parsed.action,
             CliAction::Retry(_)
@@ -3125,16 +3145,7 @@ fn mark_readonly<C: LocalClient + ?Sized>(
     }
     let mut check_in = parsed.clone();
     check_in.action = CliAction::Mutation(MutationSpec::CheckIn);
-    run_selected(
-        check_in,
-        selection,
-        paths,
-        instance,
-        host,
-        client,
-        clock,
-        &mut io::sink(),
-    )
+    run_selected(check_in, target, client, clock, &mut io::sink())
 }
 
 #[cfg(test)]
@@ -3200,10 +3211,12 @@ mod readonly_caller_tests {
         let outcome = mark_readonly(
             readonly,
             &parsed,
-            &selection,
-            &paths,
-            crate::node::NodeUuid::new_v4(),
-            &host,
+            &SelectedTarget {
+                selection: &selection,
+                paths: &paths,
+                instance: crate::node::NodeUuid::new_v4(),
+                host: &host,
+            },
             &client,
             &Zero,
         );
@@ -3245,13 +3258,9 @@ mod readonly_caller_tests {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn run_selected<C: LocalClient + ?Sized, W: Write>(
     parsed: commands::ParsedCli,
-    selection: &CooperativeSelection,
-    paths: &NodePaths,
-    instance: crate::node::NodeUuid,
-    host: &crate::protocol::ids::HostLocator,
+    target: &SelectedTarget<'_>,
     client: &C,
     clock: &dyn Clock,
     writer: &mut W,
@@ -3260,7 +3269,13 @@ pub(crate) fn run_selected<C: LocalClient + ?Sized, W: Write>(
         harness::context::{OccupantContext, SessionReference},
         protocol::{commands::SeatInspectQuery, pagination::PageRequest, results::CommandResult},
     };
-    mark_readonly_caller(&parsed, selection, paths, instance, host, client, clock)?;
+    let SelectedTarget {
+        selection,
+        paths,
+        instance,
+        host,
+    } = *target;
+    mark_readonly_caller(&parsed, target, client, clock)?;
     let replay = ordinary_retry_claim(&parsed, &paths.node_dir.join("intents"))?;
     let historical = replay
         .as_ref()
@@ -3555,10 +3570,7 @@ pub(crate) fn run_selected<C: LocalClient + ?Sized, W: Write>(
     };
     run_cooperative(
         parsed,
-        &journal,
-        &contexts,
-        initial.as_ref(),
-        selection.role,
+        &CooperativeContext::new(&journal, &contexts, initial.as_ref(), selection.role),
         client,
         clock,
         writer,
@@ -3906,15 +3918,19 @@ mod unread_key_capability_tests {
             RuntimeContext::explicit(root.join("state"), root.join("host.sock"), None).unwrap();
         let result = allocate_recipient_seat_as(
             env,
-            &context,
-            &nowhere(),
-            &crate::node::NodeUuid::new_v4(),
-            client,
-            &Zero,
-            &OutputSpec::default(),
-            None,
-            HostTargetId::new("w1:p1"),
-            Some(HostLocator::parse("/h.sock").unwrap()),
+            &RecipientNode {
+                context: &context,
+                paths: &nowhere(),
+                instance: &crate::node::NodeUuid::new_v4(),
+                client,
+                clock: &Zero,
+            },
+            RecipientAllocation {
+                output: &OutputSpec::default(),
+                site: None,
+                target: HostTargetId::new("w1:p1"),
+                host: Some(HostLocator::parse("/h.sock").unwrap()),
+            },
         );
         let _ = std::fs::remove_dir_all(&root);
         result
@@ -4390,52 +4406,54 @@ pub(crate) fn plain_resolve_key<C: LocalClient + ?Sized>(
     )?)
 }
 
+/// Node endpoint and client dependencies for allocating a recipient seat.
+pub(crate) struct RecipientNode<'a, C: ?Sized> {
+    pub context: &'a RuntimeContext,
+    pub paths: &'a NodePaths,
+    pub instance: &'a crate::node::NodeUuid,
+    pub client: &'a C,
+    pub clock: &'a dyn Clock,
+}
+
+/// Target and caller routing metadata for a guarded recipient-seat allocation.
+pub(crate) struct RecipientAllocation<'a> {
+    pub output: &'a OutputSpec,
+    pub site: Option<&'a caller_location::CallerLocator>,
+    pub target: crate::protocol::ids::HostTargetId,
+    pub host: Option<crate::protocol::ids::HostLocator>,
+}
+
 /// Guarded recipient-seat allocation: one journaled `ResolveSeat` under the
 /// `ServiceAllocation` scope. Gates (session refusal, p0 receipts capability, invitation
 /// confirmation capability) are the caller's job and must run before this.
-// Allowed: the allocation's full address (context, store, client, clock, output, target, host).
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn allocate_recipient_seat<C: LocalClient + ?Sized>(
-    context: &RuntimeContext,
-    paths: &NodePaths,
-    instance: &crate::node::NodeUuid,
-    client: &C,
-    clock: &dyn Clock,
-    output: &OutputSpec,
-    site: Option<&caller_location::CallerLocator>,
-    target: crate::protocol::ids::HostTargetId,
-    host: Option<crate::protocol::ids::HostLocator>,
+    node: &RecipientNode<'_, C>,
+    alloc: RecipientAllocation<'_>,
 ) -> Result<crate::protocol::ids::SeatId, RunError> {
-    allocate_recipient_seat_as(
-        &caller_location::CallerEnv::for_site(site),
+    let site = alloc.site;
+    allocate_recipient_seat_as(&caller_location::CallerEnv::for_site(site), node, alloc)
+}
+
+/// [`allocate_recipient_seat`] for the caller environment `env`. The key is read before the
+/// intent is journaled: an unread key capability refuses and sends nothing.
+fn allocate_recipient_seat_as<C: LocalClient + ?Sized>(
+    env: &caller_location::CallerEnv,
+    node: &RecipientNode<'_, C>,
+    alloc: RecipientAllocation<'_>,
+) -> Result<crate::protocol::ids::SeatId, RunError> {
+    let RecipientNode {
         context,
         paths,
         instance,
         client,
         clock,
+    } = *node;
+    let RecipientAllocation {
         output,
         site,
         target,
         host,
-    )
-}
-
-/// [`allocate_recipient_seat`] for the caller environment `env`. The key is read before the
-/// intent is journaled: an unread key capability refuses and sends nothing.
-// Allowed: the allocation's full address plus the caller environment.
-#[allow(clippy::too_many_arguments)]
-fn allocate_recipient_seat_as<C: LocalClient + ?Sized>(
-    env: &caller_location::CallerEnv,
-    context: &RuntimeContext,
-    paths: &NodePaths,
-    instance: &crate::node::NodeUuid,
-    client: &C,
-    clock: &dyn Clock,
-    output: &OutputSpec,
-    site: Option<&caller_location::CallerLocator>,
-    target: crate::protocol::ids::HostTargetId,
-    host: Option<crate::protocol::ids::HostLocator>,
-) -> Result<crate::protocol::ids::SeatId, RunError> {
+    } = alloc;
     let host = match host {
         Some(host) => host,
         None => recipient_host(context, output, site, &target)?,
@@ -4525,15 +4543,19 @@ where
     let herdr_output = parsed.herdr_output();
     let allocate = |target: crate::protocol::ids::HostTargetId| {
         allocate_recipient_seat(
-            context,
-            paths,
-            instance,
-            client,
-            clock.as_ref(),
-            &herdr_output,
-            parsed.caller_site.as_ref(),
-            target,
-            None,
+            &RecipientNode {
+                context,
+                paths,
+                instance,
+                client,
+                clock: clock.as_ref(),
+            },
+            RecipientAllocation {
+                output: &herdr_output,
+                site: parsed.caller_site.as_ref(),
+                target,
+                host: None,
+            },
         )
     };
     if let Some(selector) = selector {
@@ -5248,21 +5270,60 @@ mod read_cost_tests;
 #[path = "../../tests/cli/service_output.rs"]
 mod service_output_tests;
 
+/// Durable journal and context bindings for a cooperative CLI dispatch.
+#[derive(Clone, Copy)]
+pub struct CooperativeContext<'a> {
+    pub journal: &'a journal::Journal,
+    pub contexts: &'a crate::harness::context::ContextJournal,
+    pub initial: Option<&'a crate::harness::context::OccupantContext>,
+    pub role: crate::harness::context::Role,
+}
+
+impl<'a> CooperativeContext<'a> {
+    pub fn new(
+        journal: &'a journal::Journal,
+        contexts: &'a crate::harness::context::ContextJournal,
+        initial: Option<&'a crate::harness::context::OccupantContext>,
+        role: crate::harness::context::Role,
+    ) -> Self {
+        Self {
+            journal,
+            contexts,
+            initial,
+            role,
+        }
+    }
+
+    pub fn top_level(
+        journal: &'a journal::Journal,
+        contexts: &'a crate::harness::context::ContextJournal,
+    ) -> Self {
+        Self::new(
+            journal,
+            contexts,
+            None,
+            crate::harness::context::Role::TopLevel,
+        )
+    }
+}
+
 /// Runtime composition seam for an already service-resolved durable seat and
 /// private context directory. The provider declares honest role and harness;
 /// native session labels alone must never choose or transfer a seat. The default
 /// process runner remains unsupported until that mapping policy is supplied.
-#[allow(clippy::too_many_arguments)]
 pub fn run_cooperative<C: LocalClient + ?Sized, W: Write>(
     parsed: commands::ParsedCli,
-    journal: &journal::Journal,
-    contexts: &crate::harness::context::ContextJournal,
-    initial: Option<&crate::harness::context::OccupantContext>,
-    role: crate::harness::context::Role,
+    coop: &CooperativeContext<'_>,
     client: &C,
     clock: &dyn Clock,
     writer: &mut W,
 ) -> Result<(), RunError> {
+    let CooperativeContext {
+        journal,
+        contexts,
+        initial,
+        role,
+    } = *coop;
     if !parsed.seat_selectors.is_empty() || parsed.seat_narrowing.is_some() {
         return Err(invalid_request(
             "seat selectors require runtime resolution before dispatch",
@@ -5334,16 +5395,7 @@ pub fn run_cooperative<C: LocalClient + ?Sized, W: Write>(
     if let CliAction::Wire(Command::Inbox(query)) = &parsed.action
         && own_text_inbox
     {
-        return run_display_inbox(
-            query,
-            &parsed.output,
-            journal,
-            contexts,
-            client,
-            clock,
-            writer,
-            role,
-        );
+        return run_display_inbox(query, &parsed.output, coop, client, clock, writer);
     }
     // ht-piggyback: a caller without turn delivery sees its pending count on top of any text
     // command but those that display mail or check in themselves.
@@ -6208,10 +6260,7 @@ mod topology_contract_retry_tests {
                     commands::parse_argv(["ht", "retry", &reference.recovery_ref()]).unwrap();
                 let error = run_cooperative(
                     parsed,
-                    &journal,
-                    &contexts,
-                    None,
-                    crate::harness::context::Role::TopLevel,
+                    &CooperativeContext::top_level(&journal, &contexts),
                     &client,
                     &crate::app::SystemClock::new(),
                     &mut output,

@@ -1392,10 +1392,7 @@ fn explicit_model_accept_and_ack_are_separate_calls_after_hook_registration() {
     let parsed = crate::cli::commands::parse_argv(["herdr-threads", "accept", "thread"]).unwrap();
     crate::cli::run_cooperative(
         parsed,
-        &j,
-        &cj,
-        None,
-        Role::TopLevel,
+        &crate::cli::CooperativeContext::top_level(&j, &cj),
         &model,
         &Clock,
         &mut out,
@@ -1404,10 +1401,7 @@ fn explicit_model_accept_and_ack_are_separate_calls_after_hook_registration() {
     let parsed = crate::cli::commands::parse_argv(["herdr-threads", "ack", "message"]).unwrap();
     crate::cli::run_cooperative(
         parsed,
-        &j,
-        &cj,
-        None,
-        Role::TopLevel,
+        &crate::cli::CooperativeContext::top_level(&j, &cj),
         &model,
         &Clock,
         &mut out,
@@ -1519,10 +1513,7 @@ fn cooperative_typed_rejection_discards_intent_but_transport_failure_keeps_it() 
         };
         let failure = crate::cli::run_cooperative(
             parsed,
-            &j,
-            &cj,
-            None,
-            Role::TopLevel,
+            &crate::cli::CooperativeContext::top_level(&j, &cj),
             &Answer(answer),
             &Clock,
             &mut out,

@@ -14,9 +14,9 @@ use crate::{
     ports::{
         AgentComposerState, ComposerChoice, EvidenceKind, ExecutionEvidence, HostCallContext,
         HostPort, HostUiState, IncarnationEvidence, NotificationPort, ObservationProvenance,
-        PokeAttempt, PokeCapabilitySource, PokeMode, PokePlan, PromptOutcome, RefusalCause,
-        ReservedWakeAuthority, StructuralOccupancy, WakeCapability, WakeOutcome, WakeReservation,
-        WakeTargetBasis, WakeTransport,
+        PokeAttempt, PokeMode, PokePlan, PromptOutcome, RefusalCause, ReservedWakeAuthority,
+        StructuralOccupancy, WakeCapability, WakeOutcome, WakeReservation, WakeTargetBasis,
+        WakeTransport,
     },
     protocol::{
         authority::Harness,
@@ -542,7 +542,7 @@ impl<H: HostPort + ?Sized, C: ReservationCheck + ?Sized> NativeWakeDispatcher<'_
         // Spec §10: decided from this fresh observation, immediately before
         // the prompt. A skip sends nothing and leaves `soft_poked_at` unset;
         // the next tick re-evaluates until the hard deadline.
-        let decision = poke.as_ref().map(|request| {
+        let decision = poke.as_ref().map(|_| {
             // An explicit occupant takes precedence, including Human and
             // child refusal. Native cooperative reads have no occupant;
             // resolve only the canonical bound agent ID in that case.
@@ -568,14 +568,12 @@ impl<H: HostPort + ?Sized, C: ReservationCheck + ?Sized> NativeWakeDispatcher<'_
             // agent is not proof); the adapter's own agent-kind recheck
             // against the bound harness stands in for recognition there.
             let recognized = harness.is_some();
-            let caps = if bound_native_agent {
-                harness.map_or(PokeCapabilities::NONE, |harness| {
-                    request.caps.capabilities(harness)
-                })
-            } else {
-                PokeCapabilities::NONE
-            };
-            poke_eligibility(&observation, bound_native_agent, recognized, caps)
+            poke_eligibility(
+                &observation,
+                bound_native_agent,
+                recognized,
+                PokeCapabilities::NONE,
+            )
         });
         // Attention never stashes a draft. Nonempty input was refused above;
         // an ineligible coalesced poke leaves receipts unpoked.
@@ -877,7 +875,6 @@ impl<H: HostPort + ?Sized, C: ReservationCheck + ?Sized> NativeWakeDispatcher<'_
 struct PokeRequest<'a> {
     plan: &'a PokePlan,
     mode: PokeMode,
-    caps: &'a dyn PokeCapabilitySource,
 }
 
 impl<H: HostPort + ?Sized, C: ReservationCheck + ?Sized> NotificationPort
@@ -897,10 +894,9 @@ impl<H: HostPort + ?Sized, C: ReservationCheck + ?Sized> NotificationPort
         reservation: WakeReservation,
         plan: &PokePlan,
         mode: PokeMode,
-        caps: &dyn PokeCapabilitySource,
         context: &HostCallContext,
     ) -> Result<PokeAttempt, ApiError> {
-        self.attempt(reservation, Some(PokeRequest { plan, mode, caps }), context)
+        self.attempt(reservation, Some(PokeRequest { plan, mode }), context)
     }
 
     fn take_transport(&self, attempt: &WakeAttemptId) -> WakeTransport {

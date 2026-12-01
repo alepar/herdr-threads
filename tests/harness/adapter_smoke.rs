@@ -172,26 +172,30 @@ fn fourth_author_consumers() {
             event.runtime,
             RuntimeAttribution::Unavailable { .. }
         ));
+        let hook_args = herdr_threads::cli::hook::HookArgs {
+            state_dir: env.state_dir.clone(),
+            host_endpoint: env.host_endpoint.clone(),
+            harness: OccupantHarness::Agent(id).into(),
+            event: Some("SyntheticStart".into()),
+        };
+        let hook_env = herdr_threads::cli::hook::HookEnv {
+            herdr_env: true,
+            pane: Some("w1:p1".into()),
+            ambiguous: None,
+            named: None,
+            caller: Default::default(),
+        };
         let outcome = herdr_threads::cli::hook::run_admitted_hook(
-            &herdr_threads::cli::hook::HookArgs {
-                state_dir: env.state_dir.clone(),
-                host_endpoint: env.host_endpoint.clone(),
-                harness: OccupantHarness::Agent(id).into(),
-                event: Some("SyntheticStart".into()),
-            },
             registration,
             &admitted,
             &event,
-            &herdr_threads::cli::hook::HookEnv {
-                herdr_env: true,
-                pane: Some("w1:p1".into()),
-                ambiguous: None,
-                named: None,
-                caller: Default::default(),
+            herdr_threads::cli::hook::HookCall {
+                args: &hook_args,
+                env: &hook_env,
+                deadline: std::time::Instant::now() + std::time::Duration::from_secs(1),
+                clock: &env.clock,
+                ensure_executable: None,
             },
-            std::time::Instant::now() + std::time::Duration::from_secs(1),
-            std::sync::Arc::clone(&env.clock),
-            None,
         );
         assert!(
             outcome.attention.is_none(),
@@ -831,26 +835,32 @@ mod enum_only_callback {
                     .decode(&admitted, &input)
                     .is_err()
             );
+            let hook_args = herdr_threads::cli::hook::HookArgs {
+                state_dir: Some(iso.path("state")),
+                host_endpoint: Some(iso.path("host.sock")),
+                harness: OccupantHarness::Agent(id).into(),
+                event: Some(event.into()),
+            };
+            let hook_env = herdr_threads::cli::hook::HookEnv {
+                herdr_env: true,
+                pane: Some("w1:p1".into()),
+                ambiguous: None,
+                named: None,
+                caller: Default::default(),
+            };
+            let hook_clock: std::sync::Arc<dyn herdr_threads::protocol::time::Clock> =
+                clock.clone();
             let outcome = herdr_threads::cli::hook::run_admitted_hook(
-                &herdr_threads::cli::hook::HookArgs {
-                    state_dir: Some(iso.path("state")),
-                    host_endpoint: Some(iso.path("host.sock")),
-                    harness: OccupantHarness::Agent(id).into(),
-                    event: Some(event.into()),
-                },
                 registration,
                 &admitted,
                 &decoded,
-                &herdr_threads::cli::hook::HookEnv {
-                    herdr_env: true,
-                    pane: Some("w1:p1".into()),
-                    ambiguous: None,
-                    named: None,
-                    caller: Default::default(),
+                herdr_threads::cli::hook::HookCall {
+                    args: &hook_args,
+                    env: &hook_env,
+                    deadline: std::time::Instant::now() + std::time::Duration::from_secs(1),
+                    clock: &hook_clock,
+                    ensure_executable: None,
                 },
-                std::time::Instant::now() + std::time::Duration::from_secs(1),
-                clock.clone(),
-                None,
             );
             assert!(outcome.attention.is_none());
             if role == "unknown" {

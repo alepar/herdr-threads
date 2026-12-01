@@ -235,12 +235,15 @@ fn selected_first_lifecycle_fixture(replace_human: bool) {
     ])
     .unwrap();
     let mut output = Vec::new();
+    let target = crate::cli::SelectedTarget {
+        selection: &selection,
+        paths: &paths,
+        instance,
+        host: &crate::test_support::test_host_locator(),
+    };
     crate::cli::run_selected(
         parsed,
-        &selection,
-        &paths,
-        instance,
-        &crate::test_support::test_host_locator(),
+        &target,
         &client,
         &crate::app::SystemClock::new(),
         &mut output,
@@ -256,10 +259,7 @@ fn selected_first_lifecycle_fixture(replace_human: bool) {
     assert!(
         crate::cli::run_selected(
             ack.clone(),
-            &selection,
-            &paths,
-            instance,
-            &crate::test_support::test_host_locator(),
+            &target,
             &client,
             &crate::app::SystemClock::new(),
             &mut Vec::new(),
@@ -276,10 +276,7 @@ fn selected_first_lifecycle_fixture(replace_human: bool) {
         .store(2, std::sync::atomic::Ordering::SeqCst);
     crate::cli::run_selected(
         ack,
-        &selection,
-        &paths,
-        instance,
-        &crate::test_support::test_host_locator(),
+        &target,
         &client,
         &crate::app::SystemClock::new(),
         &mut Vec::new(),
@@ -472,10 +469,12 @@ fn completed_predecessor_replays_after_successor_without_a_new_check_in() {
         .unwrap();
         crate::cli::run_selected(
             parsed,
-            selection,
-            paths,
-            crate::node::NodeUuid::from_u128(1),
-            &crate::test_support::test_host_locator(),
+            &crate::cli::SelectedTarget {
+                selection,
+                paths,
+                instance: crate::node::NodeUuid::from_u128(1),
+                host: &crate::test_support::test_host_locator(),
+            },
             client,
             &crate::app::SystemClock::new(),
             writer,
@@ -500,13 +499,15 @@ fn completed_predecessor_replays_after_successor_without_a_new_check_in() {
     assert!(
         crate::cli::run_selected(
             changed_payload,
-            &selection,
-            &paths,
-            crate::node::NodeUuid::from_u128(1),
-            &crate::test_support::test_host_locator(),
+            &crate::cli::SelectedTarget {
+                selection: &selection,
+                paths: &paths,
+                instance: crate::node::NodeUuid::from_u128(1),
+                host: &crate::test_support::test_host_locator(),
+            },
             &client,
             &crate::app::SystemClock::new(),
-            &mut Vec::new()
+            &mut Vec::new(),
         )
         .is_err()
     );
@@ -514,13 +515,15 @@ fn completed_predecessor_replays_after_successor_without_a_new_check_in() {
     assert!(
         crate::cli::run_selected(
             stale_ack,
-            &selection,
-            &paths,
-            crate::node::NodeUuid::from_u128(1),
-            &crate::test_support::test_host_locator(),
+            &crate::cli::SelectedTarget {
+                selection: &selection,
+                paths: &paths,
+                instance: crate::node::NodeUuid::from_u128(1),
+                host: &crate::test_support::test_host_locator(),
+            },
             &client,
             &crate::app::SystemClock::new(),
-            &mut Vec::new()
+            &mut Vec::new(),
         )
         .is_err()
     );
@@ -548,13 +551,15 @@ fn completed_predecessor_replays_after_successor_without_a_new_check_in() {
     assert!(
         crate::cli::run_selected(
             added_native,
-            &selection,
-            &paths,
-            crate::node::NodeUuid::from_u128(1),
-            &crate::test_support::test_host_locator(),
+            &crate::cli::SelectedTarget {
+                selection: &selection,
+                paths: &paths,
+                instance: crate::node::NodeUuid::from_u128(1),
+                host: &crate::test_support::test_host_locator(),
+            },
             &client,
             &crate::app::SystemClock::new(),
-            &mut Vec::new()
+            &mut Vec::new(),
         )
         .is_err()
     );
@@ -609,13 +614,15 @@ fn completed_predecessor_replays_after_successor_without_a_new_check_in() {
     assert!(
         crate::cli::run_selected(
             native_session,
-            &selection,
-            &paths,
-            crate::node::NodeUuid::from_u128(1),
-            &crate::test_support::test_host_locator(),
+            &crate::cli::SelectedTarget {
+                selection: &selection,
+                paths: &paths,
+                instance: crate::node::NodeUuid::from_u128(1),
+                host: &crate::test_support::test_host_locator(),
+            },
             &client,
             &crate::app::SystemClock::new(),
-            &mut Vec::new()
+            &mut Vec::new(),
         )
         .is_err()
     );
@@ -649,10 +656,12 @@ fn completed_predecessor_replays_after_successor_without_a_new_check_in() {
     let mut recovered = Vec::new();
     crate::cli::run_selected(
         retry,
-        &selection,
-        &paths,
-        crate::node::NodeUuid::from_u128(1),
-        &crate::test_support::test_host_locator(),
+        &crate::cli::SelectedTarget {
+            selection: &selection,
+            paths: &paths,
+            instance: crate::node::NodeUuid::from_u128(1),
+            host: &crate::test_support::test_host_locator(),
+        },
         &client,
         &crate::app::SystemClock::new(),
         &mut recovered,
@@ -1079,26 +1088,25 @@ fn model_ack_runner_requires_current_context_and_child_cannot_mutate() {
     assert!(
         crate::cli::run_cooperative(
             parsed.clone(),
-            &j,
-            &c,
-            None,
-            crate::harness::context::Role::TopLevel,
+            &crate::cli::CooperativeContext::top_level(&j, &c),
             &Never,
             &crate::app::SystemClock::new(),
-            &mut out
+            &mut out,
         )
         .is_err()
     );
     assert!(
         crate::cli::run_cooperative(
             parsed,
-            &j,
-            &c,
-            None,
-            crate::harness::context::Role::Subagent,
+            &crate::cli::CooperativeContext::new(
+                &j,
+                &c,
+                None,
+                crate::harness::context::Role::Subagent
+            ),
             &Never,
             &crate::app::SystemClock::new(),
-            &mut out
+            &mut out,
         )
         .is_err()
     );
@@ -1144,13 +1152,15 @@ fn cooperative_reader_enforces_selected_page_budget_before_writing() {
     assert!(
         crate::cli::run_cooperative(
             parsed,
-            &j,
-            &c,
-            None,
-            crate::harness::context::Role::Subagent,
+            &crate::cli::CooperativeContext::new(
+                &j,
+                &c,
+                None,
+                crate::harness::context::Role::Subagent
+            ),
             &Big,
             &crate::app::SystemClock::new(),
-            &mut out
+            &mut out,
         )
         .is_err()
     );
@@ -1394,10 +1404,7 @@ fn inbox_empty_work_flush_before_ack(v2: bool, lazy: bool) {
     assert!(
         crate::cli::run_cooperative(
             parsed.clone(),
-            &journal,
-            &contexts,
-            None,
-            Role::TopLevel,
+            &crate::cli::CooperativeContext::top_level(&journal, &contexts),
             &client,
             &crate::app::SystemClock::new(),
             &mut writer
@@ -1415,10 +1422,7 @@ fn inbox_empty_work_flush_before_ack(v2: bool, lazy: bool) {
         .store(true, std::sync::atomic::Ordering::SeqCst);
     let outcome = crate::cli::run_cooperative(
         parsed.clone(),
-        &journal,
-        &contexts,
-        None,
-        Role::TopLevel,
+        &crate::cli::CooperativeContext::top_level(&journal, &contexts),
         &client,
         &crate::app::SystemClock::new(),
         &mut writer,
@@ -1441,10 +1445,7 @@ fn inbox_empty_work_flush_before_ack(v2: bool, lazy: bool) {
         };
         let outcome = crate::cli::run_cooperative(
             parsed.clone(),
-            &journal,
-            &contexts,
-            None,
-            Role::TopLevel,
+            &crate::cli::CooperativeContext::top_level(&journal, &contexts),
             &client,
             &crate::app::SystemClock::new(),
             &mut writer,
@@ -1473,10 +1474,7 @@ fn inbox_empty_work_flush_before_ack(v2: bool, lazy: bool) {
     };
     crate::cli::run_cooperative(
         parsed,
-        &journal,
-        &contexts,
-        None,
-        Role::TopLevel,
+        &crate::cli::CooperativeContext::top_level(&journal, &contexts),
         &client,
         &crate::app::SystemClock::new(),
         &mut writer,
@@ -1509,10 +1507,7 @@ fn inbox_empty_work_flush_before_ack(v2: bool, lazy: bool) {
     let mut human_output = Vec::new();
     crate::cli::run_cooperative(
         crate::cli::commands::parse_argv(["herdr-threads", "human", "inbox"]).unwrap(),
-        &journal,
-        &contexts,
-        None,
-        Role::TopLevel,
+        &crate::cli::CooperativeContext::top_level(&journal, &contexts),
         &client,
         &crate::app::SystemClock::new(),
         &mut human_output,
@@ -1542,10 +1537,7 @@ fn inbox_empty_work_flush_before_ack(v2: bool, lazy: bool) {
         let mut output = Vec::new();
         let error = crate::cli::run_cooperative(
             crate::cli::commands::parse_argv(args).unwrap(),
-            &journal,
-            &contexts,
-            None,
-            Role::TopLevel,
+            &crate::cli::CooperativeContext::top_level(&journal, &contexts),
             &client,
             &crate::app::SystemClock::new(),
             &mut output,
@@ -1571,10 +1563,7 @@ fn inbox_empty_work_flush_before_ack(v2: bool, lazy: bool) {
         client.calls.lock().unwrap().clear();
         crate::cli::run_cooperative(
             crate::cli::commands::parse_argv(["ht", "human", "inbox", flag]).unwrap(),
-            &journal,
-            &contexts,
-            None,
-            Role::TopLevel,
+            &crate::cli::CooperativeContext::top_level(&journal, &contexts),
             &client,
             &crate::app::SystemClock::new(),
             &mut Vec::new(),
@@ -1657,10 +1646,7 @@ fn cooperative_retry_without_any_context_is_invalid_request() {
     let mut out = vec![];
     let failure = crate::cli::run_cooperative(
         parsed,
-        &j,
-        &contexts,
-        None,
-        crate::harness::context::Role::TopLevel,
+        &crate::cli::CooperativeContext::top_level(&j, &contexts),
         &Never,
         &crate::app::SystemClock::new(),
         &mut out,
@@ -5311,10 +5297,7 @@ fn actor_prerequisite_human_and_operator_retry_refuses_before_context_or_transpo
         let mut output = Vec::new();
         let failure = crate::cli::run_cooperative(
             parsed,
-            &journal,
-            &contexts,
-            None,
-            crate::harness::context::Role::TopLevel,
+            &crate::cli::CooperativeContext::top_level(&journal, &contexts),
             &Never,
             &crate::app::SystemClock::new(),
             &mut output,
@@ -5375,10 +5358,12 @@ fn actor_prerequisite_agent_fresh_action_refuses_selected_human_context() {
     let mut output = Vec::new();
     let failure = crate::cli::run_cooperative(
         parsed,
-        &journal,
-        &contexts,
-        Some(&human_context("pane")),
-        crate::harness::context::Role::TopLevel,
+        &crate::cli::CooperativeContext::new(
+            &journal,
+            &contexts,
+            Some(&human_context("pane")),
+            crate::harness::context::Role::TopLevel,
+        ),
         &Never,
         &crate::app::SystemClock::new(),
         &mut output,
@@ -5453,10 +5438,7 @@ fn actor_prerequisite_all_unfrozen_handoffs_refuse_before_dispatch() {
         let mut output = Vec::new();
         let error = crate::cli::run_cooperative(
             parsed,
-            &journal,
-            &contexts,
-            None,
-            crate::harness::context::Role::TopLevel,
+            &crate::cli::CooperativeContext::top_level(&journal, &contexts),
             &Never,
             &crate::app::SystemClock::new(),
             &mut output,
@@ -5703,10 +5685,7 @@ fn actor_current_ack_fixture(human_route: bool, human_current: bool) {
     let mut output = Vec::new();
     let outcome = crate::cli::run_cooperative(
         parsed,
-        &journal,
-        &contexts,
-        Some(&seed),
-        Role::TopLevel,
+        &crate::cli::CooperativeContext::new(&journal, &contexts, Some(&seed), Role::TopLevel),
         &client,
         &crate::app::SystemClock::new(),
         &mut output,
@@ -5799,10 +5778,7 @@ fn actor_prerequisite_false_default_plain_inbox_reads_without_acknowledging_huma
     let mut output = Vec::new();
     let outcome = crate::cli::run_cooperative(
         parsed,
-        &journal,
-        &contexts,
-        None,
-        crate::harness::context::Role::TopLevel,
+        &crate::cli::CooperativeContext::top_level(&journal, &contexts),
         &client,
         &crate::app::SystemClock::new(),
         &mut output,
@@ -5911,10 +5887,12 @@ fn actor_prerequisite_lifecycle_guard_uses_its_selected_initial_seed() {
     .unwrap();
     let error = crate::cli::run_cooperative(
         parsed,
-        &journal,
-        &contexts,
-        Some(&seed),
-        crate::harness::context::Role::TopLevel,
+        &crate::cli::CooperativeContext::new(
+            &journal,
+            &contexts,
+            Some(&seed),
+            crate::harness::context::Role::TopLevel,
+        ),
         &client,
         &crate::app::SystemClock::new(),
         &mut Vec::new(),
@@ -5941,10 +5919,12 @@ fn actor_prerequisite_lifecycle_guard_uses_its_selected_initial_seed() {
     .unwrap();
     crate::cli::run_cooperative(
         parsed,
-        &journal,
-        &contexts,
-        Some(&seed),
-        crate::harness::context::Role::TopLevel,
+        &crate::cli::CooperativeContext::new(
+            &journal,
+            &contexts,
+            Some(&seed),
+            crate::harness::context::Role::TopLevel,
+        ),
         &client,
         &crate::app::SystemClock::new(),
         &mut Vec::new(),
@@ -6022,10 +6002,12 @@ fn actor_boundary_selected(human_route: bool) {
     let mut output = Vec::new();
     let error = crate::cli::run_selected(
         parsed,
-        &selection,
-        &paths,
-        crate::node::NodeUuid::from_u128(1),
-        &crate::test_support::test_host_locator(),
+        &crate::cli::SelectedTarget {
+            selection: &selection,
+            paths: &paths,
+            instance: crate::node::NodeUuid::from_u128(1),
+            host: &crate::test_support::test_host_locator(),
+        },
         &client,
         &crate::app::SystemClock::new(),
         &mut output,
@@ -6114,10 +6096,12 @@ fn lazy_selected_human_retry_root_refuses_before_client() {
     let mut output = vec![];
     let error = crate::cli::run_selected(
         parsed,
-        &selection,
-        &paths,
-        crate::node::NodeUuid::from_u128(1),
-        &crate::test_support::test_host_locator(),
+        &crate::cli::SelectedTarget {
+            selection: &selection,
+            paths: &paths,
+            instance: crate::node::NodeUuid::from_u128(1),
+            host: &crate::test_support::test_host_locator(),
+        },
         &NoClient,
         &crate::app::SystemClock::new(),
         &mut output,
@@ -6590,10 +6574,7 @@ fn public_join_cli_capability_refusal_precedes_journal_submission() {
         let mut output = Vec::new();
         let error = crate::cli::run_cooperative(
             parsed.clone(),
-            &journal,
-            &contexts,
-            None,
-            Role::TopLevel,
+            &crate::cli::CooperativeContext::top_level(&journal, &contexts),
             &Client { available },
             &crate::app::SystemClock::new(),
             &mut output,
@@ -6642,10 +6623,7 @@ fn public_join_cli_capability_refusal_precedes_journal_submission() {
     let parsed = crate::cli::commands::parse_argv(["herdr-threads", "retry", &recovery]).unwrap();
     let error = crate::cli::run_cooperative(
         parsed,
-        &journal,
-        &contexts,
-        None,
-        Role::TopLevel,
+        &crate::cli::CooperativeContext::top_level(&journal, &contexts),
         &Client { available: true },
         &crate::app::SystemClock::new(),
         &mut Vec::new(),
@@ -6839,10 +6817,7 @@ mod main539_composition {
         fn run(&self, argv: Vec<String>, output: &mut Vec<u8>) -> Result<(), crate::cli::RunError> {
             crate::cli::run_cooperative(
                 crate::cli::commands::parse_argv_exact_seats(argv).unwrap(),
-                &self.journal,
-                &self.contexts,
-                None,
-                crate::harness::context::Role::TopLevel,
+                &crate::cli::CooperativeContext::top_level(&self.journal, &self.contexts),
                 &self.client,
                 &*self.clock,
                 output,
@@ -6965,10 +6940,7 @@ mod main539_composition {
                 "recipient",
             ])
             .unwrap(),
-            &f.journal,
-            &f.contexts,
-            None,
-            crate::harness::context::Role::TopLevel,
+            &crate::cli::CooperativeContext::top_level(&f.journal, &f.contexts),
             &client,
             &*f.clock,
             &mut Vec::new(),
@@ -7024,17 +6996,16 @@ mod main539_composition {
             || panic!("exact pane"),
         )
         .unwrap();
-        let error = crate::cli::run_caller_scoped(
-            parsed,
-            None,
-            &runtime,
-            &paths,
-            &connection,
-            &clock,
-            &|| crate::cli::cooperative_budget(clock.as_ref()),
-            &mut Vec::new(),
-        )
-        .unwrap_err();
+        let budget = || crate::cli::cooperative_budget(clock.as_ref());
+        let deps = crate::cli::CallerScopeDeps {
+            context: &runtime,
+            paths: &paths,
+            connection: &connection,
+            clock: &clock,
+            budget: &budget,
+        };
+        let error =
+            crate::cli::run_caller_scoped(parsed, None, &deps, &mut Vec::new()).unwrap_err();
         assert!(
             error.to_string().contains("invitation.confirmation_v1"),
             "{error}"
@@ -7088,10 +7059,7 @@ mod main539_composition {
             crate::cli::commands::parse_argv(["ht", "retry", &reference.recovery_ref()]).unwrap();
         let error = crate::cli::run_cooperative(
             parsed,
-            &f.journal,
-            &f.contexts,
-            None,
-            crate::harness::context::Role::TopLevel,
+            &crate::cli::CooperativeContext::top_level(&f.journal, &f.contexts),
             &InvitationClient {
                 base: &f.client,
                 supported: false,
@@ -7155,10 +7123,7 @@ mod main539_composition {
             argv.extend(flags.iter().copied());
             let error = crate::cli::run_cooperative(
                 crate::cli::commands::parse_argv_exact_seats(argv).unwrap(),
-                &f.journal,
-                &f.contexts,
-                None,
-                crate::harness::context::Role::TopLevel,
+                &crate::cli::CooperativeContext::top_level(&f.journal, &f.contexts),
                 &client,
                 &crate::app::SystemClock::new(),
                 &mut Vec::new(),
@@ -7198,13 +7163,10 @@ mod main539_composition {
             assert!(
                 crate::cli::run_cooperative(
                     retry,
-                    &f.journal,
-                    &f.contexts,
-                    None,
-                    crate::harness::context::Role::TopLevel,
+                    &crate::cli::CooperativeContext::top_level(&f.journal, &f.contexts),
                     &client,
                     &crate::app::SystemClock::new(),
-                    &mut Vec::new()
+                    &mut Vec::new(),
                 )
                 .is_err()
             );
@@ -7451,7 +7413,7 @@ mod main539_composition {
 
 #[test]
 fn current_main_human_selected_registered_agent_refuses_before_effects() {
-    use crate::harness::context::{Harness as ContextHarness, Role};
+    use crate::harness::context::Harness as ContextHarness;
     let isolation = crate::test_support::isolation::TestIsolation::new("human-selected-hermes");
     let root = isolation.state_root().canonicalize().unwrap();
     let journal = Journal::open(root.join("intents")).unwrap();
@@ -7486,10 +7448,7 @@ fn current_main_human_selected_registered_agent_refuses_before_effects() {
     let mut output = Vec::new();
     let error = crate::cli::run_cooperative(
         parsed,
-        &journal,
-        &contexts,
-        None,
-        Role::TopLevel,
+        &crate::cli::CooperativeContext::top_level(&journal, &contexts),
         &Never,
         &crate::app::SystemClock::new(),
         &mut output,
@@ -7786,10 +7745,12 @@ impl OrdinaryHumanRetryFixture {
         )?;
         crate::cli::run_selected(
             parsed,
-            &selection,
-            &self.paths,
-            crate::node::NodeUuid::parse_str(&self.original.instance).unwrap(),
-            &crate::test_support::test_host_locator(),
+            &crate::cli::SelectedTarget {
+                selection: &selection,
+                paths: &self.paths,
+                instance: crate::node::NodeUuid::parse_str(&self.original.instance).unwrap(),
+                host: &crate::test_support::test_host_locator(),
+            },
             &self.client,
             self.clock.as_ref(),
             writer,
@@ -8181,10 +8142,7 @@ fn subagent_own_inbox_displays_advances_only_its_cursor_and_machine_read_carries
         let mut out = vec![];
         crate::cli::run_cooperative(
             parsed,
-            &journal,
-            &contexts,
-            None,
-            Role::Subagent,
+            &crate::cli::CooperativeContext::new(&journal, &contexts, None, Role::Subagent),
             &client,
             &crate::app::SystemClock::new(),
             &mut out,
@@ -8367,10 +8325,7 @@ fn subagent_text_inbox_without_binding_cursors_is_a_read_only_read() {
     let mut out = vec![];
     crate::cli::run_cooperative(
         parsed,
-        &journal,
-        &contexts,
-        None,
-        Role::Subagent,
+        &crate::cli::CooperativeContext::new(&journal, &contexts, None, Role::Subagent),
         &client,
         &crate::app::SystemClock::new(),
         &mut out,
@@ -8560,10 +8515,7 @@ fn human_text_inbox_requests_no_seat_alerts_and_claude_does() {
         let mut out = vec![];
         crate::cli::run_cooperative(
             parsed,
-            &journal,
-            &contexts,
-            None,
-            Role::TopLevel,
+            &crate::cli::CooperativeContext::top_level(&journal, &contexts),
             &client,
             &crate::app::SystemClock::new(),
             &mut out,

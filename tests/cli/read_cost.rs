@@ -3,7 +3,7 @@
 
 use crate::{
     app::SystemClock,
-    cli::{LazyConnection, RunError, commands::parse_argv, run_caller_scoped},
+    cli::{CallerScopeDeps, LazyConnection, RunError, commands::parse_argv, run_caller_scoped},
     daemon::paths::NodePaths,
     ports::LocalClient,
     protocol::{
@@ -186,17 +186,14 @@ fn run(argv: &[&str], seats: Vec<SeatSummary>) -> Run {
         host_endpoint: Some(root.join("host.sock")),
         herdr_bin: None,
     };
-    let result = run_caller_scoped(
-        parsed,
-        Some(PANE),
-        &runtime,
-        &paths,
-        &connection,
-        &clock,
-        &budget,
-        &mut out,
-    )
-    .map(|_| out);
+    let deps = CallerScopeDeps {
+        context: &runtime,
+        paths: &paths,
+        connection: &connection,
+        clock: &clock,
+        budget: &budget,
+    };
+    let result = run_caller_scoped(parsed, Some(PANE), &deps, &mut out).map(|_| out);
     drop(connection);
     Run { fake, seen, result }
 }

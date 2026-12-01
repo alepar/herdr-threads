@@ -165,12 +165,11 @@ fn call(
     request: &crate::ports::CreateTabRequest,
     context: &crate::ports::HostCallContext,
 ) -> crate::ports::CreateTabOutcome {
-    use crate::ports::CreateTabPort;
-    super::super::native::NativeCli::new(
+    let cli = super::super::native::NativeCli::new(
         peer.path.clone(),
         Arc::new(crate::app::SystemClock::new()),
-    )
-    .create_tab(request, context)
+    );
+    crate::ports::create_tab_through(&cli, request, context)
 }
 #[test]
 fn audited_tab_create_is_admitted() {
@@ -402,7 +401,7 @@ fn over_budget_and_oversized_submitted_responses_are_unknown() {
 #[test]
 #[ignore = "explicit owned native fixture, model-free"]
 fn isolated_native_tab_creation() {
-    use crate::{ports::CreateTabPort, test_support::isolated_herdr::IsolatedHerdr};
+    use crate::test_support::isolated_herdr::IsolatedHerdr;
     let host = IsolatedHerdr::new("ht-qhz3-topology").expect("private Herdr required");
     std::fs::create_dir_all(host.root().join("cfg")).unwrap();
     std::fs::write(
@@ -462,7 +461,7 @@ fn isolated_native_tab_creation() {
         expected_witness: snapshot.witness,
     };
     let cli = super::super::native::NativeCli::new(host.socket_path(), clock);
-    let outcome = cli.create_tab(&request, &context);
+    let outcome = crate::ports::create_tab_through(&cli, &request, &context);
     let crate::ports::CreateTabOutcome::Created(created) = outcome else {
         panic!("{outcome:?}")
     };

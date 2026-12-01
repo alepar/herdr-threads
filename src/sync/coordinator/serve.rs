@@ -139,7 +139,10 @@ impl Actor {
         let Some(entry) = self.links.get_mut(&link_id) else {
             return;
         };
-        if !entry.subs_out.contains_key(&log) && entry.subs_out.len() >= MAX_SUBS_OUT {
+        let Some(active) = entry.active_mut() else {
+            return;
+        };
+        if !active.subs_out.contains_key(&log) && active.subs_out.len() >= MAX_SUBS_OUT {
             if !entry.subs_capped_logged {
                 entry.subs_capped_logged = true;
                 (self.deps.log)(&format!(
@@ -154,14 +157,16 @@ impl Actor {
         if entry.withheld_logs.get(&log).is_some_and(|at| from < *at) {
             entry.withheld_logs.remove(&log);
         }
-        entry.subs_out.insert(log, from);
+        if let Some(active) = entry.active_mut() {
+            active.subs_out.insert(log, from);
+        }
         self.push_link(link_id);
     }
 
     /// A peer's `unwant`: drop the subscription.
     pub(super) fn on_unwant(&mut self, link_id: u64, log: &LogKey) {
-        if let Some(entry) = self.links.get_mut(&link_id) {
-            entry.subs_out.remove(log);
+        if let Some(active) = self.links.get_mut(&link_id).and_then(LinkEntry::active_mut) {
+            active.subs_out.remove(log);
         }
     }
 
@@ -170,7 +175,7 @@ impl Actor {
         let ids: Vec<u64> = self
             .links
             .iter()
-            .filter(|(_, l)| !l.subs_out.is_empty())
+            .filter(|(_, l)| l.active().is_some_and(|a| !a.subs_out.is_empty()))
             .map(|(id, _)| *id)
             .collect();
         for id in ids {
@@ -188,9 +193,9 @@ impl Actor {
         let Some(entry) = self.links.get(&link_id) else {
             return;
         };
-        if entry.mode != LinkMode::Active || entry.closing || !entry.ranked {
+        let Some(active) = entry.active() else {
             return;
-        }
+        };
         let ready = |log: &LogKey, next: &u64| {
             !entry.withheld_logs.contains_key(log)
                 && self
@@ -199,13 +204,13 @@ impl Actor {
                     .get(log)
                     .is_some_and(|head| *next <= head.counter)
         };
-        let after = entry.push_cursor;
-        let pick = entry
+        let after = active.push_cursor;
+        let pick = active
             .subs_out
             .iter()
             .filter(|(log, next)| ready(log, next))
             .find(|(log, _)| after.is_none_or(|cursor| **log > cursor))
-            .or_else(|| entry.subs_out.iter().find(|(log, next)| ready(log, next)))
+            .or_else(|| active.subs_out.iter().find(|(log, next)| ready(log, next)))
             .map(|(log, next)| (*log, *next));
         let Some((log, from)) = pick else {
             return;
@@ -243,7 +248,7 @@ impl Actor {
         let Some(entry) = self.links.get_mut(&link) else {
             return;
         };
-        if entry.subs_out.get(&log) != Some(&from) {
+        if entry.active().and_then(|a| a.subs_out.get(&log)) != Some(&from) {
             // Re-asked or unwanted while the job ran: its rows are stale.
             self.push_link(link);
             return;
@@ -302,17 +307,21 @@ impl Actor {
                         log.incarnation,
                         last_counter
                     ));
-                    entry.subs_out.remove(&log);
+                    if let Some(active) = entry.active_mut() {
+                        active.subs_out.remove(&log);
+                    }
                     blocked = true;
                     break;
                 }
             }
         }
-        if let Some(last) = sent_to {
-            if let Some(next) = entry.subs_out.get_mut(&log) {
+        if let Some(last) = sent_to
+            && let Some(active) = entry.active_mut()
+        {
+            if let Some(next) = active.subs_out.get_mut(&log) {
                 *next = last + 1;
             }
-            entry.push_cursor = Some(log);
+            active.push_cursor = Some(log);
         }
         if !blocked {
             self.push_link(link);
@@ -325,10 +334,12 @@ impl Actor {
         let ids: Vec<u64> = self
             .links
             .iter()
-            .filter(|(_, l)| l.mode == LinkMode::Active && !l.closing && l.announced)
             .filter(|(_, l)| {
-                l.last_have_at
-                    .is_none_or(|at| now.0.saturating_sub(at.0) >= HAVE_DELTA_EVERY_MS)
+                l.active().is_some_and(|a| {
+                    a.announced
+                        && a.last_have_at
+                            .is_none_or(|at| now.0.saturating_sub(at.0) >= HAVE_DELTA_EVERY_MS)
+                })
             })
             .map(|(id, _)| *id)
             .collect();
@@ -336,11 +347,14 @@ impl Actor {
             let Some(entry) = self.links.get_mut(&id) else {
                 continue;
             };
+            let Some(active) = entry.active() else {
+                continue;
+            };
             let changed: Vec<(LogKey, LogHead)> = self
                 .local
                 .0
                 .iter()
-                .filter(|(key, head)| entry.last_have_sent.0.get(key) != Some(head))
+                .filter(|(key, head)| active.last_have_sent.0.get(key) != Some(head))
                 .filter(|(key, _)| !self.forgotten.contains(&key.node))
                 .take(MAX_HAVE_LOGS)
                 .map(|(key, head)| (*key, *head))
@@ -358,11 +372,13 @@ impl Actor {
                 logs,
                 forks: Vec::new(),
             });
-            if sent.is_ok() {
+            if sent.is_ok()
+                && let Some(active) = entry.active_mut()
+            {
                 for (key, head) in changed {
-                    entry.last_have_sent.0.insert(key, head);
+                    active.last_have_sent.0.insert(key, head);
                 }
-                entry.last_have_at = Some(now);
+                active.last_have_at = Some(now);
             }
         }
     }
@@ -407,11 +423,14 @@ impl Actor {
             }
             return;
         }
-        if entry.branch_queue.len() >= MAX_BRANCH_OUTSTANDING {
+        let Some(active) = entry.active_mut() else {
+            return;
+        };
+        if active.branch_queue.len() >= MAX_BRANCH_OUTSTANDING {
             send_branch_none(entry, &want);
             return;
         }
-        entry.branch_queue.push_back(want);
+        active.branch_queue.push_back(want);
         self.start_branch(link_id);
     }
 
@@ -425,11 +444,13 @@ impl Actor {
             if entry.branch_busy {
                 return;
             }
-            let Some(want) = entry.branch_queue.front().cloned() else {
+            let Some(want) = entry.active().and_then(|a| a.branch_queue.front()).cloned() else {
                 return;
             };
             let Some(tip_hash) = hex_decode::<32>(&want.tip.hash) else {
-                entry.branch_queue.pop_front();
+                if let Some(active) = entry.active_mut() {
+                    active.branch_queue.pop_front();
+                }
                 send_branch_none(entry, &want);
                 continue;
             };
@@ -477,8 +498,13 @@ impl Actor {
         let BranchDone { link, want, result } = done;
         if let Some(entry) = self.links.get_mut(&link) {
             entry.branch_busy = false;
-            if entry.branch_queue.front() == Some(&want) {
-                entry.branch_queue.pop_front();
+            let matched = entry
+                .active_mut()
+                .is_some_and(|active| active.branch_queue.front() == Some(&want));
+            if matched {
+                if let Some(active) = entry.active_mut() {
+                    active.branch_queue.pop_front();
+                }
                 // The branch rule, through the same gate as ordinary batches:
                 // a peer without the capability gets the known prefix. When
                 // an opaque entry cut it, nothing further follows on this link
@@ -609,7 +635,7 @@ impl Actor {
             for entry in self
                 .links
                 .values()
-                .filter(|l| l.fork_active() && l.announced)
+                .filter(|l| l.fork_active() && l.active().is_some_and(|a| a.announced))
             {
                 let _ = entry.handle.send(PeerFrame::Have {
                     full: false,

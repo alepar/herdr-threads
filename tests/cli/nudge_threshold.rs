@@ -176,10 +176,12 @@ impl Fixture {
         .unwrap();
         crate::cli::run_selected(
             parsed,
-            &fixture.selection,
-            &fixture.paths,
-            fixture.instance,
-            &crate::test_support::test_host_locator(),
+            &crate::cli::SelectedTarget {
+                selection: &fixture.selection,
+                paths: &fixture.paths,
+                instance: fixture.instance,
+                host: &crate::test_support::test_host_locator(),
+            },
             &fixture.client,
             &crate::app::SystemClock::new(),
             &mut Vec::new(),
@@ -197,10 +199,12 @@ impl Fixture {
         let mut out = Vec::new();
         let result = crate::cli::run_selected(
             parsed,
-            &self.selection,
-            &self.paths,
-            self.instance,
-            &crate::test_support::test_host_locator(),
+            &crate::cli::SelectedTarget {
+                selection: &self.selection,
+                paths: &self.paths,
+                instance: self.instance,
+                host: &crate::test_support::test_host_locator(),
+            },
             &self.client,
             &crate::app::SystemClock::new(),
             &mut out,

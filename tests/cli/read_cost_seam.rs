@@ -8,7 +8,7 @@
 use super::*;
 use crate::{
     app::SystemClock,
-    cli::{CliAction, LazyConnection, commands::parse_argv, run_caller_scoped},
+    cli::{CallerScopeDeps, CliAction, LazyConnection, commands::parse_argv, run_caller_scoped},
     protocol::{
         ids::MessageId,
         pagination::{Consistency, StopReason},
@@ -289,17 +289,15 @@ impl Invocation {
             host_endpoint: Some(self.paths.node_dir.join("host.sock")),
             herdr_bin: None,
         };
-        let rest = run_caller_scoped(
-            parsed,
-            Some(CALLER_PANE),
-            &runtime,
-            &self.paths,
-            &connection,
-            &self.clock,
-            &budget,
-            &mut out,
-        )
-        .expect("the read succeeds");
+        let deps = CallerScopeDeps {
+            context: &runtime,
+            paths: &self.paths,
+            connection: &connection,
+            clock: &self.clock,
+            budget: &budget,
+        };
+        let rest = run_caller_scoped(parsed, Some(CALLER_PANE), &deps, &mut out)
+            .expect("the read succeeds");
         assert!(rest.is_none(), "{argv:?} ran inside the scoped path");
         String::from_utf8(out).unwrap()
     }

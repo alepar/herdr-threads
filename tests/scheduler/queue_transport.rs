@@ -7,9 +7,7 @@ use crate::{
         dispatch::MAX_ACTIVE_PROMPTS,
         queue::{GuardFor, QueueDispatch, QueueWakePort},
     },
-    ports::{
-        AgentComposerState, NoPokeCapabilities, PokeMode, PokePlan, WakeTarget, WakeTransport,
-    },
+    ports::{AgentComposerState, PokeMode, PokePlan, WakeTarget, WakeTransport},
 };
 use std::sync::{
     Arc,
@@ -497,13 +495,7 @@ fn queue_transport_native_only_paths_still_check_durable_fences() {
                 receipts: Vec::new(),
             };
             dispatcher
-                .attempt_poke(
-                    r,
-                    &plan,
-                    PokeMode::WithWake,
-                    &NoPokeCapabilities,
-                    &context(),
-                )
+                .attempt_poke(r, &plan, PokeMode::WithWake, &context())
                 .unwrap();
         } else {
             dispatcher.attempt_wake(r, &context()).unwrap();

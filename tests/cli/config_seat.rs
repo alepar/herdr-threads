@@ -284,10 +284,12 @@ impl Fixture {
         .unwrap();
         crate::cli::run_selected(
             parsed,
-            &fixture.selection,
-            &fixture.paths,
-            fixture.instance,
-            &crate::test_support::test_host_locator(),
+            &crate::cli::SelectedTarget {
+                selection: &fixture.selection,
+                paths: &fixture.paths,
+                instance: fixture.instance,
+                host: &crate::test_support::test_host_locator(),
+            },
             &fixture.client,
             &crate::app::SystemClock::new(),
             &mut Vec::new(),
@@ -306,10 +308,12 @@ impl Fixture {
         let mut out = Vec::new();
         let result = crate::cli::run_selected(
             parsed,
-            &self.selection,
-            &self.paths,
-            self.instance,
-            &crate::test_support::test_host_locator(),
+            &crate::cli::SelectedTarget {
+                selection: &self.selection,
+                paths: &self.paths,
+                instance: self.instance,
+                host: &crate::test_support::test_host_locator(),
+            },
             &self.client,
             &crate::app::SystemClock::new(),
             &mut out,
@@ -927,17 +931,15 @@ fn a_human_write_without_seat_in_a_pane_targets_the_pane_seat_end_to_end() {
             ))
         });
         let mut out = Vec::new();
-        let rest = crate::cli::run_caller_scoped(
-            parsed,
-            Some("w1:p1"),
-            &runtime,
-            &fixture.paths,
-            &connection,
-            &clock,
-            &|| crate::cli::cooperative_budget(clock.as_ref()),
-            &mut out,
-        )
-        .unwrap();
+        let budget = || crate::cli::cooperative_budget(clock.as_ref());
+        let deps = crate::cli::CallerScopeDeps {
+            context: &runtime,
+            paths: &fixture.paths,
+            connection: &connection,
+            clock: &clock,
+            budget: &budget,
+        };
+        let rest = crate::cli::run_caller_scoped(parsed, Some("w1:p1"), &deps, &mut out).unwrap();
         assert!(rest.is_none(), "{verb}: the action ran");
         let sent = fixture.sent();
         let (seat, key, tier, claim) = match sent.as_slice() {

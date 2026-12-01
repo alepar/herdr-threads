@@ -1240,10 +1240,12 @@ where
     let marker_host = context.claim_host().map_err(|_| CallerFailure::Other)?;
     super::mark_readonly_caller(
         parsed,
-        &selection,
-        paths,
-        *instance,
-        &marker_host,
+        &super::SelectedTarget {
+            selection: &selection,
+            paths,
+            instance: *instance,
+            host: &marker_host,
+        },
         client,
         clock.as_ref(),
     )
@@ -1343,15 +1345,19 @@ where
         return false;
     };
     super::hook::watch_continuity(
-        context,
-        paths,
-        client,
-        *instance,
-        &target,
-        env.harness,
-        session,
-        Arc::clone(clock),
-        super::caller_location::CallerEnv::for_site(parsed.caller_site.as_ref()),
+        super::hook::WatchContinuityTarget {
+            context,
+            paths,
+            client,
+            instance: *instance,
+            target: &target,
+            clock: Arc::clone(clock),
+        },
+        super::hook::WatchContinuityClaim {
+            harness: env.harness,
+            session,
+            caller: super::caller_location::CallerEnv::for_site(parsed.caller_site.as_ref()),
+        },
     )
 }
 

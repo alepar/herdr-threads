@@ -1011,10 +1011,7 @@ mod tests {
         let mut page_output = Vec::new();
         crate::cli::run_cooperative(
             parsed,
-            &intents,
-            &journal,
-            None,
-            Role::Subagent,
+            &crate::cli::CooperativeContext::new(&intents, &journal, None, Role::Subagent),
             &Never,
             &clock,
             &mut page_output,

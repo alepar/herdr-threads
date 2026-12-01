@@ -160,7 +160,6 @@ fn cancelling_the_lane_preserves_the_previous_observation() {
 // Catches any diagnostic execution and accidental rich/native qualification.
 #[test]
 fn task3_versionless_daemon_observes_failing_wrappers_without_probes() {
-    use crate::ports::PokeCapabilitySource;
     use std::os::unix::fs::PermissionsExt;
     let iso = crate::test_support::isolation::TestIsolation::new("task3-observer");
     let dir = iso.state_root();
@@ -192,14 +191,4 @@ fn task3_versionless_daemon_observes_failing_wrappers_without_probes() {
     }
     assert_eq!(observed.detected_version("claude"), None);
     assert_eq!(observed.detected_version("codex"), None);
-    let source = crate::app::ObservedPokeCapabilities::new(Arc::new(Mutex::new(observed)));
-    for harness in [
-        crate::protocol::authority::Harness::Claude,
-        crate::protocol::authority::Harness::Codex,
-    ] {
-        assert_eq!(
-            source.capabilities(harness),
-            crate::harness::recipe::PokeCapabilities::NONE
-        );
-    }
 }

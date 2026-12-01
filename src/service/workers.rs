@@ -2057,7 +2057,6 @@ pub fn start_wake_worker(
     pacer: Arc<Pacer>,
     cancellation: Cancellation,
     status: Arc<WorkerStatus>,
-    poke_capabilities: Arc<dyn crate::ports::PokeCapabilitySource>,
     reachability: Arc<HostReachability>,
     mod_channels: Arc<dyn crate::ports::ModChannels>,
     hook_pull: Arc<dyn crate::ports::HookPullOutlook>,
@@ -2073,7 +2072,6 @@ pub fn start_wake_worker(
         pacer,
         cancellation,
         status,
-        poke_capabilities,
         reachability,
         mod_channels,
         hook_pull,
@@ -2098,7 +2096,6 @@ pub fn start_wake_worker_with_liveness(
     pacer: Arc<Pacer>,
     cancellation: Cancellation,
     status: Arc<WorkerStatus>,
-    poke_capabilities: Arc<dyn crate::ports::PokeCapabilitySource>,
     reachability: Arc<HostReachability>,
     mod_channels: Arc<dyn crate::ports::ModChannels>,
     hook_pull: Arc<dyn crate::ports::HookPullOutlook>,
@@ -2117,7 +2114,6 @@ pub fn start_wake_worker_with_liveness(
         pacer,
         cancellation,
         status,
-        poke_capabilities,
         reachability,
         mod_channels,
         hook_pull,
@@ -2143,7 +2139,6 @@ pub fn start_wake_worker_named(
     pacer: Arc<Pacer>,
     cancellation: Cancellation,
     status: Arc<WorkerStatus>,
-    poke_capabilities: Arc<dyn crate::ports::PokeCapabilitySource>,
     reachability: Arc<HostReachability>,
     mod_channels: Arc<dyn crate::ports::ModChannels>,
     hook_pull: Arc<dyn crate::ports::HookPullOutlook>,
@@ -2166,7 +2161,6 @@ pub fn start_wake_worker_named(
         };
         let observed = ObservedWakePort::new(&port, &status);
         let scheduler = Scheduler::new(instance, &port, &observed, &notifier, retry, boot)
-            .with_poke_capabilities(poke_capabilities.as_ref())
             .with_mod_channels(mod_channels.as_ref())
             .with_hook_pull(hook_pull.as_ref());
         // The first pass runs at boot, before the first wait.

@@ -327,15 +327,18 @@ fn run(fixture: &Fixture, event: &str, event_id: &str) -> HookOutcome {
         .unwrap();
     let mut args = fixture.args.clone();
     args.event = Some(event.into());
+    let env = herdr();
+    let clock: Arc<dyn Clock> = Arc::new(SystemClock::new());
     run_hook_registered(
         registration,
-        &args,
-        &InstalledHarness::Claude("unused".into()),
         &payload(event, event_id),
-        &herdr(),
-        Instant::now() + LIFECYCLE_BUDGET,
-        Arc::new(SystemClock::new()),
-        None,
+        HookCall {
+            args: &args,
+            env: &env,
+            deadline: Instant::now() + LIFECYCLE_BUDGET,
+            clock: &clock,
+            ensure_executable: None,
+        },
     )
 }
 
@@ -442,15 +445,19 @@ fn pi_observer_hook_registers_guidance_without_selecting_or_consuming_channel_ma
     ] {
         let input=crate::harness::adapter::HookInput {registered_event:Some(name.into()),bytes:serde_json::to_vec(&serde_json::json!({"event":name,"source":source,"session_id":"pi-hook-session","role":"top_level","mode":"tui","pid":80,"cwd":"/project"})).unwrap()};
         let decoded = row.decode(&admitted, &input).unwrap();
+        let env = herdr();
+        let clock: Arc<dyn Clock> = Arc::new(SystemClock::new());
         let out = run_admitted_hook(
-            &f.args,
             row,
             &admitted,
             &decoded,
-            &herdr(),
-            Instant::now() + LIFECYCLE_BUDGET,
-            Arc::new(SystemClock::new()),
-            None,
+            HookCall {
+                args: &f.args,
+                env: &env,
+                deadline: Instant::now() + LIFECYCLE_BUDGET,
+                clock: &clock,
+                ensure_executable: None,
+            },
         );
         assert_eq!(out.diagnostic, None, "{index}");
         let text = String::from_utf8(out.stdout).unwrap();

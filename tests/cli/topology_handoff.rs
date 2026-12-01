@@ -890,7 +890,10 @@ fn publication_refuses_cwd_removed_after_preparation() {
 mod live {
     use super::*;
     use crate::{
-        ports::{CreateTabOutcome, CreateTabPort, CreateTabRequest, HostCallContext},
+        ports::{
+            CreateTabOutcome, CreateTargetOutcome, CreateTargetPort, CreateTargetRequest,
+            HostCallContext,
+        },
         protocol::{handoff::*, ids::*, results::ErrorCode, time::UtcMillis},
         store::{schema, topology_handoff as canonical},
     };
@@ -1367,8 +1370,13 @@ mod live {
             .unwrap()
         }
     }
-    impl CreateTabPort for Peer {
-        fn create_tab(&self, r: &CreateTabRequest, _: &HostCallContext) -> CreateTabOutcome {
+    impl CreateTargetPort for Peer {
+        fn create_target(
+            &self,
+            req: &CreateTargetRequest,
+            _: &HostCallContext,
+        ) -> CreateTargetOutcome {
+            let r = req.as_tab_request().unwrap();
             let mut s = self.state.lock().unwrap();
             s.calls.push("native");
             s.native_calls += 1;
@@ -1378,7 +1386,7 @@ mod live {
                 progress["possible_creation"], true,
                 "durable possible-creation must precede native write"
             );
-            assert_eq!(progress["request"], serde_json::to_value(r).unwrap());
+            assert_eq!(progress["request"], serde_json::to_value(&r).unwrap());
             let current = canonical::current(
                 &s.db,
                 &self.identity.payload.handoff.namespace,
@@ -1413,33 +1421,30 @@ mod live {
                 std::io::stdout().flush().unwrap();
                 std::io::stdin().read_exact(&mut [0]).unwrap();
             }
-            if s.fault == Fault::HostReply {
-                return CreateTabOutcome::OutcomeUnknown(ApiError::unknown_outcome(
-                    "host reply lost",
-                ));
-            }
-            if matches!(
+            let outcome = if s.fault == Fault::HostReply {
+                CreateTabOutcome::OutcomeUnknown(ApiError::unknown_outcome("host reply lost"))
+            } else if matches!(
                 s.fault,
                 Fault::NotSubmitted | Fault::NotSubmittedRecordUnavailable
             ) {
                 if s.fault == Fault::NotSubmitted {
                     s.fault = Fault::None;
                 }
-                return CreateTabOutcome::NotSubmitted(ApiError::host_unavailable(
-                    "proven zero bytes",
-                ));
-            }
-            if s.fault == Fault::SaveCreated {
-                std::fs::remove_file(self.progress()).unwrap();
-                std::fs::create_dir(self.progress()).unwrap();
-            }
-            let mut created = crate::protocol::handoff::topology_contract_tests::created();
-            created.correlation = r.correlation.clone();
-            created.witness = r.expected_witness.clone();
-            if s.fault == Fault::BadCorrelation {
-                created.correlation = HostCallId::new("different-call");
-            }
-            CreateTabOutcome::Created(Box::new(created))
+                CreateTabOutcome::NotSubmitted(ApiError::host_unavailable("proven zero bytes"))
+            } else {
+                if s.fault == Fault::SaveCreated {
+                    std::fs::remove_file(self.progress()).unwrap();
+                    std::fs::create_dir(self.progress()).unwrap();
+                }
+                let mut created = crate::protocol::handoff::topology_contract_tests::created();
+                created.correlation = r.correlation.clone();
+                created.witness = r.expected_witness.clone();
+                if s.fault == Fault::BadCorrelation {
+                    created.correlation = HostCallId::new("different-call");
+                }
+                CreateTabOutcome::Created(Box::new(created))
+            };
+            outcome.into_target(&req.placement)
         }
     }
     struct Fixture {
@@ -7892,12 +7897,13 @@ mod live {
                 }
             }
         }
-        impl CreateTabPort for AutoPeer {
-            fn create_tab(
+        impl CreateTargetPort for AutoPeer {
+            fn create_target(
                 &self,
-                request: &CreateTabRequest,
+                req: &CreateTargetRequest,
                 _: &HostCallContext,
-            ) -> CreateTabOutcome {
+            ) -> CreateTargetOutcome {
+                let request = req.as_tab_request().unwrap();
                 let mut state = self.base.peer.state.lock().unwrap();
                 state.calls.push("auto_native_create");
                 state.native_calls += 1;
@@ -7914,12 +7920,12 @@ mod live {
                 drop(state);
                 match self.native_outcome_once.lock().unwrap().take() {
                     Some("zero") => {
-                        return CreateTabOutcome::NotSubmitted(ApiError::host_unavailable(
+                        return CreateTargetOutcome::NotSubmitted(ApiError::host_unavailable(
                             "typed zero submission",
                         ));
                     }
                     Some("unknown") => {
-                        return CreateTabOutcome::OutcomeUnknown(ApiError::unknown_outcome(
+                        return CreateTargetOutcome::OutcomeUnknown(ApiError::unknown_outcome(
                             "typed unknown submission",
                         ));
                     }
@@ -7929,7 +7935,7 @@ mod live {
                 let mut created = crate::protocol::handoff::topology_contract_tests::created();
                 created.correlation = request.correlation.clone();
                 created.witness = request.expected_witness.clone();
-                CreateTabOutcome::Created(Box::new(created))
+                CreateTabOutcome::Created(Box::new(created)).into_target(&req.placement)
             }
         }
 

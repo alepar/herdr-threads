@@ -1062,18 +1062,8 @@ enum Origin {
     },
 }
 
-struct LinkEntry {
-    handle: LinkHandle,
-    origin: Origin,
-    since: UtcMillis,
-    /// When the link came up on the monotonic clock, for `up_for`.
-    started: MonoInstant,
-    mode: LinkMode,
-    /// In the duplicate order. False while a clone probe of an older link
-    /// decides this link's fate.
-    ranked: bool,
-    /// `close` has been queued; the link no longer counts.
-    closing: bool,
+/// Active-only sync state for a ranked, open, active link; dropped on demote or close.
+struct ActiveLinkState {
     /// What the peer advertises. Only an active link keeps one.
     peer_vector: Vector,
     /// Own logs this node does not hold that the peer advertises: when the
@@ -1093,6 +1083,78 @@ struct LinkEntry {
     subs_out: BTreeMap<LogKey, u64>,
     /// The log served last, so the next push starts after it.
     push_cursor: Option<LogKey>,
+    /// `branch_want`s the peer has outstanding, oldest first; the front is
+    /// the one being served while `branch_busy`.
+    branch_queue: VecDeque<BranchWant>,
+    /// The heads the peer was last told of (a delta carries the difference).
+    last_have_sent: Vector,
+    /// When the last `have` went out.
+    last_have_at: Option<MonoInstant>,
+    /// The current sync round.
+    round: RoundTrack,
+    /// When the last `seen` went out.
+    seen_at: Option<MonoInstant>,
+    /// A full `have` arrived in this activation, so `peer_vector` is the
+    /// peer's whole vector (unlike the round flag, a new round keeps it).
+    vector_known: bool,
+    /// This activation was sent every held seat-status snapshot.
+    seat_status_sent: bool,
+    /// The held counter last seen growing in each direction, and when it
+    /// last made progress (see `peer_status::track_progress`).
+    tx_mark: Option<(LogKey, u64)>,
+    tx_progress_at: MonoInstant,
+    rx_mark: Option<(LogKey, u64)>,
+    rx_progress_at: MonoInstant,
+}
+
+impl ActiveLinkState {
+    fn new(started: MonoInstant, ask: bool) -> Self {
+        Self {
+            peer_vector: Vector::default(),
+            own_claims: BTreeMap::new(),
+            have_pending: Some(ask),
+            announced: false,
+            errors: BTreeMap::new(),
+            subs_out: BTreeMap::new(),
+            push_cursor: None,
+            branch_queue: VecDeque::new(),
+            last_have_sent: Vector::default(),
+            last_have_at: None,
+            round: RoundTrack {
+                started,
+                full_have: false,
+                complete: false,
+            },
+            seen_at: None,
+            vector_known: false,
+            seat_status_sent: false,
+            tx_mark: None,
+            tx_progress_at: started,
+            rx_mark: None,
+            rx_progress_at: started,
+        }
+    }
+}
+
+enum LinkRoleState {
+    /// Clone probe of an older link in progress; not yet ranked.
+    Probing,
+    /// Ranked standby link (carries ping/pong and `seen` only).
+    Standby,
+    /// Ranked, open active link carrying sync traffic.
+    Active(Box<ActiveLinkState>),
+    /// `close` has been queued; the link no longer counts, preserving its
+    /// prior `LinkMode` for snapshot reporting.
+    Closing(LinkMode),
+}
+
+struct LinkEntry {
+    handle: LinkHandle,
+    origin: Origin,
+    since: UtcMillis,
+    /// When the link came up on the monotonic clock, for `up_for`.
+    started: MonoInstant,
+    role: LinkRoleState,
     /// Logs parked by the Opaque capability gate: the counter at which the
     /// batch was cut empty. Not served again on this link (its capabilities
     /// are fixed) unless the peer wants from before it.
@@ -1109,22 +1171,11 @@ struct LinkEntry {
     subs_capped_logged: bool,
     /// `branch_entries`/`branch_none` frames dropped for a shape error.
     bad_branch: u64,
-    /// `branch_want`s the peer has outstanding, oldest first; the front is
-    /// the one being served while `branch_busy`.
-    branch_queue: VecDeque<BranchWant>,
     /// A `serve_branch` job for the front of `branch_queue` is in flight.
     branch_busy: bool,
-    /// The heads the peer was last told of (a delta carries the difference).
-    last_have_sent: Vector,
-    /// When the last `have` went out.
-    last_have_at: Option<MonoInstant>,
     /// The full `have` of more than [`MAX_HAVE_LOGS`] logs was logged as
     /// truncated for this link.
     have_truncation_logged: AtomicBool,
-    /// The current sync round; only an active link has one.
-    round: Option<RoundTrack>,
-    /// When the last `seen` went out.
-    seen_at: Option<MonoInstant>,
     /// The link's inbound frame count at the last contact poll (the link
     /// answers `ping`/`pong` itself, so only the count tells they arrived).
     polled_inbound: u64,
@@ -1136,22 +1187,11 @@ struct LinkEntry {
     app_rx_wall: Option<u64>,
     /// The peer's `node_info` version.
     peer_version: Option<String>,
-    /// A full `have` arrived in this activation, so `peer_vector` is the
-    /// peer's whole vector (unlike the round flag, a new round keeps it).
-    vector_known: bool,
-    /// This activation was sent every held seat-status snapshot.
-    seat_status_sent: bool,
-    /// The held counter last seen growing in each direction, and when it
-    /// last made progress (see `peer_status::track_progress`).
-    tx_mark: Option<(LogKey, u64)>,
-    tx_progress_at: MonoInstant,
-    rx_mark: Option<(LogKey, u64)>,
-    rx_progress_at: MonoInstant,
     /// Held so the transport's slot is released when the link is.
     _permit: Option<PeerPermit>,
 }
 
-/// One unheld own-log claim of a link (see `LinkEntry::own_claims`).
+/// One unheld own-log claim of a link (see `ActiveLinkState::own_claims`).
 struct OwnClaim {
     first_seen: MonoInstant,
     /// The expiry has been logged.
@@ -1159,6 +1199,44 @@ struct OwnClaim {
 }
 
 impl LinkEntry {
+    fn mode(&self) -> LinkMode {
+        match &self.role {
+            LinkRoleState::Probing | LinkRoleState::Standby => LinkMode::Standby,
+            LinkRoleState::Active(_) => LinkMode::Active,
+            LinkRoleState::Closing(mode) => *mode,
+        }
+    }
+
+    fn is_ranked(&self) -> bool {
+        matches!(self.role, LinkRoleState::Standby | LinkRoleState::Active(_))
+    }
+
+    fn is_closing(&self) -> bool {
+        matches!(self.role, LinkRoleState::Closing(_))
+    }
+
+    fn is_active(&self) -> bool {
+        matches!(self.role, LinkRoleState::Active(_))
+    }
+
+    fn active(&self) -> Option<&ActiveLinkState> {
+        match &self.role {
+            LinkRoleState::Active(active) => Some(active),
+            _ => None,
+        }
+    }
+
+    fn active_mut(&mut self) -> Option<&mut ActiveLinkState> {
+        match &mut self.role {
+            LinkRoleState::Active(active) => Some(active),
+            _ => None,
+        }
+    }
+
+    fn mark_closing(&mut self) {
+        self.role = LinkRoleState::Closing(self.mode());
+    }
+
     /// The peer negotiated [`FORK_CAP`] on this link.
     fn fork_cap(&self) -> bool {
         self.handle.peer().caps.iter().any(|cap| cap == FORK_CAP)
@@ -1172,7 +1250,7 @@ impl LinkEntry {
 
     /// Fork content may flow: the node's active, live link with the cap.
     fn fork_active(&self) -> bool {
-        self.mode == LinkMode::Active && self.ranked && !self.closing && self.fork_cap()
+        self.is_active() && self.fork_cap()
     }
 }
 
@@ -1494,7 +1572,7 @@ impl Actor {
                     ids.iter().copied().find(|id| {
                         self.links
                             .get(id)
-                            .is_some_and(|l| !l.closing && l.handle.peer().boot != boot)
+                            .is_some_and(|l| !l.is_closing() && l.handle.peer().boot != boot)
                     })
                 });
                 let now = self.mono();
@@ -1505,16 +1583,7 @@ impl Actor {
                         origin,
                         since: self.deps.clock.utc_now(),
                         started: now,
-                        mode: LinkMode::Standby,
-                        ranked: false,
-                        closing: false,
-                        peer_vector: Vector::default(),
-                        own_claims: BTreeMap::new(),
-                        have_pending: None,
-                        announced: false,
-                        errors: BTreeMap::new(),
-                        subs_out: BTreeMap::new(),
-                        push_cursor: None,
+                        role: LinkRoleState::Probing,
                         withheld_logs: BTreeMap::new(),
                         unsolicited: 0,
                         throttled: 0,
@@ -1522,24 +1591,13 @@ impl Actor {
                         bucket_at: now,
                         subs_capped_logged: false,
                         bad_branch: 0,
-                        branch_queue: VecDeque::new(),
                         branch_busy: false,
-                        last_have_sent: Vector::default(),
-                        last_have_at: None,
                         have_truncation_logged: AtomicBool::new(false),
-                        round: None,
-                        seen_at: None,
                         polled_inbound: 0,
                         last_rx_wall: self.wall(),
                         app_rx: now,
                         app_rx_wall: None,
                         peer_version: None,
-                        vector_known: false,
-                        seat_status_sent: false,
-                        tx_mark: None,
-                        tx_progress_at: now,
-                        rx_mark: None,
-                        rx_progress_at: now,
                         _permit: permit,
                     },
                 );
@@ -1624,7 +1682,7 @@ impl Actor {
         let Some(entry) = self.links.get_mut(&newer) else {
             return;
         };
-        entry.closing = true;
+        entry.mark_closing();
         let _ = entry.handle.close(CloseReason::NodeCollision);
         let peer = entry.handle.peer();
         let report = CloneReport {
@@ -1652,7 +1710,9 @@ impl Actor {
         let Some(entry) = self.links.get_mut(&link_id) else {
             return;
         };
-        entry.ranked = true;
+        if matches!(entry.role, LinkRoleState::Probing) {
+            entry.role = LinkRoleState::Standby;
+        }
         let node = entry.handle.peer().node;
         self.by_node.entry(node).or_default().push(link_id);
         self.rank_node(node, false);
@@ -1672,7 +1732,7 @@ impl Actor {
                 .flatten()
                 .filter_map(|id| {
                     let entry = self.links.get(id)?;
-                    (entry.ranked && !entry.closing).then(|| {
+                    entry.is_ranked().then(|| {
                         let peer = entry.handle.peer();
                         DupKey {
                             link: *id,
@@ -1690,24 +1750,20 @@ impl Actor {
                 break order;
             };
             if let Some(entry) = self.links.get_mut(&newest) {
-                entry.closing = true;
+                entry.mark_closing();
                 let _ = entry.handle.close(CloseReason::Busy);
             }
         };
         let Some(&active) = order.first() else {
             return;
         };
-        let prev = order.iter().copied().find(|id| {
-            self.links
-                .get(id)
-                .is_some_and(|l| l.mode == LinkMode::Active)
-        });
+        let prev = order
+            .iter()
+            .copied()
+            .find(|id| self.links.get(id).is_some_and(LinkEntry::is_active));
         if prev != Some(active) {
             for id in &order {
-                if *id != active
-                    && let Some(entry) = self.links.get(id)
-                    && entry.mode == LinkMode::Active
-                {
+                if *id != active && self.links.get(id).is_some_and(LinkEntry::is_active) {
                     self.demote(*id);
                 }
             }
@@ -1722,20 +1778,7 @@ impl Actor {
         let Some(entry) = self.links.get_mut(&link_id) else {
             return;
         };
-        entry.mode = LinkMode::Standby;
-        entry.peer_vector = Vector::default();
-        entry.vector_known = false;
-        entry.own_claims.clear();
-        entry.have_pending = None;
-        entry.announced = false;
-        entry.errors.clear();
-        entry.subs_out.clear();
-        entry.push_cursor = None;
-        entry.branch_queue.clear();
-        entry.last_have_sent = Vector::default();
-        entry.last_have_at = None;
-        entry.round = None;
-        entry.seen_at = None;
+        entry.role = LinkRoleState::Standby;
         self.drop_rx_of(link_id);
         self.update_rounds();
     }
@@ -1764,22 +1807,8 @@ impl Actor {
         let Some(entry) = self.links.get_mut(&link_id) else {
             return;
         };
-        entry.mode = LinkMode::Active;
-        entry.announced = false;
-        entry.have_pending = Some(ask);
-        entry.seen_at = None;
+        entry.role = LinkRoleState::Active(Box::new(ActiveLinkState::new(started, ask)));
         entry.app_rx = started;
-        entry.vector_known = false;
-        entry.seat_status_sent = false;
-        entry.tx_mark = None;
-        entry.tx_progress_at = started;
-        entry.rx_mark = None;
-        entry.rx_progress_at = started;
-        entry.round = Some(RoundTrack {
-            started,
-            full_have: false,
-            complete: false,
-        });
         self.request_local();
         self.update_rounds();
     }
@@ -1801,11 +1830,7 @@ impl Actor {
             .filter(|id| *id != link_id)
             .collect();
         for id in others {
-            if self
-                .links
-                .get(&id)
-                .is_some_and(|l| l.mode == LinkMode::Active)
-            {
+            if self.links.get(&id).is_some_and(LinkEntry::is_active) {
                 self.demote(id);
             }
         }
@@ -1834,7 +1859,7 @@ impl Actor {
         };
         // Any frame of an established link, active or standby, is direct
         // contact with its node.
-        let (node, usable) = (entry.handle.peer().node, entry.ranked && !entry.closing);
+        let (node, usable) = (entry.handle.peer().node, entry.is_ranked());
         let wall = self.wall();
         self.contacts.record_direct(node, wall);
         let now = self.mono();
@@ -1893,7 +1918,7 @@ impl Actor {
             self.contacts.merge_seen(ages, wall);
             return;
         }
-        if entry.mode == LinkMode::Standby {
+        if matches!(entry.role, LinkRoleState::Standby) {
             // A standby carries ping/pong (the link's own) and `seen` only
             // (handled above); a `have` or `want` is the peer's promotion.
             if matches!(frame, PeerFrame::Have { .. } | PeerFrame::Want { .. }) {
@@ -1959,7 +1984,7 @@ impl Actor {
         let Some(entry) = self.links.get_mut(&link_id) else {
             return false;
         };
-        if entry.closing {
+        if entry.is_closing() {
             return false;
         }
         let elapsed = now.0.saturating_sub(entry.bucket_at.0);
@@ -1976,7 +2001,7 @@ impl Actor {
         }
         entry.throttled += 1;
         if entry.throttled > MAX_THROTTLED {
-            entry.closing = true;
+            entry.mark_closing();
             let _ = entry.handle.close(CloseReason::ProtocolError);
             (self.deps.log)(&format!(
                 "sync: link {link_id} flooded control frames; closing"
@@ -1996,14 +2021,14 @@ impl Actor {
         forks: &[ForkRef],
     ) {
         let now = self.mono();
-        let Some(entry) = self.links.get_mut(&link_id) else {
+        let Some(active) = self.links.get_mut(&link_id).and_then(LinkEntry::active_mut) else {
             return;
         };
-        if full && let Some(round) = entry.round.as_mut() {
-            round.full_have = true;
+        if full {
+            active.round.full_have = true;
         }
-        entry.vector_known |= full;
-        let before = std::mem::take(&mut entry.peer_vector);
+        active.vector_known |= full;
+        let before = std::mem::take(&mut active.peer_vector);
         let mut vector = if full {
             Vector::default()
         } else {
@@ -2027,9 +2052,9 @@ impl Actor {
         if full {
             changed.extend(before.0.keys().copied());
         }
-        entry.peer_vector = vector;
+        active.peer_vector = vector;
         if ask {
-            entry.have_pending = Some(entry.have_pending.unwrap_or(false));
+            active.have_pending = Some(active.have_pending.unwrap_or(false));
         }
         // News from the current source of a caught-up log restarts its
         // progress clock: it is not stalled, it had nothing to do.
@@ -2039,7 +2064,8 @@ impl Actor {
             let is = self
                 .links
                 .get(&link_id)
-                .and_then(|l| l.peer_vector.0.get(log))
+                .and_then(LinkEntry::active)
+                .and_then(|a| a.peer_vector.0.get(log))
                 .map_or(0, |h| h.counter);
             if was <= held
                 && is > held
@@ -2112,7 +2138,7 @@ impl Actor {
                         .difference(&self.forgotten)
                         .filter_map(|node| {
                             self.by_node.get(node)?.iter().find_map(|id| {
-                                let entry = self.links.get(id).filter(|l| !l.closing)?;
+                                let entry = self.links.get(id).filter(|l| !l.is_closing())?;
                                 Some(match &entry.origin {
                                     Origin::Inbound => (*node, LinkOrigin::Inbound, None),
                                     Origin::Dialed { dest, .. } => {
@@ -2127,8 +2153,8 @@ impl Actor {
                     }
                     self.forgotten = forgotten;
                     for entry in self.links.values_mut() {
-                        if entry.mode == LinkMode::Active && !entry.closing {
-                            entry.have_pending = Some(true);
+                        if let Some(active) = entry.active_mut() {
+                            active.have_pending = Some(true);
                         }
                     }
                 }
@@ -2136,17 +2162,20 @@ impl Actor {
                 let owed: Vec<(u64, bool)> = self
                     .links
                     .iter()
-                    .filter(|(_, l)| l.mode == LinkMode::Active && !l.closing)
-                    .filter_map(|(id, l)| l.have_pending.map(|ask| (*id, ask)))
+                    .filter_map(|(id, l)| {
+                        l.active()
+                            .and_then(|a| a.have_pending)
+                            .map(|ask| (*id, ask))
+                    })
                     .collect();
                 let now = self.mono();
                 for (id, ask) in owed {
                     self.send_have(id, ask);
-                    if let Some(entry) = self.links.get_mut(&id) {
-                        entry.have_pending = None;
-                        entry.announced = true;
-                        entry.last_have_sent = self.local.clone();
-                        entry.last_have_at = Some(now);
+                    if let Some(active) = self.links.get_mut(&id).and_then(LinkEntry::active_mut) {
+                        active.have_pending = None;
+                        active.announced = true;
+                        active.last_have_sent = self.local.clone();
+                        active.last_have_at = Some(now);
                     }
                     // The first `seen` of an activation follows its `have`.
                     self.send_seen_if_due(id, now);
@@ -2247,12 +2276,14 @@ impl Actor {
         let views: Vec<SourceView> = self
             .links
             .iter()
-            .filter(|(_, l)| l.mode == LinkMode::Active && l.ranked && !l.closing && l.announced)
-            .map(|(id, l)| SourceView {
-                link: *id,
-                node: l.handle.peer().node,
-                adv: l.peer_vector.0.get(log).copied(),
-                penalized: l.errors.get(log).is_some_and(|until| until.0 > now.0),
+            .filter_map(|(id, l)| {
+                let active = l.active().filter(|a| a.announced)?;
+                Some(SourceView {
+                    link: *id,
+                    node: l.handle.peer().node,
+                    adv: active.peer_vector.0.get(log).copied(),
+                    penalized: active.errors.get(log).is_some_and(|until| until.0 > now.0),
+                })
             })
             .collect();
         let current = self.rx.get(log).map(|src| routing::CurrentSource {
@@ -2301,11 +2332,12 @@ impl Actor {
                     return;
                 };
                 let now = self.mono();
-                let healthy = self.links.get(&old).is_some_and(|l| {
-                    l.mode == LinkMode::Active
-                        && !l.closing
-                        && l.errors.get(&log).is_none_or(|until| until.0 <= now.0)
-                }) && !self.log_paused(&log, now);
+                let healthy = self
+                    .links
+                    .get(&old)
+                    .and_then(LinkEntry::active)
+                    .is_some_and(|a| a.errors.get(&log).is_none_or(|until| until.0 <= now.0))
+                    && !self.log_paused(&log, now);
                 if !healthy {
                     self.send_unwant(old, &log);
                     self.rx.remove(&log);
@@ -2318,10 +2350,12 @@ impl Actor {
     /// sources, so nothing wants them again.
     fn forget_logs(&mut self, forgotten: &BTreeSet<NodeUuid>) {
         for entry in self.links.values_mut() {
-            entry
-                .peer_vector
-                .0
-                .retain(|key, _| !forgotten.contains(&key.node));
+            if let Some(active) = entry.active_mut() {
+                active
+                    .peer_vector
+                    .0
+                    .retain(|key, _| !forgotten.contains(&key.node));
+            }
         }
         let ended: Vec<(LogKey, u64)> = self
             .rx
@@ -2338,8 +2372,8 @@ impl Actor {
     fn reselect_all(&mut self) {
         let mut logs: BTreeSet<LogKey> = self.rx.keys().copied().collect();
         for entry in self.links.values() {
-            if entry.mode == LinkMode::Active {
-                logs.extend(entry.peer_vector.0.keys().copied());
+            if let Some(active) = entry.active() {
+                logs.extend(active.peer_vector.0.keys().copied());
             }
         }
         for log in logs {
@@ -2351,7 +2385,8 @@ impl Actor {
     fn advertises_more(&self, link_id: u64, log: &LogKey) -> bool {
         self.links
             .get(&link_id)
-            .and_then(|l| l.peer_vector.0.get(log))
+            .and_then(LinkEntry::active)
+            .and_then(|a| a.peer_vector.0.get(log))
             .is_some_and(|adv| routing::wantable(self.local.0.get(log), adv, false))
     }
 
@@ -2370,21 +2405,27 @@ impl Actor {
             .map(|(log, src)| (*log, src.link))
             .collect();
         for (log, link_id) in stalled {
-            let before = self.links.get_mut(&link_id).and_then(|entry| {
-                entry
-                    .errors
-                    .insert(log, MonoInstant(now.0 + routing::STALL_PENALTY_MS))
-            });
+            let before = self
+                .links
+                .get_mut(&link_id)
+                .and_then(LinkEntry::active_mut)
+                .and_then(|active| {
+                    active
+                        .errors
+                        .insert(log, MonoInstant(now.0 + routing::STALL_PENALTY_MS))
+                });
             match self.pick(&log) {
                 Some(new) => self.apply_pick(log, Some(new)),
                 None => {
                     // The sole candidate: no penalty, or the next reselect
                     // would drop it. Ask again and judge it after another
                     // stall window (`start_rx` resets `last_progress`).
-                    if let Some(entry) = self.links.get_mut(&link_id) {
+                    if let Some(active) =
+                        self.links.get_mut(&link_id).and_then(LinkEntry::active_mut)
+                    {
                         match before {
-                            Some(until) => entry.errors.insert(log, until),
-                            None => entry.errors.remove(&log),
+                            Some(until) => active.errors.insert(log, until),
+                            None => active.errors.remove(&log),
                         };
                     }
                     self.start_rx(log, link_id);
@@ -2397,13 +2438,15 @@ impl Actor {
     fn expire_penalties(&mut self, now: MonoInstant) {
         let mut lifted: BTreeSet<LogKey> = BTreeSet::new();
         for entry in self.links.values_mut() {
-            entry.errors.retain(|log, until| {
-                let live = until.0 > now.0;
-                if !live {
-                    lifted.insert(*log);
-                }
-                live
-            });
+            if let Some(active) = entry.active_mut() {
+                active.errors.retain(|log, until| {
+                    let live = until.0 > now.0;
+                    if !live {
+                        lifted.insert(*log);
+                    }
+                    live
+                });
+            }
         }
         for log in lifted {
             self.reselect_log(log);
@@ -2437,7 +2480,12 @@ impl Actor {
         self.seat_status_tick();
         self.update_own_history();
         self.update_rounds();
-        if self.refresh.is_empty() && self.links.values().any(|l| l.have_pending.is_some()) {
+        if self.refresh.is_empty()
+            && self
+                .links
+                .values()
+                .any(|l| l.active().is_some_and(|a| a.have_pending.is_some()))
+        {
             // A read that failed leaves `have`s owed: try again.
             self.request_local();
         }
@@ -2455,10 +2503,10 @@ impl Actor {
         let now = self.mono();
         let mut expired: Vec<(NodeUuid, LogKey)> = Vec::new();
         for entry in self.links.values_mut() {
-            if entry.mode != LinkMode::Active {
-                entry.own_claims.clear();
+            let peer_node = entry.handle.peer().node;
+            let Some(active) = entry.active_mut() else {
                 continue;
-            }
+            };
             let local = &self.local;
             let unheld = |log: &LogKey, adv: &LogHead| {
                 log.node == own
@@ -2467,15 +2515,15 @@ impl Actor {
             };
             // A claim whose log arrived is forgotten. One the peer later
             // omits stays, so restating it cannot open a fresh window.
-            entry
+            active
                 .own_claims
                 .retain(|log, _| local.0.get(log).is_none_or(|head| head.counter == 0));
-            for (log, adv) in &entry.peer_vector.0 {
+            for (log, adv) in &active.peer_vector.0 {
                 if unheld(log, adv)
-                    && !entry.own_claims.contains_key(log)
-                    && entry.own_claims.len() < MAX_OWN_CLAIMS
+                    && !active.own_claims.contains_key(log)
+                    && active.own_claims.len() < MAX_OWN_CLAIMS
                 {
-                    entry.own_claims.insert(
+                    active.own_claims.insert(
                         *log,
                         OwnClaim {
                             first_seen: now,
@@ -2484,12 +2532,12 @@ impl Actor {
                     );
                 }
             }
-            for (log, claim) in &mut entry.own_claims {
+            for (log, claim) in &mut active.own_claims {
                 if now.0.saturating_sub(claim.first_seen.0) >= routing::OWN_CLAIM_PROOF_MS
                     && !claim.logged
                 {
                     claim.logged = true;
-                    expired.push((entry.handle.peer().node, *log));
+                    expired.push((peer_node, *log));
                 }
             }
         }
@@ -2505,12 +2553,12 @@ impl Actor {
             &self.local,
             self.links
                 .iter()
-                .filter(|(_, l)| l.mode == LinkMode::Active && l.ranked && !l.closing)
-                .map(|(id, l)| (*id, &l.peer_vector)),
+                .filter_map(|(id, l)| l.active().map(|a| (*id, &a.peer_vector))),
             |id, log| {
                 self.links
                     .get(id)
-                    .and_then(|l| l.own_claims.get(log))
+                    .and_then(LinkEntry::active)
+                    .and_then(|a| a.own_claims.get(log))
                     .is_some_and(|claim| {
                         now.0.saturating_sub(claim.first_seen.0) < routing::OWN_CLAIM_PROOF_MS
                     })
@@ -2611,18 +2659,22 @@ impl Actor {
         let Some(entry) = self.links.get_mut(&link_id) else {
             return;
         };
-        if entry.mode != LinkMode::Active || !entry.ranked || entry.closing || !entry.announced {
+        let peer_node = entry.handle.peer().node;
+        let Some(active) = entry.active() else {
             return;
-        }
-        if entry
-            .seen_at
-            .is_some_and(|at| now.0.saturating_sub(at.0) < self.timings.seen_every_ms)
+        };
+        if !active.announced
+            || active
+                .seen_at
+                .is_some_and(|at| now.0.saturating_sub(at.0) < self.timings.seen_every_ms)
         {
             return;
         }
-        let ages = self.contacts.seen_ages(&entry.handle.peer().node, wall);
-        if entry.handle.send(PeerFrame::Seen { ages }).is_ok() {
-            entry.seen_at = Some(now);
+        let ages = self.contacts.seen_ages(&peer_node, wall);
+        if entry.handle.send(PeerFrame::Seen { ages }).is_ok()
+            && let Some(active) = entry.active_mut()
+        {
+            active.seen_at = Some(now);
         }
     }
 
@@ -2688,13 +2740,13 @@ impl Actor {
         let started = self.mono().max(at);
         let mut any = false;
         for entry in self.links.values_mut() {
-            if entry.mode == LinkMode::Active && entry.ranked && !entry.closing {
-                entry.round = Some(RoundTrack {
+            if let Some(active) = entry.active_mut() {
+                active.round = RoundTrack {
                     started,
                     full_have: false,
                     complete: false,
-                });
-                entry.have_pending = Some(true);
+                };
+                active.have_pending = Some(true);
                 any = true;
             }
         }
@@ -2707,12 +2759,15 @@ impl Actor {
     /// Whether `link_id`'s peer advertises a log we could still pull from it:
     /// ahead of what is held, and neither paused, frozen nor penalized.
     fn advertises_wantable(&self, link_id: u64, now: MonoInstant) -> bool {
-        self.links.get(&link_id).is_some_and(|entry| {
-            entry.peer_vector.0.iter().any(|(log, adv)| {
-                routing::wantable(self.local.0.get(log), adv, self.log_paused(log, now))
-                    && entry.errors.get(log).is_none_or(|until| until.0 <= now.0)
+        self.links
+            .get(&link_id)
+            .and_then(LinkEntry::active)
+            .is_some_and(|active| {
+                active.peer_vector.0.iter().any(|(log, adv)| {
+                    routing::wantable(self.local.0.get(log), adv, self.log_paused(log, now))
+                        && active.errors.get(log).is_none_or(|until| until.0 <= now.0)
+                })
             })
-        })
     }
 
     /// Ends the resync pin and re-picks every log: `why` is logged.
@@ -2742,13 +2797,10 @@ impl Actor {
         let Some(from) = self.pin.as_ref().map(|active| active.pin.from) else {
             return;
         };
-        let done = self.links.values().any(|l| {
-            l.mode == LinkMode::Active
-                && l.ranked
-                && !l.closing
-                && l.handle.peer().node == from
-                && l.round.is_some_and(|r| r.complete)
-        });
+        let done = self
+            .links
+            .values()
+            .any(|l| l.handle.peer().node == from && l.active().is_some_and(|a| a.round.complete));
         if done {
             self.lift_pin("round with it completed");
         }
@@ -2762,33 +2814,33 @@ impl Actor {
         let open: Vec<u64> = self
             .links
             .iter()
-            .filter(|(_, l)| l.mode == LinkMode::Active && l.ranked && !l.closing)
-            .filter(|(_, l)| l.round.is_some_and(|r| r.full_have && !r.complete))
+            .filter(|(_, l)| {
+                l.active()
+                    .is_some_and(|a| a.round.full_have && !a.round.complete)
+            })
             .map(|(id, _)| *id)
             .collect();
         for id in open {
             if !self.advertises_wantable(id, now)
-                && let Some(round) = self.links.get_mut(&id).and_then(|l| l.round.as_mut())
+                && let Some(active) = self.links.get_mut(&id).and_then(LinkEntry::active_mut)
             {
-                round.complete = true;
+                active.round.complete = true;
             }
         }
         self.lift_pin_after_round();
         let rounds = self
             .links
             .iter()
-            .filter(|(_, l)| l.mode == LinkMode::Active && l.ranked && !l.closing)
             .filter_map(|(id, l)| {
-                l.round.map(|r| {
-                    (
-                        *id,
-                        LinkRound {
-                            node: l.handle.peer().node,
-                            started: r.started,
-                            complete: r.complete,
-                        },
-                    )
-                })
+                let active = l.active()?;
+                Some((
+                    *id,
+                    LinkRound {
+                        node: l.handle.peer().node,
+                        started: active.round.started,
+                        complete: active.round.complete,
+                    },
+                ))
             })
             .collect();
         self.signals.publish(rounds);
@@ -2820,7 +2872,7 @@ impl Actor {
                             node: peer.node,
                             tag: peer.tag,
                             role: peer.role,
-                            mode: entry.mode,
+                            mode: entry.mode(),
                             dest: match &entry.origin {
                                 Origin::Inbound => None,
                                 Origin::Dialed { dest, .. } => Some(dest.clone()),
@@ -2832,7 +2884,10 @@ impl Actor {
                             .unwrap_or(u32::MAX),
                             unsolicited: entry.unsolicited,
                             throttled: entry.throttled,
-                            subscriptions: u32::try_from(entry.subs_out.len()).unwrap_or(u32::MAX),
+                            subscriptions: u32::try_from(
+                                entry.active().map_or(0, |a| a.subs_out.len()),
+                            )
+                            .unwrap_or(u32::MAX),
                             withheld_logs: entry.withheld_logs.len() as u64,
                             last_error: None,
                             last_rx: UtcMillis(
@@ -2857,12 +2912,8 @@ impl Actor {
                             UtcMillis(self.deps.clock.utc_now().0.saturating_add(left))
                         });
                 let mut advertised = BTreeMap::<LogKey, u64>::new();
-                for entry in self
-                    .links
-                    .values()
-                    .filter(|entry| entry.mode == LinkMode::Active && !entry.closing)
-                {
-                    for (log, head) in &entry.peer_vector.0 {
+                for active in self.links.values().filter_map(LinkEntry::active) {
+                    for (log, head) in &active.peer_vector.0 {
                         if advertised.len() >= SNAPSHOT_MAX_ADVERTISED
                             && !advertised.contains_key(log)
                         {

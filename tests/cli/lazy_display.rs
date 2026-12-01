@@ -312,10 +312,7 @@ fn run_to_writer<C: herdr_threads::ports::LocalClient, W: Write>(
     contexts.install_reattached(context).unwrap();
     herdr_threads::cli::run_cooperative(
         parsed,
-        &f.journal,
-        &contexts,
-        None,
-        role,
+        &herdr_threads::cli::CooperativeContext::new(&f.journal, &contexts, None, role),
         client,
         &herdr_threads::app::SystemClock::new(),
         writer,

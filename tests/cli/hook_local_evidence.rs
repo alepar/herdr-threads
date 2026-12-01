@@ -479,15 +479,18 @@ fn run(
 ) -> HookOutcome {
     let mut args = fixture.args.clone();
     args.event = Some(event.into());
+    let env = herdr();
+    let clock: Arc<dyn Clock> = Arc::new(SystemClock::new());
     run_hook_registered(
         registration,
-        &args,
-        &InstalledHarness::Claude("unused".into()),
         bytes,
-        &herdr(),
-        Instant::now() + LIFECYCLE_BUDGET,
-        Arc::new(SystemClock::new()),
-        None,
+        HookCall {
+            args: &args,
+            env: &env,
+            deadline: Instant::now() + LIFECYCLE_BUDGET,
+            clock: &clock,
+            ensure_executable: None,
+        },
     )
 }
 

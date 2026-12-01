@@ -11,7 +11,6 @@ use crate::{
     node::{NodeIdentity, NodeKeyError},
     ports::{LocalService, StorePort},
     protocol::{
-        authority::Harness,
         results::{CapabilityState, HealthSettings},
         time::{CallBudget, Cancellation, Clock, MonoInstant, UtcMillis},
     },
@@ -306,22 +305,6 @@ impl HostReleaseSource {
 pub(crate) struct HarnessObservations {
     pub(crate) entries:
         std::collections::BTreeMap<String, crate::harness::adapter::DaemonObservation>,
-}
-
-/// Ordinary observation supplies no safe current-runtime qualifier. Metadata
-/// and historical recipe declarations alone cannot grant richer poke behavior.
-pub(crate) struct ObservedPokeCapabilities;
-
-impl ObservedPokeCapabilities {
-    pub(crate) fn new(_observed: Arc<Mutex<HarnessObservations>>) -> Self {
-        Self
-    }
-}
-
-impl crate::ports::PokeCapabilitySource for ObservedPokeCapabilities {
-    fn capabilities(&self, _: Harness) -> crate::harness::recipe::PokeCapabilities {
-        crate::harness::recipe::PokeCapabilities::NONE
-    }
 }
 
 impl HarnessObservations {
@@ -2187,9 +2170,6 @@ where
                     retry: config.retry_config(),
                     liveness: Some(Arc::clone(&liveness)),
                     mod_channels: Arc::clone(&mod_channels),
-                    poke_capabilities: Arc::new(ObservedPokeCapabilities::new(Arc::clone(
-                        &harnesses,
-                    ))),
                     hook_pull: Arc::clone(&delivery_pull)
                         as Arc<dyn crate::ports::HookPullOutlook>,
                     worker_slot: Arc::clone(&factory_slot),
@@ -3074,136 +3054,6 @@ mod lane_liveness_tests {
                 assert!(detail.contains("observation"), "{detail}")
             }
             other => panic!("expected degraded, got {other:?}"),
-        }
-    }
-}
-
-#[cfg(test)]
-mod poke_capability_source_tests {
-    use super::*;
-    use crate::{
-        harness::recipe::{NativeSupport, PokeCapabilities},
-        ports::PokeCapabilitySource,
-    };
-
-    fn source(claude: Option<&str>, codex: Option<&str>) -> ObservedPokeCapabilities {
-        ObservedPokeCapabilities::new(Arc::new(Mutex::new(HarnessObservations {
-            entries: [("claude", claude), ("codex", codex)]
-                .into_iter()
-                .map(|(name, version)| {
-                    (
-                        name.into(),
-                        crate::harness::adapter::DaemonObservation {
-                            identity: version.map(|v| {
-                                crate::harness::runtime::RuntimeIdentity::stable_release(
-                                    v,
-                                    "installed_probe",
-                                )
-                                .unwrap()
-                            }),
-                            ..Default::default()
-                        },
-                    )
-                })
-                .collect(),
-        })))
-    }
-
-    // Optional metadata alone is not captured current-runtime qualification.
-    #[test]
-    fn task3_versionless_optional_metadata_does_not_grant_rich_poke_capabilities() {
-        let observed = Arc::new(Mutex::new(HarnessObservations {
-            entries: std::collections::BTreeMap::from([(
-                "claude".into(),
-                crate::harness::adapter::DaemonObservation {
-                    status: HarnessStatus::Cooperative {
-                        detail: "contract_declared".into(),
-                        live_unverified: false,
-                    },
-                    identity: Some(
-                        crate::harness::runtime::RuntimeIdentity::stable_release(
-                            "2.1.287",
-                            "installed_probe",
-                        )
-                        .unwrap(),
-                    ),
-                    ..Default::default()
-                },
-            )]),
-        }));
-        let source = ObservedPokeCapabilities::new(observed);
-        assert_eq!(source.capabilities(Harness::Claude), PokeCapabilities::NONE);
-        // The historical capture declaration itself remains intact.
-        assert_eq!(
-            crate::harness::recipe::poke_capabilities(Harness::Claude, Some("2.1.287")),
-            PokeCapabilities {
-                composer_stash: NativeSupport::Supported
-            }
-        );
-    }
-
-    // Metadata/cache changes cannot substitute for safe current qualification.
-    #[test]
-    fn observed_metadata_and_unobserved_runtime_both_leave_richer_paths_unavailable() {
-        for versions in [
-            (Some("2.1.287"), Some("0.160.0")),
-            (Some("2.1.286"), None),
-            (None, None),
-        ] {
-            let source = source(versions.0, versions.1);
-            for harness in [Harness::Claude, Harness::Codex, Harness::Human] {
-                assert_eq!(source.capabilities(harness), PokeCapabilities::NONE);
-            }
-        }
-        let slot = Arc::new(Mutex::new(HarnessObservations::default()));
-        let late = ObservedPokeCapabilities::new(Arc::clone(&slot));
-        assert_eq!(late.capabilities(Harness::Claude), PokeCapabilities::NONE);
-        slot.lock().unwrap().entries.insert(
-            "claude".into(),
-            crate::harness::adapter::DaemonObservation {
-                identity: Some(
-                    crate::harness::runtime::RuntimeIdentity::stable_release(
-                        "2.1.287",
-                        "installed_probe",
-                    )
-                    .unwrap(),
-                ),
-                ..Default::default()
-            },
-        );
-        assert_eq!(late.capabilities(Harness::Claude), PokeCapabilities::NONE);
-    }
-
-    /// Kills: a source that declares poke capabilities for a detected
-    /// version the admission ladder refused (recorded for doctor only).
-    #[test]
-    fn refused_status_declares_no_poke_capabilities() {
-        for status in [
-            HarnessStatus::VersionRefused("known broken".into()),
-            HarnessStatus::Refused("unrecognized".into()),
-        ] {
-            let refused =
-                ObservedPokeCapabilities::new(Arc::new(Mutex::new(HarnessObservations {
-                    entries: [(
-                        "claude".into(),
-                        crate::harness::adapter::DaemonObservation {
-                            status,
-                            identity: Some(
-                                crate::harness::runtime::RuntimeIdentity::stable_release(
-                                    "2.1.287",
-                                    "installed_probe",
-                                )
-                                .unwrap(),
-                            ),
-                            ..Default::default()
-                        },
-                    )]
-                    .into(),
-                })));
-            assert_eq!(
-                refused.capabilities(Harness::Claude),
-                PokeCapabilities::NONE
-            );
         }
     }
 }

@@ -14,10 +14,10 @@ use crate::{
     },
     ports::{
         HookPullOutlook, HostCallContext, ModChannels, NextPull, NoHookPullOutlook, NoModChannels,
-        NoPokeCapabilities, NotificationPort, PokeAttempt, PokeCapabilitySource, PokeDue, PokeMode,
-        PokePlan, PokeReceipt, PokeReservation, PriorLadder, RefusalCause, ReservedWakeAuthority,
-        WakeCandidate, WakeOutcome, WakeRecoveryCandidate, WakeRecoveryOutcome,
-        WakeRecoveryRequest, WakeReservation, WakeTarget, WakeTransport,
+        NotificationPort, PokeAttempt, PokeDue, PokeMode, PokePlan, PokeReceipt, PokeReservation,
+        PriorLadder, RefusalCause, ReservedWakeAuthority, WakeCandidate, WakeOutcome,
+        WakeRecoveryCandidate, WakeRecoveryOutcome, WakeRecoveryRequest, WakeReservation,
+        WakeTarget, WakeTransport,
     },
     protocol::{
         ids::{BindingId, SeatId, ThreadId, WakeAttemptId},
@@ -277,12 +277,6 @@ impl<'a, D: DeadlinePort + ?Sized, W: WakePort + ?Sized, N: NotificationPort + ?
     /// with a live, non-stalled channel gets no native wake or poke.
     pub fn with_mod_channels(mut self, channels: &'a dyn ModChannels) -> Self {
         self.wakes.mod_channels = channels;
-        self
-    }
-
-    /// Supplies the harness recipes' poke capability evidence.
-    pub fn with_poke_capabilities(mut self, caps: &'a dyn PokeCapabilitySource) -> Self {
-        self.wakes.caps = caps;
         self
     }
 
@@ -664,8 +658,6 @@ pub struct WakeRunner<'a, S: WakePort + ?Sized, N: NotificationPort + ?Sized> {
     store: &'a S,
     notifier: &'a N,
     state: Mutex<WakeRunnerState>,
-    /// Evidence-backed poke capabilities per harness (default: none declared).
-    caps: &'a dyn PokeCapabilitySource,
     /// Live mod delivery channels (spec D7); default: none.
     mod_channels: &'a dyn ModChannels,
     /// What a hook-pull seat's next pull would show; default: unknown for every seat.
@@ -791,7 +783,6 @@ struct PendingCompletion {
 struct PokeJob<'p> {
     plan: &'p PokePlan,
     mode: PokeMode,
-    caps: &'p dyn PokeCapabilitySource,
 }
 
 /// The in-memory admission a soft poke needs under the state lock: no pending
@@ -858,7 +849,6 @@ impl<'a, S: WakePort + ?Sized, N: NotificationPort + ?Sized> WakeRunner<'a, S, N
         Self {
             store,
             notifier,
-            caps: &NoPokeCapabilities,
             mod_channels: &NO_MOD_CHANNELS,
             hook_pull: &NO_HOOK_PULL,
             state: Mutex::new(WakeRunnerState {
@@ -1090,7 +1080,6 @@ impl<'a, S: WakePort + ?Sized, N: NotificationPort + ?Sized> WakeRunner<'a, S, N
         let job = plan.as_ref().map(|plan| PokeJob {
             plan,
             mode: PokeMode::WithWake,
-            caps: self.caps,
         });
         let attempt = self.run_attempt(&reservation, job.as_ref(), budget, committed_at);
         let transport = self.notifier.take_transport(&reservation.attempt);
@@ -1303,7 +1292,6 @@ impl<'a, S: WakePort + ?Sized, N: NotificationPort + ?Sized> WakeRunner<'a, S, N
         let job = PokeJob {
             plan: &plan,
             mode: PokeMode::PokeOnly,
-            caps: self.caps,
         };
         let attempt = self.run_attempt(&reservation, Some(&job), budget, committed_at);
         self.notifier.take_transport(&reservation.attempt);
@@ -1540,9 +1528,7 @@ impl<'a, S: WakePort + ?Sized, N: NotificationPort + ?Sized> WakeRunner<'a, S, N
                                 diagnostic: None,
                             })
                     }
-                    Some(job) => {
-                        notifier.attempt_poke(reservation, job.plan, job.mode, job.caps, &context)
-                    }
+                    Some(job) => notifier.attempt_poke(reservation, job.plan, job.mode, &context),
                 };
                 let _ = sender.send(result);
             });

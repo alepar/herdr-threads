@@ -4,6 +4,7 @@ use crate::harness::{
     registry::AgentHarnessId,
     wake::{WakeControlTarget, WakeHelperPurpose, WakeHelperWitness, WakeReplayScope},
 };
+use crate::protocol::ids::{HostBootId, HostTargetId, SeatId, WakeAttemptId};
 use serde::{Deserialize, Serialize};
 
 /// Actual host boundary result, before verification normalization. Generic errors

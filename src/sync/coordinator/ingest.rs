@@ -297,10 +297,7 @@ impl Actor {
         };
         let len = u32::try_from(wire_len).unwrap_or(u32::MAX);
         let routed = self.rx.get(&log).is_some_and(|src| src.link == link_id)
-            && self
-                .links
-                .get(&link_id)
-                .is_some_and(|l| l.mode == LinkMode::Active && !l.closing);
+            && self.links.get(&link_id).is_some_and(LinkEntry::is_active);
         if !routed {
             self.grant(link_id, len);
             let in_grace = self
@@ -509,7 +506,9 @@ impl Actor {
         let subscribers: Vec<u64> = self
             .links
             .iter()
-            .filter(|(id, l)| **id != link_id && l.subs_out.contains_key(&log))
+            .filter(|(id, l)| {
+                **id != link_id && l.active().is_some_and(|a| a.subs_out.contains_key(&log))
+            })
             .map(|(id, _)| *id)
             .collect();
         for id in subscribers {
@@ -552,8 +551,8 @@ impl Actor {
             uuid8(&log.node),
             log.incarnation
         ));
-        if let Some(entry) = self.links.get_mut(&link_id) {
-            entry
+        if let Some(active) = self.links.get_mut(&link_id).and_then(LinkEntry::active_mut) {
+            active
                 .errors
                 .insert(log, MonoInstant(now.0 + CORRUPT_PENALTY_MS));
         }
