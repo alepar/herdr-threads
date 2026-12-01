@@ -1,5 +1,13 @@
 # Changelog
 
+## v3.8.3
+
+### Fixed
+
+- Stop repeated native wakes for receipt and invitation warnings already offered to the originating seat (ht-tucf).
+- Recognize idle agy composers with right-aligned `/artifact` or `/tasks` hints, mode placeholders, or a background status box (ht-inff).
+- Clarify how to quote `send --body` or pass message text with `--file`, including how substitutions affect agy approvals (ht-q448).
+
 ## v3.8.2
 
 Patch release: `--model` for agy launches.
