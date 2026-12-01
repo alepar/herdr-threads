@@ -365,3 +365,60 @@ fn a_frozen_invitation_without_a_deadline_field_still_deserializes() {
             .contains_key("deadline_at")
     );
 }
+
+#[test]
+fn invitation_context_and_assembler_share_exact_invitation_body_framing() {
+    use crate::delivery::invitation::InvitationContext;
+    use crate::protocol::{
+        commands::InvitationConfirmation,
+        ids::{RequirementId, SeatId, ServiceAuthorId},
+        results::InboxBatchV2Item,
+        service::{RequiredMembership, RequirementState},
+    };
+    let required = RequiredMembership {
+        requirement: RequirementId::new("req-1"),
+        revision: 3,
+        invitation: InvitationId::new("inv-1"),
+        thread: ThreadId::new("t-1"),
+        seat: SeatId::new("seat-1"),
+        issuer: ServiceAuthorId::new("svc-1"),
+        state: RequirementState::Pending,
+        accepted_by: None,
+        accepted_at: None,
+    };
+    let deadline = UtcMillis(9_000);
+    let prefix = vec![
+        "/opt/ht".to_owned(),
+        "--state-dir".to_owned(),
+        "/s".to_owned(),
+    ];
+    let context = InvitationContext {
+        id: InvitationId::new("inv-1"),
+        thread: ThreadId::new("t-1"),
+        topic: "topic".into(),
+        goal: "goal".into(),
+        episode: 1,
+        topic_revision: 2,
+        command_epoch: 0,
+        confirmation: Some(InvitationConfirmation::RequireAck),
+        deadline: Some(deadline),
+        required: Some(required.clone()),
+    };
+    let mut assembler = Assembler::new(None).with_command_prefix(prefix.clone());
+    let Assembled::Invitation(assembled) = assembler
+        .push(InboxBatchV2Item::Invitation {
+            thread: ThreadId::new("t-1"),
+            topic_data: "topic".into(),
+            goal_data: Some("goal".into()),
+            topic_revision: Some(2),
+            invitation: InvitationId::new("inv-1"),
+            confirmation: Some(InvitationConfirmation::RequireAck),
+            deadline_at: Some(deadline),
+            required_service: Some(required),
+        })
+        .unwrap()
+    else {
+        panic!("expected assembled invitation");
+    };
+    assert_eq!(assembled.content.body, context.watch(&prefix, false).body);
+}

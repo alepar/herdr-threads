@@ -309,7 +309,7 @@ fn notice_block(pulled: &PulledNotice, marker_prefix: &[String]) -> FrameItem {
 
 /// Bytes a block adds to a framed text (the block and its blank-line separator).
 fn block_bytes(item: &FrameItem) -> usize {
-    frame(std::slice::from_ref(item)).len() - delivery::HEADER.len() - 2 + 2
+    delivery::invitation::block_bytes(item)
 }
 
 fn refused(reason: DeliveryRefusalReason) -> Result<CommandResult, ApiError> {

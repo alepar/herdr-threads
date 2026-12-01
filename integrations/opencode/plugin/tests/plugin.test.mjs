@@ -1318,3 +1318,11 @@ test('opencode STOP_REASONS does not treat not_claude as a terminal stop reason'
   h.watch().cb.exit(3)
   assert.equal(h.core.snapshot().stopped, false)
 })
+
+test('watch closing binding_changed makes the next turn check in again', async () => {
+  const h = await harness().boot(A)
+  await h.line(statusLine('closing', 'binding_changed', 0))
+  assert.equal(h.core.snapshot().bound.ok, false)
+  await h.turn(A)
+  assert.deepEqual(h.hookEvents(), ['SessionStart:startup', 'SessionStart:resume'])
+})

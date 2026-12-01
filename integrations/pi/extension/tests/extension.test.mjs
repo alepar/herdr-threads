@@ -471,10 +471,20 @@ test('per-item framing matches the shared delivery goldens', () => {
   const fixtures = new URL('../../../../tests/fixtures/delivery/', import.meta.url)
   for (const filename of fs.readdirSync(fixtures).filter(name => name.endsWith('.json'))) {
     const items = JSON.parse(fs.readFileSync(new URL(filename, fixtures), 'utf8'))
-    const normalized = items.map(x => ({ ...x, thread_name: x.threadName, sender_name: x.senderName, sender_label: x.senderLabel, text: x.body }))
-    const actual = '[herdr-threads] new messages:\n\n' + normalized.map(frame).join('\n\n')
+    const actual = '[herdr-threads] new messages:\n\n' + items.map(frame).join('\n\n')
     assert.equal(actual, fs.readFileSync(new URL(filename.replace('.json', '.txt'), fixtures), 'utf8'), filename)
   }
+})
+
+test('frame() reads item.body on attention items (and still accepts wire item.text)', () => {
+  assert.equal(
+    frame({ kind: 'attention', id: 'attention:4', body: 'You have pending herdr-threads items.' }),
+    '[herdr-threads] attention attention:4:\n  You have pending herdr-threads items.',
+  )
+  assert.equal(
+    frame({ kind: 'attention', id: 'attention:4', text: 'You have pending herdr-threads items.' }),
+    '[herdr-threads] attention attention:4:\n  You have pending herdr-threads items.',
+  )
 })
 
 async function assertWatchConnected(io, env, script, firstRowMs = 3000) {

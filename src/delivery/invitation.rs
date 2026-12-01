@@ -16,6 +16,75 @@ use serde::{Deserialize, Serialize};
 pub const MAX_BLOCKS: usize = 32;
 pub const MAX_TEXT_BYTES: usize = 65536;
 
+/// Command argv starting with `prefix` (or bare `herdr-threads` when empty).
+pub fn command_argv(prefix: &[String]) -> Vec<String> {
+    if prefix.is_empty() {
+        vec!["herdr-threads".into()]
+    } else {
+        prefix.to_vec()
+    }
+}
+
+/// Formatted `accept` or `accept-required` command for an invitation.
+pub fn accept_command(
+    prefix: &[String],
+    thread: &ThreadId,
+    invitation: &InvitationId,
+    required: Option<&RequiredMembership>,
+) -> String {
+    let mut argv = command_argv(prefix);
+    if let Some(required) = required {
+        argv.extend([
+            "accept-required".into(),
+            thread.as_str().into(),
+            "--invitation".into(),
+            invitation.as_str().into(),
+            "--requirement".into(),
+            required.requirement.as_str().into(),
+            "--revision".into(),
+            required.revision.to_string(),
+        ]);
+    } else {
+        argv.extend(["accept".into(), thread.as_str().into()]);
+    }
+    format_command_argv(&argv)
+}
+
+/// Formatted `thread show <thread>` inspection command.
+pub fn inspect_command(prefix: &[String], thread: &ThreadId) -> String {
+    let mut argv = command_argv(prefix);
+    argv.extend(["thread".into(), "show".into(), thread.as_str().into()]);
+    format_command_argv(&argv)
+}
+
+/// Shared invitation body framing for both V2 presentation and V1 inbox assembly.
+pub fn invitation_body(
+    topic: &str,
+    goal: Option<&str>,
+    deadline: Option<UtcMillis>,
+    prefix: &[String],
+    thread: &ThreadId,
+    invitation: &InvitationId,
+    required: Option<&RequiredMembership>,
+) -> String {
+    let mut body = topic.to_owned();
+    match goal {
+        Some(goal) => body.push_str(&format!("\ngoal: {goal}")),
+        None => body.push_str(&format!(
+            "\ngoal: omitted\nnext: {}",
+            inspect_command(prefix, thread)
+        )),
+    }
+    if let Some(deadline) = deadline {
+        body.push_str(&format!("\ndeadline: {}", deadline.0));
+    }
+    body.push_str(&format!(
+        "\nnext: {}",
+        accept_command(prefix, thread, invitation, required)
+    ));
+    body
+}
+
 #[derive(Debug, Clone)]
 pub struct InvitationContext {
     pub id: InvitationId,
@@ -42,52 +111,33 @@ impl InvitationContext {
         .to_string()
     }
     pub fn render(&self, prefix: &[String]) -> FrameItem {
-        let mut argv = if prefix.is_empty() {
-            vec!["herdr-threads".into()]
-        } else {
-            prefix.to_vec()
-        };
-        if let Some(required) = &self.required {
-            argv.extend([
-                "accept-required".into(),
-                self.thread.as_str().into(),
-                "--invitation".into(),
-                self.id.as_str().into(),
-                "--requirement".into(),
-                required.requirement.as_str().into(),
-                "--revision".into(),
-                required.revision.to_string(),
-            ]);
-        } else {
-            argv.extend(["accept".into(), self.thread.as_str().into()]);
-        }
-        let mut body = format!("{}\ngoal: {}", self.topic, self.goal);
-        if let Some(deadline) = self.deadline {
-            body.push_str(&format!("\ndeadline: {}", deadline.0));
-        }
-        body.push_str(&format!("\nnext: {}", format_command_argv(&argv)));
         FrameItem {
             kind: "invitation".into(),
             id: self.id.as_str().into(),
             thread: Some(self.thread.as_str().into()),
             thread_name: Some(self.topic.chars().take(120).collect()),
-            body,
+            body: invitation_body(
+                &self.topic,
+                Some(&self.goal),
+                self.deadline,
+                prefix,
+                &self.thread,
+                &self.id,
+                self.required.as_ref(),
+            ),
             ..FrameItem::default()
         }
     }
     pub fn partial(&self, prefix: &[String]) -> FrameItem {
-        let mut argv = if prefix.is_empty() {
-            vec!["herdr-threads".into()]
-        } else {
-            prefix.to_vec()
-        };
-        argv.extend(["thread".into(), "show".into(), self.thread.as_str().into()]);
         FrameItem {
             kind: "invitation".into(),
             id: self.id.as_str().into(),
             thread: Some(self.thread.as_str().into()),
             thread_name: Some(self.topic.chars().take(120).collect()),
-            body: format!("…truncated; next: {}", format_command_argv(&argv)),
+            body: format!(
+                "…truncated; next: {}",
+                inspect_command(prefix, &self.thread)
+            ),
             ..FrameItem::default()
         }
     }
@@ -163,6 +213,10 @@ impl FrozenInvitation {
 
 pub fn block_text(item: &FrameItem) -> String {
     frame(std::slice::from_ref(item))[HEADER.len() + 2..].to_owned()
+}
+/// Bytes a block adds to a framed text (the block and its blank-line separator).
+pub fn block_bytes(item: &FrameItem) -> usize {
+    frame(std::slice::from_ref(item)).len() - HEADER.len() - 2 + 2
 }
 pub fn join_blocks(blocks: &[String]) -> String {
     if blocks.is_empty() {

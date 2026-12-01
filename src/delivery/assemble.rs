@@ -120,52 +120,16 @@ impl Assembler {
                         Assembled::Duplicate
                     });
                 }
-                let mut argv = if self.command_prefix.is_empty() {
-                    vec!["herdr-threads".to_owned()]
-                } else {
-                    self.command_prefix.clone()
-                };
-                if let Some(required) = required_service {
-                    argv.extend([
-                        "accept-required".to_owned(),
-                        thread.as_str().to_owned(),
-                        "--invitation".to_owned(),
-                        invitation.as_str().to_owned(),
-                        "--requirement".to_owned(),
-                        required.requirement.as_str().to_owned(),
-                        "--revision".to_owned(),
-                        required.revision.to_string(),
-                    ]);
-                } else {
-                    argv.extend(["accept".to_owned(), thread.as_str().to_owned()]);
-                }
                 let goal_omitted = goal_data.is_none();
-                let mut body = topic_data.clone();
-                if let Some(goal) = goal_data {
-                    body.push_str(&format!("\ngoal: {goal}"));
-                } else {
-                    let mut inspect = if self.command_prefix.is_empty() {
-                        vec!["herdr-threads".to_owned()]
-                    } else {
-                        self.command_prefix.clone()
-                    };
-                    inspect.extend([
-                        "thread".to_owned(),
-                        "show".to_owned(),
-                        thread.as_str().to_owned(),
-                    ]);
-                    body.push_str(&format!(
-                        "\ngoal: omitted\nnext: {}",
-                        crate::protocol::output::format_command_argv(&inspect)
-                    ));
-                }
-                if let Some(deadline) = deadline_at {
-                    body.push_str(&format!("\ndeadline: {}", deadline.0));
-                }
-                body.push_str(&format!(
-                    "\nnext: {}",
-                    crate::protocol::output::format_command_argv(&argv)
-                ));
+                let mut body = super::invitation::invitation_body(
+                    &topic_data,
+                    goal_data.as_deref(),
+                    deadline_at,
+                    &self.command_prefix,
+                    &thread,
+                    &invitation,
+                    required_service.as_ref(),
+                );
                 let body_truncated = body.len() > BODY_LIMIT_BYTES;
                 let truncated = goal_omitted || body_truncated;
                 if body_truncated {
@@ -174,19 +138,9 @@ impl Assembler {
                         cut -= 1;
                     }
                     body.truncate(cut);
-                    let mut inspect = if self.command_prefix.is_empty() {
-                        vec!["herdr-threads".to_owned()]
-                    } else {
-                        self.command_prefix.clone()
-                    };
-                    inspect.extend([
-                        "thread".to_owned(),
-                        "show".to_owned(),
-                        thread.as_str().to_owned(),
-                    ]);
                     body.push_str(&format!(
                         "\n…truncated; next: {}",
-                        crate::protocol::output::format_command_argv(&inspect)
+                        super::invitation::inspect_command(&self.command_prefix, &thread)
                     ));
                 } else if !goal_omitted
                     && (self.invitation_displays.contains_key(&invitation)
