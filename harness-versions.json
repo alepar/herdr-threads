@@ -1,8 +1,8 @@
 {
   "schema_version": 2,
-  "generated_from": "harness-canary 9492848d16f0dcbd19620a005ed4f4670605f067",
-  "generated_at": "2026-11-30T19:35:05Z",
-  "latest_release": "3.8.2",
+  "generated_from": "harness-canary c2cba1446327bfce1b3a21983095abbc0cea017f",
+  "generated_at": "2026-12-02T02:52:57Z",
+  "latest_release": "3.8.3",
   "contracts": {
     "claude": "59c0d06240ed2ce9",
     "codex": "80e2f1c9b6b255fa"
@@ -279,6 +279,21 @@
       "known_broken": []
     },
     {
+      "harness": "claude",
+      "version": "2.1.334",
+      "status": "verified",
+      "evidence": "no_model",
+      "contract_id": "59c0d06240ed2ce9",
+      "source": "canary",
+      "supported_since": "3.8.3",
+      "broken_event": null,
+      "broken_field": null,
+      "last_working": null,
+      "issue_url": null,
+      "recipe": null,
+      "known_broken": []
+    },
+    {
       "harness": "codex",
       "version": "0.157.1",
       "status": "verified",
@@ -451,6 +466,21 @@
       "contract_id": "80e2f1c9b6b255fa",
       "source": "canary",
       "supported_since": "3.4.1",
+      "broken_event": null,
+      "broken_field": null,
+      "last_working": null,
+      "issue_url": null,
+      "recipe": null,
+      "known_broken": []
+    },
+    {
+      "harness": "codex",
+      "version": "0.173.0",
+      "status": "verified",
+      "evidence": "no_model",
+      "contract_id": "80e2f1c9b6b255fa",
+      "source": "canary",
+      "supported_since": "3.8.3",
       "broken_event": null,
       "broken_field": null,
       "last_working": null,
