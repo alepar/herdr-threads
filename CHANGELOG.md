@@ -1,5 +1,20 @@
 # Changelog
 
+## v4.0.0
+
+### Upgrade
+
+- **Local protocol 10.** Upgrade the CLI, daemon, and installed integrations together. Version 3.8.x clients and daemons use protocol 9 and cannot exchange local requests with protocol 10. Peer sync keeps its existing wire format (ht-l6qp).
+- **One-way node schema upgrade from 23 to 24.** The migration indexes pending prepared warnings and invalidates cached presentation proofs. A v3.8.x binary cannot open an upgraded store. Confirm the installer reports an intact schema 23 backup before proceeding with the upgrade (ht-mryt).
+
+### Fixed
+
+- **Inbox and warning delivery.** Scope warning walks to the receiving seat, follow bounded empty hook pages, and keep overdue notices and handoff alerts from stranding delivery. Warnings settle correctly after reversible retirement or a superseded invitation (ht-xe2x, ht-ul6p, ht-z6lz, ht-hart, ht-b240).
+- **Wake scheduling and channels.** Restore eligible queue-to-native fallback and same-boot cleanup retries, ignore expired refusal deadlines, and detect stalled channels with pending wake-class items. Claude and opencode serialize delivery during turn changes. agy retains pull confirmations, and Codex delivers due items at Stop (ht-2eay, ht-3flx, ht-ocai, ht-505a, ht-ngib, ht-scfv, ht-s7mv).
+- **Composer detection.** Use terminal styles to distinguish suggestions from drafts, recognize busy and approval screens in more layouts, and keep Claude's existing suggestion setting by default (ht-d5pq).
+- **Seats and sync.** Evict dead host socket attachments, isolate own-history retirement deferrals, release holds on unreachable sync branches, and settle direct-pair obligations when a remote seat retires before auto-join replicates (ht-uvv1, ht-28jx, ht-7ikn, ht-kkzk, ht-ym2e).
+- **Client and integration compatibility.** Synchronous local RPCs no longer create a Tokio runtime per call. Pi displays attention bodies, opencode checks in again after a binding change, and agy keeps its existing setup manifest format (ht-z685, ht-2n09, ht-xu5a).
+
 ## v3.8.3
 
 ### Fixed
