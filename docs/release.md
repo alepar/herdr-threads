@@ -2,6 +2,15 @@
 
 ## Current release status
 
+[v4.0.0 is published](https://github.com/alepar/herdr-threads/releases/tag/v4.0.0) from source `1cc451dae`. It moves the local CLI–daemon protocol to 10 and retires the superseded V1 inbox and delivery RPCs. The one-way node schema 23→24 migration indexes pending prepared warnings. The batch also fixes wake scheduling, composer detection, warning delivery, and sync recovery. The peer wire format is unchanged, so the release reuses the existing wire fixtures.
+
+**Qualification** on `1cc451dae`:
+
+- `scripts/release-qualify --self-test` passed formatting, harness neutrality, wire compatibility, both Clippy variants, default features, release-proof checks, the release build, the Herdr 0.9.1–0.9.5 smoke matrix, the isolated package lifecycle gate, and installer checks. Nextest passed all 10,038 runnable tests, with 67 skipped. It took 939 seconds, above the 300-second timing target. Leak checks passed.
+- The authenticated Herdr 0.9.5 wake matrix passed all 120 cases, with 60 cases each for Claude and Codex and a clean leak check.
+- [Candidate CI](https://github.com/alepar/herdr-threads/actions/runs/46820575442) and the [release workflow](https://github.com/alepar/herdr-threads/actions/runs/46827489098) passed on the tagged source.
+- The four published archives matched `SHA256SUMS` and GitHub's digests. Their 14 files, modes, licenses, targets, version, and tagged installer matched expectations. The credential scan found no matches.
+
 [v3.8.3 is published](https://github.com/alepar/herdr-threads/releases/tag/v3.8.3) from source `ff30a5585`. This patch stops repeated native wakes for receipt and invitation warnings already offered to the originating seat (ht-tucf), recognizes idle agy composers with prompt hints, mode placeholders, or a background status box (ht-inff), and clarifies how to pass literal message text to `send` (ht-q448). There is no store schema or peer wire change.
 
 **Qualification** on `036cbcb0f`:
