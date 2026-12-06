@@ -83,6 +83,8 @@ pub enum SeatSlot {
     ConfigSeat,
     /// `handoff --existing --seat`.
     HandoffExistingSeat,
+    /// `wake list|clear-quarantine --seat`.
+    WakeSeat,
 }
 
 /// The D4 decision as a value. `Lookup` never allocates (reads, operator repair, handoff
@@ -117,9 +119,11 @@ impl SeatSlot {
     /// name matching more than one seat anywhere is refused with the candidates.
     pub fn tiering(self) -> super::seat_selector::Tiering {
         match self {
-            Self::RetireSeat | Self::RebindSeat | Self::RebindReplace | Self::ConfigSeat => {
-                super::seat_selector::Tiering::Global
-            }
+            Self::RetireSeat
+            | Self::RebindSeat
+            | Self::RebindReplace
+            | Self::ConfigSeat
+            | Self::WakeSeat => super::seat_selector::Tiering::Global,
             _ => super::seat_selector::Tiering::Proximity,
         }
     }
@@ -186,6 +190,12 @@ impl SeatSlot {
                 Some(slot) => *slot = Some(seat),
                 None => return Err(invalid("command has no recipient seat selector")),
             },
+            (Self::WakeSeat, CliAction::Wire(WireCommand::WakeIntents(query))) => {
+                query.seat = Some(seat)
+            }
+            (Self::WakeSeat, CliAction::Wire(WireCommand::WakeQuarantineClear(query))) => {
+                query.seat = Some(seat)
+            }
             _ => return Err(invalid("command has no recipient seat selector")),
         }
         Ok(())
@@ -248,6 +258,12 @@ impl SeatSlot {
                 CliAction::TopologyHandoff(TopologyRequest { seat, .. }),
             ) => seat.as_deref(),
             (Self::ConfigSeat, CliAction::ConfigSeat(config)) => config.seat().map(SeatId::as_str),
+            (Self::WakeSeat, CliAction::Wire(WireCommand::WakeIntents(query))) => {
+                query.seat.as_ref().map(SeatId::as_str)
+            }
+            (Self::WakeSeat, CliAction::Wire(WireCommand::WakeQuarantineClear(query))) => {
+                query.seat.as_ref().map(SeatId::as_str)
+            }
             _ => None,
         }
     }
@@ -368,6 +384,11 @@ fn collect_seat_selectors(command: &Top) -> Vec<SeatSelectorArg> {
                         | ConfigSeatSub::Unset { seat, .. },
                 },
         } => record(SeatSlot::ConfigSeat, seat),
+        Top::Wake { command } => match command {
+            WakeSub::List { seat } | WakeSub::ClearQuarantine { seat, .. } => {
+                record(SeatSlot::WakeSeat, seat);
+            }
+        },
         _ => {}
     }
     out
@@ -1340,6 +1361,13 @@ enum Top {
     /// Show or set this seat's nudge threshold T (-1..=9, default 0): an idle seat wakes on a
     /// pending message iff its priority is at most T; a negative value wakes for every message.
     NudgeThreshold(NudgeThresholdArgs),
+    /// Inspect unresolved programmatic wake intents or clear prior-boot quarantine.
+    /// `wake clear-quarantine --yes` is an operator command (`herdr-threads human wake ...`)
+    /// that clears every eligible prior-boot quarantined row unless scoped by `--seat` or `--attempt`.
+    Wake {
+        #[command(subcommand)]
+        command: WakeSub,
+    },
     /// Per-seat settings: `config seat list` shows every key with its values, default, tier and
     /// effect; `get` reads; `set`/`unset` write an agent-tier key on your own seat. A human-tier
     /// key is written only by a person's `ht human config seat set|unset [--seat S]`.
@@ -1488,6 +1516,32 @@ struct NudgeThresholdArgs {
     /// The new threshold; omit to print the current one. Negative means -1 (wake for all).
     #[arg(allow_negative_numbers = true)]
     value: Option<String>,
+}
+
+#[derive(Subcommand)]
+enum WakeSub {
+    /// List unresolved or quarantined programmatic wake intents.
+    List {
+        /// Only intents for this seat (ID or pane selector).
+        #[arg(long, value_name = "SEAT")]
+        seat: Option<String>,
+    },
+    /// Clear eligible prior-boot quarantined wake intents (`cleanup_quarantined = 1`,
+    /// `phase != 'armed'`, prior daemon boot) from durable state without re-probing live helpers.
+    /// Dry run unless `--yes`; never clears armed or current-boot active intents.
+    /// Omitting `--seat` and `--attempt` applies `--yes` to every eligible cross-restart quarantined row.
+    ClearQuarantine {
+        /// Only quarantined intents for this seat (ID or pane selector).
+        #[arg(long, value_name = "SEAT", conflicts_with = "attempt")]
+        seat: Option<String>,
+        /// Only this exact wake attempt ID.
+        #[arg(long, value_name = "ATTEMPT", conflicts_with = "seat")]
+        attempt: Option<String>,
+        /// Apply the quarantine clear (`herdr-threads human wake clear-quarantine --yes`);
+        /// asserts no prior-boot helper is live and clears every eligible row if unscoped.
+        #[arg(long)]
+        yes: bool,
+    },
 }
 
 #[derive(Args)]
@@ -2959,12 +3013,17 @@ where
             words.join(" ")
         ))));
     }
-    // The mutating sync commands are operator commands (`human peer add`, ...).
+    // The mutating sync and wake quarantine-clear commands are operator commands (`human peer add`, ...).
     let sync_operator = matches!(
         &parsed.action,
         CliAction::Wire(WireCommand::Sync(sync)) if sync.is_mutating()
     );
+    let wake_operator = matches!(
+        &parsed.action,
+        CliAction::Wire(WireCommand::WakeQuarantineClear(clear)) if clear.apply
+    );
     let requires_human = sync_operator
+        || wake_operator
         || matches!(
             &parsed.action,
             CliAction::MeInit { .. }
@@ -4369,6 +4428,21 @@ fn parse_cli_in_registry(
                 .map(|value| NudgeThreshold::parse(&value).map_err(invalid))
                 .transpose()?,
         ),
+        Top::Wake { command } => CliAction::Wire(match command {
+            WakeSub::List { seat } => WireCommand::WakeIntents(WakeIntentsQuery {
+                seat: seat.map(|_| placeholder_seat()),
+            }),
+            WakeSub::ClearQuarantine { seat, attempt, yes } => {
+                let attempt = attempt
+                    .map(|raw| bounded(raw, "attempt").map(WakeAttemptId::new))
+                    .transpose()?;
+                WireCommand::WakeQuarantineClear(WakeQuarantineClear {
+                    seat: seat.map(|_| placeholder_seat()),
+                    attempt,
+                    apply: yes,
+                })
+            }
+        }),
         Top::Summary(args) => {
             use super::summary::SummaryCli;
             let job = |job: String, lease: String| -> Result<_, ApiError> {

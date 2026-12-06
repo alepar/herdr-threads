@@ -254,6 +254,7 @@ fn capability_constants_are_stable() {
     );
     assert_eq!(HARNESS_EVIDENCE_V2, "hook.harness_evidence_v2");
     assert_eq!(HARNESS_HEALTH_V2, "harness.health_v2");
+    assert_eq!(WAKE_QUARANTINE_CLEAR_V1, "wake.quarantine_clear_v1");
     assert_eq!(AUTOMATIC_HANDOFF_V1, "handoff.automatic_v1");
     assert_eq!(
         AUTOMATIC_HANDOFF_COMPOSED_ARGV_V1,
@@ -265,7 +266,11 @@ fn capability_constants_are_stable() {
     );
     assert_eq!(
         ADVERTISED,
-        &["hook.harness_evidence_v2", "harness.health_v2"]
+        &[
+            "hook.harness_evidence_v2",
+            "harness.health_v2",
+            "wake.quarantine_clear_v1",
+        ]
     );
 }
 
@@ -290,6 +295,7 @@ fn every_advertised_capability_has_a_handler() {
         match *name {
             HARNESS_EVIDENCE_V2 => v2_capability_is_negotiated_only_with_recorder(),
             HARNESS_HEALTH_V2 => health_v2_capability_is_negotiated_only_with_cached_provider(),
+            WAKE_QUARANTINE_CLEAR_V1 => probe_wake_quarantine_clear(),
             other => panic!("{other} is advertised but has no handler probe here"),
         }
     }
@@ -2081,7 +2087,7 @@ fn v2_capability_is_negotiated_only_with_recorder() {
         caps.capabilities,
         ADVERTISED
             .iter()
-            .filter(|name| **name != HARNESS_HEALTH_V2)
+            .filter(|name| **name != HARNESS_HEALTH_V2 && **name != WAKE_QUARANTINE_CLEAR_V1)
             .copied()
             .collect::<Vec<_>>()
     );
@@ -3033,5 +3039,105 @@ fn probe_inbox_thread_scope() {
         Command::InboxBatchV2(query(Some("t"), Some("v2:x")))
             .validate()
             .is_err()
+    );
+}
+
+/// `wake.quarantine_clear_v1` (ht-sw3a): `WakeIntents` and `WakeQuarantineClear` validate,
+/// round-trip over JSON, are advertised by `ControlService`, and dispatch through `DomainService`.
+fn probe_wake_quarantine_clear() {
+    use crate::protocol::{
+        commands::{WakeIntentsQuery, WakeQuarantineClear},
+        ids::{SeatId, WakeAttemptId},
+    };
+    let list = Command::WakeIntents(WakeIntentsQuery {
+        seat: Some(SeatId::new("seat-a")),
+    });
+    assert!(list.validate().is_ok());
+    assert_eq!(
+        serde_json::from_value::<Command>(serde_json::to_value(&list).unwrap()).unwrap(),
+        list
+    );
+    let clear = Command::WakeQuarantineClear(WakeQuarantineClear {
+        seat: None,
+        attempt: Some(WakeAttemptId::new("attempt-1")),
+        apply: true,
+    });
+    assert!(clear.validate().is_ok());
+    assert_eq!(
+        serde_json::from_value::<Command>(serde_json::to_value(&clear).unwrap()).unwrap(),
+        clear
+    );
+    assert!(
+        Command::WakeQuarantineClear(WakeQuarantineClear {
+            seat: Some(SeatId::new("seat-a")),
+            attempt: Some(WakeAttemptId::new("attempt-1")),
+            apply: false,
+        })
+        .validate()
+        .is_err()
+    );
+    let isolation = crate::test_support::isolation::TestIsolation::new("wake-quarantine-cap");
+    let context = crate::store::connection::StoreContext::new(
+        isolation.path("store.db"),
+        Arc::new(FixedClock),
+    )
+    .with_test_host();
+    let store = Arc::new(
+        crate::store::SqliteStore::new(
+            context,
+            "34750f98bd59fcfc946da45aaabe933b",
+            crate::store::StoreSettings {
+                daemon_boot: Some(Uuid::new_v4()),
+                ..Default::default()
+            },
+        )
+        .unwrap(),
+    );
+    let domain = crate::service::dispatch::DomainService::new(
+        "34750f98bd59fcfc946da45aaabe933b".into(),
+        store,
+        Arc::new(FixedClock),
+    )
+    .with_operator_owner(501)
+    .with_cooperative_owner(
+        501,
+        Arc::new(crate::service::fair_writer::FairWriter::new(32)),
+    );
+    let CommandResult::WakeIntents(listed) = domain
+        .handle(list, PeerIdentity::from_kernel(501), &budget())
+        .unwrap()
+    else {
+        panic!("expected WakeIntents result");
+    };
+    assert!(listed.rows.is_empty());
+    let CommandResult::WakeQuarantineCleared(cleared) = domain
+        .handle(clear, PeerIdentity::from_kernel(501), &budget())
+        .unwrap()
+    else {
+        panic!("expected WakeQuarantineCleared result");
+    };
+    assert!(cleared.applied);
+    assert_eq!(cleared.cleared, 0);
+
+    let instance = crate::node::NodeUuid::new_v4();
+    let boot = Uuid::new_v4();
+    let guarded = ControlService::new_guarded(
+        StopController::new(instance, boot, Cancellation::default()),
+        move |_: &CallBudget| HealthInputs::unknown(instance, boot),
+        domain,
+    );
+    let CommandResult::Capabilities(advertised) = guarded
+        .handle(
+            Command::Capabilities,
+            PeerIdentity::from_kernel(501),
+            &budget(),
+        )
+        .unwrap()
+    else {
+        panic!("expected Capabilities result");
+    };
+    assert!(
+        Capabilities::from_list(advertised.capabilities).supports(WAKE_QUARANTINE_CLEAR_V1),
+        "guarded DomainService daemon must advertise wake.quarantine_clear_v1"
     );
 }

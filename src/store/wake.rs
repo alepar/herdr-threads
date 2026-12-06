@@ -174,6 +174,28 @@ impl WakeWork {
         Ok(())
     }
 
+    /// Clear stuck reservation / `unreceived` / lazy-frontier markers left by a cross-restart
+    /// quarantined wake attempt without disturbing `DurableRetry` ladder scalars.
+    pub fn clear_quarantined_attempt(
+        tx: &Connection,
+        seat: &SeatId,
+        attempt: &WakeAttemptId,
+        current_boot: &str,
+    ) -> Result<(), ApiError> {
+        tx.execute(
+            "UPDATE wake_work \
+             SET reservation_id = CASE WHEN reservation_id=?2 OR (reservation_id IS NOT NULL AND reservation_boot!=?3) THEN NULL ELSE reservation_id END, \
+                 reservation_boot = CASE WHEN reservation_id=?2 OR (reservation_id IS NOT NULL AND reservation_boot!=?3) THEN NULL ELSE reservation_boot END, \
+                 binding_generation = CASE WHEN reservation_id=?2 OR (reservation_id IS NOT NULL AND reservation_boot!=?3) THEN NULL ELSE binding_generation END, \
+                 last_outcome = CASE WHEN last_outcome='unreceived' OR reservation_id=?2 OR (reservation_id IS NOT NULL AND reservation_boot!=?3) THEN NULL ELSE last_outcome END, \
+                 last_lazy_ordinal = CASE WHEN last_reservation_id=?2 OR last_outcome='unreceived' OR reservation_id=?2 OR (reservation_id IS NOT NULL AND reservation_boot!=?3) THEN NULL ELSE last_lazy_ordinal END \
+             WHERE seat_id=?1",
+            params![seat.as_str(), attempt.as_str(), current_boot],
+        )
+        .map_err(store_error)?;
+        Ok(())
+    }
+
     /// Re-point `binding_generation` on an unreserved row.
     pub fn set_binding_generation_if_unreserved(
         tx: &Connection,

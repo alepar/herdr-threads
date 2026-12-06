@@ -1930,6 +1930,18 @@ fn run_wire_result<C: LocalClient + ?Sized, W: Write>(
         Command::Inbox(query) | Command::InboxBatchV2(query) => query.seat.clone(),
         _ => None,
     };
+    if matches!(
+        command,
+        Command::WakeIntents(_) | Command::WakeQuarantineClear(_)
+    ) && !client.supports_capability(
+        crate::protocol::capabilities::WAKE_QUARANTINE_CLEAR_V1,
+        &budget(),
+    ) {
+        return Err(RunError::Api(ApiError::unsupported(format!(
+            "daemon does not advertise {}; upgrade the daemon first",
+            crate::protocol::capabilities::WAKE_QUARANTINE_CLEAR_V1
+        ))));
+    }
     // Service recovery deliberately accepts only the default wire output.
     // Its result has no server-generated continuations, so render the user's
     // selected text or JSON locally after the ordinary typed request returns.

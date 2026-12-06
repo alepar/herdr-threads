@@ -614,6 +614,17 @@ impl HostSessions {
         })
     }
 
+    /// Bumps every attached session's wake recovery epoch and kicks the wake lane so pending
+    /// wakes resume without waiting for an earlier refusal backoff.
+    pub fn kick_wake_recovery(&self) {
+        for session in self.all_for_reads() {
+            session.reachability().kick_wake_recovery();
+        }
+        self.deps
+            .kicks
+            .kick(crate::service::kicks::LaneSet::EMPTY.with(Lane::Wakes));
+    }
+
     pub fn attached_count(&self) -> usize {
         self.sessions.read().map_or(0, |map| map.len())
     }

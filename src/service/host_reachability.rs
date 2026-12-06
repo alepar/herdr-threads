@@ -79,11 +79,17 @@ impl HostReachability {
     /// recovery and kicks the wake lane.
     pub fn mark_up(&self) {
         if self.down.swap(false, Ordering::SeqCst) {
-            self.recoveries.fetch_add(1, Ordering::SeqCst);
-            let pacer = self.wake.lock().ok().and_then(|slot| slot.clone());
-            if let Some(pacer) = pacer {
-                pacer.kick();
-            }
+            self.kick_wake_recovery();
+        }
+    }
+
+    /// Bumps the recovery counter and kicks the wake lane so any in-memory
+    /// refusal backoff is dropped and pending wakes resume immediately.
+    pub fn kick_wake_recovery(&self) {
+        self.recoveries.fetch_add(1, Ordering::SeqCst);
+        let pacer = self.wake.lock().ok().and_then(|slot| slot.clone());
+        if let Some(pacer) = pacer {
+            pacer.kick();
         }
     }
 }

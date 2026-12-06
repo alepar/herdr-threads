@@ -2138,9 +2138,17 @@ where
                 }
                 None => (None, None),
             };
-            if let Some(recovery) = queue_recovery.clone() {
+            let queue_cleanup_pacer = queue_recovery.as_ref().map(|_| {
+                Arc::new(Pacer::new(
+                    "queue-cleanup",
+                    Arc::clone(&factory_clock),
+                    session_stop.clone(),
+                ))
+            });
+            if let (Some(recovery), Some(pacer)) =
+                (queue_recovery.clone(), queue_cleanup_pacer.clone())
+            {
                 let stop = session_stop.clone();
-                let clock = Arc::clone(&factory_clock);
                 let log = Arc::clone(&rate_limited_log);
                 // This node owner is joined by the same slot as host callbacks, so the
                 // daemon keeps its OwnerLock until every control callback has stopped.
@@ -2148,7 +2156,6 @@ where
                     std::thread::Builder::new()
                         .name("queue-cleanup".into())
                         .spawn(move || {
-                            let pacer = Pacer::new("queue-cleanup", clock, stop.clone());
                             recovery.run(&pacer, &stop, |error| {
                                 log.write_line(&format!("queue cleanup: {}", error.detail));
                             });
@@ -2777,6 +2784,10 @@ where
                 .with_delivery_pull(Arc::clone(&delivery_pull))
                 .with_turn_state(Arc::clone(&turn_state))
                 .with_bootstrap_store(bootstrap_store);
+            let domain = match queue_cleanup_pacer {
+                Some(pacer) => domain.with_queue_cleanup_pacer(pacer),
+                None => domain,
+            };
             let stop = StopController::new(instance, boot, cancellation);
             let provider = elected_health_provider(
                 instance,

@@ -326,6 +326,9 @@ where
                                         .harness_health_v2
                                         .as_ref()
                                         .is_some_and(|p| p.has_observations()))
+                                && (**name
+                                    != crate::protocol::capabilities::WAKE_QUARANTINE_CLEAR_V1
+                                    || self.guarded.is_some())
                         })
                         .copied()
                         .chain(bootstrap.then_some(

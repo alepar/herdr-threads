@@ -17,6 +17,8 @@ pub const BOOTSTRAP_GUARDED_RESOLUTION_V1: &str = "handoff.bootstrap_guarded_res
 
 pub const HARNESS_EVIDENCE_V2: &str = "hook.harness_evidence_v2";
 pub const HARNESS_HEALTH_V2: &str = "harness.health_v2";
+/// Inspect unresolved/quarantined wake intents and clear cross-restart quarantine (`wake.quarantine_clear_v1`).
+pub const WAKE_QUARANTINE_CLEAR_V1: &str = "wake.quarantine_clear_v1";
 
 /// Automatic handoff channel selection and exact canonical Ensure child attachment.
 /// Advertise only with the complete automatic handoff deciding adapters.
@@ -32,7 +34,11 @@ pub const HANDOFF_LAUNCH_DIRECTORIES_V1: &str = "handoff.launch_directories_v1";
 
 /// Static capability entries whose runtime availability `ControlService` filters per call.
 /// Guarded handoff capabilities are appended separately from `DomainService::guarded_answers()`.
-pub const ADVERTISED: &[&str] = &[HARNESS_EVIDENCE_V2, HARNESS_HEALTH_V2];
+pub const ADVERTISED: &[&str] = &[
+    HARNESS_EVIDENCE_V2,
+    HARNESS_HEALTH_V2,
+    WAKE_QUARANTINE_CLEAR_V1,
+];
 
 /// The capability set a daemon advertised to this client session.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]

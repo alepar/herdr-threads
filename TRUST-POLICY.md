@@ -172,6 +172,14 @@ is guaranteed a turn by the wake-pending rule; four accepted limits (a woken ses
 hand-resumed session with no wake until its first prompt, `serve`/`attach`, the consent-gated in-process permission
 grant). No invariant weakened, no new provenance or wire value.
 
+Amended 2026-12-06 for cross-restart wake quarantine clear (ht-sw3a): `ht human wake clear-quarantine --yes` clears
+eligible prior-boot quarantined `wake_intents` rows (`cleanup_quarantined = 1`, `phase != 'armed'`, and
+`owner_boot != current_daemon_boot` with neither row nor helper active on `current_daemon_boot`) with
+`operator:local-user:<uid>` provenance under `wake.quarantine_clear_v1` (no `PROTOCOL_VERSION` bump, no DB schema
+migration); `phase = 'armed'` and current-boot active rows are never cleared. Accepted risk: clearing a prior-boot
+`Active`/`Unknown` `Add` row relies on the operator's assertion that no prior-boot helper is still live and accepts the
+risk of a duplicate or delayed programmatic wake on that `replay_scope` if one completes late.
+
 ## Abstract
 
 herdr-threads gives coding agents in Herdr panes a durable mailbox: threads, invitations, messages that an
@@ -888,7 +896,7 @@ records there are replay machinery, never its identity.
 | `structural_shell_continuity` | seat rebinds only | The shell Herdr reports for the seat's saved target was observed to be the process the seat's fingerprint recorded (same pid and start stamp), leading its session on the recorded controlling terminal, after a new incarnation (C1 *Shell continuity*, ht-ma6i.1). No binding opens. Never on receipts. |
 | `host_session_continuity` | seat rebinds; bindings | Herdr's agent record for the seat's saved pane named the harness kind and native session of the top-level binding the seat's latest unresolve ended, after a new incarnation (C1 *Host session continuity*, ht-iygh D1). On the binding the decision opens, disconnected (`host_session_restore`) with no fingerprint and no `registered_at`: it authorizes nothing but a wake prompt (a dormant wake target, A4 *Wake*) and confers no A5 receipt authority until the session's own check-in connects it, which rewrites it to that check-in's provenance. Never on receipts. |
 | `cooperative_continuity_key` | seat rebinds only | The seat was reattached because its top-level claim presented the reserved continuity key bound to the seat (C1 *Continuity key*, ht-ma6i.2). The session need not match any binding. The reopened or enrolled binding keeps its own `cooperative_top_level` provenance. Never on receipts. |
-| `operator:local-user:<uid>` | audit of administrative decisions | The local account made a repair or recovery decision. Never on receipts. Also covers `sync clone-cleared` and the other mutating sync, peer and legacy commands (`sync resync`, `peer add`, `peer forget`, `legacy purge`). |
+| `operator:local-user:<uid>` | audit of administrative decisions | The local account made a repair or recovery decision. Never on receipts. Also covers `sync clone-cleared`, `wake clear-quarantine --yes` (eligible prior-boot quarantined `wake_intents`; operator asserts no prior-boot helper is still live), and the other mutating sync, peer and legacy commands (`sync resync`, `peer add`, `peer forget`, `legacy purge`). |
 | `replicated_from:<node_uuid>` | receipts, invitation answers (the accept and reject rows) and events applied from another node's fact (bindings never) | Applied as given from a fact authored and signed by node `<node_uuid>`; the authoring node's own provenance travels inside the fact. Never written for a locally authored fact. |
 | `local_journal` | receipts, invitation answers and events materialized from an own old incarnation's entry with no staged local attribution | A wipe or restore pull-back re-applied this node's own earlier fact; the original binding is not known here. Never on bindings. |
 | `direct_auto_join` | join observations and events of a 1:1 pair seat's auto-join only | The seat's home node joined it because its pair was created (main D7): in the creating transaction when the seat is local to the creator, else when its node applied the pair's `thread.direct` (N4). No binding acted; the derived event's `actor_seat` is the pair creator. Never on bindings or receipts; authorizes nothing (amended 2026-10-15, main v1 reconcile §2.2). |
@@ -4677,3 +4685,35 @@ leaves canonical replay available. One unaccepted page may block fresh canonical
 this is accepted bounded backpressure. Local protected storage cannot promote content ahead of the
 existing priority/deadline/stable-tie order. Pending notice wake evidence remains above the unadvanced
 frontier; threshold, idle, busy, process, host and native composer gates are unchanged.
+
+### Operator wake quarantine clearance (2026-12-06, ht-sw3a)
+
+When a cross-restart `wake_intents` row stays quarantined (`cleanup_quarantined = 1`) because its saved
+helper witness keeps returning `WakeHelperPresence::Unknown` (for example on the same kernel boot where the
+helper probe cannot prove quiescence), `QueueRecovery` stays fail-closed rather than guessing quiescence.
+`herdr-threads wake list [--seat SEAT]` inspects unresolved or quarantined rows read-only, and
+`herdr-threads wake clear-quarantine [--seat SEAT | --attempt ATTEMPT]` runs a read-only dry run; only an
+explicit operator confirmation `herdr-threads human wake clear-quarantine --yes` (admitted only when the
+local peer UID matches the elected daemon owner, refused to agent sessions, gated by capability
+`wake.quarantine_clear_v1`) executes inside one `BEGIN IMMEDIATE` transaction:
+
+- Eligibility at clear time is classified strictly from durable store state — quarantine status, phase, and
+  prior boot (`cleanup_quarantined = 1`, `phase != 'armed'`, and `owner_boot != current_daemon_boot` with
+  no current-boot activity) — never by re-probing live helpers (`probe_helper == Unknown` is neither
+  re-checked nor required at clear time). Healthy non-quarantined rows are untouched.
+- Rows with `phase = 'armed'` (an actively armed in-flight helper) or current-boot active rows
+  (`owner_boot == current_daemon_boot` or `helper.owner_boot == current_daemon_boot`) are NEVER cleared
+  and are reported as skipped (`armed` / `current_boot_active`).
+- Omitting both `--seat` and `--attempt` targets **every** eligible prior-boot quarantined row across all
+  seats.
+- **Operator assertion and accepted risk:** Unlike `QueueRecovery` (which retains active possible-effect and
+  helper-uncertain rows fail-closed), settling a prior-boot `Active`/`Unknown` `Add` row removes its
+  `UNRESOLVED` `replay_scope` fence and lets a fresh programmatic wake proceed. By passing `--yes`, the
+  operator asserts that no prior-boot helper for the targeted intent(s) is still live and accepts the risk
+  of a duplicate or delayed programmatic wake if a prior-boot `Add` helper were still running or completed
+  late.
+- Eligible prior-boot quarantined rows clear `cleanup_quarantined = 0`, increment `revision`, set
+  `updated_at`, record `cleared by operator:local-user:<uid>` in `diagnostic`, settle `logical_status =
+  'scope_ended'` when `'active'` and `phase = 'no_effect'` when `'prepared'`, clear stuck
+  `wake_work` reservation / `unreceived` / `last_lazy_ordinal` blockers on the seat without altering the
+  retry ladder, and kick the wake and queue-cleanup lanes so pending wakes resume.

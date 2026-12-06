@@ -138,6 +138,8 @@ pub struct DomainService {
     locator: super::locate::LocateCallerService,
     /// Hook turn state per top-level binding (N2-turn): in memory, so a restart reads `Unknown`.
     pub(super) turn_state: Arc<super::turn_state::TurnStateBook>,
+    /// Queue-cleanup lane pacer, kicked after operator quarantine clearance.
+    queue_cleanup_pacer: Option<Arc<crate::service::pacer::Pacer>>,
 }
 
 /// The process a turn edge's tmux hint is verified for: the harness the claim fingerprints, else
@@ -206,7 +208,13 @@ impl DomainService {
                 crate::host::process_table::HostProcessTable,
             )),
             turn_state: Default::default(),
+            queue_cleanup_pacer: None,
         }
+    }
+    /// Attach the queue-cleanup worker's pacer so operator clearance kicks it immediately.
+    pub fn with_queue_cleanup_pacer(mut self, pacer: Arc<crate::service::pacer::Pacer>) -> Self {
+        self.queue_cleanup_pacer = Some(pacer);
+        self
     }
     /// The turn state the wake lane reads (the same instance this service records into).
     pub fn turn_state(&self) -> Arc<super::turn_state::TurnStateBook> {
@@ -2484,6 +2492,60 @@ impl LocalService for DomainService {
                 admin
                     .run(sync, actor.as_ref(), budget)
                     .map(CommandResult::Sync)
+            }
+            Command::WakeIntents(query) => self
+                .store
+                .wake_intents_list(query.seat.as_ref(), budget)
+                .map(CommandResult::WakeIntents),
+            Command::WakeQuarantineClear(clear) => {
+                if !clear.apply {
+                    return self
+                        .store
+                        .clear_wake_quarantine(
+                            clear.seat.as_ref(),
+                            clear.attempt.as_ref(),
+                            false,
+                            "",
+                            budget,
+                        )
+                        .map(CommandResult::WakeQuarantineCleared);
+                }
+                let actor = self
+                    .operator_owner_uid
+                    .and_then(|uid| OperatorActor::from_peer(peer, uid))
+                    .ok_or_else(|| {
+                        error(
+                            ErrorCode::Unauthorized,
+                            "operator peer does not match elected owner",
+                        )
+                    })?;
+                let writer = self
+                    .cooperative_runtime
+                    .as_ref()
+                    .map(|(_, writer)| writer)
+                    .ok_or_else(|| {
+                        error(
+                            ErrorCode::Unsupported,
+                            "cooperative writer unavailable for wake quarantine clear",
+                        )
+                    })?;
+                let reply = {
+                    let _turn = writer.enter_foreground(budget, self.clock.as_ref())?;
+                    self.store.clear_wake_quarantine(
+                        clear.seat.as_ref(),
+                        clear.attempt.as_ref(),
+                        true,
+                        &actor.audit_label(),
+                        budget,
+                    )?
+                };
+                if let Some(hosts) = &self.hosts {
+                    hosts.kick_wake_recovery();
+                }
+                if let Some(pacer) = &self.queue_cleanup_pacer {
+                    pacer.kick();
+                }
+                Ok(CommandResult::WakeQuarantineCleared(reply))
             }
             Command::LocateCaller(request) => Ok(self.locate_caller(&request, peer, budget)),
             Command::DeliveryPullV2(pull) => self.presentation_pull(&pull, peer, budget),

@@ -517,3 +517,6 @@ pub(crate) mod native_fallback;
 pub(crate) use native_fallback::{
     claim as claim_native_fallback, degraded_at_for_seat, finish as finish_native_fallback,
 };
+
+mod quarantine;
+pub(super) use quarantine::{clear_quarantine, list};

@@ -3872,6 +3872,23 @@ impl StorePort for SqliteStore {
     ) -> Result<bool, ApiError> {
         wake_intents::recover(self, attempt, revision, prior_boot, budget)
     }
+    fn wake_intents_list(
+        &self,
+        seat: Option<&SeatId>,
+        budget: &CallBudget,
+    ) -> Result<crate::protocol::results::WakeIntentsListReply, ApiError> {
+        wake_intents::list(self, seat, budget)
+    }
+    fn clear_wake_quarantine(
+        &self,
+        seat: Option<&SeatId>,
+        attempt: Option<&WakeAttemptId>,
+        apply: bool,
+        operator: &str,
+        budget: &CallBudget,
+    ) -> Result<crate::protocol::results::WakeQuarantineClearReply, ApiError> {
+        wake_intents::clear_quarantine(self, seat, attempt, apply, operator, budget)
+    }
     fn validate_wake_reservation(
         &self,
         reservation: &WakeReservation,

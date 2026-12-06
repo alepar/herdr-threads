@@ -191,6 +191,11 @@ pub enum Command {
     /// Operator and status commands for cross-node sync (ht-5fr.8). The mutating
     /// ones are admitted only for the elected owner's peer UID.
     Sync(crate::protocol::sync_admin::SyncCommand),
+    /// Read-only list of unresolved or quarantined programmatic wake intents (`wake.quarantine_clear_v1`).
+    WakeIntents(WakeIntentsQuery),
+    /// Clear cross-restart quarantined wake intents (`wake.quarantine_clear_v1`): dry-run when
+    /// `apply == false`, operator-gated when `apply == true`.
+    WakeQuarantineClear(WakeQuarantineClear),
 }
 
 /// Longest peer request id `Command::PeerHandoffStage` names.
@@ -601,6 +606,24 @@ pub struct WakeStatusQuery {
     pub message: Option<MessageId>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub observer: Option<SeatId>,
+}
+/// Query unresolved or quarantined `wake_intents` rows, optionally filtered to one seat.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WakeIntentsQuery {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub seat: Option<SeatId>,
+}
+/// Inspect or clear cross-restart quarantined `wake_intents` rows.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WakeQuarantineClear {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub seat: Option<SeatId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attempt: Option<WakeAttemptId>,
+    #[serde(default)]
+    pub apply: bool,
 }
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -1823,6 +1846,18 @@ impl Command {
             Self::DeliveryPullV2(pull) => pull.validate(),
             Self::DeliveryPresentationConfirmV2(confirm) => confirm.validate(),
             Self::DeliveryConfirm(confirm) => confirm.validate(),
+            Self::WakeQuarantineClear(clear) if clear.seat.is_some() && clear.attempt.is_some() => {
+                Err("wake clear-quarantine takes --seat or --attempt, not both")
+            }
+            Self::WakeQuarantineClear(clear)
+                if clear.attempt.as_ref().is_some_and(|attempt| {
+                    attempt.as_str().is_empty()
+                        || attempt.as_str().len() > 128
+                        || attempt.as_str().chars().any(char::is_control)
+                }) =>
+            {
+                Err("invalid wake attempt id")
+            }
             _ => Ok(()),
         }
     }

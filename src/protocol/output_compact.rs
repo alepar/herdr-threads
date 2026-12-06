@@ -320,6 +320,8 @@ pub(super) fn render(result: &CommandResult, spec: &OutputSpec) -> Option<String
             joined.seat.as_str()
         )),
         CommandResult::Sync(reply) => sync_reply(reply, spec, &mut out),
+        CommandResult::WakeIntents(reply) => wake_intents(reply, &mut out),
+        CommandResult::WakeQuarantineCleared(reply) => wake_quarantine_clear(reply, spec, &mut out),
         _ => return None,
     }
     Some(out)
@@ -1522,6 +1524,105 @@ fn peer_prune(
         ];
         if reply.older_than_ms != crate::protocol::sync_admin::DEFAULT_PRUNE_OLDER_THAN_MS {
             argv.extend(["--older-than-days", &days]);
+        }
+        out.push_str("next: ");
+        out.push_str(&format_command_argv(&detail_argv(spec, &argv)));
+        out.push('\n');
+    }
+}
+
+/// `wake list`: `wake_intents`, then one line per unresolved or quarantined row.
+fn wake_intents(reply: &crate::protocol::results::WakeIntentsListReply, out: &mut String) {
+    use std::fmt::Write as _;
+    out.push_str("wake_intents\n");
+    if reply.rows.is_empty() {
+        out.push_str("empty\n");
+        return;
+    }
+    for row in &reply.rows {
+        let _ = write!(
+            out,
+            "intent {} seat={} adapter={} phase={} status={} quarantined={} boot={}({}) helper={}",
+            token(row.attempt.as_str()),
+            token(row.seat.as_str()),
+            token(&row.adapter),
+            token(&row.phase),
+            token(&row.logical_status),
+            u8::from(row.cleanup_quarantined),
+            token(&row.owner_boot),
+            if row.current_boot { "current" } else { "prior" },
+            row.helper_purpose
+                .as_deref()
+                .map_or_else(|| "-".to_owned(), token),
+        );
+        if !row.diagnostic.is_empty() {
+            let _ = write!(out, ": {}", one_line(&row.diagnostic));
+        }
+        out.push('\n');
+    }
+    if reply.omitted > 0 {
+        let _ = writeln!(out, "rows_omitted {}", reply.omitted);
+    }
+}
+
+/// `wake clear-quarantine`: `wake_quarantine_clear dry_run|applied`, one line per quarantined row,
+/// `cleared N skipped M`, and on a dry run with clearable rows a `next:` `--yes` command.
+fn wake_quarantine_clear(
+    reply: &crate::protocol::results::WakeQuarantineClearReply,
+    spec: &OutputSpec,
+    out: &mut String,
+) {
+    use std::fmt::Write as _;
+    let _ = writeln!(
+        out,
+        "wake_quarantine_clear {}",
+        if reply.applied { "applied" } else { "dry_run" }
+    );
+    if reply.rows.is_empty() {
+        out.push_str("empty\n");
+    }
+    for row in &reply.rows {
+        let _ = write!(
+            out,
+            "intent {} {} seat={} adapter={} phase={} status={} boot={}({}) helper={}",
+            token(row.attempt.as_str()),
+            token(&row.verdict),
+            token(row.seat.as_str()),
+            token(&row.adapter),
+            token(&row.phase),
+            token(&row.logical_status),
+            token(&row.owner_boot),
+            if row.current_boot { "current" } else { "prior" },
+            row.helper_purpose
+                .as_deref()
+                .map_or_else(|| "-".to_owned(), token),
+        );
+        let note = row
+            .reason
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .or_else(|| (!row.diagnostic.is_empty()).then_some(row.diagnostic.as_str()));
+        if let Some(note) = note {
+            let _ = write!(out, ": {}", one_line(note));
+        }
+        out.push('\n');
+    }
+    if reply.omitted > 0 {
+        let _ = writeln!(out, "rows_omitted {}", reply.omitted);
+    }
+    let _ = writeln!(out, "cleared {} skipped {}", reply.cleared, reply.skipped);
+    if !reply.applied && reply.seat.is_none() && reply.attempt.is_none() {
+        out.push_str(
+            "scope: all_seats (unscoped --yes applies to every eligible cross-restart quarantined row)\n",
+        );
+    }
+    if !reply.applied && reply.cleared > 0 {
+        let mut argv = vec!["human", "wake", "clear-quarantine", "--yes"];
+        if let Some(seat) = &reply.seat {
+            argv.extend(["--seat", seat.as_str()]);
+        }
+        if let Some(attempt) = &reply.attempt {
+            argv.extend(["--attempt", attempt.as_str()]);
         }
         out.push_str("next: ");
         out.push_str(&format_command_argv(&detail_argv(spec, &argv)));

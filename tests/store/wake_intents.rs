@@ -1739,3 +1739,357 @@ fn canonical_absence_preserves_top_level_legacy_memory_edges_without_queue_quali
         );
     }
 }
+
+#[test]
+fn clear_quarantine_skips_armed_and_current_boot_and_clears_cross_restart_unknown() {
+    use herdr_threads::{
+        harness::{adapter::TurnEdge, wake::WakeHelperWitness},
+        ports::{
+            LocalService, WakeIntentLogical, WakeIntentOutcome, WakeIntentPhase, WakeIntentResult,
+        },
+        protocol::{
+            commands::{Command, WakeIntentsQuery, WakeQuarantineClear},
+            ids::{SeatId, WakeAttemptId},
+            results::{CommandResult, ErrorCode},
+        },
+        service::{dispatch::DomainService, fair_writer::FairWriter},
+    };
+    let (store, path, r, p) = fixture();
+    // Prepare and arm a cross-restart quarantined Unknown intent for seat 's'.
+    let row = prepare(&store, &r, &p);
+    let ticket =
+        StorePort::arm_wake_intent(&store, &r, row.revision, uuid::Uuid::new_v4(), &budget())
+            .unwrap()
+            .unwrap();
+    assert!(
+        StorePort::record_wake_intent_result(
+            &store,
+            &ticket,
+            &WakeIntentResult {
+                outcome: WakeIntentOutcome::Unknown,
+                cleanup_confirmed: false,
+                diagnostic: "unknown helper".into(),
+            },
+            &budget()
+        )
+        .unwrap()
+    );
+    // Record stuck wake_work state (unreceived + last_lazy_ordinal + active prior reservation).
+    {
+        let db = store.context().open_writer().unwrap();
+        db.execute(
+            "INSERT INTO wake_work(seat_id,reason_bits,reservation_id,reservation_boot,binding_generation,last_reservation_id,last_reservation_boot,last_outcome,last_lazy_ordinal,retry_step,minimum_delay_ms,effective_delay_ms) \
+             VALUES ('s',1,?1,?2,1,?1,?2,'unreceived',9,1,30000,60000) \
+             ON CONFLICT(seat_id) DO UPDATE SET reservation_id=excluded.reservation_id,reservation_boot=excluded.reservation_boot,binding_generation=excluded.binding_generation,last_reservation_id=excluded.last_reservation_id,last_reservation_boot=excluded.last_reservation_boot,last_outcome='unreceived',last_lazy_ordinal=9,retry_step=1,minimum_delay_ms=30000,effective_delay_ms=60000",
+            rusqlite::params![r.attempt.as_str(), r.daemon_boot.to_string()],
+        )
+        .unwrap();
+    }
+    drop(store);
+
+    // Restart with a new daemon boot.
+    let new_boot = uuid::Uuid::new_v4();
+    let store = Arc::new(open(path, new_boot));
+    // Insert a second quarantined Armed row (cross-restart) and a current-boot active Prepared row
+    // on distinct seats/scopes to verify guardrails.
+    {
+        let db = store.context().open_writer().unwrap();
+        db.execute_batch(
+            "INSERT INTO seats(id,instance_id,state,role,target_id,generation,target_generation,created_at,home_node,is_local,host_id) \
+             VALUES ('s-armed','34750f98bd59fcfc946da45aaabe933b','resolved','native','pane-a',1,1,0,(SELECT id FROM local_node),1,(SELECT min(host_id) FROM herdr_hosts));
+             INSERT INTO seats(id,instance_id,state,role,target_id,generation,target_generation,created_at,home_node,is_local,host_id) \
+             VALUES ('s-cur','34750f98bd59fcfc946da45aaabe933b','resolved','native','pane-c',1,1,0,(SELECT id FROM local_node),1,(SELECT min(host_id) FROM herdr_hosts));",
+        )
+        .unwrap();
+        for (attempt, seat, scope, phase, owner_boot) in [
+            (
+                "attempt-armed",
+                "s-armed",
+                "session:00000000-0000-0000-0000-000000000002",
+                "armed",
+                r.daemon_boot.to_string(),
+            ),
+            (
+                "attempt-cur",
+                "s-cur",
+                "session:00000000-0000-0000-0000-000000000003",
+                "prepared",
+                new_boot.to_string(),
+            ),
+        ] {
+            let arm_nonce = if phase == "armed" {
+                Some("00000000-0000-0000-0000-0000000000aa")
+            } else {
+                None
+            };
+            db.execute(
+                "INSERT INTO wake_intents(instance_id,attempt,adapter,replay_scope,origin_seat,origin_host,origin_host_boot,origin_host_epoch,origin_target,origin_target_generation,target_json,descriptor,correlation,phase,revision,owner_boot,arm_nonce,created_at,updated_at,cleanup_quarantined,diagnostic) \
+                 SELECT instance_id,?1,adapter,?2,?3,origin_host,origin_host_boot,origin_host_epoch,origin_target,origin_target_generation,target_json,descriptor,correlation,?4,1,?5,?6,created_at,updated_at,1,'stuck' FROM wake_intents WHERE attempt=?7",
+                rusqlite::params![attempt, scope, seat, phase, owner_boot, arm_nonce, r.attempt.as_str()],
+            )
+            .unwrap();
+        }
+    }
+
+    let service = DomainService::new(INSTANCE.into(), store.clone(), Arc::new(IntentClock))
+        .with_operator_owner(501)
+        .with_cooperative_owner(501, Arc::new(FairWriter::new(32)));
+    let owner_peer = herdr_threads::test_support::peer_identity(501);
+    let wrong_peer = herdr_threads::test_support::peer_identity(502);
+
+    // `wake list` shows all 3 unresolved/quarantined rows with current_boot flag.
+    let CommandResult::WakeIntents(listed) = service
+        .handle(
+            Command::WakeIntents(WakeIntentsQuery { seat: None }),
+            wrong_peer,
+            &budget(),
+        )
+        .unwrap()
+    else {
+        panic!("expected WakeIntents");
+    };
+    assert_eq!(listed.rows.len(), 3);
+    assert!(
+        listed
+            .rows
+            .iter()
+            .any(|x| x.attempt == r.attempt && !x.current_boot && x.cleanup_quarantined)
+    );
+    assert!(
+        listed
+            .rows
+            .iter()
+            .any(|x| x.attempt.as_str() == "attempt-cur" && x.current_boot)
+    );
+
+    // Seat filter on `wake list`.
+    let CommandResult::WakeIntents(filtered) = service
+        .handle(
+            Command::WakeIntents(WakeIntentsQuery {
+                seat: Some(SeatId::new("s")),
+            }),
+            wrong_peer,
+            &budget(),
+        )
+        .unwrap()
+    else {
+        panic!("expected filtered WakeIntents");
+    };
+    assert_eq!(filtered.rows.len(), 1);
+    assert_eq!(filtered.rows[0].attempt, r.attempt);
+
+    // Dry-run works for any caller and mutates nothing.
+    let CommandResult::WakeQuarantineCleared(dry) = service
+        .handle(
+            Command::WakeQuarantineClear(WakeQuarantineClear {
+                seat: None,
+                attempt: None,
+                apply: false,
+            }),
+            wrong_peer,
+            &budget(),
+        )
+        .unwrap()
+    else {
+        panic!("expected dry-run WakeQuarantineCleared");
+    };
+    assert!(!dry.applied);
+    assert_eq!(dry.cleared, 1);
+    assert_eq!(dry.skipped, 2);
+    assert!(
+        dry.rows
+            .iter()
+            .any(|row| row.attempt == r.attempt && row.verdict == "clear")
+    );
+    assert!(
+        dry.rows
+            .iter()
+            .any(|row| row.attempt.as_str() == "attempt-armed"
+                && row.verdict == "skip"
+                && row.reason.as_deref() == Some("armed"))
+    );
+    assert!(
+        dry.rows
+            .iter()
+            .any(|row| row.attempt.as_str() == "attempt-cur"
+                && row.verdict == "skip"
+                && row.reason.as_deref() == Some("current_boot_active"))
+    );
+    assert!(
+        StorePort::wake_intent(store.as_ref(), &r.attempt, &budget())
+            .unwrap()
+            .unwrap()
+            .cleanup_quarantined
+    );
+
+    // Non-owner UID cannot apply `--yes`.
+    let err = service
+        .handle(
+            Command::WakeQuarantineClear(WakeQuarantineClear {
+                seat: None,
+                attempt: None,
+                apply: true,
+            }),
+            wrong_peer,
+            &budget(),
+        )
+        .unwrap_err();
+    assert_eq!(err.code, ErrorCode::Unauthorized);
+
+    // Attempt filter targeting `attempt-armed` refuses/skips clearing it.
+    let CommandResult::WakeQuarantineCleared(armed_only) = service
+        .handle(
+            Command::WakeQuarantineClear(WakeQuarantineClear {
+                seat: None,
+                attempt: Some(WakeAttemptId::new("attempt-armed")),
+                apply: true,
+            }),
+            owner_peer,
+            &budget(),
+        )
+        .unwrap()
+    else {
+        panic!("expected WakeQuarantineCleared");
+    };
+    assert!(armed_only.applied);
+    assert_eq!(armed_only.cleared, 0);
+    assert_eq!(armed_only.skipped, 1);
+    assert_eq!(armed_only.rows[0].reason.as_deref(), Some("armed"));
+    assert!(
+        StorePort::wake_intent(
+            store.as_ref(),
+            &WakeAttemptId::new("attempt-armed"),
+            &budget()
+        )
+        .unwrap()
+        .unwrap()
+        .cleanup_quarantined
+    );
+
+    // Seat filter `--seat s --yes` clears only the cross-restart quarantined row on 's'.
+    let CommandResult::WakeQuarantineCleared(applied) = service
+        .handle(
+            Command::WakeQuarantineClear(WakeQuarantineClear {
+                seat: Some(SeatId::new("s")),
+                attempt: None,
+                apply: true,
+            }),
+            owner_peer,
+            &budget(),
+        )
+        .unwrap()
+    else {
+        panic!("expected applied WakeQuarantineCleared");
+    };
+    assert!(applied.applied);
+    assert_eq!(applied.cleared, 1);
+    assert_eq!(applied.skipped, 0);
+    assert_eq!(applied.rows[0].verdict, "cleared");
+    assert!(
+        applied.rows[0]
+            .diagnostic
+            .starts_with("cleared by operator:local-user:")
+    );
+
+    // Verify cleared intent state and unblock of replay_scope + wake_work reset.
+    let after = StorePort::wake_intent(store.as_ref(), &r.attempt, &budget())
+        .unwrap()
+        .unwrap();
+    assert!(!after.cleanup_quarantined);
+    assert_eq!(after.logical, WakeIntentLogical::ScopeEnded);
+    assert!(
+        after
+            .diagnostic
+            .starts_with("cleared by operator:local-user:")
+    );
+    assert_eq!(after.revision, row.revision + 3);
+    let blockers = StorePort::wake_intent_blockers(
+        store.as_ref(),
+        &r.seat,
+        p.adapter,
+        &p.replay_scope,
+        &budget(),
+    )
+    .unwrap();
+    assert!(!blockers.programmatic && !blockers.native, "{blockers:?}");
+
+    // `wake_work` stuck reservation, unreceived outcome, and last_lazy_ordinal are cleared.
+    {
+        let db = store.context().open_writer().unwrap();
+        let (res_id, outcome, lazy, step): (Option<String>, Option<String>, Option<i64>, i64) = db
+            .query_row(
+                "SELECT reservation_id,last_outcome,last_lazy_ordinal,retry_step FROM wake_work WHERE seat_id='s'",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+            )
+            .unwrap();
+        assert_eq!(res_id, None);
+        assert_eq!(outcome, None);
+        assert_eq!(lazy, None);
+        assert_eq!(step, 1, "DurableRetry ladder scalars stay intact");
+    }
+
+    // Armed and current-boot active rows remain untouched.
+    assert_eq!(
+        StorePort::wake_intent(
+            store.as_ref(),
+            &WakeAttemptId::new("attempt-armed"),
+            &budget()
+        )
+        .unwrap()
+        .unwrap()
+        .phase,
+        WakeIntentPhase::Armed
+    );
+    assert!(
+        StorePort::wake_intent(
+            store.as_ref(),
+            &WakeAttemptId::new("attempt-cur"),
+            &budget()
+        )
+        .unwrap()
+        .unwrap()
+        .cleanup_quarantined
+    );
+
+    // Subsequent programmatic wake for the same seat and `replay_scope` can now reserve and prepare!
+    let candidate = StorePort::wake_candidates(
+        store.as_ref(),
+        herdr_threads::test_support::test_host_id(),
+        PageRequest::default(),
+        &budget(),
+    )
+    .unwrap()
+    .items
+    .into_iter()
+    .find(|c| c.seat == r.seat)
+    .expect("candidate for seat s");
+    let next_res = StorePort::reserve_wake(
+        store.as_ref(),
+        herdr_threads::test_support::test_host_id(),
+        &candidate,
+        &budget(),
+    )
+    .unwrap()
+    .expect("fresh reservation after quarantine clear");
+    let mut next_prep = p.clone();
+    next_prep.correlation = "second-correlation".into();
+    let prepared =
+        StorePort::prepare_wake_intent(store.as_ref(), &next_res, &next_prep, &budget()).unwrap();
+    assert!(
+        matches!(
+            prepared,
+            herdr_threads::ports::PrepareWakeIntent::Prepared(_)
+        ),
+        "expected fresh Prepared intent on cleared replay_scope, got {prepared:?}"
+    );
+    // Keep unused import happy if needed.
+    let _ = (
+        TurnEdge::Idle,
+        WakeHelperWitness {
+            process: p.target.scope.process,
+            kernel_boot: p.target.scope.kernel_boot,
+            pgid: p.target.scope.process.pid,
+        },
+    );
+}

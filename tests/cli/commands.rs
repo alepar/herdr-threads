@@ -4784,6 +4784,12 @@ fn every_seat_valued_clap_argument_is_a_recorded_slot() {
             "seat",
             &["human", "config", "seat", "unset", "--seat", "zz9", "programmatic_wake"],
         ),
+        (
+            "wake clear-quarantine",
+            "seat",
+            &["wake", "clear-quarantine", "--seat", "zz9"],
+        ),
+        ("wake list", "seat", &["wake", "list", "--seat", "zz9"]),
     ];
     fn walk(cmd: &clap::Command, path: &str, found: &mut Vec<(String, String)>) {
         for arg in cmd.get_arguments() {
@@ -5381,4 +5387,253 @@ fn human_tier_needs_human_as_argv_one() {
     // An agent-tier key through `--human` stays the agent tier.
     let parsed = parse_argv(["herdr-threads", "--human", "config", "seat", "set", "nudge_threshold", "2"]).unwrap();
     assert_eq!(parsed.actor, crate::cli::actor_route::InvocationActor::Agent);
+}
+
+#[test]
+fn wake_list_and_clear_quarantine_parse_and_gate_yes_to_human() {
+    use crate::cli::actor_route::InvocationActor::{Agent, Human};
+    // `wake list` and dry-run `wake clear-quarantine` are read-only and allowed for agents.
+    let list = parse_argv(["herdr-threads", "wake", "list"]).unwrap();
+    assert_eq!(list.actor, Agent);
+    assert!(matches!(
+        list.action,
+        CliAction::Wire(WireCommand::WakeIntents(WakeIntentsQuery { seat: None }))
+    ));
+
+    let list_seat = parse_argv(["herdr-threads", "wake", "list", "--seat", "seat-a"]).unwrap();
+    assert!(matches!(
+        list_seat.action,
+        CliAction::Wire(WireCommand::WakeIntents(WakeIntentsQuery { seat: Some(_) }))
+    ));
+    assert_eq!(list_seat.seat_selectors.len(), 1);
+    assert_eq!(list_seat.seat_selectors[0].slot, SeatSlot::WakeSeat);
+
+    let dry = parse_argv([
+        "herdr-threads",
+        "wake",
+        "clear-quarantine",
+        "--attempt",
+        "att-1",
+    ])
+    .unwrap();
+    assert_eq!(dry.actor, Agent);
+    assert!(matches!(
+        dry.action,
+        CliAction::Wire(WireCommand::WakeQuarantineClear(WakeQuarantineClear {
+            seat: None,
+            attempt: Some(ref a),
+            apply: false,
+        })) if a.as_str() == "att-1"
+    ));
+
+    // `--seat` and `--attempt` conflict.
+    assert!(
+        parse_argv([
+            "herdr-threads",
+            "wake",
+            "clear-quarantine",
+            "--seat",
+            "seat-a",
+            "--attempt",
+            "att-1",
+        ])
+        .is_err()
+    );
+
+    // Mutating `--yes` is refused to agents cleanly.
+    let refused = parse_argv(["herdr-threads", "wake", "clear-quarantine", "--yes"]).unwrap_err();
+    assert!(
+        refused.detail.contains("human"),
+        "expected human namespace guidance, got: {}",
+        refused.detail
+    );
+
+    // `human wake clear-quarantine --yes` is admitted for `InvocationActor::Human`.
+    let human_yes = parse_argv([
+        "herdr-threads",
+        "human",
+        "wake",
+        "clear-quarantine",
+        "--seat",
+        "seat-a",
+        "--yes",
+    ])
+    .unwrap();
+    assert_eq!(human_yes.actor, Human);
+    assert!(matches!(
+        human_yes.action,
+        CliAction::Wire(WireCommand::WakeQuarantineClear(WakeQuarantineClear {
+            seat: Some(_),
+            attempt: None,
+            apply: true,
+        }))
+    ));
+}
+
+#[test]
+fn wake_commands_require_wake_quarantine_clear_v1_capability() {
+    use crate::protocol::{
+        output::{ContinuationContext, OutputFormat, OutputSpec},
+        results::{WakeIntentEntry, WakeIntentsListReply, WakeQuarantineClearReply, WakeQuarantineClearRow},
+        time::{CallBudget, MonoInstant},
+    };
+    use crate::test_support::counting_client::{CountingLocalClient, DaemonVintage};
+
+    let budget = || CallBudget {
+        deadline: MonoInstant(u64::MAX),
+        cancellation: Default::default(),
+    };
+    let text_spec = OutputSpec {
+        format: OutputFormat::Text,
+        context: ContinuationContext::default(),
+    };
+    let json_spec = OutputSpec {
+        format: OutputFormat::Json,
+        context: ContinuationContext::default(),
+    };
+
+    // Daemon without WAKE_QUARANTINE_CLEAR_V1 is refused before sending the RPC.
+    let older = CountingLocalClient::scripted(
+        |cmd| panic!("older daemon must not receive {cmd:?}"),
+        DaemonVintage::Older,
+    );
+    for cmd in [
+        WireCommand::WakeIntents(WakeIntentsQuery { seat: None }),
+        WireCommand::WakeQuarantineClear(WakeQuarantineClear {
+            seat: None,
+            attempt: None,
+            apply: false,
+        }),
+    ] {
+        let mut out = Vec::new();
+        let err = crate::cli::run_wire(cmd, &text_spec, &older, &budget, &mut out).unwrap_err();
+        assert!(
+            matches!(
+                err,
+                crate::cli::RunError::Api(ref api)
+                    if api.code == crate::protocol::results::ErrorCode::Unsupported
+            ),
+            "expected Unsupported error, got {err:?}"
+        );
+    }
+
+    // Current daemon advertising WAKE_QUARANTINE_CLEAR_V1 succeeds and renders compact text + JSON.
+    let current = CountingLocalClient::scripted(
+        |cmd| match cmd {
+            WireCommand::WakeIntents(_) => Ok(CommandResult::WakeIntents(WakeIntentsListReply {
+                current_daemon_boot: Some("boot-cur".into()),
+                rows: vec![WakeIntentEntry {
+                    attempt: WakeAttemptId::new("att-1"),
+                    seat: SeatId::new("seat-a"),
+                    adapter: "codex".into(),
+                    phase: "unknown".into(),
+                    logical_status: "active".into(),
+                    cleanup_quarantined: true,
+                    owner_boot: "boot-old".into(),
+                    current_boot: false,
+                    helper_purpose: Some("add".into()),
+                    diagnostic: "probe unknown".into(),
+                }],
+                omitted: 0,
+            })),
+            WireCommand::WakeQuarantineClear(q) => Ok(CommandResult::WakeQuarantineCleared(
+                WakeQuarantineClearReply {
+                    applied: q.apply,
+                    cleared: 1,
+                    skipped: 0,
+                    omitted: 0,
+                    seat: q.seat.clone(),
+                    attempt: q.attempt.clone(),
+                    rows: vec![WakeQuarantineClearRow {
+                        attempt: WakeAttemptId::new("att-1"),
+                        seat: SeatId::new("seat-a"),
+                        adapter: "codex".into(),
+                        phase: "unknown".into(),
+                        logical_status: "active".into(),
+                        owner_boot: "boot-old".into(),
+                        current_boot: false,
+                        helper_purpose: Some("add".into()),
+                        verdict: if q.apply { "cleared" } else { "clear" }.into(),
+                        reason: None,
+                        diagnostic: "probe unknown".into(),
+                    }],
+                },
+            )),
+            other => panic!("unexpected command: {other:?}"),
+        },
+        DaemonVintage::Current,
+    );
+
+    let mut out = Vec::new();
+    crate::cli::run_wire(
+        WireCommand::WakeIntents(WakeIntentsQuery { seat: None }),
+        &text_spec,
+        &current,
+        &budget,
+        &mut out,
+    )
+    .unwrap();
+    let text = String::from_utf8(out).unwrap();
+    assert!(text.starts_with("wake_intents\n"), "{text}");
+    assert!(text.contains("intent att-1 seat=seat-a adapter=codex phase=unknown status=active quarantined=1 boot=boot-old(prior) helper=add: probe unknown"), "{text}");
+
+    let mut dry_out = Vec::new();
+    crate::cli::run_wire(
+        WireCommand::WakeQuarantineClear(WakeQuarantineClear {
+            seat: Some(SeatId::new("seat-a")),
+            attempt: None,
+            apply: false,
+        }),
+        &text_spec,
+        &current,
+        &budget,
+        &mut dry_out,
+    )
+    .unwrap();
+    let dry_text = String::from_utf8(dry_out).unwrap();
+    assert!(dry_text.contains("wake_quarantine_clear dry_run\n"), "{dry_text}");
+    assert!(dry_text.contains("cleared 1 skipped 0\n"), "{dry_text}");
+    assert!(
+        !dry_text.contains("scope: all_seats"),
+        "scoped dry run must not print unscoped warning: {dry_text}"
+    );
+    assert!(dry_text.contains("next: herdr-threads human wake clear-quarantine --yes --seat seat-a\n"), "{dry_text}");
+
+    let mut unscoped_dry_out = Vec::new();
+    crate::cli::run_wire(
+        WireCommand::WakeQuarantineClear(WakeQuarantineClear {
+            seat: None,
+            attempt: None,
+            apply: false,
+        }),
+        &text_spec,
+        &current,
+        &budget,
+        &mut unscoped_dry_out,
+    )
+    .unwrap();
+    let unscoped_dry_text = String::from_utf8(unscoped_dry_out).unwrap();
+    assert!(
+        unscoped_dry_text.contains(
+            "scope: all_seats (unscoped --yes applies to every eligible cross-restart quarantined row)\n"
+        ),
+        "{unscoped_dry_text}"
+    );
+    assert!(
+        unscoped_dry_text.contains("next: herdr-threads human wake clear-quarantine --yes\n"),
+        "{unscoped_dry_text}"
+    );
+
+    let mut json_out = Vec::new();
+    crate::cli::run_wire(
+        WireCommand::WakeIntents(WakeIntentsQuery { seat: None }),
+        &json_spec,
+        &current,
+        &budget,
+        &mut json_out,
+    )
+    .unwrap();
+    let json: serde_json::Value = serde_json::from_slice(&json_out).unwrap();
+    assert_eq!(json["result"]["kind"], "wake_intents");
+    assert_eq!(json["result"]["data"]["rows"][0]["attempt"], "att-1");
 }

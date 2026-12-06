@@ -1447,6 +1447,29 @@ pub trait StorePort: ModStoreReads + Send + Sync {
             "wake intent ledger unavailable",
         ))
     }
+    fn wake_intents_list(
+        &self,
+        _seat: Option<&SeatId>,
+        _budget: &CallBudget,
+    ) -> Result<crate::protocol::results::WakeIntentsListReply, ApiError> {
+        Err(ApiError::new(
+            ErrorCode::Unsupported,
+            "wake intent inspection unavailable",
+        ))
+    }
+    fn clear_wake_quarantine(
+        &self,
+        _seat: Option<&SeatId>,
+        _attempt: Option<&WakeAttemptId>,
+        _apply: bool,
+        _operator: &str,
+        _budget: &CallBudget,
+    ) -> Result<crate::protocol::results::WakeQuarantineClearReply, ApiError> {
+        Err(ApiError::new(
+            ErrorCode::Unsupported,
+            "wake quarantine clear unavailable",
+        ))
+    }
     /// Final short store fence after a fresh host read and before prompt I/O.
     /// Rechecks live attempt/daemon boot, seat/target/binding identity, and
     /// effective actionable work. No SQL writer is held during prompt I/O.

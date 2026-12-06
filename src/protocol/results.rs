@@ -161,6 +161,10 @@ pub enum CommandResult {
     LinkedBootstrapCompleted(Box<crate::protocol::handoff::CompletedBootstrapResult>),
     HandoffDelivery(crate::protocol::handoff::DeliveryResult),
     Sync(crate::protocol::sync_admin::SyncReply),
+    /// Read-only list of unresolved or quarantined `wake_intents` rows (`wake.quarantine_clear_v1`).
+    WakeIntents(WakeIntentsListReply),
+    /// Dry-run or applied quarantine clear over `wake_intents` (`wake.quarantine_clear_v1`).
+    WakeQuarantineCleared(WakeQuarantineClearReply),
 }
 
 /// Canonical selection at Ensure time; replay never reinterprets the episode.
@@ -1948,6 +1952,61 @@ pub struct SeatWakeStatus {
     /// like `host`: never on the wire.
     #[serde(default, skip)]
     pub target: Option<HostTargetId>,
+}
+/// One unresolved or quarantined `wake_intents` row returned by `wake list`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WakeIntentEntry {
+    pub attempt: WakeAttemptId,
+    pub seat: SeatId,
+    pub adapter: String,
+    pub phase: String,
+    pub logical_status: String,
+    pub cleanup_quarantined: bool,
+    pub owner_boot: String,
+    pub current_boot: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub helper_purpose: Option<String>,
+    pub diagnostic: String,
+}
+/// Answer to `Command::WakeIntents`.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct WakeIntentsListReply {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub current_daemon_boot: Option<String>,
+    pub rows: Vec<WakeIntentEntry>,
+    #[serde(default)]
+    pub omitted: u64,
+}
+/// One quarantined row evaluated by `wake clear-quarantine`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WakeQuarantineClearRow {
+    pub attempt: WakeAttemptId,
+    pub seat: SeatId,
+    pub adapter: String,
+    pub phase: String,
+    pub logical_status: String,
+    pub owner_boot: String,
+    pub current_boot: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub helper_purpose: Option<String>,
+    pub verdict: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    pub diagnostic: String,
+}
+/// Answer to `Command::WakeQuarantineClear`.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct WakeQuarantineClearReply {
+    pub applied: bool,
+    pub cleared: u64,
+    pub skipped: u64,
+    #[serde(default)]
+    pub omitted: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub seat: Option<SeatId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attempt: Option<WakeAttemptId>,
+    pub rows: Vec<WakeQuarantineClearRow>,
 }
 /// Canonical seat mapping. A local seat's topology labels are client-local
 /// (the CLI's own host read); a remote seat's come from its home node

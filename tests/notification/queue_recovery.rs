@@ -1039,3 +1039,156 @@ fn same_boot_unwitnessed_list_and_delete_metadata_failure_recovers_on_next_visit
         assert!(!recovery.has_work());
     }
 }
+
+#[test]
+fn cross_restart_unknown_helper_stays_quarantined_until_operator_clears_then_unblocks_wake() {
+    use herdr_threads::{
+        harness::{adapter::TurnEdge, wake::WakeHelperPurpose},
+        ports::{
+            LocalService, WakeIntentLogical, WakeIntentOutcome, WakeIntentPhase, WakeIntentResult,
+        },
+        protocol::{
+            commands::{Command, WakeQuarantineClear},
+            pagination::PageRequest,
+            results::CommandResult,
+        },
+        service::dispatch::DomainService,
+    };
+    let (store, path, r, p) = super::wake_intents::fixture();
+    let prepared = super::wake_intents::prepare(&store, &r, &p);
+    let ticket = StorePort::arm_wake_intent(
+        &store,
+        &r,
+        prepared.revision,
+        uuid::Uuid::new_v4(),
+        &budget(),
+    )
+    .unwrap()
+    .unwrap();
+    assert!(
+        StorePort::record_wake_intent_result(
+            &store,
+            &ticket,
+            &WakeIntentResult {
+                outcome: WakeIntentOutcome::Unknown,
+                cleanup_confirmed: false,
+                diagnostic: "helper exit status unknown".into(),
+            },
+            &budget()
+        )
+        .unwrap()
+    );
+    drop(store);
+
+    // New daemon boot on the same kernel boot: `probe_helper` on a synthetic/dead witness where
+    // quiescence is Unknown leaves `QueueRecovery::visit` fail-closed.
+    let new_boot = uuid::Uuid::new_v4();
+    let store = Arc::new(super::wake_intents::open(path, new_boot));
+    // Point witness at a pid whose probe cannot prove quiescence (e.g. clear witness so probe
+    // branch yields Unknown on same kernel boot, matching an unprovable live/unknown helper).
+    {
+        let mut helper = StorePort::wake_intent(store.as_ref(), &r.attempt, &budget())
+            .unwrap()
+            .unwrap()
+            .helper
+            .unwrap();
+        helper.witness = None;
+        store
+            .context()
+            .open_writer()
+            .unwrap()
+            .execute(
+                "UPDATE wake_intents SET helper_json=?2 WHERE attempt=?1",
+                rusqlite::params![r.attempt.as_str(), serde_json::to_vec(&helper).unwrap()],
+            )
+            .unwrap();
+    }
+    let clock = Arc::new(TestClock(AtomicU64::new(1000)));
+    let recovery = QueueRecovery::new(
+        store.clone(),
+        Arc::new(FairWriter::new(32)),
+        clock.clone(),
+        Arc::new(HostProcessTable),
+        std::path::PathBuf::from("/tmp"),
+        new_boot,
+    );
+    recovery.tick(&budget()).unwrap();
+    let still_stuck = StorePort::wake_intent(store.as_ref(), &r.attempt, &budget())
+        .unwrap()
+        .unwrap();
+    assert!(still_stuck.cleanup_quarantined);
+    assert_eq!(still_stuck.logical, WakeIntentLogical::Active);
+    assert_eq!(still_stuck.phase, WakeIntentPhase::Unknown);
+    assert_eq!(
+        still_stuck.helper.as_ref().map(|h| h.purpose),
+        Some(WakeHelperPurpose::Add)
+    );
+    let blockers = StorePort::wake_intent_blockers(
+        store.as_ref(),
+        &r.seat,
+        p.adapter,
+        &p.replay_scope,
+        &budget(),
+    )
+    .unwrap();
+    assert!(blockers.programmatic);
+
+    // Operator clears the cross-restart quarantine via DomainService.
+    let service = DomainService::new(
+        super::wake_intents::INSTANCE.into(),
+        store.clone(),
+        clock.clone(),
+    )
+    .with_operator_owner(501)
+    .with_cooperative_owner(501, Arc::new(FairWriter::new(32)));
+    let CommandResult::WakeQuarantineCleared(cleared) = service
+        .handle(
+            Command::WakeQuarantineClear(WakeQuarantineClear {
+                seat: None,
+                attempt: Some(r.attempt.clone()),
+                apply: true,
+            }),
+            herdr_threads::test_support::peer_identity(501),
+            &budget(),
+        )
+        .unwrap()
+    else {
+        panic!("expected WakeQuarantineCleared");
+    };
+    assert_eq!(cleared.cleared, 1);
+
+    // QueueRecovery finishes any finite List check without re-quarantining and leaves no work.
+    clock.0.store(7000, Ordering::SeqCst);
+    recovery.tick(&budget()).unwrap();
+    let after = StorePort::wake_intent(store.as_ref(), &r.attempt, &budget())
+        .unwrap()
+        .unwrap();
+    assert!(!after.cleanup_quarantined);
+    assert_eq!(after.logical, WakeIntentLogical::ScopeEnded);
+
+    // Fresh programmatic wake for the same `replay_scope` succeeds.
+    let candidate = StorePort::wake_candidates(
+        store.as_ref(),
+        herdr_threads::test_support::test_host_id(),
+        PageRequest::default(),
+        &budget(),
+    )
+    .unwrap()
+    .items
+    .remove(0);
+    let next_res = StorePort::reserve_wake(
+        store.as_ref(),
+        herdr_threads::test_support::test_host_id(),
+        &candidate,
+        &budget(),
+    )
+    .unwrap()
+    .unwrap();
+    let mut next_prep = p.clone();
+    next_prep.correlation = "post-clear-correlation".into();
+    assert!(matches!(
+        StorePort::prepare_wake_intent(store.as_ref(), &next_res, &next_prep, &budget()).unwrap(),
+        PrepareWakeIntent::Prepared(_)
+    ));
+    let _ = TurnEdge::Idle;
+}

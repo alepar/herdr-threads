@@ -161,7 +161,13 @@ fn daemon_details(client: &dyn LocalClient, budget: &CallBudget) -> DaemonDetail
             exit::code_name(&error.code)
         )),
     };
-    let wake = wake_report(client, budget);
+    let wake = wake_report(
+        client,
+        budget,
+        capabilities
+            .as_ref()
+            .is_ok_and(|c| c.supports(crate::protocol::capabilities::WAKE_QUARANTINE_CLEAR_V1)),
+    );
     DaemonDetails { states, rich, wake }
 }
 
@@ -360,16 +366,16 @@ fn agent_status_report(node_dir: &std::path::Path, clock: &Arc<dyn Clock>) -> Ve
         .collect()
 }
 
-/// Per-seat wake blocks of the local seats with open bindings (`Command::WakeStatus`):
-/// `{"seats": [...]}` with every listed seat, or `{"error": ...}` when the query fails.
-fn wake_report(client: &dyn LocalClient, budget: &CallBudget) -> Value {
+/// Per-seat wake blocks of the local seats with open bindings (`Command::WakeStatus`), plus any
+/// cross-restart quarantined `wake_intents` rows when `quarantine_supported`.
+fn wake_report(client: &dyn LocalClient, budget: &CallBudget, quarantine_supported: bool) -> Value {
     let query = crate::protocol::commands::WakeStatusQuery {
         all: true,
         seats: Vec::new(),
         message: None,
         observer: None,
     };
-    match client.call(Command::WakeStatus(query), budget) {
+    let mut value = match client.call(Command::WakeStatus(query), budget) {
         Ok(CommandResult::WakeStatus(rows)) => json!({"seats": rows}),
         Ok(_) => json!({"error": "the daemon answered wake status with another result"}),
         Err(error) => json!({"error": format!(
@@ -377,35 +383,60 @@ fn wake_report(client: &dyn LocalClient, budget: &CallBudget) -> Value {
             error.detail,
             exit::code_name(&error.code)
         )}),
+    };
+    if quarantine_supported
+        && let Ok(CommandResult::WakeIntents(intents)) = client.call(
+            Command::WakeIntents(crate::protocol::commands::WakeIntentsQuery { seat: None }),
+            budget,
+        )
+    {
+        let stuck: Vec<_> = intents
+            .rows
+            .into_iter()
+            .filter(|row| row.cleanup_quarantined && !row.current_boot)
+            .collect();
+        if !stuck.is_empty() {
+            value["quarantined"] = json!(stuck);
+        }
     }
+    value
 }
 
 /// `wake: <seat> <harness> wake=<reason>` for each blocked seat of `report.wake`; with `debug`,
 /// `wake: unavailable: <error>` when the daemon gave no wake status.
 fn wake_text(report: &Value, debug: bool) -> String {
-    let Some(seats) = report["wake"]["seats"].as_array() else {
-        return match report["wake"]["error"].as_str() {
+    let mut out = match report["wake"]["seats"].as_array() {
+        Some(seats) => seats
+            .iter()
+            .filter(|row| row["wake"].is_string())
+            .map(|row| {
+                let offline = if row["offline"].as_bool() == Some(true) {
+                    " offline"
+                } else {
+                    ""
+                };
+                format!(
+                    "wake: {} {} wake={}{offline}\n",
+                    scalar(&row["seat"]),
+                    scalar(&row["harness"]),
+                    scalar(&row["wake"])
+                )
+            })
+            .collect(),
+        None => match report["wake"]["error"].as_str() {
             Some(error) if debug => format!("wake: unavailable: {}\n", clean(error)),
             _ => String::new(),
-        };
+        },
     };
-    seats
-        .iter()
-        .filter(|row| row["wake"].is_string())
-        .map(|row| {
-            let offline = if row["offline"].as_bool() == Some(true) {
-                " offline"
-            } else {
-                ""
-            };
-            format!(
-                "wake: {} {} wake={}{offline}\n",
-                scalar(&row["seat"]),
-                scalar(&row["harness"]),
-                scalar(&row["wake"])
-            )
-        })
-        .collect()
+    if let Some(stuck) = report["wake"]["quarantined"].as_array()
+        && !stuck.is_empty()
+    {
+        out.push_str(&format!(
+            "wake_quarantine: {} cross-restart quarantined intent(s); run `herdr-threads wake list` or `herdr-threads human wake clear-quarantine --yes`\n",
+            stuck.len()
+        ));
+    }
+    out
 }
 
 /// `agent_status: <target> source=<label>` for each row of
