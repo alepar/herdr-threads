@@ -2155,3 +2155,119 @@ fn seat_alert_fields_are_wire_optional() {
             .contains("\"seat_alerts\":true")
     );
 }
+
+#[test]
+fn host_list_and_host_prune_render_compactly() {
+    use crate::protocol::results::{
+        HostListReply, HostListRow, HostPruneReply, HostPruneRow, HostRefCounts,
+    };
+
+    let text_spec = OutputSpec {
+        format: OutputFormat::Text,
+        context: ContinuationContext {
+            state_dir: Some("/tmp/s".into()),
+            host: None,
+        },
+    };
+    let list = CommandResult::HostList(HostListReply {
+        hosts: vec![
+            HostListRow {
+                host_id: 1,
+                endpoint: "named:local".into(),
+                kind: "named".into(),
+                kind_probed_at: None,
+                last_attached_at: None,
+                attached: true,
+                kind_mismatch: None,
+                unattachable: false,
+                refs: HostRefCounts {
+                    seats: 2,
+                    ..Default::default()
+                },
+                prunable: false,
+                reason: "named".into(),
+            },
+            HostListRow {
+                host_id: 4,
+                endpoint: "/tmp/dead.sock".into(),
+                kind: "herdr".into(),
+                kind_probed_at: Some(1234),
+                last_attached_at: None,
+                attached: false,
+                kind_mismatch: Some("hc".into()),
+                unattachable: false,
+                refs: HostRefCounts::default(),
+                prunable: true,
+                reason: "kind_mismatch:probed=hc".into(),
+            },
+        ],
+    });
+    let list_text = String::from_utf8(encode_selected(&list, &text_spec).unwrap()).unwrap();
+    assert_eq!(
+        list_text,
+        "hosts\n\
+         host 1 named attached=yes probed=- refs=2 keep reason=named: named:local\n\
+         host 4 herdr attached=no probed=1234 refs=0 prune reason=kind_mismatch:probed=hc mismatch=hc: /tmp/dead.sock\n"
+    );
+
+    let dry = CommandResult::HostPruned(HostPruneReply {
+        applied: false,
+        filter_host_id: Some(4),
+        filter_endpoint: None,
+        prunable: 1,
+        kept: 1,
+        rows: vec![
+            HostPruneRow {
+                host_id: 4,
+                endpoint: "/tmp/dead.sock".into(),
+                kind: "herdr".into(),
+                verdict: "would_prune".into(),
+                reason: "kind_mismatch:probed=hc".into(),
+                refs: HostRefCounts::default(),
+            },
+            HostPruneRow {
+                host_id: 1,
+                endpoint: "named:local".into(),
+                kind: "named".into(),
+                verdict: "kept".into(),
+                reason: "named".into(),
+                refs: HostRefCounts {
+                    seats: 2,
+                    ..Default::default()
+                },
+            },
+        ],
+    });
+    let dry_text = String::from_utf8(encode_selected(&dry, &text_spec).unwrap()).unwrap();
+    assert_eq!(
+        dry_text,
+        "host_prune dry_run scope=host:4\n\
+         host 4 herdr would_prune reason=kind_mismatch:probed=hc: /tmp/dead.sock\n\
+         host 1 named kept reason=named: named:local\n\
+         prunable 1 kept 1\n\
+         next: herdr-threads --state-dir /tmp/s human host prune --yes --host 4\n"
+    );
+
+    let applied = CommandResult::HostPruned(HostPruneReply {
+        applied: true,
+        filter_host_id: None,
+        filter_endpoint: None,
+        prunable: 1,
+        kept: 0,
+        rows: vec![HostPruneRow {
+            host_id: 4,
+            endpoint: "/tmp/dead.sock".into(),
+            kind: "herdr".into(),
+            verdict: "pruned".into(),
+            reason: "kind_mismatch:probed=hc".into(),
+            refs: HostRefCounts::default(),
+        }],
+    });
+    let applied_text = String::from_utf8(encode_selected(&applied, &text_spec).unwrap()).unwrap();
+    assert_eq!(
+        applied_text,
+        "host_prune applied scope=all_eligible\n\
+         host 4 herdr pruned reason=kind_mismatch:probed=hc: /tmp/dead.sock\n\
+         prunable 1 kept 0\n"
+    );
+}

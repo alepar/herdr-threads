@@ -5637,3 +5637,189 @@ fn wake_commands_require_wake_quarantine_clear_v1_capability() {
     assert_eq!(json["result"]["kind"], "wake_intents");
     assert_eq!(json["result"]["data"]["rows"][0]["attempt"], "att-1");
 }
+
+#[test]
+fn host_commands_parse_and_gate_mutating_prune_behind_human() {
+    use crate::cli::actor_route::InvocationActor::{Agent, Human};
+    use crate::protocol::commands::HostPruneRequest;
+
+    let list = parse_argv(["herdr-threads", "host", "list"]).unwrap();
+    assert_eq!(list.actor, Agent);
+    assert!(matches!(list.action, CliAction::Wire(WireCommand::HostList)));
+
+    let dry = parse_argv(["herdr-threads", "host", "prune"]).unwrap();
+    assert_eq!(dry.actor, Agent);
+    assert!(matches!(
+        dry.action,
+        CliAction::Wire(WireCommand::HostPrune(HostPruneRequest {
+            host_id: None,
+            endpoint: None,
+            apply: false,
+        }))
+    ));
+
+    let dry_id = parse_argv(["herdr-threads", "host", "prune", "--host", "2"]).unwrap();
+    assert!(matches!(
+        dry_id.action,
+        CliAction::Wire(WireCommand::HostPrune(HostPruneRequest {
+            host_id: Some(2),
+            endpoint: None,
+            apply: false,
+        }))
+    ));
+
+    let dry_ep = parse_argv([
+        "herdr-threads",
+        "host",
+        "prune",
+        "--endpoint",
+        "/tmp/test-host.sock",
+    ])
+    .unwrap();
+    assert!(matches!(
+        dry_ep.action,
+        CliAction::Wire(WireCommand::HostPrune(HostPruneRequest {
+            host_id: None,
+            endpoint: Some(ref ep),
+            apply: false,
+        })) if ep == "/tmp/test-host.sock"
+    ));
+
+    // Mutating `--yes` is refused to agents before touching the daemon.
+    let err = parse_argv(["herdr-threads", "host", "prune", "--yes"]).unwrap_err();
+    assert_eq!(err.code, crate::protocol::results::ErrorCode::InvalidRequest);
+    assert!(err.detail.contains("human host prune --yes"), "{}", err.detail);
+
+    // Output flag `--human` does not grant operator status.
+    let err = parse_argv(["herdr-threads", "--human", "host", "prune", "--yes"]).unwrap_err();
+    assert_eq!(err.code, crate::protocol::results::ErrorCode::InvalidRequest);
+
+    // Explicit `human` prefix grants operator status for `--yes`.
+    let applied = parse_argv(["herdr-threads", "human", "host", "prune", "--yes"]).unwrap();
+    assert_eq!(applied.actor, Human);
+    assert!(matches!(
+        applied.action,
+        CliAction::Wire(WireCommand::HostPrune(HostPruneRequest {
+            host_id: None,
+            endpoint: None,
+            apply: true,
+        }))
+    ));
+
+    // Conflicting or invalid target selectors are refused at parse time.
+    assert!(parse_argv([
+        "herdr-threads",
+        "host",
+        "prune",
+        "--host",
+        "1",
+        "--endpoint",
+        "/tmp/x.sock"
+    ])
+    .is_err());
+    assert!(parse_argv(["herdr-threads", "host", "prune", "--host", "0"]).is_err());
+    assert!(parse_argv(["herdr-threads", "host", "prune", "--host", "-1"]).is_err());
+}
+
+#[test]
+fn host_commands_require_host_prune_v1_capability() {
+    use crate::ports::LocalClient;
+    use crate::protocol::{
+        capabilities::HOST_PRUNE_V1,
+        commands::HostPruneRequest,
+        output::{OutputFormat, OutputSpec},
+        results::{CapabilityList, ErrorCode, HostListReply, HostPruneReply},
+        time::{CallBudget, MonoInstant},
+    };
+    use std::sync::Mutex;
+
+    struct CapStub {
+        capabilities: Result<Vec<String>, ErrorCode>,
+        calls: Mutex<Vec<WireCommand>>,
+    }
+    impl LocalClient for CapStub {
+        fn call(&self, command: WireCommand, _: &CallBudget) -> Result<CommandResult, ApiError> {
+            self.calls.lock().unwrap().push(command.clone());
+            match command {
+                WireCommand::Capabilities => match &self.capabilities {
+                    Ok(caps) => Ok(CommandResult::Capabilities(CapabilityList {
+                        capabilities: caps.clone(),
+                    })),
+                    Err(code) => Err(ApiError::new(code.clone(), "no capabilities")),
+                },
+                WireCommand::HostList => Ok(CommandResult::HostList(HostListReply {
+                    hosts: vec![],
+                })),
+                WireCommand::HostPrune(_) => Ok(CommandResult::HostPruned(HostPruneReply {
+                    applied: false,
+                    filter_host_id: None,
+                    filter_endpoint: None,
+                    prunable: 0,
+                    kept: 0,
+                    rows: vec![],
+                })),
+                other => panic!("unexpected command: {other:?}"),
+            }
+        }
+        fn call_with_output(
+            &self,
+            command: WireCommand,
+            _: &OutputSpec,
+            budget: &CallBudget,
+        ) -> Result<CommandResult, ApiError> {
+            self.call(command, budget)
+        }
+    }
+
+    let spec = OutputSpec {
+        format: OutputFormat::Json,
+        ..Default::default()
+    };
+    let budget = || CallBudget {
+        deadline: MonoInstant(10_000),
+        cancellation: Default::default(),
+    };
+
+    for caps in [Ok(vec![]), Err(ErrorCode::Unsupported)] {
+        for cmd in [
+            WireCommand::HostList,
+            WireCommand::HostPrune(HostPruneRequest {
+                host_id: None,
+                endpoint: None,
+                apply: false,
+            }),
+        ] {
+            let client = CapStub {
+                capabilities: caps.clone(),
+                calls: Mutex::new(vec![]),
+            };
+            let mut out = Vec::new();
+            let err =
+                super::super::run_wire_result(cmd, &spec, &client, &budget, &mut out).unwrap_err();
+            let super::super::RunError::Api(api) = err else {
+                panic!("expected ApiError, got {err:?}");
+            };
+            assert_eq!(api.code, ErrorCode::Unsupported);
+            assert!(api.detail.contains(HOST_PRUNE_V1), "{}", api.detail);
+            let calls = client.calls.lock().unwrap();
+            assert_eq!(calls.len(), 1);
+            assert!(matches!(calls[0], WireCommand::Capabilities));
+        }
+    }
+
+    let supported = CapStub {
+        capabilities: Ok(vec![HOST_PRUNE_V1.to_owned()]),
+        calls: Mutex::new(vec![]),
+    };
+    let mut out = Vec::new();
+    let res = super::super::run_wire_result(
+        WireCommand::HostList,
+        &spec,
+        &supported,
+        &budget,
+        &mut out,
+    )
+    .unwrap();
+    assert!(matches!(res, CommandResult::HostList(_)));
+    assert_eq!(supported.calls.lock().unwrap().len(), 2);
+}

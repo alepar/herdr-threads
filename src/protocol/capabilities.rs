@@ -4,6 +4,7 @@
 //! capabilities remain negotiated via `Command::Capabilities`:
 //! - `hook.harness_evidence_v2`: advertised when a V2 evidence recorder is attached.
 //! - `harness.health_v2`: advertised when the health provider has cached observations.
+//! - `host.prune_v1`: advertised when the concrete domain service is attached.
 //! - `handoff.bootstrap_*` / `handoff.automatic_*` / `handoff.launch_directories_v1`:
 //!   advertised per `Capabilities` call from currently attached guarded hosts and stores.
 
@@ -32,12 +33,17 @@ pub const AUTOMATIC_HANDOFF_COMPOSED_ARGV_V1: &str = "handoff.automatic_composed
 /// Requires both guarded explicit-thread and automatic bootstrap implementations.
 pub const HANDOFF_LAUNCH_DIRECTORIES_V1: &str = "handoff.launch_directories_v1";
 
+/// Node-local `herdr_hosts` inspection and safe operator pruning (`Command::HostList`,
+/// `Command::HostPrune`).
+pub const HOST_PRUNE_V1: &str = "host.prune_v1";
+
 /// Static capability entries whose runtime availability `ControlService` filters per call.
 /// Guarded handoff capabilities are appended separately from `DomainService::guarded_answers()`.
 pub const ADVERTISED: &[&str] = &[
     HARNESS_EVIDENCE_V2,
     HARNESS_HEALTH_V2,
     WAKE_QUARANTINE_CLEAR_V1,
+    HOST_PRUNE_V1,
 ];
 
 /// The capability set a daemon advertised to this client session.

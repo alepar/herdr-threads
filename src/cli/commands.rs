@@ -1340,6 +1340,13 @@ enum Top {
         #[command(subcommand)]
         command: SyncSub,
     },
+    /// Local host rows: list remembered host endpoints and prune stale,
+    /// unattachable or kind-mismatched non-named rows. `prune --yes` is an
+    /// operator command (`herdr-threads human host prune --yes`).
+    Host {
+        #[command(subcommand)]
+        command: HostSub,
+    },
     /// Print the agent skill (SKILL.md): how agents should use herdr-threads.
     /// Also available as `--skill`. Local only; never contacts the daemon.
     #[command(long_flag = "skill")]
@@ -1749,6 +1756,28 @@ enum SyncSub {
     /// Clear open clone evidence about this node (operator provenance) and
     /// let held repairs run. See `sync status` for which remedy applies.
     CloneCleared,
+}
+
+#[derive(Subcommand)]
+enum HostSub {
+    /// List remembered host rows with attachment state, probed kind mismatch,
+    /// durable reference counts and prune eligibility.
+    List,
+    /// Prune stale, unattachable or kind-mismatched non-named host rows with no
+    /// durable seat, binding or continuity references. Without --host or
+    /// --endpoint, inspects and prunes every eligible row on --yes. A dry run
+    /// unless --yes.
+    Prune {
+        /// Only consider this host_id.
+        #[arg(long, value_name = "ID", conflicts_with = "endpoint")]
+        host: Option<i64>,
+        /// Only consider this socket endpoint path.
+        #[arg(long, value_name = "PATH", conflicts_with = "host")]
+        endpoint: Option<String>,
+        /// Delete eligible rows (all eligible rows when neither --host nor --endpoint is set; operator: `herdr-threads human host prune --yes`).
+        #[arg(long)]
+        yes: bool,
+    },
 }
 
 #[derive(Subcommand)]
@@ -3013,7 +3042,7 @@ where
             words.join(" ")
         ))));
     }
-    // The mutating sync and wake quarantine-clear commands are operator commands (`human peer add`, ...).
+    // The mutating sync, wake quarantine-clear and host prune commands are operator commands (`human peer add`, `human host prune --yes`, ...).
     let sync_operator = matches!(
         &parsed.action,
         CliAction::Wire(WireCommand::Sync(sync)) if sync.is_mutating()
@@ -3022,8 +3051,13 @@ where
         &parsed.action,
         CliAction::Wire(WireCommand::WakeQuarantineClear(clear)) if clear.apply
     );
+    let host_operator = matches!(
+        &parsed.action,
+        CliAction::Wire(WireCommand::HostPrune(prune)) if prune.apply
+    );
     let requires_human = sync_operator
         || wake_operator
+        || host_operator
         || matches!(
             &parsed.action,
             CliAction::MeInit { .. }
@@ -4377,6 +4411,14 @@ fn parse_cli_in_registry(
             } => super::sync::unapplied_replay(),
             SyncSub::Resync { from, logs } => super::sync::resync(from, logs)?,
             SyncSub::CloneCleared => super::sync::clone_cleared(),
+        }),
+        Top::Host { command } => CliAction::Wire(match command {
+            HostSub::List => super::host::list(),
+            HostSub::Prune {
+                host,
+                endpoint,
+                yes,
+            } => super::host::prune(host, endpoint, yes)?,
         }),
         Top::Skill => CliAction::Skill,
         Top::Update(args) => CliAction::Update(super::update::UpdateRequest {

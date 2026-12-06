@@ -843,6 +843,21 @@ pub trait StorePort: ModStoreReads + Send + Sync {
         now: i64,
         budget: &CallBudget,
     ) -> Result<(HostId, i64, HostKind), ApiError>;
+    /// Lists every `herdr_hosts` row with `HostIndex` attachment status and durable
+    /// reference counts across seat/binding/continuity tables. Read-only.
+    fn host_inventory(&self, _budget: &CallBudget) -> Result<Vec<HostInventoryRow>, ApiError> {
+        Err(ApiError::unsupported("host inventory unavailable"))
+    }
+    /// Prunes unreferenced, unattached, non-named `herdr_hosts` rows (and their
+    /// ephemeral host-scoped cache rows) in one `BEGIN IMMEDIATE` transaction.
+    /// Returns the `HostId`s actually deleted.
+    fn prune_hosts(
+        &self,
+        _candidates: &[HostId],
+        _budget: &CallBudget,
+    ) -> Result<Vec<HostId>, ApiError> {
+        Err(ApiError::unsupported("host prune unavailable"))
+    }
     /// Reserve durable ordering before a host capture. This sequence fences
     /// late failed reads; it does not certify coherent enumeration.
     fn begin_host_observation(
@@ -1575,6 +1590,18 @@ pub trait StorePort: ModStoreReads + Send + Sync {
     ) -> Result<Option<PokeDue>, ApiError> {
         Err(unsupported_poke())
     }
+}
+
+/// One `herdr_hosts` row as the store's host-inventory read sees it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HostInventoryRow {
+    pub host_id: HostId,
+    pub endpoint: String,
+    pub kind: String,
+    pub kind_probed_at: Option<i64>,
+    pub last_attached_at: Option<i64>,
+    pub attached: bool,
+    pub refs: crate::protocol::results::HostRefCounts,
 }
 
 /// One process-local physical recovery pass for an exact live Watch owner.

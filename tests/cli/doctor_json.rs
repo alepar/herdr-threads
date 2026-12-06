@@ -1876,7 +1876,8 @@ fn doctor_names_kind_mismatch_row() {
     assert!(
         limitations.contains("kind mismatch")
             && limitations.contains(hc.socket().to_str().unwrap())
-            && limitations.contains("answers as 'hc'"),
+            && limitations.contains("answers as 'hc'")
+            && limitations.contains("herdr-threads human host prune --yes"),
         "{limitations}"
     );
     assert!(!limitations.contains("ht-dead-host"), "{limitations}");
@@ -1951,7 +1952,9 @@ fn doctor_names_unattachable_kind_row() {
     );
     let limitations = doc["limitations"].to_string();
     assert!(
-        limitations.contains("/herdr/far.sock") && limitations.contains("future"),
+        limitations.contains("/herdr/far.sock")
+            && limitations.contains("future")
+            && limitations.contains("herdr-threads human host prune --yes"),
         "{limitations}"
     );
     assert!(!limitations.contains("/herdr/ok.sock"), "{limitations}");

@@ -2243,6 +2243,8 @@ impl LocalService for DomainService {
                     )
                 }),
             )),
+            Command::HostList => self.host_list(budget),
+            Command::HostPrune(request) => self.host_prune(request, peer, budget),
             Command::Directory(_)
             | Command::PickerDirectory(_)
             | Command::Seats(_)
@@ -2580,6 +2582,306 @@ impl LocalService for DomainService {
     }
 }
 
+const HOST_ADMIN_PROBE_MS: u64 = 500;
+
+impl DomainService {
+    fn probe_host_kind(
+        &self,
+        endpoint: &str,
+        budget: &CallBudget,
+    ) -> crate::host::probe::ProbeOutcome {
+        use crate::host::probe::ProbeOutcome;
+        if budget.cancellation.is_cancelled() {
+            return ProbeOutcome::Inconclusive;
+        }
+        let remaining_ms = budget
+            .deadline
+            .0
+            .saturating_sub(self.clock.monotonic_now().0);
+        if remaining_ms == 0 {
+            return ProbeOutcome::Inconclusive;
+        }
+        let probe_budget = std::time::Duration::from_millis(remaining_ms.min(HOST_ADMIN_PROBE_MS));
+        let path = std::path::Path::new(endpoint);
+        if let Some(hosts) = &self.hosts {
+            hosts.probe_endpoint_outcome(path, probe_budget)
+        } else {
+            crate::host::probe::probe_kind_outcome(path, probe_budget)
+        }
+    }
+
+    fn select_host_inventory(
+        &self,
+        filter_host_id: Option<i64>,
+        filter_endpoint: Option<&str>,
+        budget: &CallBudget,
+    ) -> Result<Vec<crate::ports::HostInventoryRow>, ApiError> {
+        let inventory = self.store.host_inventory(budget)?;
+        let filtered: Vec<_> = inventory
+            .into_iter()
+            .filter(|row| filter_host_id.is_none_or(|id| row.host_id.get() == id))
+            .filter(|row| filter_endpoint.is_none_or(|ep| row.endpoint == ep))
+            .collect();
+        if let Some(id) = filter_host_id
+            && filtered.is_empty()
+        {
+            return Err(error(ErrorCode::NotFound, &format!("host {id} not found")));
+        }
+        if let Some(ep) = filter_endpoint
+            && filtered.is_empty()
+        {
+            return Err(error(
+                ErrorCode::NotFound,
+                &format!("host endpoint not found: {ep}"),
+            ));
+        }
+        Ok(filtered)
+    }
+
+    fn classify_hosts(
+        &self,
+        filter_host_id: Option<i64>,
+        filter_endpoint: Option<&str>,
+        budget: &CallBudget,
+    ) -> Result<Vec<(crate::ports::HostId, crate::protocol::results::HostListRow)>, ApiError> {
+        use crate::host::probe::ProbeOutcome;
+        use crate::ports::HostKind;
+        use crate::protocol::results::HostListRow;
+        let filtered = self.select_host_inventory(filter_host_id, filter_endpoint, budget)?;
+        let dead_unseated_candidates: std::collections::BTreeSet<_> = filtered
+            .iter()
+            .filter(|row| {
+                (row.attached
+                    || self
+                        .hosts
+                        .as_ref()
+                        .is_some_and(|h| h.get(row.host_id).is_some()))
+                    && row.refs.total() == 0
+            })
+            .map(|row| row.host_id)
+            .collect();
+        let dead_unseated = self
+            .hosts
+            .as_ref()
+            .map(|hosts| hosts.dead_unseated_hosts(&dead_unseated_candidates, budget))
+            .unwrap_or_default();
+
+        let mut out = Vec::with_capacity(filtered.len());
+        for row in filtered {
+            let attached = row.attached
+                || self
+                    .hosts
+                    .as_ref()
+                    .is_some_and(|h| h.get_any(row.host_id).is_some());
+            let is_dead_unseated = dead_unseated.contains(&row.host_id);
+            let kind = HostKind::from_stored(&row.kind);
+            let unattachable = !kind.is_implemented();
+            let (kind_mismatch, prunable, reason) = if kind == HostKind::Named {
+                (None, false, "named".to_owned())
+            } else if attached && !is_dead_unseated {
+                (None, false, "attached".to_owned())
+            } else if unattachable {
+                if let Some(refs_reason) = row.refs.reason_summary() {
+                    (None, false, refs_reason)
+                } else {
+                    match self.probe_host_kind(&row.endpoint, budget) {
+                        ProbeOutcome::Inconclusive => {
+                            (None, false, "probe_inconclusive".to_owned())
+                        }
+                        ProbeOutcome::Stale | ProbeOutcome::Answered(_) => {
+                            (None, true, "unattachable".to_owned())
+                        }
+                    }
+                }
+            } else {
+                match self.probe_host_kind(&row.endpoint, budget) {
+                    ProbeOutcome::Answered(probed) if probed != kind => {
+                        let probed_name = probed.stored_name().unwrap_or("unknown");
+                        let mismatch = Some(probed_name.to_owned());
+                        match row.refs.reason_summary() {
+                            Some(refs_reason) => (mismatch, false, refs_reason),
+                            None => (
+                                mismatch,
+                                true,
+                                format!("kind_mismatch:probed={probed_name}"),
+                            ),
+                        }
+                    }
+                    ProbeOutcome::Answered(_) => (
+                        None,
+                        false,
+                        if attached { "attached" } else { "live" }.to_owned(),
+                    ),
+                    ProbeOutcome::Stale => match row.refs.reason_summary() {
+                        Some(refs_reason) => (None, false, refs_reason),
+                        None => (None, true, "stale".to_owned()),
+                    },
+                    ProbeOutcome::Inconclusive => match row.refs.reason_summary() {
+                        Some(refs_reason) => (None, false, refs_reason),
+                        None => (None, false, "probe_inconclusive".to_owned()),
+                    },
+                }
+            };
+            let host_id = row.host_id;
+            out.push((
+                host_id,
+                HostListRow {
+                    host_id: host_id.get(),
+                    endpoint: row.endpoint,
+                    kind: row.kind,
+                    kind_probed_at: row.kind_probed_at,
+                    last_attached_at: row.last_attached_at,
+                    attached,
+                    unattachable,
+                    kind_mismatch,
+                    refs: row.refs,
+                    prunable,
+                    reason,
+                },
+            ));
+        }
+        Ok(out)
+    }
+
+    fn host_list(&self, budget: &CallBudget) -> Result<CommandResult, ApiError> {
+        let hosts = self
+            .classify_hosts(None, None, budget)?
+            .into_iter()
+            .map(|(_, row)| row)
+            .collect();
+        Ok(CommandResult::HostList(
+            crate::protocol::results::HostListReply { hosts },
+        ))
+    }
+
+    fn host_prune(
+        &self,
+        request: crate::protocol::commands::HostPruneRequest,
+        peer: PeerIdentity,
+        budget: &CallBudget,
+    ) -> Result<CommandResult, ApiError> {
+        use crate::protocol::results::{HostPruneReply, HostPruneRow};
+        request
+            .validate()
+            .map_err(|detail| error(ErrorCode::InvalidRequest, detail))?;
+        if !request.apply {
+            let classified =
+                self.classify_hosts(request.host_id, request.endpoint.as_deref(), budget)?;
+            let prunable = classified.iter().filter(|(_, r)| r.prunable).count() as u64;
+            let kept = classified.len() as u64 - prunable;
+            let mut ordered: Vec<_> = classified
+                .iter()
+                .filter(|(_, r)| r.prunable)
+                .chain(classified.iter().filter(|(_, r)| !r.prunable))
+                .map(|(_, r)| HostPruneRow {
+                    host_id: r.host_id,
+                    endpoint: r.endpoint.clone(),
+                    kind: r.kind.clone(),
+                    verdict: if r.prunable { "prune" } else { "keep" }.to_owned(),
+                    reason: r.reason.clone(),
+                    refs: r.refs.clone(),
+                })
+                .collect();
+            let _ = &mut ordered;
+            return Ok(CommandResult::HostPruned(HostPruneReply {
+                applied: false,
+                filter_host_id: request.host_id,
+                filter_endpoint: request.endpoint,
+                rows: ordered,
+                prunable,
+                kept,
+            }));
+        }
+        let actor = self
+            .operator_owner_uid
+            .and_then(|uid| OperatorActor::from_peer(peer, uid))
+            .ok_or_else(|| {
+                error(
+                    ErrorCode::Unauthorized,
+                    "operator peer does not match elected owner",
+                )
+            })?;
+        let selected =
+            self.select_host_inventory(request.host_id, request.endpoint.as_deref(), budget)?;
+        let detach_scope: std::collections::BTreeSet<_> = selected
+            .into_iter()
+            .filter(|row| {
+                crate::ports::HostKind::from_stored(&row.kind) != crate::ports::HostKind::Named
+                    && row.refs.total() == 0
+            })
+            .map(|row| row.host_id)
+            .collect();
+        let run_apply = || -> Result<CommandResult, ApiError> {
+            let classified =
+                self.classify_hosts(request.host_id, request.endpoint.as_deref(), budget)?;
+            let candidates: Vec<crate::ports::HostId> = classified
+                .iter()
+                .filter(|(_, r)| r.prunable)
+                .map(|(id, _)| *id)
+                .collect();
+            let pruned_set: std::collections::BTreeSet<crate::ports::HostId> =
+                if candidates.is_empty() {
+                    Default::default()
+                } else {
+                    let _turn = if let Some((_, writer)) = &self.cooperative_runtime {
+                        Some(writer.enter_foreground(budget, self.clock.as_ref())?)
+                    } else {
+                        None
+                    };
+                    self.store
+                        .prune_hosts(&candidates, budget)?
+                        .into_iter()
+                        .collect()
+                };
+            if !pruned_set.is_empty()
+                && let Some(hosts) = &self.hosts
+            {
+                hosts.kick_apply();
+                let ids: Vec<i64> = pruned_set.iter().map(|id| id.get()).collect();
+                hosts.log_line(&format!(
+                    "host prune: pruned hosts {ids:?} by {}",
+                    actor.audit_label()
+                ));
+            }
+            let mut rows: Vec<HostPruneRow> = Vec::with_capacity(classified.len());
+            for (id, r) in &classified {
+                let (verdict, reason) = if !r.prunable {
+                    ("keep".to_owned(), r.reason.clone())
+                } else if pruned_set.contains(id) {
+                    ("pruned".to_owned(), r.reason.clone())
+                } else {
+                    ("keep".to_owned(), "busy_or_referenced".to_owned())
+                };
+                rows.push(HostPruneRow {
+                    host_id: r.host_id,
+                    endpoint: r.endpoint.clone(),
+                    kind: r.kind.clone(),
+                    verdict,
+                    reason,
+                    refs: r.refs.clone(),
+                });
+            }
+            // Pruned rows first, then kept rows.
+            rows.sort_by_key(|row| (row.verdict == "keep", row.host_id));
+            let prunable = rows.iter().filter(|r| r.verdict != "keep").count() as u64;
+            let kept = rows.len() as u64 - prunable;
+            Ok(CommandResult::HostPruned(HostPruneReply {
+                applied: true,
+                filter_host_id: request.host_id,
+                filter_endpoint: request.endpoint,
+                rows,
+                prunable,
+                kept,
+            }))
+        };
+        if let Some(hosts) = &self.hosts {
+            hosts.with_attach_lock_and_detach_dead_unseated_for(&detach_scope, budget, run_apply)
+        } else {
+            run_apply()
+        }
+    }
+}
+
 /// The frozen namespace of a bootstrap command's identity.
 /// The claim of a call made from inside a session: claim-bearing mutations and delivery calls,
 /// plus the inbox and digest reads a hook or the model issues.
@@ -2643,6 +2945,52 @@ mod creation_core_order_tests {
         let mut hosts = ["hung", "creation"];
         creation_core_first(&mut hosts, None, |host, socket| *host == socket);
         assert_eq!(hosts, ["hung", "creation"]);
+    }
+
+    #[cfg(feature = "test-support")]
+    #[test]
+    fn probe_host_kind_fails_closed_on_cancellation_and_exhausted_budget() {
+        use std::sync::Arc;
+        let isolation = crate::test_support::isolation::TestIsolation::new("probe-host-budget");
+        let clock: Arc<dyn crate::protocol::time::Clock> =
+            Arc::new(crate::app::SystemClock::default());
+        let store: Arc<dyn crate::ports::StorePort> = Arc::new(
+            crate::store::SqliteStore::new(
+                crate::store::connection::StoreContext::new(
+                    isolation.path("store.db"),
+                    Arc::clone(&clock),
+                )
+                .with_test_host(),
+                "34750f98bd59fcfc946da45aaabe933b",
+                crate::store::StoreSettings::default(),
+            )
+            .unwrap(),
+        );
+        let domain = super::DomainService::new(
+            "34750f98bd59fcfc946da45aaabe933b".into(),
+            store,
+            Arc::clone(&clock),
+        );
+        let cancelled = crate::protocol::time::Cancellation::default();
+        cancelled.cancel();
+        let cancelled_budget = crate::protocol::time::CallBudget {
+            deadline: crate::protocol::time::MonoInstant(
+                clock.monotonic_now().0.saturating_add(5_000),
+            ),
+            cancellation: cancelled,
+        };
+        assert_eq!(
+            domain.probe_host_kind("/nonexistent/would-look-stale.sock", &cancelled_budget),
+            crate::host::probe::ProbeOutcome::Inconclusive
+        );
+        let exhausted_budget = crate::protocol::time::CallBudget {
+            deadline: clock.monotonic_now(),
+            cancellation: crate::protocol::time::Cancellation::default(),
+        };
+        assert_eq!(
+            domain.probe_host_kind("/nonexistent/would-look-stale.sock", &exhausted_budget),
+            crate::host::probe::ProbeOutcome::Inconclusive
+        );
     }
 }
 

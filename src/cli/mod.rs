@@ -18,6 +18,7 @@ pub mod help;
 pub mod hook;
 pub mod hook_evidence;
 pub mod hook_inbox;
+pub mod host;
 pub mod host_client;
 pub mod human;
 pub mod input;
@@ -1941,6 +1942,27 @@ fn run_wire_result<C: LocalClient + ?Sized, W: Write>(
             "daemon does not advertise {}; upgrade the daemon first",
             crate::protocol::capabilities::WAKE_QUARANTINE_CLEAR_V1
         ))));
+    }
+    if matches!(command, Command::HostList | Command::HostPrune(_)) {
+        let caps = match client.call(Command::Capabilities, &budget()) {
+            Ok(CommandResult::Capabilities(list)) => {
+                crate::protocol::capabilities::Capabilities::from_list(list.capabilities)
+            }
+            Ok(_) => {
+                return Err(unsupported(
+                    "daemon answered capabilities with another result",
+                ));
+            }
+            Err(error) if error.code == crate::protocol::results::ErrorCode::Unsupported => {
+                return Err(unsupported("daemon does not support host.prune_v1"));
+            }
+            Err(error) => return Err(error.into()),
+        };
+        if !caps.supports(crate::protocol::capabilities::HOST_PRUNE_V1) {
+            return Err(unsupported(
+                "daemon does not support host.prune_v1; upgrade or restart the daemon",
+            ));
+        }
     }
     // Service recovery deliberately accepts only the default wire output.
     // Its result has no server-generated continuations, so render the user's

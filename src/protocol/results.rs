@@ -61,6 +61,8 @@ pub enum CommandResult {
     ParticipantLocations(Vec<ParticipantLocation>),
     WakeStatus(Vec<SeatWakeStatus>),
     HostTopologies(Vec<HostPaneLabels>),
+    HostList(HostListReply),
+    HostPruned(HostPruneReply),
     Recipients(Page<Recipient>),
     /// Warning recipients have no receipt or ACK obligation.
     WarningRecipients(Page<WarningRecipient>),
@@ -2690,4 +2692,100 @@ impl HarnessHealthV2Report {
         }
         Ok(())
     }
+}
+
+/// Durable reference counts for one `herdr_hosts` row across seat/binding/continuity tables.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HostRefCounts {
+    pub seats: u64,
+    pub allocation_decisions: u64,
+    pub kept_continuity_claims: u64,
+    pub continuity_alerts: u64,
+    pub continuity_key_conflicts: u64,
+    pub restored_pane_watch: u64,
+    pub seat_shell_fingerprints: u64,
+    pub restored_target_absence: u64,
+    pub seat_archival: u64,
+}
+
+impl HostRefCounts {
+    pub fn total(&self) -> u64 {
+        self.seats
+            + self.allocation_decisions
+            + self.kept_continuity_claims
+            + self.continuity_alerts
+            + self.continuity_key_conflicts
+            + self.restored_pane_watch
+            + self.seat_shell_fingerprints
+            + self.restored_target_absence
+            + self.seat_archival
+    }
+
+    /// Compact summary of non-zero durable reference counts (e.g. `referenced_by_seats=2`).
+    pub fn reason_summary(&self) -> Option<String> {
+        let parts: Vec<String> = [
+            ("seats", self.seats),
+            ("allocation_decisions", self.allocation_decisions),
+            ("kept_continuity_claims", self.kept_continuity_claims),
+            ("continuity_alerts", self.continuity_alerts),
+            ("continuity_key_conflicts", self.continuity_key_conflicts),
+            ("restored_pane_watch", self.restored_pane_watch),
+            ("seat_shell_fingerprints", self.seat_shell_fingerprints),
+            ("restored_target_absence", self.restored_target_absence),
+            ("seat_archival", self.seat_archival),
+        ]
+        .into_iter()
+        .filter(|(_, count)| *count > 0)
+        .map(|(table, count)| format!("referenced_by_{table}={count}"))
+        .collect();
+        (!parts.is_empty()).then(|| parts.join(","))
+    }
+}
+
+/// One `herdr_hosts` row as `host list` reports it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HostListRow {
+    pub host_id: i64,
+    pub endpoint: String,
+    pub kind: String,
+    pub kind_probed_at: Option<i64>,
+    pub last_attached_at: Option<i64>,
+    pub attached: bool,
+    pub unattachable: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kind_mismatch: Option<String>,
+    pub refs: HostRefCounts,
+    pub prunable: bool,
+    pub reason: String,
+}
+
+/// Answer to `Command::HostList`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HostListReply {
+    pub hosts: Vec<HostListRow>,
+}
+
+/// One row evaluated or pruned by `Command::HostPrune`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HostPruneRow {
+    pub host_id: i64,
+    pub endpoint: String,
+    pub kind: String,
+    /// `prune` (dry run), `pruned` (applied), or `keep`.
+    pub verdict: String,
+    pub reason: String,
+    pub refs: HostRefCounts,
+}
+
+/// Answer to `Command::HostPrune`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HostPruneReply {
+    pub applied: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub filter_host_id: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub filter_endpoint: Option<String>,
+    pub rows: Vec<HostPruneRow>,
+    pub prunable: u64,
+    pub kept: u64,
 }

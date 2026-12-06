@@ -329,6 +329,8 @@ where
                                 && (**name
                                     != crate::protocol::capabilities::WAKE_QUARANTINE_CLEAR_V1
                                     || self.guarded.is_some())
+                                && (**name != crate::protocol::capabilities::HOST_PRUNE_V1
+                                    || self.guarded.is_some())
                         })
                         .copied()
                         .chain(bootstrap.then_some(

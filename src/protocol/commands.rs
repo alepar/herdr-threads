@@ -63,6 +63,12 @@ pub enum Command {
     /// Every readable host's current labels (`HOST_TOPOLOGIES_V1`). Display
     /// data only; a host that does not answer is absent.
     HostTopologies,
+    /// List remembered `herdr_hosts` rows with attachment, mismatch and prune eligibility
+    /// (`HOST_PRUNE_V1`). Read-only.
+    HostList,
+    /// Dry-run or apply safe pruning of stale, unattachable or kind-mismatched non-named
+    /// `herdr_hosts` rows (`HOST_PRUNE_V1`). `apply: true` is operator-gated.
+    HostPrune(HostPruneRequest),
     Recipients(RecipientsQuery),
     DeliveryInspect(DeliveryInspectQuery),
     PendingReceipts(PendingReceiptsQuery),
@@ -1440,6 +1446,40 @@ pub struct OperatorReplace {
     pub operation: OperationId,
 }
 
+/// Request to dry-run or prune stale, unattachable or kind-mismatched non-named
+/// `herdr_hosts` rows.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HostPruneRequest {
+    #[serde(default)]
+    pub host_id: Option<i64>,
+    #[serde(default)]
+    pub endpoint: Option<String>,
+    #[serde(default)]
+    pub apply: bool,
+}
+
+impl HostPruneRequest {
+    pub fn validate(&self) -> Result<(), &'static str> {
+        if self.host_id.is_some() && self.endpoint.is_some() {
+            return Err("host prune takes --host or --endpoint, not both");
+        }
+        if let Some(id) = self.host_id
+            && id <= 0
+        {
+            return Err("host id must be positive");
+        }
+        if let Some(endpoint) = &self.endpoint
+            && (endpoint.is_empty()
+                || endpoint.len() > 4096
+                || endpoint.chars().any(char::is_control))
+        {
+            return Err("invalid host endpoint");
+        }
+        Ok(())
+    }
+}
+
 pub const MAX_SEARCH_CANDIDATES: u16 = 100;
 pub const MAX_BATCH_ITEMS: usize = 100;
 
@@ -1752,6 +1792,7 @@ impl Command {
                 Err("invalid search candidate bound")
             }
             Self::Sync(command) => command.validate(),
+            Self::HostPrune(prune) => prune.validate(),
             Self::Message(query) => query.body.validate(&query.message),
             Self::Diagnostics(query) => {
                 if let Some(encoded) = &query.page.cursor

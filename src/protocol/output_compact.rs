@@ -322,6 +322,8 @@ pub(super) fn render(result: &CommandResult, spec: &OutputSpec) -> Option<String
         CommandResult::Sync(reply) => sync_reply(reply, spec, &mut out),
         CommandResult::WakeIntents(reply) => wake_intents(reply, &mut out),
         CommandResult::WakeQuarantineCleared(reply) => wake_quarantine_clear(reply, spec, &mut out),
+        CommandResult::HostList(reply) => host_list(reply, &mut out),
+        CommandResult::HostPruned(reply) => host_prune(reply, spec, &mut out),
         _ => return None,
     }
     Some(out)
@@ -1784,6 +1786,86 @@ fn sync_status(status: &StatusReply, out: &mut String) {
             .headroom_until
             .map_or_else(|| "-".to_owned(), |until| until.to_string())
     );
+}
+
+/// `host list`: `hosts`, then one row per host (`host ID KIND attached=yes|no
+/// probed=TS|- refs=N prune|keep reason=REASON[ mismatch=KIND][ unattachable]: ENDPOINT`),
+/// or `empty` when none.
+fn host_list(reply: &crate::protocol::results::HostListReply, out: &mut String) {
+    use std::fmt::Write as _;
+    out.push_str("hosts\n");
+    if reply.hosts.is_empty() {
+        out.push_str("empty\n");
+        return;
+    }
+    for row in &reply.hosts {
+        let _ = write!(
+            out,
+            "host {} {} attached={} probed={} refs={} {} reason={}",
+            row.host_id,
+            token(&row.kind),
+            if row.attached { "yes" } else { "no" },
+            opt_num(row.kind_probed_at.and_then(|v| u64::try_from(v).ok())),
+            row.refs.total(),
+            if row.prunable { "prune" } else { "keep" },
+            token(&row.reason)
+        );
+        if let Some(mismatch) = &row.kind_mismatch {
+            let _ = write!(out, " mismatch={}", token(mismatch));
+        }
+        if row.unattachable {
+            out.push_str(" unattachable");
+        }
+        let _ = writeln!(out, ": {}", one_line(&row.endpoint));
+    }
+}
+
+/// `host prune`: `host_prune dry_run|applied scope=...`, one row per host
+/// (prunable first), `prunable N kept M`, and in a dry run with something to
+/// prune a `next:` line with the `human host prune --yes` command.
+fn host_prune(
+    reply: &crate::protocol::results::HostPruneReply,
+    spec: &OutputSpec,
+    out: &mut String,
+) {
+    use std::fmt::Write as _;
+    let scope = if let Some(id) = reply.filter_host_id {
+        format!("host:{id}")
+    } else if reply.filter_endpoint.is_some() {
+        "endpoint".to_owned()
+    } else {
+        "all_eligible".to_owned()
+    };
+    let _ = writeln!(
+        out,
+        "host_prune {} scope={scope}",
+        if reply.applied { "applied" } else { "dry_run" }
+    );
+    for row in &reply.rows {
+        let _ = writeln!(
+            out,
+            "host {} {} {} reason={}: {}",
+            row.host_id,
+            token(&row.kind),
+            token(&row.verdict),
+            token(&row.reason),
+            one_line(&row.endpoint)
+        );
+    }
+    let _ = writeln!(out, "prunable {} kept {}", reply.prunable, reply.kept);
+    if !reply.applied && reply.prunable > 0 {
+        let host_id_str = reply.filter_host_id.map(|id| id.to_string());
+        let mut argv = vec!["human", "host", "prune", "--yes"];
+        if let Some(id) = host_id_str.as_deref() {
+            argv.extend(["--host", id]);
+        }
+        if let Some(endpoint) = reply.filter_endpoint.as_deref() {
+            argv.extend(["--endpoint", endpoint]);
+        }
+        out.push_str("next: ");
+        out.push_str(&format_command_argv(&detail_argv(spec, &argv)));
+        out.push('\n');
+    }
 }
 
 #[cfg(test)]

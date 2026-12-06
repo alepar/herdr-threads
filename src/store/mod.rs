@@ -2841,6 +2841,25 @@ impl StorePort for SqliteStore {
         let mut writer = self.writer(budget)?;
         hosts::attach_host_unprobed(&mut writer, locator, now)
     }
+    fn host_inventory(
+        &self,
+        budget: &CallBudget,
+    ) -> Result<Vec<crate::ports::HostInventoryRow>, ApiError> {
+        let db = self.context().open_query(budget.clone())?;
+        hosts::inventory(&db, self.context().hosts())
+    }
+    fn prune_hosts(
+        &self,
+        candidates: &[crate::ports::HostId],
+        budget: &CallBudget,
+    ) -> Result<Vec<crate::ports::HostId>, ApiError> {
+        let mut writer = self.writer(budget)?;
+        let pruned = hosts::prune_unreferenced(&mut writer, self.context().hosts(), candidates)?;
+        if !pruned.is_empty() {
+            self.set_apply_hint();
+        }
+        Ok(pruned)
+    }
     fn begin_host_observation(
         &self,
         instance: &str,

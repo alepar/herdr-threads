@@ -264,12 +264,14 @@ fn capability_constants_are_stable() {
         HANDOFF_LAUNCH_DIRECTORIES_V1,
         "handoff.launch_directories_v1"
     );
+    assert_eq!(HOST_PRUNE_V1, "host.prune_v1");
     assert_eq!(
         ADVERTISED,
         &[
             "hook.harness_evidence_v2",
             "harness.health_v2",
             "wake.quarantine_clear_v1",
+            "host.prune_v1",
         ]
     );
 }
@@ -296,6 +298,7 @@ fn every_advertised_capability_has_a_handler() {
             HARNESS_EVIDENCE_V2 => v2_capability_is_negotiated_only_with_recorder(),
             HARNESS_HEALTH_V2 => health_v2_capability_is_negotiated_only_with_cached_provider(),
             WAKE_QUARANTINE_CLEAR_V1 => probe_wake_quarantine_clear(),
+            HOST_PRUNE_V1 => probe_host_prune(),
             other => panic!("{other} is advertised but has no handler probe here"),
         }
     }
@@ -446,6 +449,7 @@ fn v10_protocol_commands_validate_and_route() {
     probe_seats_directory();
     probe_wake_status();
     probe_host_topologies();
+    probe_host_prune();
     probe_host_sites();
     {
         let handler = daemon_handler(crate::node::NodeUuid::new_v4(), Uuid::new_v4());
@@ -2019,6 +2023,113 @@ fn probe_host_topologies() {
     );
 }
 
+fn probe_host_prune() {
+    use crate::protocol::commands::HostPruneRequest;
+    let handler = daemon_handler(crate::node::NodeUuid::new_v4(), Uuid::new_v4());
+    for command in [
+        Command::HostList,
+        Command::HostPrune(HostPruneRequest {
+            host_id: None,
+            endpoint: None,
+            apply: false,
+        }),
+        Command::HostPrune(HostPruneRequest {
+            host_id: Some(2),
+            endpoint: None,
+            apply: true,
+        }),
+        Command::HostPrune(HostPruneRequest {
+            host_id: None,
+            endpoint: Some("/tmp/stale.sock".into()),
+            apply: true,
+        }),
+    ] {
+        assert!(command.validate().is_ok(), "{command:?}");
+        assert_eq!(
+            serde_json::from_value::<Command>(serde_json::to_value(&command).unwrap()).unwrap(),
+            command
+        );
+        assert_eq!(
+            handler
+                .handle(command, PeerIdentity::from_kernel(501), &budget())
+                .unwrap_err()
+                .code,
+            ErrorCode::NotFound
+        );
+    }
+    for bad in [
+        HostPruneRequest {
+            host_id: Some(1),
+            endpoint: Some("/a.sock".into()),
+            apply: false,
+        },
+        HostPruneRequest {
+            host_id: Some(0),
+            endpoint: None,
+            apply: false,
+        },
+        HostPruneRequest {
+            host_id: None,
+            endpoint: Some(String::new()),
+            apply: false,
+        },
+        HostPruneRequest {
+            host_id: None,
+            endpoint: Some("bad\npath".into()),
+            apply: false,
+        },
+    ] {
+        assert!(Command::HostPrune(bad).validate().is_err());
+    }
+    // A concrete DomainService daemon (ControlService::new_guarded) advertises HOST_PRUNE_V1,
+    // while a NoDomain daemon does not.
+    let (instance, boot) = (crate::node::NodeUuid::new_v4(), Uuid::new_v4());
+    let bare = handler
+        .handle(
+            Command::Capabilities,
+            PeerIdentity::from_kernel(501),
+            &budget(),
+        )
+        .unwrap();
+    let CommandResult::Capabilities(bare_caps) = bare else {
+        panic!("capabilities")
+    };
+    assert!(!bare_caps.capabilities.iter().any(|c| c == HOST_PRUNE_V1));
+
+    let iso = crate::test_support::isolation::TestIsolation::new("cap-host-prune");
+    let clock: Arc<dyn Clock> = Arc::new(FixedClock);
+    let store: Arc<dyn crate::ports::StorePort> = Arc::new(
+        crate::store::SqliteStore::new(
+            crate::store::connection::StoreContext::new(iso.path("store.db"), clock.clone())
+                .with_test_host(),
+            instance.to_string(),
+            crate::store::StoreSettings::default(),
+        )
+        .unwrap(),
+    );
+    let domain = crate::service::dispatch::DomainService::new(instance.to_string(), store, clock);
+    let guarded = ControlService::new_guarded(
+        StopController::new(instance, boot, Cancellation::default()),
+        move |_: &CallBudget| HealthInputs::unknown(instance, boot),
+        domain,
+    );
+    let CommandResult::Capabilities(guarded_caps) = guarded
+        .handle(
+            Command::Capabilities,
+            PeerIdentity::from_kernel(501),
+            &budget(),
+        )
+        .unwrap()
+    else {
+        panic!("capabilities")
+    };
+    assert!(
+        guarded_caps.capabilities.iter().any(|c| c == HOST_PRUNE_V1),
+        "{:?}",
+        guarded_caps.capabilities
+    );
+}
+
 #[test]
 fn v2_capability_is_negotiated_only_with_recorder() {
     use crate::{
@@ -2087,7 +2198,11 @@ fn v2_capability_is_negotiated_only_with_recorder() {
         caps.capabilities,
         ADVERTISED
             .iter()
-            .filter(|name| **name != HARNESS_HEALTH_V2 && **name != WAKE_QUARANTINE_CLEAR_V1)
+            .filter(|name| {
+                **name != HARNESS_HEALTH_V2
+                    && **name != WAKE_QUARANTINE_CLEAR_V1
+                    && **name != HOST_PRUNE_V1
+            })
             .copied()
             .collect::<Vec<_>>()
     );

@@ -1164,6 +1164,123 @@ impl HostSessions {
         }
     }
 
+    fn endpoint_is_absent(exists: &SocketExists, path: &Path) -> bool {
+        if exists(path) {
+            return false;
+        }
+        !matches!(
+            std::fs::metadata(path),
+            Err(err)
+                if !matches!(
+                    err.kind(),
+                    std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+                )
+        )
+    }
+
+    /// Returns the subset of `candidate_ids` that are currently attached dialled
+    /// (non-builtin) sessions with an absent socket and no resolved local seats.
+    /// Read-only; fails closed to empty on cancellation, exhausted budget, or store error.
+    pub fn dead_unseated_hosts(
+        &self,
+        candidate_ids: &BTreeSet<HostId>,
+        budget: &CallBudget,
+    ) -> BTreeSet<HostId> {
+        if candidate_ids.is_empty()
+            || budget.cancellation.is_cancelled()
+            || self.stopped.load(Ordering::SeqCst)
+            || budget
+                .deadline
+                .0
+                .saturating_sub(self.deps.clock.monotonic_now().0)
+                == 0
+        {
+            return BTreeSet::new();
+        }
+        let Ok(seated) = (self.deps.seated)(budget) else {
+            return BTreeSet::new();
+        };
+        self.attached()
+            .into_iter()
+            .filter(|session| candidate_ids.contains(&session.host_id))
+            .filter(|session| !seated.contains(&session.host_id))
+            .filter(|session| {
+                Self::endpoint_is_absent(&self.factory.exists, session.locator.as_path())
+            })
+            .map(|session| session.host_id)
+            .collect()
+    }
+
+    /// Acquires `attach_lock`, detaches only dead-socket unseated dialled sessions
+    /// whose `host_id` is in `candidate_ids` (never live, seated, or unselected ones),
+    /// and runs `op` while holding `attach_lock`.
+    pub fn with_attach_lock_and_detach_dead_unseated_for<R>(
+        &self,
+        candidate_ids: &BTreeSet<HostId>,
+        budget: &CallBudget,
+        op: impl FnOnce() -> Result<R, ApiError>,
+    ) -> Result<R, ApiError> {
+        let _attaching = self.lock_attach(budget)?;
+        if !candidate_ids.is_empty()
+            && !self.stopped.load(Ordering::SeqCst)
+            && !budget.cancellation.is_cancelled()
+            && let Ok(seated) = (self.deps.seated)(budget)
+        {
+            for session in self.attached() {
+                if budget.cancellation.is_cancelled() {
+                    break;
+                }
+                if candidate_ids.contains(&session.host_id)
+                    && !seated.contains(&session.host_id)
+                    && Self::endpoint_is_absent(&self.factory.exists, session.locator.as_path())
+                {
+                    self.detach_session_locked(&session);
+                }
+            }
+        }
+        op()
+    }
+
+    /// Probes `path` via the registry's factory, distinguishing `Answered(HostKind)`,
+    /// definitively `Stale` (absent / `ConnectionRefused`), and `Inconclusive`.
+    pub fn probe_endpoint_outcome(
+        &self,
+        path: &Path,
+        budget: Duration,
+    ) -> crate::host::probe::ProbeOutcome {
+        use crate::host::probe::{ProbeOutcome, is_definitively_stale_probe_error};
+        if !(self.factory.exists)(path) {
+            return if Self::endpoint_is_absent(&self.factory.exists, path) {
+                ProbeOutcome::Stale
+            } else {
+                ProbeOutcome::Inconclusive
+            };
+        }
+        if budget.is_zero() {
+            return ProbeOutcome::Inconclusive;
+        }
+        let Ok(locator) = HostLocator::parse(path.to_string_lossy().into_owned()) else {
+            return ProbeOutcome::Inconclusive;
+        };
+        match (self.factory.probe)(&locator, budget) {
+            Ok(kind) => ProbeOutcome::Answered(kind),
+            Err(err) if is_definitively_stale_probe_error(&err) => ProbeOutcome::Stale,
+            Err(_) => ProbeOutcome::Inconclusive,
+        }
+    }
+
+    /// Kicks the node's Apply lane so `wait:host` entries can re-attempt after a prune.
+    pub fn kick_apply(&self) {
+        self.deps
+            .kicks
+            .kick(crate::service::kicks::LaneSet::EMPTY.with(Lane::Apply));
+    }
+
+    /// Writes one operator/diagnostic line to the daemon log.
+    pub fn log_line(&self, line: &str) {
+        (self.deps.log)(line);
+    }
+
     fn background_budget(&self) -> CallBudget {
         CallBudget {
             deadline: MonoInstant(
@@ -2413,5 +2530,375 @@ mod tests {
             .unwrap();
         assert_eq!(error.code, ErrorCode::StoreBusy);
         drop(held);
+    }
+
+    #[test]
+    fn domain_host_list_and_prune_cover_dry_run_guards_and_reattach() {
+        use crate::ports::LocalService;
+        use crate::protocol::{
+            authority::PeerIdentity,
+            commands::{Command, HostPruneRequest},
+            results::CommandResult,
+        };
+        use crate::service::dispatch::DomainService;
+
+        let rig = Rig::new("hs-host-prune", false, Duration::from_secs(60));
+        // 1. Built-in named host (attached via attach_builtin, never prunable).
+        let (named_port, named_obs) = builtin_parts(false);
+        let named = rig
+            .sessions
+            .attach_builtin(
+                HostKind::Named,
+                named_port,
+                named_obs,
+                &loc("/builtin/named"),
+            )
+            .unwrap();
+        // 2. Live attached Herdr host.
+        rig.world.set_live("/herdr/live.sock", true);
+        let live_attached = rig
+            .sessions
+            .resolve(&loc("/herdr/live.sock"), &rig.budget(5_000))
+            .unwrap();
+        // 3. Attached dead-socket unseated host (socket died before sweep ticked).
+        rig.world.set_live("/herdr/dead-attached.sock", true);
+        let dead_attached = rig
+            .sessions
+            .resolve(&loc("/herdr/dead-attached.sock"), &rig.budget(5_000))
+            .unwrap();
+        rig.world.set_live("/herdr/dead-attached.sock", false);
+        // 4. Kind-mismatched unattached row: stored as herdr, socket now answers hc.
+        rig.remember("/herdr/mismatched.sock");
+        rig.world.set_live("/herdr/mismatched.sock", true);
+        rig.world
+            .kinds
+            .lock()
+            .unwrap()
+            .insert("/herdr/mismatched.sock".into(), Some(HostKind::Hc));
+        assert_eq!(
+            rig.sessions
+                .resolve(&loc("/herdr/mismatched.sock"), &rig.budget(5_000))
+                .err()
+                .unwrap()
+                .code,
+            ErrorCode::HostUnavailable
+        );
+        // 5. Stale unattached row referenced by a seat (must be kept).
+        rig.remember("/herdr/seated-stale.sock");
+        let seated_id: i64 = rusqlite::Connection::open(rig._isolation.path("store.db"))
+            .unwrap()
+            .query_row(
+                "SELECT host_id FROM herdr_hosts WHERE endpoint='/herdr/seated-stale.sock'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        {
+            let db = rusqlite::Connection::open(rig._isolation.path("store.db")).unwrap();
+            db.execute(
+                "INSERT INTO seats(id,instance_id,state,role,target_id,generation,created_at,home_node,is_local,host_id) \
+                 VALUES ('seat-keep',(SELECT id FROM local_node),'unresolved','native','p1',1,1,(SELECT id FROM local_node),1,?1)",
+                [seated_id],
+            )
+            .unwrap();
+            // 6. Unattachable foreign-kind row with zero refs.
+            db.execute(
+                "INSERT INTO herdr_hosts(node_id,endpoint,created_at,kind) \
+                 VALUES ((SELECT id FROM local_node),'/future/unknown.sock',1,'future')",
+                [],
+            )
+            .unwrap();
+        }
+        // 7. Live unattached matching row (not in HostIndex yet, socket answers herdr).
+        rig.remember("/herdr/live-unattached.sock");
+        rig.world.set_live("/herdr/live-unattached.sock", true);
+
+        let domain = DomainService::new(
+            "34750f98bd59fcfc946da45aaabe933b".into(),
+            Arc::clone(&rig.store) as Arc<dyn StorePort>,
+            Arc::new(crate::app::SystemClock::default()),
+        )
+        .with_sessions(Arc::clone(&rig.sessions))
+        .with_operator_owner(501);
+
+        let CommandResult::HostList(listed) = domain
+            .handle(
+                Command::HostList,
+                PeerIdentity::from_kernel(501),
+                &rig.budget(5_000),
+            )
+            .unwrap()
+        else {
+            panic!("expected HostList");
+        };
+        let by_ep = |ep: &str| {
+            listed
+                .hosts
+                .iter()
+                .find(|r| r.endpoint == ep)
+                .unwrap_or_else(|| panic!("missing {ep}"))
+        };
+        assert_eq!(by_ep("/builtin/named").reason, "named");
+        assert!(!by_ep("/builtin/named").prunable);
+        assert_eq!(by_ep("/herdr/live.sock").reason, "attached");
+        assert!(by_ep("/herdr/live.sock").attached);
+        assert!(!by_ep("/herdr/live.sock").prunable);
+        assert_eq!(
+            by_ep("/herdr/mismatched.sock").kind_mismatch.as_deref(),
+            Some("hc")
+        );
+        assert!(by_ep("/herdr/mismatched.sock").prunable);
+        assert_eq!(
+            by_ep("/herdr/seated-stale.sock").reason,
+            "referenced_by_seats=1,referenced_by_seat_archival=1"
+        );
+        assert!(!by_ep("/herdr/seated-stale.sock").prunable);
+        assert!(by_ep("/future/unknown.sock").unattachable);
+        assert!(by_ep("/future/unknown.sock").prunable);
+        assert_eq!(by_ep("/herdr/live-unattached.sock").reason, "live");
+        assert!(!by_ep("/herdr/live-unattached.sock").prunable);
+
+        // Non-owner peer cannot apply prune.
+        let unauth = domain
+            .handle(
+                Command::HostPrune(HostPruneRequest {
+                    host_id: None,
+                    endpoint: None,
+                    apply: true,
+                }),
+                PeerIdentity::from_kernel(999),
+                &rig.budget(5_000),
+            )
+            .unwrap_err();
+        assert_eq!(unauth.code, ErrorCode::Unauthorized);
+
+        // Dry run sees the exact same 3 prunable rows (including dead_attached) and detaches nothing.
+        let CommandResult::HostPruned(dry) = domain
+            .handle(
+                Command::HostPrune(HostPruneRequest {
+                    host_id: None,
+                    endpoint: None,
+                    apply: false,
+                }),
+                PeerIdentity::from_kernel(501),
+                &rig.budget(5_000),
+            )
+            .unwrap()
+        else {
+            panic!("expected HostPruned");
+        };
+        assert!(!dry.applied);
+        assert_eq!(dry.prunable, 3);
+        let dry_ids: BTreeSet<i64> = dry
+            .rows
+            .iter()
+            .filter(|r| r.verdict == "prune")
+            .map(|r| r.host_id)
+            .collect();
+        assert!(dry_ids.contains(&dead_attached.host_id().get()));
+        assert!(rig.sessions.get(dead_attached.host_id()).is_some());
+
+        // Apply prune: detaches dead-socket unseated session + prunes the exact same set!
+        let CommandResult::HostPruned(applied) = domain
+            .handle(
+                Command::HostPrune(HostPruneRequest {
+                    host_id: None,
+                    endpoint: None,
+                    apply: true,
+                }),
+                PeerIdentity::from_kernel(501),
+                &rig.budget(5_000),
+            )
+            .unwrap()
+        else {
+            panic!("expected HostPruned");
+        };
+        assert!(applied.applied);
+        assert_eq!(applied.prunable, 3);
+        let pruned_ids: BTreeSet<i64> = applied
+            .rows
+            .iter()
+            .filter(|r| r.verdict == "pruned")
+            .map(|r| r.host_id)
+            .collect();
+        assert_eq!(dry_ids, pruned_ids);
+        assert!(rig.sessions.get(dead_attached.host_id()).is_none());
+        assert!(rig.sessions.get(live_attached.host_id()).is_some());
+        assert!(rig.sessions.get_any(named.host_id()).is_some());
+
+        // Re-attaching the previously mismatched endpoint now succeeds as hc!
+        let _reattached = rig
+            .sessions
+            .resolve(&loc("/herdr/mismatched.sock"), &rig.budget(5_000))
+            .unwrap();
+        assert_eq!(
+            rig.world.built_kinds.lock().unwrap().last().copied(),
+            Some(HostKind::Hc)
+        );
+        assert_eq!(rig.row_kind("/herdr/mismatched.sock").0, "hc");
+    }
+
+    #[test]
+    fn host_prune_fails_closed_on_inconclusive_probes_and_scopes_dead_detach() {
+        use crate::ports::{LocalService, StorePort};
+        use crate::protocol::authority::PeerIdentity;
+        use crate::protocol::commands::{Command, HostPruneRequest};
+        use crate::protocol::results::CommandResult;
+        use crate::service::dispatch::DomainService;
+
+        let rig = Rig::new(
+            "host-prune-inconclusive-scoped",
+            false,
+            Duration::from_secs(60),
+        );
+        // 1. Existing socket whose probe fails / times out (inconclusive: must NEVER be pruned).
+        rig.remember("/herdr/inconclusive.sock");
+        rig.world.set_live("/herdr/inconclusive.sock", true);
+        rig.world
+            .kinds
+            .lock()
+            .unwrap()
+            .insert("/herdr/inconclusive.sock".into(), None);
+
+        // 2. Two dead-socket unseated attached sessions (A and B).
+        rig.world.set_live("/herdr/dead-a.sock", true);
+        let dead_a = rig
+            .sessions
+            .resolve(&loc("/herdr/dead-a.sock"), &rig.budget(5_000))
+            .unwrap();
+        rig.world.set_live("/herdr/dead-a.sock", false);
+
+        rig.world.set_live("/herdr/dead-b.sock", true);
+        let dead_b = rig
+            .sessions
+            .resolve(&loc("/herdr/dead-b.sock"), &rig.budget(5_000))
+            .unwrap();
+        rig.world.set_live("/herdr/dead-b.sock", false);
+
+        // 3. Live unattached matching host (would look prunable if exhausted/cancelled probe defaulted to stale).
+        rig.remember("/herdr/live-unattached.sock");
+        rig.world.set_live("/herdr/live-unattached.sock", true);
+
+        let domain = DomainService::new(
+            "34750f98bd59fcfc946da45aaabe933b".into(),
+            Arc::clone(&rig.store) as Arc<dyn StorePort>,
+            Arc::new(crate::app::SystemClock::default()),
+        )
+        .with_sessions(Arc::clone(&rig.sessions))
+        .with_operator_owner(501);
+
+        // Existing socket with failing probe is probe_inconclusive and preserved by dry-run and --yes.
+        let CommandResult::HostPruned(inconclusive_dry) = domain
+            .handle(
+                Command::HostPrune(HostPruneRequest {
+                    host_id: None,
+                    endpoint: Some("/herdr/inconclusive.sock".into()),
+                    apply: false,
+                }),
+                PeerIdentity::from_kernel(501),
+                &rig.budget(5_000),
+            )
+            .unwrap()
+        else {
+            panic!("expected HostPruned");
+        };
+        assert_eq!(inconclusive_dry.prunable, 0);
+        assert_eq!(inconclusive_dry.kept, 1);
+        assert_eq!(inconclusive_dry.rows[0].verdict, "keep");
+        assert_eq!(inconclusive_dry.rows[0].reason, "probe_inconclusive");
+
+        let CommandResult::HostPruned(inconclusive_applied) = domain
+            .handle(
+                Command::HostPrune(HostPruneRequest {
+                    host_id: None,
+                    endpoint: Some("/herdr/inconclusive.sock".into()),
+                    apply: true,
+                }),
+                PeerIdentity::from_kernel(501),
+                &rig.budget(5_000),
+            )
+            .unwrap()
+        else {
+            panic!("expected HostPruned");
+        };
+        assert_eq!(inconclusive_applied.prunable, 0);
+        assert_eq!(inconclusive_applied.kept, 1);
+        assert_eq!(inconclusive_applied.rows[0].reason, "probe_inconclusive");
+
+        // Cancelled or exhausted call budgets fail closed before pruning (store rejects or probe returns Inconclusive).
+        let cancelled = Cancellation::default();
+        cancelled.cancel();
+        let cancelled_budget = CallBudget {
+            deadline: rig.budget(5_000).deadline,
+            cancellation: cancelled,
+        };
+        let err = domain
+            .handle(
+                Command::HostPrune(HostPruneRequest {
+                    host_id: None,
+                    endpoint: Some("/herdr/live-unattached.sock".into()),
+                    apply: true,
+                }),
+                PeerIdentity::from_kernel(501),
+                &cancelled_budget,
+            )
+            .unwrap_err();
+        assert_eq!(err.code, ErrorCode::Cancelled);
+        assert_eq!(
+            rig.sessions
+                .probe_endpoint_outcome(Path::new("/herdr/live-unattached.sock"), Duration::ZERO),
+            crate::host::probe::ProbeOutcome::Inconclusive
+        );
+
+        let exhausted_budget = rig.budget(0);
+        let err = domain
+            .handle(
+                Command::HostPrune(HostPruneRequest {
+                    host_id: None,
+                    endpoint: Some("/herdr/live-unattached.sock".into()),
+                    apply: true,
+                }),
+                PeerIdentity::from_kernel(501),
+                &exhausted_budget,
+            )
+            .unwrap_err();
+        assert!(
+            matches!(err.code, ErrorCode::DeadlineExceeded | ErrorCode::StoreBusy),
+            "{err:?}"
+        );
+
+        // Scoped `--host <dead_a>` detaches and prunes ONLY dead_a; dead_b stays attached and in store.
+        let CommandResult::HostPruned(scoped) = domain
+            .handle(
+                Command::HostPrune(HostPruneRequest {
+                    host_id: Some(dead_a.host_id().get()),
+                    endpoint: None,
+                    apply: true,
+                }),
+                PeerIdentity::from_kernel(501),
+                &rig.budget(5_000),
+            )
+            .unwrap()
+        else {
+            panic!("expected HostPruned");
+        };
+        assert_eq!(scoped.prunable, 1);
+        assert_eq!(scoped.rows[0].verdict, "pruned");
+        assert!(rig.sessions.get(dead_a.host_id()).is_none());
+        assert!(
+            rig.sessions.get(dead_b.host_id()).is_some(),
+            "unselected dead-b session must stay attached"
+        );
+        let remaining: Vec<String> = rusqlite::Connection::open(rig._isolation.path("store.db"))
+            .unwrap()
+            .prepare("SELECT endpoint FROM herdr_hosts")
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .map(|r| r.unwrap())
+            .collect();
+        assert!(remaining.contains(&"/herdr/inconclusive.sock".to_owned()));
+        assert!(remaining.contains(&"/herdr/dead-b.sock".to_owned()));
+        assert!(!remaining.contains(&"/herdr/dead-a.sock".to_owned()));
     }
 }

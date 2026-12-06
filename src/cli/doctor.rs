@@ -1291,13 +1291,13 @@ fn report_captured(
     }
     for host in &unattachable_hosts {
         limitations.push(format!(
-            "host {} {} kind '{}': not attached (this build does not implement the kind)",
+            "host {} {} kind '{}': not attached (this build does not implement the kind); prune stale row with `herdr-threads human host prune --yes`",
             host["host_id"], host["endpoint"], host["kind"]
         ));
     }
     for host in &mismatched_hosts {
         limitations.push(format!(
-            "host {} {} kind mismatch: stored '{}' but answers as '{}': not attached",
+            "host {} {} kind mismatch: stored '{}' but answers as '{}': not attached; prune stale row with `herdr-threads human host prune --yes`",
             host["host_id"],
             host["endpoint"],
             host["stored"].as_str().unwrap_or_default(),
