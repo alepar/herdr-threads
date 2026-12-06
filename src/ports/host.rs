@@ -75,6 +75,12 @@ impl HostKind {
         Self::IMPLEMENTED.contains(&self)
     }
 
+    /// Whether this host kind is a built-in node host (never dialled or pruned
+    /// as an external server).
+    pub fn is_builtin(self) -> bool {
+        matches!(self, HostKind::Named)
+    }
+
     /// Whether this host can wake a target with no live process of ours in it (the dormant binding,
     /// TRUST-POLICY A4 *Wake*): its wake needs no binding, only the target. Read by the store, which
     /// holds the stored kind and no host port; `tests/host_no_wake_tripwire.rs` holds it equal to

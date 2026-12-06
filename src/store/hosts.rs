@@ -403,7 +403,7 @@ pub fn prune_unreferenced(
         let Some(kind) = kind else {
             continue;
         };
-        if HostKind::from_stored(&kind) == HostKind::Named {
+        if HostKind::from_stored(&kind).is_builtin() {
             continue;
         }
         if durable_ref_counts(&tx, host_id.get())?.total() > 0 {

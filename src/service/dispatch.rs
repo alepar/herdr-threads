@@ -2676,7 +2676,7 @@ impl DomainService {
             let is_dead_unseated = dead_unseated.contains(&row.host_id);
             let kind = HostKind::from_stored(&row.kind);
             let unattachable = !kind.is_implemented();
-            let (kind_mismatch, prunable, reason) = if kind == HostKind::Named {
+            let (kind_mismatch, prunable, reason) = if kind.is_builtin() {
                 (None, false, "named".to_owned())
             } else if attached && !is_dead_unseated {
                 (None, false, "attached".to_owned())
@@ -2806,7 +2806,7 @@ impl DomainService {
         let detach_scope: std::collections::BTreeSet<_> = selected
             .into_iter()
             .filter(|row| {
-                crate::ports::HostKind::from_stored(&row.kind) != crate::ports::HostKind::Named
+                !crate::ports::HostKind::from_stored(&row.kind).is_builtin()
                     && row.refs.total() == 0
             })
             .map(|row| row.host_id)

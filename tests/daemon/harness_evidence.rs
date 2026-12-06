@@ -2278,6 +2278,19 @@ mod publication_order {
         ) -> Result<(crate::ports::HostId, i64, crate::ports::HostKind), ApiError> {
             self.inner.attach_host_unprobed(locator, now, budget)
         }
+        fn host_inventory(
+            &self,
+            budget: &CallBudget,
+        ) -> Result<Vec<crate::ports::HostInventoryRow>, ApiError> {
+            self.inner.host_inventory(budget)
+        }
+        fn prune_hosts(
+            &self,
+            candidates: &[crate::ports::HostId],
+            budget: &CallBudget,
+        ) -> Result<Vec<crate::ports::HostId>, ApiError> {
+            self.inner.prune_hosts(candidates, budget)
+        }
         fn begin_host_observation(
             &self,
             instance: &str,
@@ -2661,6 +2674,24 @@ mod publication_order {
             budget: &CallBudget,
         ) -> Result<WakeRecoveryOutcome, ApiError> {
             self.inner.recover_wake_reservation(host, request, budget)
+        }
+        fn wake_intents_list(
+            &self,
+            seat: Option<&crate::protocol::ids::SeatId>,
+            budget: &CallBudget,
+        ) -> Result<crate::protocol::results::WakeIntentsListReply, ApiError> {
+            self.inner.wake_intents_list(seat, budget)
+        }
+        fn clear_wake_quarantine(
+            &self,
+            seat: Option<&crate::protocol::ids::SeatId>,
+            attempt: Option<&WakeAttemptId>,
+            apply: bool,
+            operator: &str,
+            budget: &CallBudget,
+        ) -> Result<crate::protocol::results::WakeQuarantineClearReply, ApiError> {
+            self.inner
+                .clear_wake_quarantine(seat, attempt, apply, operator, budget)
         }
         fn validate_wake_reservation(
             &self,

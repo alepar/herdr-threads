@@ -845,19 +845,15 @@ pub trait StorePort: ModStoreReads + Send + Sync {
     ) -> Result<(HostId, i64, HostKind), ApiError>;
     /// Lists every `herdr_hosts` row with `HostIndex` attachment status and durable
     /// reference counts across seat/binding/continuity tables. Read-only.
-    fn host_inventory(&self, _budget: &CallBudget) -> Result<Vec<HostInventoryRow>, ApiError> {
-        Err(ApiError::unsupported("host inventory unavailable"))
-    }
+    fn host_inventory(&self, budget: &CallBudget) -> Result<Vec<HostInventoryRow>, ApiError>;
     /// Prunes unreferenced, unattached, non-named `herdr_hosts` rows (and their
     /// ephemeral host-scoped cache rows) in one `BEGIN IMMEDIATE` transaction.
     /// Returns the `HostId`s actually deleted.
     fn prune_hosts(
         &self,
-        _candidates: &[HostId],
-        _budget: &CallBudget,
-    ) -> Result<Vec<HostId>, ApiError> {
-        Err(ApiError::unsupported("host prune unavailable"))
-    }
+        candidates: &[HostId],
+        budget: &CallBudget,
+    ) -> Result<Vec<HostId>, ApiError>;
     /// Reserve durable ordering before a host capture. This sequence fences
     /// late failed reads; it does not certify coherent enumeration.
     fn begin_host_observation(
@@ -1464,27 +1460,17 @@ pub trait StorePort: ModStoreReads + Send + Sync {
     }
     fn wake_intents_list(
         &self,
-        _seat: Option<&SeatId>,
-        _budget: &CallBudget,
-    ) -> Result<crate::protocol::results::WakeIntentsListReply, ApiError> {
-        Err(ApiError::new(
-            ErrorCode::Unsupported,
-            "wake intent inspection unavailable",
-        ))
-    }
+        seat: Option<&SeatId>,
+        budget: &CallBudget,
+    ) -> Result<crate::protocol::results::WakeIntentsListReply, ApiError>;
     fn clear_wake_quarantine(
         &self,
-        _seat: Option<&SeatId>,
-        _attempt: Option<&WakeAttemptId>,
-        _apply: bool,
-        _operator: &str,
-        _budget: &CallBudget,
-    ) -> Result<crate::protocol::results::WakeQuarantineClearReply, ApiError> {
-        Err(ApiError::new(
-            ErrorCode::Unsupported,
-            "wake quarantine clear unavailable",
-        ))
-    }
+        seat: Option<&SeatId>,
+        attempt: Option<&WakeAttemptId>,
+        apply: bool,
+        operator: &str,
+        budget: &CallBudget,
+    ) -> Result<crate::protocol::results::WakeQuarantineClearReply, ApiError>;
     /// Final short store fence after a fresh host read and before prompt I/O.
     /// Rechecks live attempt/daemon boot, seat/target/binding identity, and
     /// effective actionable work. No SQL writer is held during prompt I/O.
