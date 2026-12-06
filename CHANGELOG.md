@@ -1,5 +1,14 @@
 # Changelog
 
+## v4.1.0
+
+Local protocol 10 and node schema 24 remain compatible. The peer wire format is unchanged.
+
+### Added
+
+- **Host inspection and repair.** `herdr-threads host list` shows remembered host rows, attachment state, and durable references. `herdr-threads host prune` previews eligible rows. An operator can apply the repair with `herdr-threads human host prune --yes`, optionally scoped by host ID or endpoint. The command preserves named hosts, live attachments, inconclusive probes, and rows with durable references (ht-y62e).
+- **Wake quarantine inspection and repair.** `herdr-threads wake list` shows unresolved and quarantined intents. `herdr-threads wake clear-quarantine` previews eligible prior-boot rows. `herdr-threads human wake clear-quarantine --yes` asserts that the selected prior-boot helpers have stopped and accepts the risk of a delayed or duplicate wake. Use `--seat` or `--attempt` to narrow the repair. The unscoped command applies to every eligible row (ht-sw3a).
+
 ## v4.0.0
 
 ### Upgrade
