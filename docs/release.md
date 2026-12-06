@@ -2,6 +2,13 @@
 
 ## Current release status
 
+[v4.1.0 is published](https://github.com/alepar/herdr-threads/releases/tag/v4.1.0) from source `2715bc269`. This minor release adds host inventory and scoped stale-host pruning (ht-y62e), plus wake intent inspection and prior-boot quarantine clearance (ht-sw3a). Local protocol 10, node schema 24, and the peer wire format are unchanged. The release reuses the existing peer wire fixtures.
+
+- The local qualifier's self-test run on `2715bc269` passed formatting, harness neutrality, wire compatibility, both Clippy variants, default features, release-proof checks, the release build, the Herdr 0.9.1–0.9.5 smoke matrix, the isolated package lifecycle gate, and installer checks. Nextest passed all 10,051 runnable tests, with 67 skipped. It took 907 seconds against the 300-second timing target. Leak checks passed.
+- The authenticated Herdr 0.9.5 wake matrix passed all 120 cases, with 60 each for Claude and Codex and a clean leak check.
+- The first candidate failed the host neutrality and store port guard tests. Both were fixed before tagging. [Candidate CI](https://github.com/alepar/herdr-threads/actions/runs/47702467602) and the [release workflow](https://github.com/alepar/herdr-threads/actions/runs/47707586817) passed on the tagged source.
+- All four archives matched `SHA256SUMS` and GitHub's digests. Each contained the expected 14 files, permissions, version, target, licenses, and tagged installer. The credential scan found no matches.
+
 [v4.0.0 is published](https://github.com/alepar/herdr-threads/releases/tag/v4.0.0) from source `1cc451dae`. It moves the local CLI–daemon protocol to 10 and retires the superseded V1 inbox and delivery RPCs. The one-way node schema 23→24 migration indexes pending prepared warnings. The batch also fixes wake scheduling, composer detection, warning delivery, and sync recovery. The peer wire format is unchanged, so the release reuses the existing wire fixtures.
 
 **Qualification** on `1cc451dae`:
