@@ -1,5 +1,11 @@
 # Changelog
 
+## v4.1.1
+
+### Fixed
+
+- **Remote agy model aliases use the target catalog (ht-oygt).** Remote `launch` and `handoff` resolve family and effort aliases such as `neon:xhigh`, `carbon:medium`, and `hydrogen` on the target machine. The sender no longer needs agy or a matching catalog. For an older peer, pass a full model ID from that peer's catalog. Local CLI–daemon protocol 10 and node schema 24 remain unchanged.
+
 ## v4.1.0
 
 Local protocol 10 and node schema 24 remain compatible. The peer wire format is unchanged.
