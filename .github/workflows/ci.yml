@@ -69,7 +69,7 @@ jobs:
       # leak check can tell this run's leftovers from anyone else's.
       HT_LEAK_RUN_ID: ${{ github.run_id }}-${{ github.run_attempt }}-tests-${{ matrix.shard }}
       HT_SWEEP_PANIC_FILE: ${{ github.workspace }}/sweep-panics.log
-      # The frozen wire-copy test compares against the v2.1.1 tag: fail, not skip, without it.
+      # The frozen wire-copy tests compare against the baseline release tags: fail, not skip, without them.
       HT_REQUIRE_TAGS: '1'
       # The daemon-level tmux wake test needs tmux (installed below): fail, not skip, without it.
       HT_REQUIRE_TMUX: '1'
@@ -85,9 +85,9 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         if: needs.changes.outputs.heavy == 'true'
 
-      - name: Fetch release tags for the frozen wire-copy test
+      - name: Fetch release tags for the frozen wire-copy tests
         if: needs.changes.outputs.heavy == 'true'
-        run: git fetch --no-tags --depth=1 origin tag v2.1.1 tag v2.0.4
+        run: git fetch --no-tags --depth=1 origin tag v2.1.1 tag v2.0.4 tag v4.1.0
 
       - name: Python for TOML and fixture tests
         if: needs.changes.outputs.heavy == 'true'
