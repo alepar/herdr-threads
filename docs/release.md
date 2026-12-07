@@ -2,6 +2,13 @@
 
 ## Current release status
 
+[v4.1.1 is published](https://github.com/alepar/herdr-threads/releases/tag/v4.1.1) from source `c2152e988`. Remote agy launch and handoff now resolve family and effort aliases on the target machine (ht-oygt). An older target can still receive a full model ID. The new optional peer wire field is capability-gated and covered by new frozen wire fixtures and a v4.1.0 shadow decoder. Local protocol 10 and node schema 24 are unchanged.
+
+- Local qualification on `7c1034fae` passed formatting, harness and wire checks, both Clippy variants, default features, release-proof checks, the release build, the Herdr 0.9.1–0.9.5 smoke matrix, the isolated package lifecycle, and installer checks. Nextest passed all 10,063 runnable tests with 67 skipped. It took 939 seconds against the 300-second timing target. Leak checks passed.
+- The authenticated Herdr 0.9.5 wake matrix passed all 120 cases, with 60 each for Claude and Codex and a clean leak check.
+- The first CI run exposed a missing v4.1.0 tag fetch for the shadow decoder test. The final source adds the CI tag fetch and golden fixtures to the qualified tree. The fixture bytes regenerated from the tag. [Candidate CI](https://github.com/alepar/herdr-threads/actions/runs/47922782461) passed. The [release workflow](https://github.com/alepar/herdr-threads/actions/runs/47927185757) passed after retrying the macOS arm64 job, which GitHub initially cancelled before assigning a runner.
+- All four published archives matched `SHA256SUMS` and GitHub's digests. Each contained the expected 14 files, permissions, version, target, licenses, and tagged installer. The credential scan found no matches.
+
 [v4.1.0 is published](https://github.com/alepar/herdr-threads/releases/tag/v4.1.0) from source `2715bc269`. This minor release adds host inventory and scoped stale-host pruning (ht-y62e), plus wake intent inspection and prior-boot quarantine clearance (ht-sw3a). Local protocol 10, node schema 24, and the peer wire format are unchanged. The release reuses the existing peer wire fixtures.
 
 - The local qualifier's self-test run on `2715bc269` passed formatting, harness neutrality, wire compatibility, both Clippy variants, default features, release-proof checks, the release build, the Herdr 0.9.1–0.9.5 smoke matrix, the isolated package lifecycle gate, and installer checks. Nextest passed all 10,051 runnable tests, with 67 skipped. It took 907 seconds against the 300-second timing target. Leak checks passed.
