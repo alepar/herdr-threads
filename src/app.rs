@@ -2543,6 +2543,7 @@ where
                 writer: Arc::clone(&writer),
                 clock: Arc::clone(&factory_clock),
                 state_dir: sync_admin_paths.state_dir.clone(),
+                target_path: None,
                 log: {
                     let log = Arc::clone(&rate_limited_log);
                     Arc::new(move |line: &str| log.write_line(line))

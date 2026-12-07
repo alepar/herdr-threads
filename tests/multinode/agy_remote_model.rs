@@ -1,0 +1,625 @@
+//! End-to-end multinode tests for target-side `agy --model` alias resolution (`ht-oygt`).
+
+use crate::remote_addresses::{LAUNCH_STUB, calls};
+use crate::support::{self, P1, P2, P3};
+use herdr_threads::sync::frame::PEER_LAUNCH_MODEL_CAP;
+use herdr_threads::test_support::fake_hc::FakeHc;
+use herdr_threads::test_support::multinode::{Cluster, ClusterOptions, Seat};
+use std::path::PathBuf;
+
+const TARGET_CATALOG: &str = "\
+gemini-5-neon-high\n\
+gemini-5-neon-xhigh\n\
+gemini-5-neon-ultra\n\
+gemini-5-carbon-medium\n\
+gemini-5-carbon-xhigh\n\
+gemini-5-hydrogen-low\n\
+gemini-5-hydrogen-xhigh\n";
+
+fn tag_of(cluster: &Cluster, observer: usize, node: usize) -> String {
+    let uuid = cluster.node_uuid(node).to_string();
+    cluster
+        .scalar(
+            observer,
+            "SELECT tag FROM node_directory WHERE node_uuid=?1",
+            &[&uuid],
+        )
+        .expect("a known node")
+}
+
+fn write_fake_agy(dir: &std::path::Path, script_body: &str) -> PathBuf {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::create_dir_all(dir).unwrap();
+    let agy = dir.join("agy");
+    std::fs::write(&agy, script_body).unwrap();
+    std::fs::set_permissions(&agy, std::fs::Permissions::from_mode(0o700)).unwrap();
+    agy
+}
+
+fn models_script(models_output: &str) -> String {
+    format!(
+        "#!/bin/sh\nif [ \"$1\" = \"models\" ]; then\nprintf '%s' '{models_output}'\nexit 0\nfi\nexit 1\n"
+    )
+}
+
+struct AgyCluster {
+    root: PathBuf,
+    cluster: Cluster,
+    sender: Seat,
+    tag: String,
+    log: PathBuf,
+    sender_bin: PathBuf,
+    empty_bin: PathBuf,
+}
+
+impl AgyCluster {
+    fn start(
+        label: &str,
+        sender_models: &str,
+        target_script: Option<&str>,
+        extra_env: Vec<(usize, String, String)>,
+    ) -> Self {
+        use std::os::unix::fs::PermissionsExt;
+        let root = herdr_threads::test_support::scratch::temp_path(format!(
+            "ht-agy-remote-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let log = root.join("calls");
+        let sender_bin = root.join("sender-bin");
+        let target_bin = root.join("target-bin");
+        let empty_bin = root.join("empty-bin");
+        std::fs::create_dir_all(&log).unwrap();
+        std::fs::create_dir_all(&empty_bin).unwrap();
+        write_fake_agy(&sender_bin, &models_script(sender_models));
+        if let Some(script) = target_script {
+            write_fake_agy(&target_bin, script);
+        } else {
+            std::fs::create_dir_all(&target_bin).unwrap();
+        }
+        let stub = root.join("stub.sh");
+        std::fs::write(&stub, LAUNCH_STUB).unwrap();
+        std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o700)).unwrap();
+        std::fs::write(log.join("real"), b"").unwrap();
+        let base_path = std::env::var("PATH").unwrap_or_default();
+        let target_path = if target_script.is_some() {
+            format!("{}:{base_path}", target_bin.display())
+        } else {
+            empty_bin.display().to_string()
+        };
+        let mut env = vec![
+            (1, "PATH".to_owned(), target_path),
+            (
+                1,
+                "HT_TEST_PEER_LAUNCH_STUB".to_owned(),
+                stub.display().to_string(),
+            ),
+            (
+                1,
+                "HT_TEST_PEER_LAUNCH_LOG".to_owned(),
+                log.display().to_string(),
+            ),
+            (1, "HT_TEST_REAL_BIN".to_owned(), crate::BIN.to_owned()),
+            (
+                1,
+                "HT_TEST_HANDOFF_LAUNCH_RECORD".to_owned(),
+                log.join("launch-record").display().to_string(),
+            ),
+        ];
+        env.extend(extra_env);
+        let mut cluster = Cluster::start(
+            label,
+            crate::BIN,
+            2,
+            ClusterOptions {
+                links: vec![(0, 1)],
+                env,
+                ..Default::default()
+            },
+        );
+        cluster.add_host(0, &[P1]);
+        cluster.add_host(
+            1,
+            &[
+                P1, P2, P3, "w1:p4", "w1:p5", "w1:p6", "w1:p7", "w1:p8", "w1:p9",
+            ],
+        );
+        cluster.stop_node(0);
+        cluster.start_node(0);
+        let sender = cluster.seat(0, P1);
+        let target_seat = cluster.seat(1, P1);
+        std::fs::write(log.join("seat"), &target_seat.id).unwrap();
+        support::wait_seats(&cluster, 0, 2);
+        support::wait_seats(&cluster, 1, 2);
+        cluster.wait_converged(crate::WAIT);
+        let tag = tag_of(&cluster, 0, 1);
+        Self {
+            root,
+            cluster,
+            sender,
+            tag,
+            log,
+            sender_bin,
+            empty_bin,
+        }
+    }
+
+    fn sender_path(&self, with_agy: bool) -> String {
+        if with_agy {
+            format!(
+                "{}:{}",
+                self.sender_bin.display(),
+                std::env::var("PATH").unwrap_or_default()
+            )
+        } else {
+            self.empty_bin.display().to_string()
+        }
+    }
+
+    fn run_with_sender_path(&self, args: &[&str], with_agy: bool) -> (i32, String, String) {
+        let path = self.sender_path(with_agy);
+        self.cluster.text_as_env(
+            Some(&self.sender),
+            0,
+            args,
+            &[
+                ("PATH", path.as_str()),
+                ("HT_TEST_REMOTE_LAUNCH_TIMEOUT_MS", "30000"),
+            ],
+        )
+    }
+}
+
+#[test]
+fn remote_agy_model_resolves_on_target_across_catalogs_and_families() {
+    let target_script = models_script(TARGET_CATALOG);
+    let fx = AgyCluster::start(
+        "mn-agy-remote-model",
+        "gemini-4-neon-high\n",
+        Some(&target_script),
+        Vec::new(),
+    );
+
+    // Every family (`Neon`, `Carbon`, `Hydrogen`) with bare and explicit efforts, plus a full ID,
+    // resolves against the target catalog even when sender only has `gemini-4-neon-high`.
+    let cases = [
+        ("w1:p2", "neon", "gemini-5-neon-high"),
+        ("w1:p3", "neon:xhigh", "gemini-5-neon-xhigh"),
+        ("w1:p4", "Neon:Ultra", "gemini-5-neon-ultra"),
+        ("w1:p5", "carbon", "gemini-5-carbon-medium"),
+        ("w1:p6", "carbon:xhigh", "gemini-5-carbon-xhigh"),
+        ("w1:p7", "hydrogen", "gemini-5-hydrogen-low"),
+        ("w1:p8", "hydrogen:xhigh", "gemini-5-hydrogen-xhigh"),
+    ];
+    for (idx, (pane, model, expected)) in cases.iter().enumerate() {
+        let target = format!("{pane}@{}", fx.tag);
+        let (code, stdout, stderr) = fx.run_with_sender_path(
+            &[
+                "launch", "--pane", &target, "--kind", "agy", "--model", model,
+            ],
+            idx % 2 == 0,
+        );
+        assert_eq!(code, 0, "model={model}: {stdout}{stderr}");
+        let launched_calls = calls(&fx.log);
+        let call_argv = launched_calls
+            .last()
+            .unwrap()
+            .split_once("--env--")
+            .unwrap()
+            .0;
+        assert!(
+            call_argv.contains(&format!("--model\n{expected}")),
+            "model={model} expected {expected}, got:\n{call_argv}"
+        );
+    }
+
+    // Full ID passes through unchanged (`plan.model = None`).
+    let p2 = format!("{P2}@{}", fx.tag);
+    let (code, stdout, stderr) = fx.run_with_sender_path(
+        &[
+            "launch",
+            "--pane",
+            &p2,
+            "--kind",
+            "agy",
+            "--model",
+            "gemini-4-neon-xhigh",
+        ],
+        false,
+    );
+    assert_eq!(code, 0, "{stdout}{stderr}");
+    let launched_calls = calls(&fx.log);
+    let call_argv = launched_calls
+        .last()
+        .unwrap()
+        .split_once("--env--")
+        .unwrap()
+        .0;
+    assert!(
+        call_argv.contains("--model\ngemini-4-neon-xhigh"),
+        "expected full ID pass-through, got:\n{call_argv}"
+    );
+
+    let _ = std::fs::remove_dir_all(&fx.root);
+}
+
+#[test]
+fn remote_agy_handoff_pane_and_new_tab_without_sender_agy_resolve_on_target() {
+    let target_script = models_script(TARGET_CATALOG);
+    let fx = AgyCluster::start(
+        "mn-agy-ho-no-sender",
+        "gemini-4-neon-high\n",
+        Some(&target_script),
+        Vec::new(),
+    );
+
+    // 1. Remote pane handoff without `agy` on sender's PATH resolves `neon:xhigh` on target.
+    let p4 = format!("w1:p4@{}", fx.tag);
+    let (code, stdout, stderr) = fx.run_with_sender_path(
+        &[
+            "handoff",
+            "--pane",
+            &p4,
+            "--kind",
+            "agy",
+            "--model",
+            "neon:xhigh",
+            "--summary",
+            "check pane model resolution",
+            "--",
+            "run on target",
+        ],
+        false,
+    );
+    assert_eq!(code, 0, "{stdout}{stderr}");
+    let record: serde_json::Value =
+        fx.cluster
+            .wait_until("pane launch record", crate::WAIT, || {
+                std::fs::read_to_string(fx.log.join("launch-record"))
+                    .ok()
+                    .and_then(|t| serde_json::from_str(&t).ok())
+            });
+    let argv: Vec<String> = serde_json::from_value(record["argv"].clone()).unwrap();
+    assert!(
+        argv.windows(2)
+            .any(|w| w == ["--model", "gemini-5-neon-xhigh"]),
+        "expected target-resolved gemini-5-neon-xhigh in pane handoff record, got: {argv:?}"
+    );
+
+    // 2. Remote `--new-tab` handoff resolves `carbon:medium` on target, and freezes it into
+    //    `peer_requests.plan` (`model: None`).
+    let _ = std::fs::remove_file(fx.log.join("launch-record"));
+    let space = format!("w1@{}", fx.tag);
+    let (code, stdout, stderr) = fx.run_with_sender_path(
+        &[
+            "handoff",
+            "--new-tab",
+            "review",
+            "--space",
+            &space,
+            "--cwd",
+            "/tmp",
+            "--kind",
+            "agy",
+            "--model",
+            "carbon:medium",
+            "--summary",
+            "check new-tab model resolution",
+            "--",
+            "run in new tab",
+        ],
+        false,
+    );
+    assert_eq!(code, 0, "{stdout}{stderr}");
+    let record: serde_json::Value = fx.cluster.wait_until("tab launch record", crate::WAIT, || {
+        std::fs::read_to_string(fx.log.join("launch-record"))
+            .ok()
+            .and_then(|t| serde_json::from_str(&t).ok())
+    });
+    let argv: Vec<String> = serde_json::from_value(record["argv"].clone()).unwrap();
+    assert!(
+        argv.windows(2)
+            .any(|w| w == ["--model", "gemini-5-carbon-medium"]),
+        "expected target-resolved gemini-5-carbon-medium in tab handoff record, got: {argv:?}"
+    );
+    let stored_plan = fx
+        .cluster
+        .scalar(
+            1,
+            "SELECT plan FROM peer_requests ORDER BY created_at DESC LIMIT 1",
+            &[],
+        )
+        .unwrap();
+    let plan: serde_json::Value = serde_json::from_str(&stored_plan).unwrap();
+    assert!(
+        plan.get("model").is_none(),
+        "frozen plan clears model: {plan}"
+    );
+    assert!(
+        plan["argv"]
+            .as_array()
+            .unwrap()
+            .windows(2)
+            .any(|w| w[0] == "--model" && w[1] == "gemini-5-carbon-medium"),
+        "frozen plan stores resolved argv: {plan}"
+    );
+
+    let _ = std::fs::remove_dir_all(&fx.root);
+}
+
+#[test]
+fn remote_agy_new_terminal_launch_and_handoff_resolve_on_target() {
+    let hc = FakeHc::start();
+    let root = herdr_threads::test_support::scratch::temp_path(format!(
+        "ht-agy-term-{}",
+        uuid::Uuid::new_v4().simple()
+    ));
+    let target_bin = root.join("target-bin");
+    let empty_bin = root.join("empty-bin");
+    std::fs::create_dir_all(&empty_bin).unwrap();
+    let agy_script = format!(
+        "#!/bin/sh\nif [ \"$1\" = \"models\" ]; then\nprintf '%s' '{TARGET_CATALOG}'\nexit 0\nfi\nexec sleep 300\n"
+    );
+    write_fake_agy(&target_bin, &agy_script);
+    hc.exec_runs(&[]);
+    let base_path = std::env::var("PATH").unwrap_or_default();
+    let mut cluster = Cluster::start(
+        "mn-agy-term-model",
+        crate::BIN,
+        2,
+        ClusterOptions {
+            links: vec![(0, 1)],
+            env: vec![(
+                1,
+                "PATH".to_owned(),
+                format!("{}:{base_path}", target_bin.display()),
+            )],
+            ..Default::default()
+        },
+    );
+    cluster.add_host(0, &[P1]);
+    cluster.stop_node(0);
+    cluster.start_node(0);
+    let sender = cluster.seat(0, P1);
+    support::wait_seats(&cluster, 0, 1);
+    cluster.restart_with_host(1, hc.socket());
+    cluster.wait_converged(crate::WAIT);
+    let tag = tag_of(&cluster, 0, 1);
+    let space = format!("@{tag}");
+    let sender_path = empty_bin.display().to_string();
+
+    // 1. Bare `--new-terminal` launch with target-only `Neon:Ultra` resolves on target.
+    let (code, stdout, stderr) = cluster.wait_until("node 1 link ready", crate::WAIT, || {
+        let out = cluster.text_as_env(
+            Some(&sender),
+            0,
+            &[
+                "launch",
+                "--new-terminal",
+                "--space",
+                &space,
+                "--cwd",
+                "/tmp",
+                "--kind",
+                "agy",
+                "--model",
+                "Neon:Ultra",
+            ],
+            &[
+                ("PATH", sender_path.as_str()),
+                ("HT_TEST_REMOTE_LAUNCH_TIMEOUT_MS", "30000"),
+            ],
+        );
+        (!out.2.contains("unreachable")).then_some(out)
+    });
+    assert_eq!(code, 0, "{stdout}{stderr}");
+
+    // 2. `--new-terminal` handoff with `hydrogen:low` resolves on target.
+    let (code, stdout, stderr) = cluster.text_as_env(
+        Some(&sender),
+        0,
+        &[
+            "handoff",
+            "--new-terminal",
+            "--space",
+            &space,
+            "--cwd",
+            "/tmp",
+            "--kind",
+            "agy",
+            "--model",
+            "hydrogen:low",
+            "--summary",
+            "terminal handoff model",
+            "--",
+            "work in terminal",
+        ],
+        &[
+            ("PATH", sender_path.as_str()),
+            ("HT_TEST_REMOTE_LAUNCH_TIMEOUT_MS", "30000"),
+        ],
+    );
+    assert_eq!(code, 0, "{stdout}{stderr}");
+
+    let runs = hc.calls_to("terminal.run");
+    assert_eq!(runs.len(), 2, "{runs:?}");
+    let first_argv: Vec<String> = serde_json::from_value(runs[0].params["argv"].clone()).unwrap();
+    let second_argv: Vec<String> = serde_json::from_value(runs[1].params["argv"].clone()).unwrap();
+    assert!(
+        first_argv
+            .windows(2)
+            .any(|w| w == ["--model", "gemini-5-neon-ultra"]),
+        "bare terminal launch should resolve Neon:Ultra: {first_argv:?}"
+    );
+    assert!(
+        second_argv
+            .windows(2)
+            .any(|w| w == ["--model", "gemini-5-hydrogen-low"]),
+        "terminal handoff should resolve hydrogen:low: {second_argv:?}"
+    );
+
+    drop(hc);
+    drop(cluster);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn remote_agy_unreadable_target_catalog_falls_back_to_passthrough() {
+    let broken_script = "#!/bin/sh\nexit 1\n";
+    let fx = AgyCluster::start(
+        "mn-agy-unreadable",
+        "gemini-4-neon-high\n",
+        Some(broken_script),
+        Vec::new(),
+    );
+
+    let p2 = format!("{P2}@{}", fx.tag);
+    let (code, stdout, stderr) = fx.run_with_sender_path(
+        &[
+            "launch",
+            "--pane",
+            &p2,
+            "--kind",
+            "agy",
+            "--model",
+            "neon:xhigh",
+        ],
+        false,
+    );
+    assert_eq!(code, 0, "{stdout}{stderr}");
+    let launched_calls = calls(&fx.log);
+    let call_argv = launched_calls
+        .last()
+        .unwrap()
+        .split_once("--env--")
+        .unwrap()
+        .0;
+    assert!(
+        call_argv.contains("--model\nneon:xhigh"),
+        "expected pass-through fallback on unreadable catalog, got:\n{call_argv}"
+    );
+
+    let _ = std::fs::remove_dir_all(&fx.root);
+}
+
+#[test]
+fn remote_agy_invalid_target_effort_refused_before_creation_or_staging() {
+    let target_script = models_script(TARGET_CATALOG);
+    let fx = AgyCluster::start(
+        "mn-agy-invalid-target",
+        "gemini-4-neon-high\n",
+        Some(&target_script),
+        Vec::new(),
+    );
+    let before = (fx.cluster.kinds(0), fx.cluster.kinds(1));
+
+    let space = format!("w1@{}", fx.tag);
+    let (code, _, stderr) = fx.run_with_sender_path(
+        &[
+            "handoff",
+            "--new-tab",
+            "bad-model",
+            "--space",
+            &space,
+            "--cwd",
+            "/tmp",
+            "--kind",
+            "agy",
+            "--model",
+            "neon:max",
+            "--summary",
+            "invalid effort",
+            "--",
+            "should refuse",
+        ],
+        false,
+    );
+    assert_ne!(code, 0);
+    assert!(
+        stderr.contains("refused the launch") && stderr.contains("neon:max"),
+        "{stderr}"
+    );
+    assert!(
+        calls(&fx.log).is_empty(),
+        "must refuse before peer-target-create or launch"
+    );
+    assert_eq!((fx.cluster.kinds(0), fx.cluster.kinds(1)), before);
+    assert_eq!(
+        fx.cluster
+            .scalar(1, "SELECT state FROM peer_requests", &[])
+            .as_deref(),
+        Some("refused")
+    );
+    assert_eq!(
+        fx.cluster
+            .scalar(0, "SELECT state FROM handoff_obligations", &[])
+            .as_deref(),
+        Some("failed")
+    );
+
+    let _ = std::fs::remove_dir_all(&fx.root);
+}
+
+#[test]
+fn mixed_version_peer_without_model_cap_allows_full_id_and_refuses_alias() {
+    let target_script = models_script(TARGET_CATALOG);
+    let fx = AgyCluster::start(
+        "mn-agy-nocap",
+        "gemini-4-neon-high\n",
+        Some(&target_script),
+        vec![(
+            1,
+            "HT_TEST_WITHHOLD_CAPS".to_owned(),
+            PEER_LAUNCH_MODEL_CAP.to_owned(),
+        )],
+    );
+
+    // 1. Full model ID folds on caller (`plan.model == None`) and succeeds against an older peer
+    //    that lacks `peer.launch.model.v1`.
+    let p2 = format!("{P2}@{}", fx.tag);
+    let (code, stdout, stderr) = fx.run_with_sender_path(
+        &[
+            "launch",
+            "--pane",
+            &p2,
+            "--kind",
+            "agy",
+            "--model",
+            "gemini-4-neon-xhigh",
+        ],
+        false,
+    );
+    assert_eq!(code, 0, "{stdout}{stderr}");
+    let launched_calls = calls(&fx.log);
+    let call_argv = launched_calls
+        .last()
+        .unwrap()
+        .split_once("--env--")
+        .unwrap()
+        .0;
+    assert!(
+        call_argv.contains("--model\ngemini-4-neon-xhigh"),
+        "{call_argv}"
+    );
+
+    // 2. Deferred alias returns actionable `NoCap` error naming `peer.launch.model.v1`.
+    let p3 = format!("{P3}@{}", fx.tag);
+    let (code, _, stderr) = fx.run_with_sender_path(
+        &[
+            "launch",
+            "--pane",
+            &p3,
+            "--kind",
+            "agy",
+            "--model",
+            "neon:xhigh",
+        ],
+        false,
+    );
+    assert_ne!(code, 0);
+    assert!(
+        stderr.contains(PEER_LAUNCH_MODEL_CAP) && stderr.contains("pass a full model id"),
+        "{stderr}"
+    );
+
+    let _ = std::fs::remove_dir_all(&fx.root);
+}

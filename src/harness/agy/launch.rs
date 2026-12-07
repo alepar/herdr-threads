@@ -11,7 +11,7 @@ use super::{
 use crate::harness::{
     adapter::{
         LaunchPolicy, LaunchPreparation, LaunchRequest, LaunchScope, LocalSetupStatus,
-        ResolvedSetupScope, StartupInputSpec, StartupInputTemplate,
+        RemoteModelSelection, ResolvedSetupScope, StartupInputSpec, StartupInputTemplate,
     },
     launch::PaneShellProbe,
     registry::AdmittedHandle,
@@ -220,6 +220,13 @@ impl LaunchPolicy for AgyLaunch {
         harness_binary: Option<&str>,
     ) -> Result<Vec<String>, ApiError> {
         super::model::apply_model(caller, model, harness_binary)
+    }
+    fn prepare_remote_model(
+        &self,
+        caller: Vec<String>,
+        model: &str,
+    ) -> Result<RemoteModelSelection, ApiError> {
+        super::model::prepare_remote_model(caller, model)
     }
     fn prepare_startup_input(
         &self,

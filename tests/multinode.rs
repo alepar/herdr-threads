@@ -249,6 +249,9 @@ mod sweep;
 #[path = "multinode/config_user_intent.rs"]
 mod config_user_intent;
 
+#[path = "multinode/agy_remote_model.rs"]
+mod agy_remote_model;
+
 #[path = "multinode/remote_addresses.rs"]
 mod remote_addresses;
 

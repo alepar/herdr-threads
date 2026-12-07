@@ -60,6 +60,7 @@ impl Fx {
             writer: Arc::new(crate::service::fair_writer::FairWriter::new(32)),
             clock: Arc::clone(&rig.clock),
             state_dir: std::path::PathBuf::from("/nonexistent"),
+            target_path: None,
             log: Arc::new(|_| {}),
         };
         let cwd = rig.dir("cwd");
@@ -138,6 +139,7 @@ impl Fx {
                 profile_dir: Some(self.profile.to_str().unwrap().into()),
                 handoff_prompt: Some(SUMMARY.into()),
                 message: Some(Box::new(self.block(id))),
+                model: None,
             },
         }
     }
@@ -467,4 +469,89 @@ fn the_row_insert_stores_the_frozen_prompt_once() {
     let (stored, inserted) = peer_requests::insert_or_get(&db, &new(Some("second"))).unwrap();
     assert!(!inserted);
     assert_eq!(stored.handoff_prompt.as_deref(), Some("first"));
+}
+
+#[test]
+fn target_side_model_resolution_freezes_plan_refuses_invalid_and_replays_cleanly() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let mut fx = Fx::new("handoff-decide-model");
+    let bin_dir = fx.rig.dir("agy-bin");
+    let sentinel = fx.rig.dir("sentinel").join("called");
+    let agy = bin_dir.join("agy");
+    std::fs::write(
+        &agy,
+        format!(
+            "#!/bin/sh\nif [ \"$1\" = \"models\" ]; then\ntouch '{}'\nprintf 'gemini-5-neon-high\\ngemini-5-neon-xhigh\\ngemini-5-carbon-medium\\ngemini-5-hydrogen-low\\n'\nexit 0\nfi\nexit 1\n",
+            sentinel.display()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&agy, std::fs::Permissions::from_mode(0o700)).unwrap();
+    fx.launcher.target_path = Some(bin_dir.into_os_string());
+    fx.kind = "agy";
+
+    // Unreplicated sender stays Unavailable without spawning `agy models`.
+    let mut unrep = fx.request(10);
+    unrep.plan.profile_dir = None;
+    unrep.plan.model = Some("neon".into());
+    assert!(matches!(
+        fx.launcher.launch(fx.from(), unrep.clone()),
+        LaunchState::Unavailable { .. }
+    ));
+    assert!(
+        !sentinel.exists(),
+        "must not run agy models before sender verifies"
+    );
+
+    fx.replicate_node();
+    fx.replicate_seat(&fx.from().to_string(), None);
+
+    // Invalid explicit effort (`neon:max`) records `refused` without creating any tab or fact;
+    // retry replays the refusal without invoking `agy models` again.
+    let mut bad_effort = fx.request(11);
+    bad_effort.plan.profile_dir = None;
+    bad_effort.plan.model = Some("neon:max".into());
+    let entries = fx.journal_entries();
+    let state = fx.launcher.launch(fx.from(), bad_effort.clone());
+    assert!(
+        matches!(&state, LaunchState::Refused { detail } if detail.contains("unknown agy model alias 'neon:max'")),
+        "{state:?}"
+    );
+    assert_eq!(fx.journal_entries(), entries);
+    let _ = std::fs::remove_file(&sentinel);
+    assert_eq!(fx.launcher.launch(fx.from(), bad_effort), state);
+    assert!(!sentinel.exists(), "retry must replay recorded refusal");
+
+    // Duplicate `--model` (caller argv already has `--model ...` + deferred `model`) is refused
+    // in `decide` before creating any tab or staging any fact.
+    let mut dup = fx.request(12);
+    dup.plan.profile_dir = None;
+    dup.plan.argv = vec!["--model".into(), "gemini-5-carbon-medium".into()];
+    dup.plan.model = Some("neon".into());
+    let dup_state = fx.launcher.launch(fx.from(), dup.clone());
+    assert!(
+        matches!(&dup_state, LaunchState::Refused { detail } if detail.contains("--model")),
+        "{dup_state:?}"
+    );
+    assert_eq!(fx.journal_entries(), entries);
+
+    // Valid alias resolves via `resolve_plan_model` and freezes `argv` + `model: None` into
+    // `peer_requests.plan` (and when absent on PATH, degrades to pass-through without ambient PATH).
+    let mut ok_plan = fx.request(13).plan;
+    ok_plan.profile_dir = None;
+    ok_plan.model = Some("neon:xhigh".into());
+    let frozen = crate::service::peer_launcher::resolve_plan_model(
+        &ok_plan,
+        fx.launcher.target_path.as_deref(),
+    )
+    .unwrap();
+    assert_eq!(frozen.model, None);
+    assert_eq!(frozen.argv, ["--model", "gemini-5-neon-xhigh"]);
+
+    let empty_path = std::ffi::OsString::from("");
+    let degraded =
+        crate::service::peer_launcher::resolve_plan_model(&ok_plan, Some(&empty_path)).unwrap();
+    assert_eq!(degraded.model, None);
+    assert_eq!(degraded.argv, ["--model", "neon:xhigh"]);
 }

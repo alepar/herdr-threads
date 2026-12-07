@@ -1000,7 +1000,57 @@ fn apply_model_with_binary_resolves_degrades_and_skips_full_ids() {
         .unwrap();
     assert!(POLICY.validate_native_argv(&doubled).is_err());
 
+    // Explicit non-absolute path degrades cleanly to pass-through without probing ambient PATH.
+    assert_eq!(
+        POLICY
+            .apply_model_with_binary(argv(&["-c"]), "neon", Some(""))
+            .unwrap(),
+        argv(&["--model", "neon", "-c"])
+    );
+
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn prepare_remote_model_defers_aliases_folds_full_ids_and_validates_syntax() {
+    use crate::harness::adapter::RemoteModelSelection;
+
+    for alias in [
+        "neon",
+        "neon:xhigh",
+        "Neon:Ultra",
+        "carbon",
+        "carbon:medium",
+        "carbon:xhigh",
+        "hydrogen",
+        "hydrogen:low",
+        "hydrogen:xhigh",
+    ] {
+        assert_eq!(
+            POLICY
+                .prepare_remote_model(argv(&["-c"]), alias)
+                .unwrap_or_else(|e| panic!("{alias}: {e:?}")),
+            RemoteModelSelection::Deferred(alias.to_owned()),
+            "{alias}"
+        );
+    }
+
+    assert_eq!(
+        POLICY
+            .prepare_remote_model(argv(&["--effort", "high"]), "gemini-4-neon-xhigh")
+            .unwrap(),
+        RemoteModelSelection::Folded(argv(&[
+            "--model",
+            "gemini-4-neon-xhigh",
+            "--effort",
+            "high"
+        ]))
+    );
+
+    for bad in ["neon:", ":high", "neon:x:y", "neon:high!"] {
+        let err = POLICY.prepare_remote_model(argv(&[]), bad).unwrap_err();
+        assert_eq!(err.code, ErrorCode::InvalidRequest, "{bad}");
+    }
 }
 
 // Kills: treating plugin readiness as authority to refuse a safe native argv.

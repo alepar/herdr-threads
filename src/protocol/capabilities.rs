@@ -37,6 +37,9 @@ pub const HANDOFF_LAUNCH_DIRECTORIES_V1: &str = "handoff.launch_directories_v1";
 /// `Command::HostPrune`).
 pub const HOST_PRUNE_V1: &str = "host.prune_v1";
 
+/// Local daemon supports `LaunchPlan.model` target-side alias resolution on remote launch/handoff.
+pub const PEER_LAUNCH_MODEL_V1: &str = "peer.launch_model_v1";
+
 /// Static capability entries whose runtime availability `ControlService` filters per call.
 /// Guarded handoff capabilities are appended separately from `DomainService::guarded_answers()`.
 pub const ADVERTISED: &[&str] = &[
@@ -44,6 +47,7 @@ pub const ADVERTISED: &[&str] = &[
     HARNESS_HEALTH_V2,
     WAKE_QUARANTINE_CLEAR_V1,
     HOST_PRUNE_V1,
+    PEER_LAUNCH_MODEL_V1,
 ];
 
 /// The capability set a daemon advertised to this client session.

@@ -2496,6 +2496,15 @@ the CLI never resolves its location locally instead (`src/cli/seat_resolution.rs
 - A peer without `peer.launch.v1` gets no frame, and the requester refuses with that reason; nothing is ever
   launched through the requester's own Herdr instead. A handoff to a peer without `peer.handoff.v1` is refused with
   an upgrade error; there is no two-step fallback.
+- *Target-side `--model` alias resolution* (`LaunchPlan.model`, cap `peer.launch.model.v1`): when an adapter's
+  `prepare_remote_model` defers a `--model` family alias (such as `agy`'s `neon` or `neon:xhigh`), the caller
+  validates alias syntax locally and carries the deferred alias in `LaunchPlan.model` only to a peer that advertised
+  `peer.launch.model.v1` (and a local daemon advertising `peer.launch_model_v1`). The receiving node's `decide`
+  resolves the alias against its own harness catalog (degrading to pass-through when unreadable), freezes the resolved
+  model ID into `peer_requests.plan` (`argv` updated, `model: None`) before any tab/terminal creation or handoff
+  staging, and records any target-side refusal (such as an unknown explicit effort or duplicate `--model`) so retries
+  replay the recorded outcome. Full model IDs and adapters without deferred alias catalogs fold on the caller with
+  `model: None` and do not require `peer.launch.model.v1`.
 
 **N16. Forgetting a dead node is a local view repair.** `peer prune` (an operator command; a dry run unless
 `--yes`, recorded `operator:local-user:<uid>` per A3 in `sync_forgotten_nodes` and one `daemon.log` line per node)

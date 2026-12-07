@@ -542,6 +542,125 @@ pub fn session(envelopes: &[(String, Envelope)]) -> Vec<(&'static str, Vec<u8>)>
         .collect()
 }
 
+/// Whether this release preserves `LaunchPlan.model` across `PeerFrame::decode` -> `encode`.
+/// Older releases (`2.0.4`..`4.1.0`) drop or ignore it and keep their exact existing `session.jsonl`.
+fn supports_launch_model() -> bool {
+    let probe = br#"{"t":"launch_request","id":"00000000-0000-0000-0000-000000000001","requester_seat":"sAbc12345678","plan":{"target":{"k":"pane","pane":"w1:p2"},"kind":"agy","argv":[],"model":"neon"}}"#;
+    let Ok(frame) = PeerFrame::decode(probe) else {
+        return false;
+    };
+    let Ok(reencoded) = frame.encode() else {
+        return false;
+    };
+    let Ok(value) = serde_json::from_slice::<Value>(&reencoded) else {
+        return false;
+    };
+    value.get("t").and_then(Value::as_str) == Some("launch_request")
+        && value
+            .get("plan")
+            .and_then(|p| p.get("model"))
+            .and_then(Value::as_str)
+            == Some("neon")
+}
+
+/// Deterministic `launch_request` frames covering `LaunchPlan` both without and with the deferred
+/// `model` field, emitted only on releases that support `LaunchPlan.model` (`v4.1.1+`).
+pub fn launch_request_frames() -> Vec<(&'static str, Vec<u8>)> {
+    if !supports_launch_model() {
+        return Vec::new();
+    }
+    let a = author();
+    let node_a = a.uuid().to_string();
+    let sig = "aa".repeat(64);
+    let inputs = [
+        json!({
+            "t": "launch_request",
+            "id": "00000000-0000-0000-0000-000000000101",
+            "requester_seat": SEAT_A,
+            "plan": {
+                "target": { "k": "pane", "pane": "w1:p2" },
+                "kind": "agy",
+                "argv": ["--model", "gemini-4-neon-xhigh"],
+            },
+        }),
+        json!({
+            "t": "launch_request",
+            "id": "00000000-0000-0000-0000-000000000102",
+            "requester_seat": SEAT_A,
+            "plan": {
+                "target": { "k": "pane", "pane": "w1:p3" },
+                "kind": "agy",
+                "argv": [],
+                "model": "neon:xhigh",
+            },
+        }),
+        json!({
+            "t": "launch_request",
+            "id": "00000000-0000-0000-0000-000000000103",
+            "requester_seat": SEAT_A,
+            "plan": {
+                "target": { "k": "new_tab", "space": "w1", "label": "review" },
+                "kind": "agy",
+                "argv": [],
+                "cwd": "/work",
+                "profile_dir": "/profiles/agy",
+                "handoff_prompt": "freeze: review",
+                "message": {
+                    "v": 1,
+                    "request": "00000000-0000-0000-0000-000000000103",
+                    "sender_node": node_a,
+                    "author": SEAT_A,
+                    "author_role": "agent",
+                    "message": MESSAGE,
+                    "body": "freeze: handoff with deferred model",
+                    "priority": 0,
+                    "require_ack": true,
+                    "requested_at": BASE_MS + 100,
+                    "ack_after_ms": 60_000,
+                    "sig": sig,
+                },
+                "model": "carbon:medium",
+            },
+        }),
+        json!({
+            "t": "launch_request",
+            "id": "00000000-0000-0000-0000-000000000104",
+            "requester_seat": SEAT_A,
+            "plan": {
+                "target": { "k": "new_terminal", "label": "agy" },
+                "kind": "agy",
+                "argv": ["--model", "gemini-4-hydrogen-low"],
+                "cwd": "/work",
+                "profile_dir": "/profiles/agy",
+                "handoff_prompt": "freeze: terminal",
+                "message": {
+                    "v": 1,
+                    "request": "00000000-0000-0000-0000-000000000104",
+                    "sender_node": node_a,
+                    "author": SEAT_A,
+                    "author_role": "agent",
+                    "message": MESSAGE,
+                    "body": "freeze: handoff without deferred model",
+                    "priority": 0,
+                    "require_ack": true,
+                    "requested_at": BASE_MS + 101,
+                    "ack_after_ms": 60_000,
+                    "sig": sig,
+                },
+            },
+        }),
+    ];
+    inputs
+        .into_iter()
+        .map(|input| {
+            let bytes = serde_json::to_vec(&input).expect("launch_request json");
+            let decoded = PeerFrame::decode(&bytes).expect("launch_request decodes");
+            let encoded = decoded.encode().expect("launch_request encodes");
+            ("a>b", encoded)
+        })
+        .collect()
+}
+
 /// Write `session.jsonl`, `envelopes.jsonl` and `kinds.txt` into `out`.
 /// Lines are built by concatenation so each frame and wire envelope keeps the
 /// exact text the codec emitted.
@@ -553,7 +672,10 @@ pub fn write_fixture(out: &Path) {
     std::fs::create_dir_all(out).expect("create the output directory");
     let envelopes = envelopes();
     let mut session_text = String::new();
-    for (dir, frame) in session(&envelopes) {
+    for (dir, frame) in session(&envelopes)
+        .into_iter()
+        .chain(launch_request_frames())
+    {
         session_text.push_str(&format!(
             "{{\"dir\":\"{dir}\",\"frame\":{}}}\n",
             std::str::from_utf8(&frame).expect("frames are UTF-8 JSON")

@@ -660,6 +660,18 @@ fn run_remote_timed<C: crate::ports::LocalClient + ?Sized, W: Write>(
         cancellation: Cancellation::default(),
     };
     let handoff = remote.is_handoff();
+    if remote.plan.model.is_some()
+        && !client.supports_capability(
+            crate::protocol::capabilities::PEER_LAUNCH_MODEL_V1,
+            &budget(),
+        )
+    {
+        return Err(ApiError::unsupported(format!(
+            "daemon does not advertise {}; upgrade or restart the daemon, or pass a full model id",
+            crate::protocol::capabilities::PEER_LAUNCH_MODEL_V1
+        ))
+        .into());
+    }
     let node = match client.call(
         crate::protocol::commands::Command::Sync(SyncCommand::ResolveMachine {
             machine: remote.machine.clone(),
@@ -833,6 +845,11 @@ fn run_remote_timed<C: crate::ports::LocalClient + ?Sized, W: Write>(
                             "machine {label} cannot take a handoff (needs {cap}; version \
                              {version}); upgrade it to 3.0.0 or later"
                         )
+                    } else if cap == crate::sync::frame::PEER_LAUNCH_MODEL_CAP {
+                        format!(
+                            "machine {label} cannot resolve remote --model aliases (needs {cap}; \
+                             version {version}); pass a full model id or upgrade it"
+                        )
                     } else {
                         format!(
                             "machine {label} cannot launch for other machines (needs {cap}; \
@@ -937,6 +954,7 @@ mod tests {
                 profile_dir: None,
                 handoff_prompt: None,
                 message: None,
+                model: None,
             },
             then: Some(Box::new(super::super::topology_handoff::Request {
                 policy: None,
@@ -1791,6 +1809,16 @@ mod tests {
             "machine Q0V laptop cannot launch for other machines (needs peer.launch.v1; \
              version unknown)"
         );
+        let (code, text) = run(RemoteLaunchAnswer::NoCap {
+            version: Some("4.1.0".into()),
+            cap: crate::sync::frame::PEER_LAUNCH_MODEL_CAP.into(),
+        });
+        assert_eq!(code, ErrorCode::Unsupported);
+        assert_eq!(
+            text,
+            "machine Q0V laptop cannot resolve remote --model aliases (needs peer.launch.model.v1; \
+             version 4.1.0); pass a full model id or upgrade it"
+        );
         assert_eq!(kept(), 0);
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -1996,5 +2024,50 @@ mod tests {
         assert!(sized >= real_len, "{sized} < {real_len}");
         // Only the timestamp (19 vs 13 digits) and the role ("service" vs "agent") differ.
         assert_eq!(sized - real_len, (19 - 13) + (7 - 5));
+    }
+
+    #[test]
+    fn deferred_model_gates_on_local_cap_while_none_skips_it() {
+        let dir = scratch("model-local-cap");
+        let launched = answered(crate::sync::frame::LaunchState::Launched {
+            seat: "sQ0Vseat0001".into(),
+            pane: "w1:p2".into(),
+        });
+
+        // With `plan.model = None` (e.g. full ID folded into argv), stale local daemon without
+        // `peer.launch_model_v1` still succeeds without checking capabilities.
+        let plain = remote("t");
+        let stale = Script::new(false, vec![(launched.clone(), None)]);
+        assert!(drive(&plain, &stale, &dir, 1000).0.is_ok());
+
+        // With `plan.model = Some(...)`, stale local daemon without `peer.launch_model_v1` fails
+        // with `ErrorCode::Unsupported` before sending `RemoteLaunch`.
+        let mut deferred = remote("t2");
+        deferred.plan.model = Some("neon".into());
+        let stale_deferred = Script::new(false, vec![(launched.clone(), None)]);
+        let (code, text) = detail(drive(&deferred, &stale_deferred, &dir, 1000).0);
+        assert_eq!(code, ErrorCode::Unsupported);
+        assert!(
+            text.contains(crate::protocol::capabilities::PEER_LAUNCH_MODEL_V1),
+            "{text}"
+        );
+        assert!(
+            stale_deferred.launches().is_empty(),
+            "must not dispatch RemoteLaunch when local cap is missing"
+        );
+
+        // Request key distinguishes deferred models and stays identical for `model: None`.
+        let mut other = deferred.clone();
+        other.plan.model = Some("carbon".into());
+        assert_ne!(
+            request_key("n1", Some("s1"), &deferred),
+            request_key("n1", Some("s1"), &other)
+        );
+        assert_ne!(
+            request_key("n1", Some("s1"), &plain),
+            request_key("n1", Some("s1"), &deferred)
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

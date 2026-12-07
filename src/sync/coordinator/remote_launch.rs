@@ -20,6 +20,7 @@ use super::*;
 use crate::sync::frame::{
     LaunchPlan, LaunchReply, LaunchRequest, LaunchStaged, LaunchState, LaunchTarget,
     MAX_LAUNCH_ARGS, MAX_LAUNCH_TEXT_BYTES, PEER_HANDOFF_CAP, PEER_LAUNCH_CAP,
+    PEER_LAUNCH_MODEL_CAP,
 };
 
 /// Launch requests one peer may have in flight here (answering is quick:
@@ -97,10 +98,12 @@ fn bounded(text: &str) -> String {
 const MAX_HANDOFF_BODY_BYTES: usize = 65_536;
 
 /// Whether a link advertising `caps` takes `plan`: a handoff plan needs
-/// [`PEER_HANDOFF_CAP`] besides the base launch cap.
+/// [`PEER_HANDOFF_CAP`] and a deferred `model` needs [`PEER_LAUNCH_MODEL_CAP`] besides the base
+/// launch cap.
 fn link_takes(caps: &[String], plan: &crate::sync::frame::LaunchPlan) -> bool {
     caps.iter().any(|c| c == PEER_LAUNCH_CAP)
         && (plan.handoff().is_none() || caps.iter().any(|c| c == PEER_HANDOFF_CAP))
+        && (plan.model.is_none() || caps.iter().any(|c| c == PEER_LAUNCH_MODEL_CAP))
 }
 
 /// Why `request` cannot be taken as sent, if it cannot.
@@ -128,6 +131,10 @@ fn malformed(request: &LaunchRequest) -> Option<&'static str> {
         || plan.argv.iter().any(|a| long(a))
         || plan.cwd.as_deref().is_some_and(long)
         || plan.profile_dir.as_deref().is_some_and(long)
+        || plan
+            .model
+            .as_deref()
+            .is_some_and(|model| !LaunchPlan::is_valid_model_arg(model))
     {
         return Some("launch request out of bounds");
     }
@@ -152,15 +159,22 @@ fn malformed(request: &LaunchRequest) -> Option<&'static str> {
 }
 
 /// The capability `caps` lacks for `plan`, if any: the base [`PEER_LAUNCH_CAP`] first, then what
-/// [`LaunchPlan::required_cap`] adds. A plan is sent only to a peer that advertised it: an older
-/// peer would read a new terminal target as `unknown` and drop a handoff's message.
+/// [`LaunchPlan::required_cap`] adds, and [`PEER_LAUNCH_MODEL_CAP`] when `plan.model.is_some()`.
+/// A plan is sent only to a peer that advertised it: an older peer would read a new terminal
+/// target as `unknown`, drop a handoff's message, or ignore a deferred `model`.
 fn missing_cap(caps: &[String], plan: &LaunchPlan) -> Option<&'static str> {
     let has = |cap: &str| caps.iter().any(|c| c == cap);
     if !has(PEER_LAUNCH_CAP) {
         return Some(PEER_LAUNCH_CAP);
     }
     let needed = plan.required_cap();
-    (!has(needed)).then_some(needed)
+    if !has(needed) {
+        return Some(needed);
+    }
+    if plan.model.is_some() && !has(PEER_LAUNCH_MODEL_CAP) {
+        return Some(PEER_LAUNCH_MODEL_CAP);
+    }
+    None
 }
 
 fn refused(detail: &str) -> LaunchState {
@@ -369,6 +383,7 @@ mod tests {
                 profile_dir: None,
                 handoff_prompt: None,
                 message: None,
+                model: None,
             },
         }
     }
@@ -410,6 +425,24 @@ mod tests {
             missing_cap(&with_handoff, &terminal.plan),
             Some(PEER_LAUNCH_TERMINAL_CAP)
         );
+
+        let mut deferred_pane = pane.clone();
+        deferred_pane.plan.model = Some("neon".into());
+        assert_eq!(
+            missing_cap(&launch_only, &deferred_pane.plan),
+            Some(PEER_LAUNCH_MODEL_CAP)
+        );
+        let with_model = caps(&[PEER_LAUNCH_CAP, PEER_LAUNCH_MODEL_CAP]);
+        assert_eq!(missing_cap(&with_model, &deferred_pane.plan), None);
+
+        let mut deferred_handoff = handoff.clone();
+        deferred_handoff.plan.model = Some("neon:xhigh".into());
+        assert_eq!(
+            missing_cap(&with_handoff, &deferred_handoff.plan),
+            Some(PEER_LAUNCH_MODEL_CAP)
+        );
+        let with_all = caps(&[PEER_LAUNCH_CAP, PEER_HANDOFF_CAP, PEER_LAUNCH_MODEL_CAP]);
+        assert_eq!(missing_cap(&with_all, &deferred_handoff.plan), None);
     }
 
     #[test]
@@ -439,6 +472,19 @@ mod tests {
         });
         long.plan.argv = vec!["a".into(); MAX_LAUNCH_ARGS + 1];
         assert!(malformed(&long).is_some());
+        for bad_model in ["", "-x", "a\nb", &"a".repeat(257)] {
+            let mut req = request(LaunchTarget::Pane {
+                space: None,
+                tab: None,
+                pane: "w1:p1".into(),
+            });
+            req.plan.model = Some(bad_model.into());
+            assert_eq!(
+                malformed(&req),
+                Some("launch request out of bounds"),
+                "model {bad_model:?}"
+            );
+        }
     }
 
     fn handoff_request(body_len: usize) -> LaunchRequest {
@@ -503,5 +549,12 @@ mod tests {
             !link_takes(&caps(&[PEER_HANDOFF_CAP]), &plain),
             "launch cap still required"
         );
+        let mut deferred = plain.clone();
+        deferred.model = Some("neon".into());
+        assert!(!link_takes(&launch_only, &deferred));
+        assert!(link_takes(
+            &caps(&[PEER_LAUNCH_CAP, PEER_LAUNCH_MODEL_CAP]),
+            &deferred
+        ));
     }
 }

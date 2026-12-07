@@ -38,7 +38,17 @@ fn launch_request(
     target: HostTargetId,
     pane_label: Option<String>,
 ) -> Result<LaunchRequest, RunError> {
-    let plan = &view.plan;
+    let resolved_storage;
+    let plan = if view.plan.model.is_some() {
+        resolved_storage = crate::service::peer_launcher::resolve_plan_model(
+            &view.plan,
+            std::env::var_os("PATH").as_deref(),
+        )
+        .map_err(|detail| super::invalid_request(&detail))?;
+        &resolved_storage
+    } else {
+        &view.plan
+    };
     let id = crate::harness::registry::builtins()
         .agent(&plan.kind)
         .map_err(|_| super::invalid_request("the request's harness is not registered here"))?;
@@ -407,6 +417,7 @@ mod tests {
                 v: 1,
                 ..Default::default()
             })),
+            model: None,
         }
     }
 

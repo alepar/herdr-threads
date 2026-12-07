@@ -635,6 +635,7 @@ fn place_two_host() {
         writer: Arc::new(FairWriter::new(32)),
         clock: Arc::clone(&rig.clock),
         state_dir: std::path::PathBuf::from("/nonexistent"),
+        target_path: None,
         log: Arc::new(|_| {}),
     };
     let tab = |space: &str| LaunchTarget::NewTab {

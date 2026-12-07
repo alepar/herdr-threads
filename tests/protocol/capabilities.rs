@@ -265,6 +265,7 @@ fn capability_constants_are_stable() {
         "handoff.launch_directories_v1"
     );
     assert_eq!(HOST_PRUNE_V1, "host.prune_v1");
+    assert_eq!(PEER_LAUNCH_MODEL_V1, "peer.launch_model_v1");
     assert_eq!(
         ADVERTISED,
         &[
@@ -272,6 +273,7 @@ fn capability_constants_are_stable() {
             "harness.health_v2",
             "wake.quarantine_clear_v1",
             "host.prune_v1",
+            "peer.launch_model_v1",
         ]
     );
 }
@@ -299,6 +301,7 @@ fn every_advertised_capability_has_a_handler() {
             HARNESS_HEALTH_V2 => health_v2_capability_is_negotiated_only_with_cached_provider(),
             WAKE_QUARANTINE_CLEAR_V1 => probe_wake_quarantine_clear(),
             HOST_PRUNE_V1 => probe_host_prune(),
+            PEER_LAUNCH_MODEL_V1 => probe_peer_launch_model(),
             other => panic!("{other} is advertised but has no handler probe here"),
         }
     }
@@ -2130,6 +2133,63 @@ fn probe_host_prune() {
     );
 }
 
+fn probe_peer_launch_model() {
+    let (instance, boot) = (crate::node::NodeUuid::new_v4(), Uuid::new_v4());
+    let bare = daemon_handler(instance, boot);
+    let CommandResult::Capabilities(bare_caps) = bare
+        .handle(
+            Command::Capabilities,
+            PeerIdentity::from_kernel(501),
+            &budget(),
+        )
+        .unwrap()
+    else {
+        panic!("capabilities")
+    };
+    assert!(
+        !bare_caps
+            .capabilities
+            .iter()
+            .any(|c| c == PEER_LAUNCH_MODEL_V1)
+    );
+
+    let iso = crate::test_support::isolation::TestIsolation::new("cap-peer-launch-model");
+    let clock: Arc<dyn Clock> = Arc::new(FixedClock);
+    let store: Arc<dyn crate::ports::StorePort> = Arc::new(
+        crate::store::SqliteStore::new(
+            crate::store::connection::StoreContext::new(iso.path("store.db"), clock.clone())
+                .with_test_host(),
+            instance.to_string(),
+            crate::store::StoreSettings::default(),
+        )
+        .unwrap(),
+    );
+    let domain = crate::service::dispatch::DomainService::new(instance.to_string(), store, clock);
+    let guarded = ControlService::new_guarded(
+        StopController::new(instance, boot, Cancellation::default()),
+        move |_: &CallBudget| HealthInputs::unknown(instance, boot),
+        domain,
+    );
+    let CommandResult::Capabilities(guarded_caps) = guarded
+        .handle(
+            Command::Capabilities,
+            PeerIdentity::from_kernel(501),
+            &budget(),
+        )
+        .unwrap()
+    else {
+        panic!("capabilities")
+    };
+    assert!(
+        guarded_caps
+            .capabilities
+            .iter()
+            .any(|c| c == PEER_LAUNCH_MODEL_V1),
+        "{:?}",
+        guarded_caps.capabilities
+    );
+}
+
 #[test]
 fn v2_capability_is_negotiated_only_with_recorder() {
     use crate::{
@@ -2202,6 +2262,7 @@ fn v2_capability_is_negotiated_only_with_recorder() {
                 **name != HARNESS_HEALTH_V2
                     && **name != WAKE_QUARANTINE_CLEAR_V1
                     && **name != HOST_PRUNE_V1
+                    && **name != PEER_LAUNCH_MODEL_V1
             })
             .copied()
             .collect::<Vec<_>>()

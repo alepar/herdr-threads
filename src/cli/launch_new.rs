@@ -251,6 +251,7 @@ fn on_core<W: Write>(
         profile_dir: None,
         handoff_prompt: None,
         message: None,
+        model: None,
     };
     // The launching caller's own root: the core may have been autostarted under another profile.
     let config_root =

@@ -5823,3 +5823,138 @@ fn host_commands_require_host_prune_v1_capability() {
     assert!(matches!(res, CommandResult::HostList(_)));
     assert_eq!(supported.calls.lock().unwrap().len(), 2);
 }
+
+#[test]
+fn agy_remote_model_defers_aliases_folds_full_ids_and_keeps_local_resolution() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let aliases = [
+        "neon",
+        "neon:xhigh",
+        "Neon:Ultra",
+        "carbon",
+        "carbon:medium",
+        "carbon:xhigh",
+        "hydrogen",
+        "hydrogen:low",
+        "hydrogen:xhigh",
+    ];
+    for alias in aliases {
+        let targets: Vec<Vec<&str>> = vec![
+            vec![
+                "herdr-threads", "launch", "--pane", "p1@M", "--kind", "agy", "--model", alias,
+            ],
+            vec![
+                "herdr-threads", "launch", "--new-terminal", "--space", "@M", "--cwd", "/tmp",
+                "--kind", "agy", "--model", alias,
+            ],
+            vec![
+                "herdr-threads", "handoff", "--pane", "p1@M", "--kind", "agy", "--model", alias,
+                "--summary", "s", "--", "task",
+            ],
+            vec![
+                "herdr-threads", "handoff", "--new-tab", "lbl", "--space", "S@M", "--cwd",
+                "/tmp", "--kind", "agy", "--model", alias, "--summary", "s", "--", "task",
+            ],
+            vec![
+                "herdr-threads", "handoff", "--new-terminal", "--space", "@M", "--cwd", "/tmp",
+                "--kind", "agy", "--model", alias, "--summary", "s", "--", "task",
+            ],
+        ];
+        for argv in targets {
+            let super::CliAction::RemoteLaunch(remote) =
+                parse_argv(argv.clone()).unwrap().action
+            else {
+                panic!("expected RemoteLaunch for {argv:?}");
+            };
+            assert_eq!(remote.plan.model.as_deref(), Some(alias), "{argv:?}");
+            assert!(remote.plan.argv.is_empty(), "{argv:?}: {:?}", remote.plan.argv);
+        }
+    }
+
+    // Full ID folds on caller with `plan.model = None` for mixed-version compatibility.
+    for argv in [
+        vec![
+            "herdr-threads", "launch", "--pane", "p1@M", "--kind", "agy", "--model",
+            "gemini-4-neon-xhigh",
+        ],
+        vec![
+            "herdr-threads", "handoff", "--pane", "p1@M", "--kind", "agy", "--model",
+            "gemini-4-neon-xhigh", "--summary", "s", "--", "task",
+        ],
+    ] {
+        let super::CliAction::RemoteLaunch(remote) = parse_argv(argv.clone()).unwrap().action
+        else {
+            panic!("expected RemoteLaunch");
+        };
+        assert_eq!(remote.plan.model, None, "{argv:?}");
+        assert_eq!(remote.plan.argv, ["--model", "gemini-4-neon-xhigh"], "{argv:?}");
+    }
+
+    // Malformed aliases fail fast on the caller.
+    for bad in ["neon:", ":high", "neon:x:y", "neon:high!"] {
+        for argv in [
+            vec![
+                "herdr-threads", "launch", "--pane", "p1@M", "--kind", "agy", "--model", bad,
+            ],
+            vec![
+                "herdr-threads", "handoff", "--new-tab", "lbl", "--space", "S@M", "--cwd",
+                "/tmp", "--kind", "agy", "--model", bad, "--summary", "s", "--", "task",
+            ],
+        ] {
+            assert!(parse_argv(argv.clone()).is_err(), "expected err for {argv:?}");
+        }
+    }
+
+    // Other harnesses keep folding `--model` on the caller (`plan.model == None`).
+    let super::CliAction::RemoteLaunch(codex_remote) = parse_argv([
+        "herdr-threads", "handoff", "--pane", "p1@M", "--kind", "codex", "--model", "o3",
+        "--summary", "s", "--", "task",
+    ])
+    .unwrap()
+    .action
+    else {
+        panic!("expected RemoteLaunch");
+    };
+    assert_eq!(codex_remote.plan.model, None);
+    assert_eq!(codex_remote.plan.argv, ["-m", "o3"]);
+
+    // Local launch & handoff still resolve via `--harness-binary` on the caller.
+    let dir = crate::test_support::scratch::temp_path(format!(
+        "ht-cli-agy-local-{}",
+        uuid::Uuid::new_v4().simple()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let bin = dir.join("agy");
+    std::fs::write(
+        &bin,
+        "#!/bin/sh\nif [ \"$1\" = \"models\" ]; then\nprintf 'gemini-4-neon-high\\ngemini-4-carbon-xhigh\\n'\nexit 0\nfi\nexit 1\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let bin_str = bin.to_str().unwrap();
+
+    let super::CliAction::Launch(local_launch) = parse_argv([
+        "herdr-threads", "launch", "--pane", "w1:p1", "--kind", "agy", "--harness-binary",
+        bin_str, "--model", "carbon:xhigh",
+    ])
+    .unwrap()
+    .action
+    else {
+        panic!("expected Launch");
+    };
+    assert_eq!(local_launch.argv, ["--model", "gemini-4-carbon-xhigh"]);
+
+    let super::CliAction::Handoff(local_handoff) = parse_argv([
+        "herdr-threads", "handoff", "--pane", "w1:p1", "--kind", "agy", "--harness-binary",
+        bin_str, "--model", "neon", "--summary", "s", "--", "task",
+    ])
+    .unwrap()
+    .action
+    else {
+        panic!("expected Handoff");
+    };
+    assert_eq!(local_handoff.launch.argv, ["--model", "gemini-4-neon-high"]);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

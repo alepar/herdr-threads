@@ -25,7 +25,7 @@ use herdr_threads::sync::frame::{
 use herdr_threads::sync::link::{ENVELOPE_GENERATION, LocalHello};
 use herdr_threads::test_support::opaque_entry::{synthetic_entry, synthetic_unsigned};
 
-use super::{legacy_wire_v211 as legacy, peer_wire_freeze};
+use super::{legacy_wire_v211 as legacy, legacy_wire_v410 as legacy_v410, peer_wire_freeze};
 
 fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
@@ -366,6 +366,7 @@ fn launch_frames_are_unknown_to_2_1_1() {
                 profile_dir: None,
                 handoff_prompt: None,
                 message: None,
+                model: None,
             },
         })),
         PeerFrame::LaunchReply(LaunchReply {
@@ -559,5 +560,232 @@ fn current_encoders_reproduce_2_1_1_fixtures() {
         assert_eq!(wire, parsed.wire.get(), "{label}: WireEnvelope bytes");
         let item = serde_json::to_string(&WireItem::from(envelope)).unwrap();
         assert_eq!(item, parsed.wire.get(), "{label}: WireItem::Known bytes");
+    }
+}
+
+#[test]
+fn emitted_frames_without_model_cap_decode_with_4_1_0_shadow() {
+    use herdr_threads::harness::{
+        adapter::{HarnessAdapter, RemoteModelSelection},
+        agy::AgyAdapter,
+    };
+    use herdr_threads::protocol::{
+        ids::{MessageId, SeatId},
+        summary::AuthorRole,
+    };
+    use herdr_threads::sync::frame::{
+        AddrCandidate, AddrOutcome, AddrResolve, AddrResolved, AddrTarget, LaunchPlan, LaunchReply,
+        LaunchRequest, LaunchStaged, LaunchState, LaunchTarget, NodeInfo, SeatStatusEntry,
+        SeatStatusFrame,
+    };
+    use herdr_threads::sync::handoff_block::SenderBlock;
+
+    let policy = AgyAdapter.launch_policy().expect("agy launch policy");
+    let RemoteModelSelection::Folded(folded_argv) = policy
+        .prepare_remote_model(
+            vec!["--effort".into(), "high".into()],
+            "gemini-4-neon-xhigh",
+        )
+        .unwrap()
+    else {
+        panic!("full ID must fold on caller with model=None");
+    };
+    assert_eq!(
+        folded_argv,
+        ["--model", "gemini-4-neon-xhigh", "--effort", "high"]
+    );
+
+    let who = signer();
+    let mut frames: Vec<(String, PeerFrame)> = corpus();
+    frames.push((
+        "node_info".into(),
+        PeerFrame::NodeInfo(NodeInfo {
+            version: "4.1.1".into(),
+        }),
+    ));
+    frames.push((
+        "seat_status".into(),
+        PeerFrame::SeatStatus(SeatStatusFrame {
+            origin: who.uuid(),
+            boot: Uuid::from_u128(1),
+            rev: 1,
+            age_ms: 0,
+            version: "4.1.1".into(),
+            seats: vec![SeatStatusEntry {
+                seat: "sQ0VnTDasAbY".into(),
+                presence: "idle".into(),
+                harness: Some("agy".into()),
+                activity_age_ms: Some(100),
+                workspace: Some("w1".into()),
+                tab: Some("t1".into()),
+                pane: Some("w1:p1".into()),
+            }],
+        }),
+    ));
+    frames.push((
+        "addr_resolve/check".into(),
+        PeerFrame::AddrResolve(AddrResolve {
+            id: Uuid::from_u128(10),
+            target: AddrTarget::Check {
+                seat: "snSGseat0001".into(),
+            },
+        }),
+    ));
+    frames.push((
+        "addr_resolved".into(),
+        PeerFrame::AddrResolved(AddrResolved {
+            id: Uuid::from_u128(10),
+            outcome: AddrOutcome::Ambiguous {
+                candidates: vec![AddrCandidate {
+                    path: "office / main / agy".into(),
+                    pane: "w1:p1".into(),
+                    seat: None,
+                }],
+                omitted: 1,
+            },
+        }),
+    ));
+
+    let make_block = |id: Uuid| {
+        let mut block = SenderBlock {
+            v: 1,
+            request: id,
+            sender_node: Some(who.uuid()),
+            author: Some(SeatId::new("sQ0Vseat0001")),
+            author_role: Some(AuthorRole::Agent),
+            message: Some(MessageId::new("mQ0Vabcd1234")),
+            body: "run remote task".into(),
+            priority: 0,
+            require_ack: true,
+            requested_at: 1_760_000_000_100,
+            ack_after_ms: Some(60_000),
+            sig: String::new(),
+        };
+        block.sign(&who).unwrap();
+        block
+    };
+
+    // Full-ID remote launches (Pane, NewTerminal) and handoffs (Pane, NewTab, NewTerminal)
+    // produced for a peer without `peer.launch.model.v1` keep `model = None` (omitted in JSON).
+    let launch_cases = [
+        (
+            "launch_request/launch/pane/full_id",
+            Uuid::from_u128(20),
+            LaunchTarget::Pane {
+                space: None,
+                tab: None,
+                pane: "w1:p2".into(),
+            },
+            None,
+            None,
+            None,
+            false,
+        ),
+        (
+            "launch_request/launch/new_terminal/full_id",
+            Uuid::from_u128(21),
+            LaunchTarget::NewTerminal {
+                label: "agy".into(),
+            },
+            Some("/work".into()),
+            None,
+            None,
+            false,
+        ),
+        (
+            "launch_request/handoff/pane/full_id",
+            Uuid::from_u128(22),
+            LaunchTarget::Pane {
+                space: Some("w1".into()),
+                tab: Some("main".into()),
+                pane: "w1:p3".into(),
+            },
+            None,
+            None,
+            Some("review parser".into()),
+            true,
+        ),
+        (
+            "launch_request/handoff/new_tab/full_id",
+            Uuid::from_u128(23),
+            LaunchTarget::NewTab {
+                space: "w1".into(),
+                label: "review".into(),
+            },
+            Some("/work".into()),
+            Some("/profiles/agy".into()),
+            Some("review parser".into()),
+            true,
+        ),
+        (
+            "launch_request/handoff/new_terminal/full_id",
+            Uuid::from_u128(24),
+            LaunchTarget::NewTerminal {
+                label: "agy".into(),
+            },
+            Some("/work".into()),
+            Some("/profiles/agy".into()),
+            Some("review parser".into()),
+            true,
+        ),
+    ];
+    for (name, id, target, cwd, profile_dir, handoff_prompt, with_block) in launch_cases {
+        frames.push((
+            name.into(),
+            PeerFrame::LaunchRequest(Box::new(LaunchRequest {
+                id,
+                requester_seat: "sQ0Vseat0001".into(),
+                plan: LaunchPlan {
+                    target,
+                    kind: "agy".into(),
+                    argv: folded_argv.clone(),
+                    cwd,
+                    profile_dir,
+                    handoff_prompt,
+                    message: with_block.then(|| Box::new(make_block(id))),
+                    model: None,
+                },
+            })),
+        ));
+    }
+
+    frames.push((
+        "launch_reply/failed_staged".into(),
+        PeerFrame::LaunchReply(LaunchReply {
+            id: Uuid::from_u128(23),
+            state: LaunchState::Failed {
+                detail: "interrupted".into(),
+                pane: Some("w1:p9".into()),
+                unconfirmed: true,
+                staged: Some(LaunchStaged {
+                    thread: "tQ0V12345678".into(),
+                    message: "mQ0V12345678".into(),
+                }),
+            },
+        }),
+    ));
+
+    for (name, frame) in &frames {
+        let bytes = frame.encode().unwrap();
+        let value: Value = serde_json::from_slice(&bytes).unwrap();
+        if value["t"] == "launch_request" {
+            assert!(
+                value["plan"].get("model").is_none(),
+                "{name}: serialized LaunchPlan without peer.launch.model.v1 must omit `model`: {value}"
+            );
+        }
+        let shadow = legacy_v410::decode(&bytes)
+            .unwrap_or_else(|e| panic!("{name}: the 4.1.0 decoder refuses it: {e}"));
+        assert!(
+            !matches!(shadow, legacy_v410::PeerFrame::Unknown),
+            "{name}: decodes to Unknown in 4.1.0"
+        );
+        let back = shadow.encode().unwrap();
+        let (ours, theirs): (Value, Value) = (
+            serde_json::from_slice(&bytes).unwrap(),
+            serde_json::from_slice(&back).unwrap(),
+        );
+        assert_eq!(ours, theirs, "{name}: fields differ after the 4.1.0 decode");
+        assert_eq!(back, bytes, "{name}: bytes differ after the 4.1.0 decode");
     }
 }

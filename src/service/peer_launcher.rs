@@ -187,6 +187,9 @@ pub struct PeerLaunchService {
     pub clock: Arc<dyn Clock>,
     /// This node's `--state-dir`, passed to the children.
     pub state_dir: PathBuf,
+    /// Optional explicit `PATH` for target-side `--model` resolution in tests; `None` reads the
+    /// daemon's `PATH`.
+    pub target_path: Option<OsString>,
     pub log: Arc<dyn Fn(&str) + Send + Sync>,
 }
 
@@ -629,13 +632,15 @@ impl PeerLaunchService {
         }
         handoff_directory(plan).map_err(refused)?;
         let registration = plan_registration(plan).map_err(refused)?;
-        check_startup_input(
-            registration
-                .launch_policy()
-                .expect("launch_registration checked the policy"),
-            &plan.argv,
-        )
-        .map_err(refused)?;
+        if plan.model.is_none() {
+            check_startup_input(
+                registration
+                    .launch_policy()
+                    .expect("launch_registration checked the policy"),
+                &plan.argv,
+            )
+            .map_err(refused)?;
+        }
         let prompt = crate::cli::handoff::summary_prompt::render_v2(
             plan.handoff_prompt.as_deref(),
             &crate::cli::handoff::summary_prompt::SenderLine {
@@ -723,9 +728,35 @@ impl PeerLaunchService {
             Err(LaunchState::Refused { detail }) => return Ok(self.refuse(from, &row, &detail)),
             Err(state) => return Ok(state),
         };
+        let target_path = self
+            .target_path
+            .clone()
+            .or_else(|| std::env::var_os("PATH"));
+        let resolved_plan = match resolve_plan_model(plan, target_path.as_deref()) {
+            Ok(resolved) => resolved,
+            Err(detail) => return Ok(self.refuse(from, &row, &detail)),
+        };
+        if plan.model.is_some() {
+            let registration = match plan_registration(&resolved_plan) {
+                Ok(registration) => registration,
+                Err(detail) => return Ok(self.refuse(from, &row, &detail)),
+            };
+            let policy = registration
+                .launch_policy()
+                .expect("launch_registration checked the policy");
+            if resolved_plan.handoff().is_some() {
+                if let Err(detail) = check_startup_input(policy, &resolved_plan.argv) {
+                    return Ok(self.refuse(from, &row, &detail));
+                }
+            } else if let Err(error) = policy.validate_native_argv(&resolved_plan.argv) {
+                return Ok(self.refuse(from, &row, &error.detail));
+            }
+        }
+        let resolved_plan_text = serde_json::to_string(&resolved_plan).unwrap_or_default();
         // A pane launch names its pane from the start, so an interruption at any
         // point reads as unconfirmed (the launch child may have started).
         let row = PeerRequest {
+            plan: resolved_plan_text,
             pane: (!new_tab).then(|| placement.target.clone()),
             handoff_prompt,
             ..row
@@ -781,7 +812,10 @@ impl PeerLaunchService {
             session: Arc::clone(&placement.session),
             log: Arc::clone(&self.log),
         };
-        let request = request.clone();
+        let request = LaunchRequest {
+            plan: resolved_plan,
+            ..request.clone()
+        };
         let target = placement.target;
         // If the thread cannot be created, this side still holds the worker, and
         // with it the request's slot until the failed row is written (a repeat
@@ -838,7 +872,61 @@ pub fn plan_refusal(plan: &crate::sync::frame::LaunchPlan, plan_bytes: usize) ->
     if matches!(plan.target, LaunchTarget::Pane { .. }) && plan.profile_dir.is_some() {
         return Some(PANE_PROFILE_DIR.into());
     }
+    if plan
+        .model
+        .as_deref()
+        .is_some_and(|model| !crate::sync::frame::LaunchPlan::is_valid_model_arg(model))
+    {
+        return Some("invalid --model".into());
+    }
     None
+}
+
+/// Resolves a deferred `plan.model` alias on `path` and freezes it into `argv` (`model: None`).
+/// When `plan.model` is `None`, returns `plan.clone()` unchanged.
+pub(crate) fn resolve_plan_model(
+    plan: &crate::sync::frame::LaunchPlan,
+    path: Option<&std::ffi::OsStr>,
+) -> Result<crate::sync::frame::LaunchPlan, String> {
+    let Some(model) = plan.model.as_deref() else {
+        return Ok(plan.clone());
+    };
+    if !crate::sync::frame::LaunchPlan::is_valid_model_arg(model) {
+        return Err("invalid --model".into());
+    }
+    let registration = plan_registration(plan)?;
+    let binary = match registration.metadata().executable {
+        crate::harness::adapter::ExecutableLookup::Path(name) => {
+            crate::cli::hook::resolve_on_path(name, path)
+                .and_then(|p| p.to_str().map(str::to_owned))
+        }
+        crate::harness::adapter::ExecutableLookup::Unsupported => None,
+    };
+    // Pass a non-absolute placeholder when the executable is absent on `path`, so adapters degrade
+    // to pass-through instead of probing the process's ambient PATH.
+    let binary_arg = binary.as_deref().unwrap_or("");
+    let resolved_argv = registration
+        .launch_policy()
+        .expect("launch_registration checked the policy")
+        .apply_model_with_binary(plan.argv.clone(), model, Some(binary_arg))
+        .map_err(|error| clamp_detail(&format!("--model: {}", error.detail)))?;
+    if resolved_argv.len() > crate::sync::frame::MAX_LAUNCH_ARGS
+        || resolved_argv
+            .iter()
+            .any(|a| a.len() > crate::sync::frame::MAX_LAUNCH_TEXT_BYTES)
+    {
+        return Err("launch request out of bounds".into());
+    }
+    let resolved_plan = crate::sync::frame::LaunchPlan {
+        argv: resolved_argv,
+        model: None,
+        ..plan.clone()
+    };
+    let bytes = serde_json::to_vec(&resolved_plan).map_err(|e| clamp_detail(&e.to_string()))?;
+    if bytes.len() > peer_requests::MAX_PLAN_BYTES {
+        return Err("launch plan too large".into());
+    }
+    Ok(resolved_plan)
 }
 
 /// The refusal of a pane plan carrying a profile directory (49 bytes): Herdr's `agent.start`
@@ -918,6 +1006,13 @@ pub fn gate_argv(
     let crate::harness::adapter::ExecutableLookup::Path(name) = registration.metadata().executable
     else {
         return Err(format!("harness {} has no executable", plan.kind));
+    };
+    let resolved_storage;
+    let plan = if plan.model.is_some() {
+        resolved_storage = resolve_plan_model(plan, path)?;
+        &resolved_storage
+    } else {
+        plan
     };
     let executable = crate::cli::hook::resolve_on_path(name, path)
         .ok_or_else(|| format!("no executable `{name}` on PATH"))?;
@@ -1588,6 +1683,7 @@ mod tests {
             profile_dir: None,
             handoff_prompt: None,
             message: None,
+            model: None,
         };
         let parse = |args: Vec<String>| {
             let mut argv = vec![
@@ -1687,6 +1783,7 @@ mod tests {
                     ..Default::default()
                 })
             }),
+            model: None,
         }
     }
 
@@ -1774,6 +1871,7 @@ mod tests {
             profile_dir: None,
             handoff_prompt: None,
             message: None,
+            model: None,
         };
         let registered = crate::harness::registry::builtins()
             .registrations()
@@ -1922,6 +2020,7 @@ mod tests {
             profile_dir: None,
             handoff_prompt: None,
             message: None,
+            model: None,
         }
     }
 

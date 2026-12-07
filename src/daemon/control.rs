@@ -331,6 +331,8 @@ where
                                     || self.guarded.is_some())
                                 && (**name != crate::protocol::capabilities::HOST_PRUNE_V1
                                     || self.guarded.is_some())
+                                && (**name != crate::protocol::capabilities::PEER_LAUNCH_MODEL_V1
+                                    || self.guarded.is_some())
                         })
                         .copied()
                         .chain(bootstrap.then_some(

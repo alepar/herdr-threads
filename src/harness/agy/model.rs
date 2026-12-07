@@ -200,6 +200,23 @@ pub(super) fn resolve_with_loader(
     Ok(model.to_owned())
 }
 
+pub(super) fn prepare_remote_model(
+    caller: Vec<String>,
+    model: &str,
+) -> Result<crate::harness::adapter::RemoteModelSelection, ApiError> {
+    match parse_input(model)? {
+        ModelInput::FullId => Ok(crate::harness::adapter::RemoteModelSelection::Folded(
+            ["--model".into(), model.to_owned()]
+                .into_iter()
+                .chain(caller)
+                .collect(),
+        )),
+        ModelInput::Alias { .. } => Ok(crate::harness::adapter::RemoteModelSelection::Deferred(
+            model.to_owned(),
+        )),
+    }
+}
+
 pub(super) fn apply_model(
     caller: Vec<String>,
     model: &str,

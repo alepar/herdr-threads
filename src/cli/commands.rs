@@ -2601,11 +2601,7 @@ fn model_argv(
     let Some(model) = model else {
         return Ok(argv);
     };
-    if model.is_empty()
-        || model.len() > 256
-        || model.starts_with('-')
-        || model.chars().any(char::is_control)
-    {
+    if !crate::sync::frame::LaunchPlan::is_valid_model_arg(&model) {
         return Err(invalid("invalid --model"));
     }
     let harness = harness_arg(kind, registry)?;
@@ -2617,6 +2613,36 @@ fn model_argv(
             error.detail = format!("--model: {}", error.detail);
             error
         })
+}
+
+/// Prepares `--model` for a remote launch or handoff: adapters with target-specific alias
+/// catalogs defer aliases to `LaunchPlan.model`, while full IDs and other adapters fold on the
+/// caller so mixed-version peers need no new capability.
+fn remote_model_argv(
+    kind: &str,
+    model: Option<String>,
+    argv: Vec<String>,
+    registry: &crate::harness::registry::Registry,
+) -> Result<(Vec<String>, Option<String>), ApiError> {
+    let Some(model) = model else {
+        return Ok((argv, None));
+    };
+    if !crate::sync::frame::LaunchPlan::is_valid_model_arg(&model) {
+        return Err(invalid("invalid --model"));
+    }
+    let harness = harness_arg(kind, registry)?;
+    let selection = crate::harness::launch::launch_registration(registry, harness.occupant())?
+        .launch_policy()
+        .expect("checked provider")
+        .prepare_remote_model(argv.clone(), &model)
+        .map_err(|mut error| {
+            error.detail = format!("--model: {}", error.detail);
+            error
+        })?;
+    Ok(match selection {
+        crate::harness::adapter::RemoteModelSelection::Folded(folded) => (folded, None),
+        crate::harness::adapter::RemoteModelSelection::Deferred(deferred) => (argv, Some(deferred)),
+    })
 }
 
 fn invalid(detail: impl Into<String>) -> ApiError {
@@ -4023,7 +4049,8 @@ fn parse_cli_in_registry(
                 ));
             }
             let cwd = remote_terminal_cwd(args.cwd)?;
-            let argv = model_argv(&args.kind, args.model, args.agent_args, None, registry)?;
+            let (argv, model) =
+                remote_model_argv(&args.kind, args.model, args.agent_args, registry)?;
             CliAction::RemoteLaunch(Box::new(super::peer_launch::RemoteLaunch {
                 machine,
                 plan: crate::sync::frame::LaunchPlan {
@@ -4036,6 +4063,7 @@ fn parse_cli_in_registry(
                     profile_dir: None,
                     handoff_prompt: None,
                     message: None,
+                    model,
                 },
                 then: None,
             }))
@@ -4094,7 +4122,8 @@ fn parse_cli_in_registry(
                 ));
             }
             let (machine, target) = remote_pane_target(&args.selector)?;
-            let argv = model_argv(&args.kind, args.model, args.agent_args, None, registry)?;
+            let (argv, model) =
+                remote_model_argv(&args.kind, args.model, args.agent_args, registry)?;
             CliAction::RemoteLaunch(Box::new(super::peer_launch::RemoteLaunch {
                 machine,
                 plan: crate::sync::frame::LaunchPlan {
@@ -4105,6 +4134,7 @@ fn parse_cli_in_registry(
                     profile_dir: None,
                     handoff_prompt: None,
                     message: None,
+                    model,
                 },
                 then: None,
             }))
@@ -4193,15 +4223,6 @@ fn parse_cli_in_registry(
                 args.summary.as_deref(),
                 args.goal.as_deref(),
             );
-            if !args.existing {
-                args.agent_args = model_argv(
-                    args.kind.as_deref().expect("kind required"),
-                    args.model.take(),
-                    std::mem::take(&mut args.agent_args),
-                    args.harness_binary.as_deref(),
-                    registry,
-                )?;
-            }
             if args.existing && remote_machine(&args.selector).is_some() {
                 return Err(invalid(
                     "--existing --pane cannot name another machine; use --seat 'PANE@MACHINE'",
@@ -4295,10 +4316,16 @@ fn parse_cli_in_registry(
                     }
                     None => remote_pane_target(&args.selector)?,
                 };
+                let (argv, model) = remote_model_argv(
+                    &kind,
+                    args.model.take(),
+                    std::mem::take(&mut args.agent_args),
+                    registry,
+                )?;
                 let plan = crate::sync::frame::LaunchPlan {
                     target,
                     kind,
-                    argv: args.agent_args,
+                    argv,
                     cwd: args.cwd.map(remote_path_text).transpose()?,
                     profile_dir: args.profile_dir.map(remote_path_text).transpose()?,
                     handoff_prompt: Some(summary),
@@ -4310,6 +4337,7 @@ fn parse_cli_in_registry(
                         ack_after_ms,
                         ..Default::default()
                     })),
+                    model,
                 };
                 super::peer_launch::plan_size_precheck(&plan)?;
                 CliAction::RemoteLaunch(Box::new(super::peer_launch::RemoteLaunch {
@@ -4317,65 +4345,78 @@ fn parse_cli_in_registry(
                     plan,
                     then: None,
                 }))
-            } else if args.new_tab.is_some() || args.new_terminal || args.existing {
-                if args.existing
-                    && (args.harness_binary.is_some()
-                        || args.name.is_some()
-                        || !args.agent_args.is_empty())
-                {
-                    return Err(invalid("native launch arguments conflict with --existing"));
-                }
-                CliAction::TopologyHandoff(super::topology_handoff::Request {
-                    policy: Some(policy),
-                    target: None,
-                    automatic: !args.new_thread && args.thread.is_none(),
-                    new_tab: args.new_tab,
-                    new_terminal: args.new_terminal,
-                    existing: args.existing,
-                    // With --seat, its --space/--tab narrow the name (`seat_narrowing`), never
-                    // qualify a pane (root D8a).
-                    selector: if args.seat.is_some() {
-                        super::panes::PaneSelector::default()
-                    } else {
-                        args.selector
-                    },
-                    seat: args.seat.map(|_| SEAT_SELECTOR_PLACEHOLDER.to_owned()),
-                    cwd: args.cwd,
-                    profile_dir: args.profile_dir,
-                    thread: args.thread,
-                    thread_name: args.thread_name,
-                    topic: args.topic.map(|s| bounded(s, "topic")).transpose()?,
-                    goal: args.goal.map(|s| bounded(s, "goal")).transpose()?,
-                    summary,
-                    body,
-                    kind: args.kind,
-                    binary: args.harness_binary,
-                    name: args.name,
-                    argv: args.agent_args,
-                })
             } else {
-                CliAction::Handoff(super::handoff::HandoffRequest {
-                    policy: Some(policy),
-                    automatic: !args.new_thread && args.thread.is_none(),
-                    thread: args.thread.map(thread_id).transpose()?,
-                    thread_name: args.thread_name,
-                    topic: args.topic.map(|s| bounded(s, "topic")).transpose()?,
-                    goal: args.goal.map(|s| bounded(s, "goal")).transpose()?,
-                    summary,
-                    body,
-                    launch: super::launch::LaunchRequest {
-                        directory_context: None,
-                        target: locator_hint(args.selector.pane.expect("explicit pane validated")),
-                        harness: harness_arg(
-                            args.kind.as_deref().expect("kind required"),
-                            registry,
-                        )?,
-                        harness_binary: args.harness_binary,
-                        argv: args.agent_args,
+                if !args.existing {
+                    args.agent_args = model_argv(
+                        args.kind.as_deref().expect("kind required"),
+                        args.model.take(),
+                        std::mem::take(&mut args.agent_args),
+                        args.harness_binary.as_deref(),
+                        registry,
+                    )?;
+                }
+                if args.new_tab.is_some() || args.new_terminal || args.existing {
+                    if args.existing
+                        && (args.harness_binary.is_some()
+                            || args.name.is_some()
+                            || !args.agent_args.is_empty())
+                    {
+                        return Err(invalid("native launch arguments conflict with --existing"));
+                    }
+                    CliAction::TopologyHandoff(super::topology_handoff::Request {
+                        policy: Some(policy),
+                        target: None,
+                        automatic: !args.new_thread && args.thread.is_none(),
+                        new_tab: args.new_tab,
+                        new_terminal: args.new_terminal,
+                        existing: args.existing,
+                        // With --seat, its --space/--tab narrow the name (`seat_narrowing`), never
+                        // qualify a pane (root D8a).
+                        selector: if args.seat.is_some() {
+                            super::panes::PaneSelector::default()
+                        } else {
+                            args.selector
+                        },
+                        seat: args.seat.map(|_| SEAT_SELECTOR_PLACEHOLDER.to_owned()),
+                        cwd: args.cwd,
+                        profile_dir: args.profile_dir,
+                        thread: args.thread,
+                        thread_name: args.thread_name,
+                        topic: args.topic.map(|s| bounded(s, "topic")).transpose()?,
+                        goal: args.goal.map(|s| bounded(s, "goal")).transpose()?,
+                        summary,
+                        body,
+                        kind: args.kind,
+                        binary: args.harness_binary,
                         name: args.name,
-                        pane_label: None,
-                    },
-                })
+                        argv: args.agent_args,
+                    })
+                } else {
+                    CliAction::Handoff(super::handoff::HandoffRequest {
+                        policy: Some(policy),
+                        automatic: !args.new_thread && args.thread.is_none(),
+                        thread: args.thread.map(thread_id).transpose()?,
+                        thread_name: args.thread_name,
+                        topic: args.topic.map(|s| bounded(s, "topic")).transpose()?,
+                        goal: args.goal.map(|s| bounded(s, "goal")).transpose()?,
+                        summary,
+                        body,
+                        launch: super::launch::LaunchRequest {
+                            directory_context: None,
+                            target: locator_hint(
+                                args.selector.pane.expect("explicit pane validated"),
+                            ),
+                            harness: harness_arg(
+                                args.kind.as_deref().expect("kind required"),
+                                registry,
+                            )?,
+                            harness_binary: args.harness_binary,
+                            argv: args.agent_args,
+                            name: args.name,
+                            pane_label: None,
+                        },
+                    })
+                }
             }
         }
         Top::PendingOps(args) => CliAction::PendingOps(page(args)?),

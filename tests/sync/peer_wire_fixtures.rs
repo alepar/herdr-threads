@@ -158,6 +158,8 @@ fn check_session(dir: &Path) -> Vec<Envelope> {
     let name = name_of(dir);
     let mut tags = BTreeSet::new();
     let mut forks_seen = false;
+    let mut launch_without_model = false;
+    let mut launch_with_model = false;
     let mut from_frames = Vec::new();
     for line in lines_of(&dir.join("session.jsonl")) {
         let parsed: SessionLine =
@@ -190,6 +192,13 @@ fn check_session(dir: &Path) -> Vec<Envelope> {
                         .unwrap_or_else(|| panic!("{name}: frame entry is opaque"))
                 }));
             }
+            PeerFrame::LaunchRequest(req) => {
+                if req.plan.model.is_some() {
+                    launch_with_model = true;
+                } else {
+                    launch_without_model = true;
+                }
+            }
             _ => {}
         }
     }
@@ -213,7 +222,22 @@ fn check_session(dir: &Path) -> Vec<Envelope> {
     .iter()
     .map(|t| (*t).to_owned())
     .collect();
-    assert_eq!(tags, expected, "{name}: frame kinds in the session");
+    assert!(
+        expected.is_subset(&tags),
+        "{name}: missing base frame kinds in session: expected {expected:?}, got {tags:?}"
+    );
+    for tag in &tags {
+        assert!(
+            expected.contains(tag) || tag == "launch_request",
+            "{name}: unexpected frame kind {tag} in session"
+        );
+    }
+    if tags.contains("launch_request") {
+        assert!(
+            launch_without_model && launch_with_model,
+            "{name}: launch_request fixtures must cover both model=None and model=Some"
+        );
+    }
     assert!(forks_seen, "{name}: a have carries fork refs");
     from_frames
 }
@@ -385,4 +409,14 @@ fn generator_writes_both_files() {
             "{file} differs between two runs"
         );
     }
+    // At HEAD (`LaunchPlan.model` present), the generated fixture directory exercises `LaunchPlan`
+    // both with and without `model`, and passes `check_session`.
+    let from_frames = check_session(&first);
+    let _ = check_envelopes(&first, &from_frames);
+    let session_text = std::fs::read_to_string(first.join("session.jsonl")).unwrap();
+    assert!(
+        session_text.contains("\"launch_request\"")
+            && session_text.contains("\"model\":\"neon:xhigh\""),
+        "generated session must freeze LaunchPlan with and without deferred model"
+    );
 }

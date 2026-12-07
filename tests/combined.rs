@@ -97,6 +97,8 @@ mod lazy_schema;
 mod lazy_send;
 #[path = "support/legacy_wire_v211.rs"]
 mod legacy_wire_v211;
+#[path = "support/legacy_wire_v410.rs"]
+mod legacy_wire_v410;
 #[path = "lifecycle_ux.rs"]
 mod lifecycle_ux;
 #[path = "local_endpoint.rs"]

@@ -75,6 +75,9 @@ pub const PEER_LAUNCH_TERMINAL_CAP: &str = "peer.launch.terminal.v1";
 /// (atomic remote handoff, TRUST-POLICY N15), writes the message before it launches, and
 /// verifies `message.sent` facts that embed a sender block (N4).
 pub const PEER_HANDOFF_CAP: &str = "peer.handoff.v1";
+/// Capability: this node resolves deferred `--model` aliases carried in `LaunchPlan.model` on the
+/// target node instead of the caller (TRUST-POLICY N15).
+pub const PEER_LAUNCH_MODEL_CAP: &str = "peer.launch.model.v1";
 /// Most `argv` entries a launch plan carries.
 pub const MAX_LAUNCH_ARGS: usize = 64;
 /// Longest single launch plan text (a label, path, harness id or argument),
@@ -589,9 +592,21 @@ pub struct LaunchPlan {
     // cap: PEER_HANDOFF_CAP
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub message: Option<Box<crate::sync::handoff_block::SenderBlock>>,
+    /// Optional `--model` alias deferred to the receiving node for target-side resolution.
+    // cap: PEER_LAUNCH_MODEL_CAP
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
 }
 
 impl LaunchPlan {
+    /// Whether `model` meets the bounded `--model` argument shape (non-empty, `<= 256` bytes, no
+    /// leading `-`, no control characters).
+    pub fn is_valid_model_arg(model: &str) -> bool {
+        !model.is_empty()
+            && model.len() <= 256
+            && !model.starts_with('-')
+            && !model.chars().any(char::is_control)
+    }
     /// The signed handoff message this plan carries, if any.
     pub fn handoff(&self) -> Option<&crate::sync::handoff_block::SenderBlock> {
         self.message.as_deref()
@@ -1789,17 +1804,33 @@ mod tests {
         assert!(request.plan.profile_dir.is_none());
         assert!(request.plan.handoff_prompt.is_none());
         assert!(request.plan.message.is_none());
+        assert!(request.plan.model.is_none());
         let again = serde_json::to_string(&request).unwrap();
         assert!(
             !again.contains("profile_dir")
                 && !again.contains("handoff_prompt")
-                && !again.contains("message"),
+                && !again.contains("message")
+                && !again.contains("model"),
             "{again}"
         );
         assert_eq!(
             serde_json::from_str::<LaunchRequest>(&again).unwrap(),
             request
         );
+
+        let mut with_model = request.clone();
+        with_model.plan.model = Some("neon:xhigh".into());
+        let json = serde_json::to_string(&with_model).unwrap();
+        assert!(json.contains("\"model\":\"neon:xhigh\""), "{json}");
+        assert_eq!(
+            serde_json::from_str::<LaunchRequest>(&json).unwrap(),
+            with_model
+        );
+        assert!(LaunchPlan::is_valid_model_arg("neon:xhigh"));
+        assert!(!LaunchPlan::is_valid_model_arg(""));
+        assert!(!LaunchPlan::is_valid_model_arg("-x"));
+        assert!(!LaunchPlan::is_valid_model_arg(&"a".repeat(257)));
+        assert!(!LaunchPlan::is_valid_model_arg("a\nb"));
     }
 
     #[test]

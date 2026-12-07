@@ -1364,6 +1364,15 @@ impl StartupInputTemplate {
     }
 }
 
+/// How a harness's `--model` option prepares for a remote launch or handoff.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RemoteModelSelection {
+    /// Already folded into `argv` on the caller (`plan.model = None`).
+    Folded(Vec<String>),
+    /// Deferred alias to resolve on the target node (`plan.model = Some(model)`).
+    Deferred(String),
+}
+
 pub trait LaunchPolicy: Send + Sync {
     /// Adapter-owned projection for an explicit canonical profile directory.
     /// Consumers validate the bounded projection with `LaunchDirectoryContext`.
@@ -1398,6 +1407,17 @@ pub trait LaunchPolicy: Send + Sync {
         _harness_binary: Option<&str>,
     ) -> Result<Vec<String>, crate::protocol::results::ApiError> {
         self.apply_model(caller, model)
+    }
+    /// Prepares `--model` for a remote launch or handoff: adapters that resolve aliases from a
+    /// local catalog may defer aliases to the target node while validating syntax and folding full
+    /// model IDs immediately.
+    fn prepare_remote_model(
+        &self,
+        caller: Vec<String>,
+        model: &str,
+    ) -> Result<RemoteModelSelection, crate::protocol::results::ApiError> {
+        self.apply_model(caller, model)
+            .map(RemoteModelSelection::Folded)
     }
     /// Optional pure original-caller grammar. Absence is honest unsupported handoff.
     fn prepare_startup_input(
