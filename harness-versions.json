@@ -1,8 +1,8 @@
 {
   "schema_version": 2,
-  "generated_from": "harness-canary af788f8abcfc03eb8ba34a10ecb69c2c2229f07b",
-  "generated_at": "2026-12-06T15:44:44Z",
-  "latest_release": "4.0.0",
+  "generated_from": "harness-canary 423dff977572e89642062002d6310eb6ad280bf9",
+  "generated_at": "2026-12-08T18:43:03Z",
+  "latest_release": "4.1.1",
   "contracts": {
     "claude": "59c0d06240ed2ce9",
     "codex": "80e2f1c9b6b255fa"
@@ -331,6 +331,21 @@
       "contract_id": "59c0d06240ed2ce9",
       "source": "canary",
       "supported_since": "4.0.0",
+      "broken_event": null,
+      "broken_field": null,
+      "last_working": null,
+      "issue_url": null,
+      "recipe": null,
+      "known_broken": []
+    },
+    {
+      "harness": "claude",
+      "version": "2.1.339",
+      "status": "verified",
+      "evidence": "no_model",
+      "contract_id": "59c0d06240ed2ce9",
+      "source": "canary",
+      "supported_since": "4.1.1",
       "broken_event": null,
       "broken_field": null,
       "last_working": null,
