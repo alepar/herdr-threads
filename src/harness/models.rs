@@ -519,42 +519,58 @@ pub(crate) fn bounded_probe_output(
         return Err(Unavailable);
     };
 
-    let (sender, receiver) = mpsc::channel();
     if let Some(predicate) = stop_on_line {
         // Scoped early-stop line reader: copy lines up to `limit` and stop as soon as a line
         // matches `predicate` so interactive stream protocols return immediately.
+        enum LineEvent {
+            Line(Vec<u8>),
+            Eof,
+            ReadErr,
+            Cancelled,
+        }
         let mut reader = BufReader::new(stdout.take(limit + 1));
         let mut collected = Vec::new();
         let mut matched = false;
-        // Read on a worker thread so the deadline loop below still enforces `deadline`.
+        // Read on a worker thread so the deadline wait below enforces `deadline` and wakes
+        // immediately via `Cancellation::on_cancel` without periodic polling.
         // Because `predicate` may borrow stack state, only send lines over the channel.
-        let (line_tx, line_rx) = mpsc::channel::<Result<Vec<u8>, ()>>();
+        let (line_tx, line_rx) = mpsc::channel::<LineEvent>();
+        let _cancel_sub = cancel.map(|token| {
+            let cancel_tx = line_tx.clone();
+            token.on_cancel(std::sync::Arc::new(move || {
+                let _ = cancel_tx.send(LineEvent::Cancelled);
+            }))
+        });
         std::thread::spawn(move || {
             loop {
                 let mut buf = Vec::new();
                 match reader.read_until(b'\n', &mut buf) {
-                    Ok(0) => break,
+                    Ok(0) => {
+                        let _ = line_tx.send(LineEvent::Eof);
+                        break;
+                    }
                     Ok(_) => {
-                        if line_tx.send(Ok(buf)).is_err() {
+                        if line_tx.send(LineEvent::Line(buf)).is_err() {
                             break;
                         }
                     }
                     Err(_) => {
-                        let _ = line_tx.send(Err(()));
+                        let _ = line_tx.send(LineEvent::ReadErr);
                         break;
                     }
                 }
             }
         });
         loop {
-            if Instant::now() >= deadline || cancelled() {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() || cancelled() {
                 kill_group();
                 let _ = child.kill();
                 let _ = child.wait();
                 return Err(Unavailable);
             }
-            match line_rx.recv_timeout(Duration::from_millis(10)) {
-                Ok(Ok(line_bytes)) => {
+            match line_rx.recv_timeout(remaining) {
+                Ok(LineEvent::Line(line_bytes)) => {
                     if (collected.len() + line_bytes.len()) as u64 > limit {
                         kill_group();
                         let _ = child.wait();
@@ -567,12 +583,14 @@ pub(crate) fn bounded_probe_output(
                         break;
                     }
                 }
-                Ok(Err(())) => {
+                Ok(LineEvent::Eof) => break,
+                Ok(LineEvent::ReadErr | LineEvent::Cancelled)
+                | Err(mpsc::RecvTimeoutError::Timeout) => {
                     kill_group();
+                    let _ = child.kill();
                     let _ = child.wait();
                     return Err(Unavailable);
                 }
-                Err(mpsc::RecvTimeoutError::Timeout) => continue,
                 Err(mpsc::RecvTimeoutError::Disconnected) => break,
             }
         }
@@ -595,6 +613,7 @@ pub(crate) fn bounded_probe_output(
         return Ok(collected);
     }
 
+    let (sender, receiver) = mpsc::channel();
     std::thread::spawn(move || {
         let mut bytes = Vec::new();
         let result = stdout
@@ -710,5 +729,67 @@ mod tests {
         }
         assert!(!probe_path.exists());
         assert_eq!(std::fs::read(&src_file).unwrap(), br#"{"model":"alpha"}"#);
+    }
+
+    #[test]
+    fn bounded_probe_stop_on_line_returns_early_and_wakes_on_cancellation() {
+        let dir = EphemeralProbeDir::new("line-probe").unwrap();
+        let fifo_early = dir.path().join("early.fifo");
+        let out = bounded_probe_output(
+            Path::new("/bin/sh"),
+            &[
+                "-c",
+                "mkfifo \"$1\" && printf 'first\\nmatch\\n' && exec cat <>\"$1\"",
+                "sh",
+                fifo_early.to_str().unwrap(),
+            ],
+            &[],
+            None,
+            Some(&|line| line == "match\n"),
+            1024,
+            Duration::from_secs(10),
+            None,
+        )
+        .unwrap();
+        assert_eq!(out, b"first\nmatch\n");
+
+        let fifo_cancel = dir.path().join("cancel.fifo");
+        let cancel = Cancellation::default();
+        let (ready_tx, ready_rx) = mpsc::channel::<()>();
+        let started = Instant::now();
+        let outcome = std::thread::scope(|scope| {
+            let cancel_worker = cancel.clone();
+            scope.spawn(move || {
+                if ready_rx.recv().is_ok() {
+                    cancel_worker.cancel();
+                }
+            });
+            bounded_probe_output(
+                Path::new("/bin/sh"),
+                &[
+                    "-c",
+                    "mkfifo \"$1\" && printf 'ready\\n' && exec cat <>\"$1\"",
+                    "sh",
+                    fifo_cancel.to_str().unwrap(),
+                ],
+                &[],
+                None,
+                Some(&|line| {
+                    if line == "ready\n" {
+                        let _ = ready_tx.send(());
+                    }
+                    false
+                }),
+                1024,
+                Duration::from_secs(30),
+                Some(&cancel),
+            )
+        });
+        assert_eq!(outcome, Err(Unavailable));
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "cancellation should abort immediately, took {:?}",
+            started.elapsed()
+        );
     }
 }

@@ -456,6 +456,21 @@ const ALLOWLIST: &[(&str, &str, &str)] = &[
         "std::thread::sleep(Duration::from_millis(20))",
         "test-support only: PrivateTmux::wait_gone's bounded wait (its `within` argument) for a private test tmux server to exit; never in a release daemon",
     ),
+    (
+        "src/harness/models.rs",
+        "line_rx.recv_timeout(remaining)",
+        "bounded per-line stdout wait in bounded_probe_output's stop_on_line branch (ends on matching line, EOF, Cancellation::on_cancel wakeup, or PROBE_TIMEOUT <= 8 s); one-shot probe, not a periodic daemon loop. Caller check: reached from CLI `models` / local `handoff` preflight (CLI process, never daemon) and from inbound remote handoff preflight in PeerLaunchService::decide (src/service/peer_launcher.rs), which runs once per request on remote_launch's tokio spawn_blocking worker (capped at MAX_INBOUND_IN_FLIGHT = 8 per link) before any slot claim, store transaction, or FairWriter turn",
+    ),
+    (
+        "src/harness/models.rs",
+        "std::thread::sleep(Duration::from_millis(5))",
+        "bounded try_wait poll of one read-only model-catalog probe child in bounded_probe_output (ends on child exit, cancellation, or PROBE_TIMEOUT <= 5 s for non-streaming probes); one-shot probe matching src/harness/process.rs, not a periodic daemon loop. Same caller check: CLI `models` / local `handoff` preflight or PeerLaunchService::decide's per-request spawn_blocking worker with no store transaction or writer-lane lock held",
+    ),
+    (
+        "src/harness/models.rs",
+        "receiver.recv_timeout(remaining)",
+        "bounded read of the exited model-catalog probe child's stdout to the call's remaining deadline in bounded_probe_output (kills the probe process group if a descendant still holds stdout); one-shot drain matching src/harness/process.rs, not periodic",
+    ),
 ];
 
 /// Files whose loops were converted onto a Pacer or to event-driven waits
