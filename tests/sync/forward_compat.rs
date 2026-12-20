@@ -25,7 +25,10 @@ use herdr_threads::sync::frame::{
 use herdr_threads::sync::link::{ENVELOPE_GENERATION, LocalHello};
 use herdr_threads::test_support::opaque_entry::{synthetic_entry, synthetic_unsigned};
 
-use super::{legacy_wire_v211 as legacy, legacy_wire_v410 as legacy_v410, peer_wire_freeze};
+use super::{
+    legacy_wire_v211 as legacy, legacy_wire_v410 as legacy_v410, legacy_wire_v411 as legacy_v411,
+    peer_wire_freeze,
+};
 
 fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
@@ -374,6 +377,7 @@ fn launch_frames_are_unknown_to_2_1_1() {
             state: LaunchState::Launched {
                 seat: "snSGseat0001".into(),
                 pane: "w1:p9".into(),
+                note: None,
             },
         }),
         PeerFrame::AddrResolve(AddrResolve {
@@ -787,5 +791,262 @@ fn emitted_frames_without_model_cap_decode_with_4_1_0_shadow() {
         );
         assert_eq!(ours, theirs, "{name}: fields differ after the 4.1.0 decode");
         assert_eq!(back, bytes, "{name}: bytes differ after the 4.1.0 decode");
+    }
+}
+
+#[test]
+fn current_frames_and_launch_replies_with_and_without_note_decode_in_4_1_1() {
+    use herdr_threads::protocol::ids::{MessageId, SeatId};
+    use herdr_threads::protocol::summary::AuthorRole;
+    use herdr_threads::sync::frame::{
+        AddrCandidate, AddrOutcome, AddrResolve, AddrResolved, AddrTarget, LaunchPlan, LaunchReply,
+        LaunchRequest, LaunchStaged, LaunchState, LaunchTarget, NodeInfo, SeatStatusEntry,
+        SeatStatusFrame,
+    };
+    use herdr_threads::sync::handoff_block::SenderBlock;
+
+    let who = signer();
+    let mut exact_roundtrip_frames = corpus();
+    exact_roundtrip_frames.push((
+        "node_info".into(),
+        PeerFrame::NodeInfo(NodeInfo {
+            version: "4.2.0".into(),
+        }),
+    ));
+    exact_roundtrip_frames.push((
+        "seat_status".into(),
+        PeerFrame::SeatStatus(SeatStatusFrame {
+            origin: who.uuid(),
+            boot: Uuid::from_u128(0xb007),
+            rev: 1,
+            age_ms: 42,
+            version: "4.2.0".into(),
+            seats: vec![SeatStatusEntry {
+                seat: "snSGseat0001".into(),
+                presence: "idle".into(),
+                harness: Some("codex".into()),
+                activity_age_ms: Some(15),
+                workspace: Some("w1".into()),
+                tab: Some("t1".into()),
+                pane: Some("w1:p1".into()),
+            }],
+        }),
+    ));
+    exact_roundtrip_frames.push((
+        "addr_resolve/check".into(),
+        PeerFrame::AddrResolve(AddrResolve {
+            id: Uuid::from_u128(10),
+            target: AddrTarget::Check {
+                seat: "snSGseat0001".into(),
+            },
+        }),
+    ));
+    exact_roundtrip_frames.push((
+        "addr_resolved".into(),
+        PeerFrame::AddrResolved(AddrResolved {
+            id: Uuid::from_u128(10),
+            outcome: AddrOutcome::Ambiguous {
+                candidates: vec![AddrCandidate {
+                    path: "office / main / codex".into(),
+                    pane: "w1:p1".into(),
+                    seat: None,
+                }],
+                omitted: 1,
+            },
+        }),
+    ));
+
+    let mut block = SenderBlock {
+        v: 1,
+        request: Uuid::from_u128(30),
+        sender_node: Some(who.uuid()),
+        author: Some(SeatId::new("sQ0Vseat0001")),
+        author_role: Some(AuthorRole::Agent),
+        message: Some(MessageId::new("mQ0Vabcd1234")),
+        body: "run remote task".into(),
+        priority: 0,
+        require_ack: true,
+        requested_at: 1_760_000_000_100,
+        ack_after_ms: Some(60_000),
+        sig: String::new(),
+    };
+    block.sign(&who).unwrap();
+
+    exact_roundtrip_frames.push((
+        "launch_request/model_none".into(),
+        PeerFrame::LaunchRequest(Box::new(LaunchRequest {
+            id: Uuid::from_u128(29),
+            requester_seat: "sQ0Vseat0001".into(),
+            plan: LaunchPlan {
+                target: LaunchTarget::Pane {
+                    space: None,
+                    tab: None,
+                    pane: "w1:p2".into(),
+                },
+                kind: "codex".into(),
+                argv: vec!["-m".into(), "gpt-6.3-astra".into()],
+                cwd: None,
+                profile_dir: None,
+                handoff_prompt: None,
+                message: None,
+                model: None,
+            },
+        })),
+    ));
+    exact_roundtrip_frames.push((
+        "launch_request/model_deferred".into(),
+        PeerFrame::LaunchRequest(Box::new(LaunchRequest {
+            id: Uuid::from_u128(30),
+            requester_seat: "sQ0Vseat0001".into(),
+            plan: LaunchPlan {
+                target: LaunchTarget::NewTab {
+                    space: "w1".into(),
+                    label: "review".into(),
+                },
+                kind: "agy".into(),
+                argv: Vec::new(),
+                cwd: Some("/work".into()),
+                profile_dir: Some("/profiles/agy".into()),
+                handoff_prompt: Some("review parser".into()),
+                message: Some(Box::new(block)),
+                model: Some("neon:xhigh".into()),
+            },
+        })),
+    ));
+
+    // Launch replies without `note` omit the field on the wire and round-trip byte-identically
+    // through the frozen 4.1.1 codec.
+    exact_roundtrip_frames.extend([
+        (
+            "launch_reply/running_no_note".into(),
+            PeerFrame::LaunchReply(LaunchReply {
+                id: Uuid::from_u128(31),
+                state: LaunchState::Running {
+                    pane: Some("w1:p2".into()),
+                    note: None,
+                },
+            }),
+        ),
+        (
+            "launch_reply/launched_no_note".into(),
+            PeerFrame::LaunchReply(LaunchReply {
+                id: Uuid::from_u128(32),
+                state: LaunchState::Launched {
+                    seat: "snSGseat0001".into(),
+                    pane: "w1:p9".into(),
+                    note: None,
+                },
+            }),
+        ),
+        (
+            "launch_reply/refused".into(),
+            PeerFrame::LaunchReply(LaunchReply {
+                id: Uuid::from_u128(33),
+                state: LaunchState::Refused {
+                    detail: "unsupported codex model".into(),
+                },
+            }),
+        ),
+        (
+            "launch_reply/failed_staged".into(),
+            PeerFrame::LaunchReply(LaunchReply {
+                id: Uuid::from_u128(34),
+                state: LaunchState::Failed {
+                    detail: "interrupted".into(),
+                    pane: Some("w1:p9".into()),
+                    unconfirmed: true,
+                    staged: Some(LaunchStaged {
+                        thread: "tQ0V12345678".into(),
+                        message: "mQ0V12345678".into(),
+                    }),
+                },
+            }),
+        ),
+        (
+            "launch_reply/unavailable".into(),
+            PeerFrame::LaunchReply(LaunchReply {
+                id: Uuid::from_u128(35),
+                state: LaunchState::Unavailable {
+                    reason: "busy".into(),
+                },
+            }),
+        ),
+    ]);
+
+    for (name, frame) in &exact_roundtrip_frames {
+        let bytes = frame.encode().unwrap();
+        let value: Value = serde_json::from_slice(&bytes).unwrap();
+        if value["t"] == "launch_reply" {
+            assert!(
+                value["state"].get("note").is_none(),
+                "{name}: LaunchReply with note=None must omit `note`: {value}"
+            );
+        }
+        let shadow = legacy_v411::decode(&bytes)
+            .unwrap_or_else(|e| panic!("{name}: the 4.1.1 decoder refuses it: {e}"));
+        assert!(
+            !matches!(shadow, legacy_v411::PeerFrame::Unknown),
+            "{name}: decodes to Unknown in 4.1.1"
+        );
+        let back = shadow.encode().unwrap();
+        let (ours, theirs): (Value, Value) = (
+            serde_json::from_slice(&bytes).unwrap(),
+            serde_json::from_slice(&back).unwrap(),
+        );
+        assert_eq!(ours, theirs, "{name}: fields differ after the 4.1.1 decode");
+        assert_eq!(back, bytes, "{name}: bytes differ after the 4.1.1 decode");
+    }
+
+    // Launch replies WITH `note` serialize `"note"` on the wire and still decode cleanly on a
+    // 4.1.1 peer (ignoring the additive field while keeping `id`, `pane`, and `seat` intact).
+    let note_text = "herdr-threads: note: codex model=gpt-future-remote unverified (models_cache.json absent or unreadable)";
+    let running_with_note = PeerFrame::LaunchReply(LaunchReply {
+        id: Uuid::from_u128(41),
+        state: LaunchState::Running {
+            pane: Some("w1:p3".into()),
+            note: Some(note_text.into()),
+        },
+    })
+    .encode()
+    .unwrap();
+    let running_val: Value = serde_json::from_slice(&running_with_note).unwrap();
+    assert_eq!(running_val["state"]["note"], note_text);
+    match legacy_v411::decode(&running_with_note).expect("4.1.1 decodes Running with note") {
+        legacy_v411::PeerFrame::LaunchReply(reply) => {
+            assert_eq!(reply.id, Uuid::from_u128(41));
+            assert_eq!(
+                reply.state,
+                legacy_v411::LaunchState::Running {
+                    pane: Some("w1:p3".into())
+                }
+            );
+        }
+        other => panic!("expected LaunchReply, got {other:?}"),
+    }
+
+    let launched_with_note = PeerFrame::LaunchReply(LaunchReply {
+        id: Uuid::from_u128(42),
+        state: LaunchState::Launched {
+            seat: "snSGseat0042".into(),
+            pane: "w1:p4".into(),
+            note: Some(note_text.into()),
+        },
+    })
+    .encode()
+    .unwrap();
+    let launched_val: Value = serde_json::from_slice(&launched_with_note).unwrap();
+    assert_eq!(launched_val["state"]["note"], note_text);
+    match legacy_v411::decode(&launched_with_note).expect("4.1.1 decodes Launched with note") {
+        legacy_v411::PeerFrame::LaunchReply(reply) => {
+            assert_eq!(reply.id, Uuid::from_u128(42));
+            assert_eq!(
+                reply.state,
+                legacy_v411::LaunchState::Launched {
+                    seat: "snSGseat0042".into(),
+                    pane: "w1:p4".into(),
+                }
+            );
+        }
+        other => panic!("expected LaunchReply, got {other:?}"),
     }
 }

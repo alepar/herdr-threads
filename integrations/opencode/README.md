@@ -84,6 +84,12 @@ The launch checks the plugin in the root the pane's shell selects (`OPENCODE_CON
 `$XDG_CONFIG_HOME/opencode`), else in setup's root. `handoff --new-tab --profile-dir DIR` starts
 opencode with `OPENCODE_CONFIG_DIR=DIR`; run `setup opencode` with that variable set first.
 
+`herdr-threads models --kind opencode [--profile-dir DIR] [--harness-binary PATH] [--json]` runs
+`opencode models --pure --verbose` inside an ephemeral scratch XDG tree with read-only copies of
+`opencode.json`, `auth.json` and `models.json` (`status=non_exhaustive`). Launching handoffs refuse
+effective `-m`/`--model` values outside `<provider>/<model>` syntax before creating tabs, seats or
+messages.
+
 ## Doctor
 
 `herdr-threads doctor` reports the plugin, skill and permission states and the plugin heartbeat:

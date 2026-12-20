@@ -8,6 +8,7 @@ pub mod decode;
 pub mod delivery;
 pub mod doctor;
 pub mod launch;
+pub mod model;
 pub mod setup;
 pub mod witness;
 
@@ -53,6 +54,7 @@ static DELIVERY: delivery::OpencodeDelivery = delivery::OpencodeDelivery;
 
 static TEXT: AdapterText = AdapterText {
     launch_notes: launch::LAUNCH_NOTES,
+    models_notes: model::MODELS_NOTES,
     setup_scope: "  opencode: $OPENCODE_CONFIG_DIR, else ${XDG_CONFIG_HOME:-~/.config}/opencode (plugins/herdr-threads.js, skills/herdr-threads/SKILL.md)\n",
     config_root_hint: "OPENCODE_CONFIG_DIR",
     ..AdapterText::NONE
@@ -261,6 +263,9 @@ impl HarnessAdapter for OpencodeAdapter {
     }
     fn launch_policy(&self) -> Option<&dyn LaunchPolicy> {
         Some(&launch::OpencodeLaunch)
+    }
+    fn model_catalog(&self) -> Option<&dyn crate::harness::models::ModelCatalogPolicy> {
+        Some(&model::OpencodeModelCatalog)
     }
     /// A hook-registered binding is served by the plugin (channel or turn hook), so its wake is
     /// content-free; other evidence keeps the `inbox` marker.

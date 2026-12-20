@@ -930,10 +930,13 @@ impl SyncAdmin {
                 cap: cap.to_owned(),
             },
             Some(LaunchAnswer::Answered(state)) => match &state {
-                LaunchState::Launched { seat, .. }
+                LaunchState::Launched { seat, note, .. }
                     if !self.wait_replicated(seat, &uuid, REPLICA_WAIT_MS, budget)? =>
                 {
-                    RemoteLaunchAnswer::NotReplicated { seat: seat.clone() }
+                    RemoteLaunchAnswer::NotReplicated {
+                        seat: seat.clone(),
+                        note: note.clone(),
+                    }
                 }
                 _ => RemoteLaunchAnswer::Answered { state },
             },

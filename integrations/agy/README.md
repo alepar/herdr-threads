@@ -104,6 +104,14 @@ herdr-threads handoff --pane <pane> --new-thread --topic <topic> --goal <goal> -
   only alias resolution degrades: the value passes through unchanged so launch is never gated on
   the list.
 
+Run `herdr-threads models --kind agy` (or `--harness-binary PATH`, `--json`) to inspect the live
+`authoritative` catalog of exact model IDs and their `<family>` / `<family>:<effort>` aliases
+(`--profile-dir` is unsupported for agy). Fresh launching handoffs (`handoff --new-tab`,
+`handoff --new-terminal`, `handoff --pane`, and remote `@MACHINE` handoffs on the destination node)
+validate the effective `--model` selector against `agy models` before creating tabs, seats or
+messages, refusing unlisted IDs when `agy models` is readable and degrading to `unverified` when
+`agy models` is unavailable; frozen retries keep the saved argv without re-probing.
+
 Launch requires the plugin installed, current and enabled. A missing or stale plugin is refused
 with "run herdr-threads setup agy"; a disabled one with the `agy plugin enable` hint. The accepted
 flags follow `agy --help` 1.3.2 with Go flag grammar (`--name value` or `--name=value`):

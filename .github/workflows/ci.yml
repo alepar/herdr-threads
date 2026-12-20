@@ -87,7 +87,7 @@ jobs:
 
       - name: Fetch release tags for the frozen wire-copy tests
         if: needs.changes.outputs.heavy == 'true'
-        run: git fetch --no-tags --depth=1 origin tag v2.1.1 tag v2.0.4 tag v4.1.0
+        run: git fetch --no-tags --depth=1 origin tag v2.1.1 tag v2.0.4 tag v4.1.0 tag v4.1.1
 
       - name: Python for TOML and fixture tests
         if: needs.changes.outputs.heavy == 'true'

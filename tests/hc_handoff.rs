@@ -2155,4 +2155,109 @@ mod launch_new {
         }
         assert!(rig.fake.calls_to("terminal.run").is_empty());
     }
+
+    #[test]
+    fn core_new_terminal_handoff_refuses_disabled_model_before_terminal_creation() {
+        use sha2::{Digest, Sha256};
+
+        let rig = LaunchRig::start("handoff-core-model-preflight");
+        rig.enroll("sess-a");
+
+        let prof = temp_path(format!("ht-claude-prof-{}", uuid::Uuid::new_v4().simple()));
+        let cache_dir = prof.join("cache/model-catalog");
+        std::fs::create_dir_all(&cache_dir).unwrap();
+        let org = "0572b1a4-7a6e-4e97-9464-48215a0da040";
+        let acct = "8a52c606-aa21-4b27-b680-52345d03dc03";
+        let hash12 = &format!("{:x}", Sha256::digest(acct.as_bytes()))[..12];
+        let now_ms = i64::try_from(
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_millis(),
+        )
+        .unwrap();
+        std::fs::write(
+            prof.join("oauth-account.json"),
+            serde_json::to_vec(&serde_json::json!({
+                "organizationUuid": org,
+                "accountUuid": acct
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        std::fs::write(
+            cache_dir.join(format!("{org}-{hash12}-cc.json")),
+            serde_json::to_vec(&serde_json::json!({
+                "version": 2,
+                "fetchedAt": now_ms,
+                "catalog": {
+                    "config": {
+                        "models": [
+                            {
+                                "id": "claude-opus-5-5",
+                                "name": "Opus 5.5",
+                                "disabled": false,
+                                "thinking": {"type": "effort"},
+                                "runtime": {
+                                    "effort_levels": ["low", "medium", "high", "xhigh", "max"],
+                                    "default_effort": "xhigh"
+                                }
+                            },
+                            {
+                                "id": "claude-sonnet-4-6",
+                                "name": "Sonnet 4.6",
+                                "disabled": true
+                            }
+                        ]
+                    }
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let seats_before: i64 = rig
+            .db()
+            .query_row("SELECT count(*) FROM seats", [], |r| r.get(0))
+            .unwrap();
+        let ran = rig.agent(
+            "sess-a",
+            &[
+                "handoff",
+                "--new-terminal",
+                "--kind",
+                "claude",
+                "--profile-dir",
+                prof.to_str().unwrap(),
+                "--model",
+                "claude-sonnet-4-6",
+                "--summary",
+                "refuse disabled model before hc terminal",
+                "--",
+                "work body",
+            ],
+            None,
+        );
+        assert_ne!(ran.code, Some(0));
+        assert!(
+            ran.stderr.contains("claude-sonnet-4-6") && ran.stderr.contains("disabled"),
+            "{}",
+            ran.stderr
+        );
+        assert!(
+            rig.fake.calls_to("terminal.run").is_empty(),
+            "must refuse before terminal.run"
+        );
+        assert!(!rig.marker.exists());
+        let seats_after: i64 = rig
+            .db()
+            .query_row("SELECT count(*) FROM seats", [], |r| r.get(0))
+            .unwrap();
+        let threads_after: i64 = rig
+            .db()
+            .query_row("SELECT count(*) FROM threads", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(seats_after, seats_before);
+        assert_eq!(threads_after, 0);
+    }
 }

@@ -620,6 +620,59 @@ impl Registration {
     pub fn launch_policy(&self) -> Option<&dyn LaunchPolicy> {
         self.adapter.launch_policy()
     }
+    pub fn model_catalog(&self) -> Option<&dyn super::models::ModelCatalogPolicy> {
+        self.adapter.model_catalog()
+    }
+    pub fn discover_models(
+        &self,
+        request: &super::models::ModelCatalogRequest,
+        probe: &dyn super::launch::PaneShellProbe,
+        budget: &CallBudget,
+    ) -> Result<super::models::ModelCatalogOutcome, crate::protocol::results::ApiError> {
+        let environment = super::models::environment_with_profile_dir(
+            self,
+            &request.environment,
+            request.profile_dir.as_deref(),
+        )?;
+        let binary = super::models::resolve_selected_binary(
+            request.native_binary.as_deref(),
+            &self.metadata().executable,
+            environment.path.as_deref(),
+        )?;
+        if let Some(policy) = self.model_catalog() {
+            let scoped = super::models::ModelCatalogRequest {
+                environment,
+                native_binary: binary,
+                profile_dir: request.profile_dir.clone(),
+            };
+            policy.discover(&scoped, probe, budget)
+        } else {
+            let id = self.metadata().id;
+            let scope = environment
+                .config_roots
+                .get(id)
+                .cloned()
+                .or_else(|| self.default_config_root(&environment));
+            Ok(super::models::ModelCatalogOutcome::Unavailable {
+                harness: id.to_owned(),
+                source: None,
+                binary,
+                scope,
+                reason: format!("native read-only model discovery is unavailable for {id}"),
+            })
+        }
+    }
+    pub fn validate_handoff_model(
+        &self,
+        request: &super::models::ModelValidationRequest<'_>,
+        probe: &dyn super::launch::PaneShellProbe,
+        budget: &CallBudget,
+    ) -> Result<super::models::ModelValidation, crate::protocol::results::ApiError> {
+        match self.model_catalog() {
+            Some(policy) => policy.validate_effective(request, probe, budget),
+            None => Ok(super::models::ModelValidation::NotSelected),
+        }
+    }
     /// Erased launch admission remains scoped to the registration that produced it.
     pub fn prepare_launch(
         &self,

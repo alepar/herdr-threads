@@ -160,6 +160,10 @@ fn check_session(dir: &Path) -> Vec<Envelope> {
     let mut forks_seen = false;
     let mut launch_without_model = false;
     let mut launch_with_model = false;
+    let mut reply_running_plain = false;
+    let mut reply_running_note = false;
+    let mut reply_launched_plain = false;
+    let mut reply_launched_note = false;
     let mut from_frames = Vec::new();
     for line in lines_of(&dir.join("session.jsonl")) {
         let parsed: SessionLine =
@@ -199,6 +203,23 @@ fn check_session(dir: &Path) -> Vec<Envelope> {
                     launch_without_model = true;
                 }
             }
+            PeerFrame::LaunchReply(rep) => match rep.state {
+                herdr_threads::sync::frame::LaunchState::Running { ref note, .. } => {
+                    if note.is_some() {
+                        reply_running_note = true;
+                    } else {
+                        reply_running_plain = true;
+                    }
+                }
+                herdr_threads::sync::frame::LaunchState::Launched { ref note, .. } => {
+                    if note.is_some() {
+                        reply_launched_note = true;
+                    } else {
+                        reply_launched_plain = true;
+                    }
+                }
+                _ => {}
+            },
             _ => {}
         }
     }
@@ -228,7 +249,7 @@ fn check_session(dir: &Path) -> Vec<Envelope> {
     );
     for tag in &tags {
         assert!(
-            expected.contains(tag) || tag == "launch_request",
+            expected.contains(tag) || tag == "launch_request" || tag == "launch_reply",
             "{name}: unexpected frame kind {tag} in session"
         );
     }
@@ -236,6 +257,15 @@ fn check_session(dir: &Path) -> Vec<Envelope> {
         assert!(
             launch_without_model && launch_with_model,
             "{name}: launch_request fixtures must cover both model=None and model=Some"
+        );
+    }
+    if tags.contains("launch_reply") {
+        assert!(
+            reply_running_plain
+                && reply_running_note
+                && reply_launched_plain
+                && reply_launched_note,
+            "{name}: launch_reply fixtures must cover Running and Launched both with and without note"
         );
     }
     assert!(forks_seen, "{name}: a have carries fork refs");
@@ -416,7 +446,9 @@ fn generator_writes_both_files() {
     let session_text = std::fs::read_to_string(first.join("session.jsonl")).unwrap();
     assert!(
         session_text.contains("\"launch_request\"")
-            && session_text.contains("\"model\":\"neon:xhigh\""),
-        "generated session must freeze LaunchPlan with and without deferred model"
+            && session_text.contains("\"model\":\"neon:xhigh\"")
+            && session_text.contains("\"launch_reply\"")
+            && session_text.contains("\"note\":\"herdr-threads: note: codex model=gpt-future-remote unverified (models_cache.json absent or unreadable)\""),
+        "generated session must freeze LaunchPlan model and LaunchState note variants"
     );
 }

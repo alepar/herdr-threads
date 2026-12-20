@@ -112,7 +112,7 @@ started process, or when the launched agent has already checked in.
 A harness that exits right after the start (for example a harness refusing its arguments)
 fails launch at once with invalid_request and the pane's last lines.
 
-Harness choices come from the same-binary registry."#;
+Harness choices come from the same-binary registry. Run `herdr-threads models --kind HARNESS` to inspect selectable model IDs and efforts."#;
 const LAUNCH_TAIL: &str = r#"Exit status: 0 startup observed; 5 start may have happened but was not confirmed:
 inspect the pane (`herdr agent get` / `herdr agent read`) before launching again.
 --pane PANE@MACHINE launches on another machine: it runs its own launch there."#;
@@ -171,6 +171,7 @@ is unchanged. @OPTS@ prepend optional
 arguments using shell-style quotes and escapes without variable or command
 expansion. Unset or empty adds nothing. Launch handoff freezes the combined options
 before preflight; retry uses saved arguments even if the environment changes.
+Run `herdr-threads models --kind HARNESS` (with `--profile-dir` where supported) to list exact selectable model IDs and efforts; launching handoffs refuse definitively unsupported effective model or effort selections before creating topology, seats or messages, and report `unverified` on stderr for explicitly selected models/efforts when catalog evidence is unavailable, stale or non-exhaustive.
 Explicit ordinary channels stage an invitation when needed; automatic channels
 auto-join both seats of a new pair (no invitation). Handoff stages a message addressed to the exact
 recipient; launch modes then perform guarded launch. Startup gets fixed inbox
@@ -300,6 +301,37 @@ pub fn launch_help_in(registry: &Registry) -> String {
 
 pub fn handoff_help() -> String {
     handoff_help_in(builtins())
+}
+
+const MODELS_HEAD: &str = r#"Read-only model discovery for the selected harness binary and profile directory.
+Never contacts or starts the daemon, never edits configuration or authentication
+files, and never embeds a static model allowlist.
+
+Status classes:
+  authoritative   exact, current catalog for the selected binary/account scope;
+                  launching handoffs refuse unlisted model IDs and unsupported efforts.
+  non_exhaustive  helpful catalog that does not enumerate every custom, snapshot or
+                  gateway model ID; known disabled entries or invalid efforts refuse,
+                  while unlisted IDs proceed unverified.
+  stale           cached catalog older than 24h or predating an account change;
+                  shown for reference, never used to refuse a launch.
+  unavailable     no trustworthy read-only catalog could be read for this binary/scope;
+                  launching handoffs proceed unverified.
+
+Scope: --profile-dir selects an explicit profile directory where the adapter's
+launch policy supports one (@HINTS@ when omitted, else HOME)."#;
+
+pub fn models_help() -> String {
+    models_help_in(builtins())
+}
+
+pub fn models_help_in(registry: &Registry) -> String {
+    let mut help = MODELS_HEAD.replace("@HINTS@", &config_root_hints(registry));
+    for notes in fragments(registry, |text| text.models_notes) {
+        help.push_str("\n\n");
+        help.push_str(notes);
+    }
+    help
 }
 
 pub fn handoff_help_in(registry: &Registry) -> String {

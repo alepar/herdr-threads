@@ -56,6 +56,7 @@ static METADATA: AdapterMetadata = AdapterMetadata {
 static TEXT: AdapterText = AdapterText {
     setup_scope: "  agy: ~/.gemini (plugin config/plugins/herdr-threads; allow entry in antigravity-cli/settings.json)\n",
     launch_notes: "agy launch accepts --add-dir, --agent, --conversation, --effort, --mode, --model, --project, --log-file, -i/--prompt-interactive, -c/--continue and --new-project (Go flag grammar: --name value or --name=value). It refuses -p/--print/--prompt, --dangerously-skip-permissions, --sandbox, --remote-control, the print-only flags, single-dash long forms, unknown flags, positionals, subcommands, `--`, and -c together with --conversation. -c continues the most recent conversation; it is not an alias of --conversation. Extra arguments come from HERDR_THREADS_AGY_OPTS in the same grammar. launch/handoff --model maps to agy --model: a full ID passes through unchanged; a family alias (<family> or <family>:<effort>, e.g. neon, neon:xhigh, carbon, argon, hydrogen, flash; bare default effort high, then medium) resolves via `agy models` and degrades to pass-through if the list cannot be read.",
+    models_notes: model::MODELS_NOTES,
     config_root_hint: "HOME",
     ..AdapterText::NONE
 };
@@ -241,6 +242,9 @@ impl HarnessAdapter for AgyAdapter {
     }
     fn composer_policy(&self) -> Option<&dyn ComposerPolicy> {
         Some(&composer::AgyComposer)
+    }
+    fn model_catalog(&self) -> Option<&dyn crate::harness::models::ModelCatalogPolicy> {
+        Some(&model::AgyModelCatalog)
     }
     fn turn_state_edge(&self, event: &DecodedEvent) -> Option<TurnEdge> {
         match event.metadata.native_event.as_str() {

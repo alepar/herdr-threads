@@ -99,10 +99,14 @@ mod lazy_send;
 mod legacy_wire_v211;
 #[path = "support/legacy_wire_v410.rs"]
 mod legacy_wire_v410;
+#[path = "support/legacy_wire_v411.rs"]
+mod legacy_wire_v411;
 #[path = "lifecycle_ux.rs"]
 mod lifecycle_ux;
 #[path = "local_endpoint.rs"]
 mod local_endpoint;
+#[path = "cli/models.rs"]
+mod models_cli;
 #[path = "store/multi_host.rs"]
 mod multi_host;
 #[path = "store/multi_host_wake.rs"]

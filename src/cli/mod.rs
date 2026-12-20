@@ -34,6 +34,7 @@ pub mod launch_new;
 pub mod lazy_display;
 pub(crate) mod legacy;
 pub mod me;
+pub mod models;
 pub(crate) mod nudge_threshold;
 pub mod output;
 pub mod panes;
@@ -708,6 +709,9 @@ fn run_parsed_in_pane<W: Write>(
         writer.write_all(document.as_bytes())?;
         writer.flush()?;
         return Ok(());
+    }
+    if let CliAction::Models(request) = &parsed.action {
+        return models::run(request, &parsed.output, writer);
     }
     if let CliAction::ContractId { harness } = &parsed.action {
         let name = harness.map(harness_name);
@@ -1479,6 +1483,7 @@ fn run_parsed_in_pane<W: Write>(
             unreachable!("legacy purge is handled before context resolution")
         }
         CliAction::Adapters
+        | CliAction::Models(_)
         | CliAction::ContractId { .. }
         | CliAction::HarnessVersionNormalize { .. } => {
             unreachable!("contract-id and harness-version are handled before context resolution")

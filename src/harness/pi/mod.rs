@@ -4,6 +4,7 @@ pub mod contract;
 pub mod decode;
 mod delivery;
 pub mod launch;
+pub mod model;
 pub mod setup;
 pub(crate) mod witness;
 use super::adapter::*;
@@ -33,6 +34,7 @@ static METADATA: AdapterMetadata = AdapterMetadata {
 };
 static TEXT: AdapterText = AdapterText {
     launch_notes: launch::LAUNCH_NOTES,
+    models_notes: model::MODELS_NOTES,
     setup_scope: "  pi: $PI_CODING_AGENT_DIR, else ~/.pi/agent (extensions/herdr-threads/index.js, skills/herdr-threads/SKILL.md)\n",
     config_root_hint: "PI_CODING_AGENT_DIR",
     ..AdapterText::NONE
@@ -233,6 +235,9 @@ impl HarnessAdapter for PiAdapter {
     }
     fn launch_policy(&self) -> Option<&dyn LaunchPolicy> {
         Some(&launch::PiLaunch)
+    }
+    fn model_catalog(&self) -> Option<&dyn crate::harness::models::ModelCatalogPolicy> {
+        Some(&model::PiModelCatalog)
     }
     fn binding_turn_delivery(&self, _: Option<&str>) -> bool {
         false

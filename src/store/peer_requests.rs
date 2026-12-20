@@ -59,10 +59,12 @@ impl PeerRequest {
         match self.state.as_str() {
             "running" => LaunchState::Running {
                 pane: self.pane.clone(),
+                note: self.detail.clone(),
             },
             "launched" => LaunchState::Launched {
                 seat: self.seat.clone().unwrap_or_default(),
                 pane: self.pane.clone().unwrap_or_default(),
+                note: self.detail.clone(),
             },
             "refused" => LaunchState::Refused { detail: detail() },
             _ => LaunchState::Failed {
@@ -123,7 +125,7 @@ pub fn insert_or_get(
 ) -> rusqlite::Result<(PeerRequest, bool)> {
     let inserted = conn.execute(
         "INSERT INTO peer_requests(id,node_uuid,requester_seat,kind,plan,state,pane,seat,detail,created_at,updated_at,handoff_prompt) \
-         VALUES (?1,?2,?3,?4,?5,'running',?7,NULL,NULL,?6,?6,?8) ON CONFLICT(id) DO NOTHING",
+         VALUES (?1,?2,?3,?4,?5,'running',?7,NULL,?9,?6,?6,?8) ON CONFLICT(id) DO NOTHING",
         params![
             new.id,
             new.node_uuid,
@@ -132,7 +134,8 @@ pub fn insert_or_get(
             new.plan,
             new.created_at,
             new.pane,
-            new.handoff_prompt
+            new.handoff_prompt,
+            new.detail
         ],
     )?;
     let stored = get(conn, &new.id)?.ok_or(rusqlite::Error::QueryReturnedNoRows)?;

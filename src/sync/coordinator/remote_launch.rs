@@ -337,12 +337,14 @@ impl Actor {
 /// Every text of `state` bounded before it is sent.
 fn bound_state(state: LaunchState) -> LaunchState {
     match state {
-        LaunchState::Running { pane } => LaunchState::Running {
+        LaunchState::Running { pane, note } => LaunchState::Running {
             pane: pane.map(|p| bounded(&p)),
+            note: note.map(|n| bounded(&n)),
         },
-        LaunchState::Launched { seat, pane } => LaunchState::Launched {
+        LaunchState::Launched { seat, pane, note } => LaunchState::Launched {
             seat: bounded(&seat),
             pane: bounded(&pane),
+            note: note.map(|n| bounded(&n)),
         },
         LaunchState::Refused { detail } => refused(&detail),
         LaunchState::Failed {

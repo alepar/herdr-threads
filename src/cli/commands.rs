@@ -483,6 +483,8 @@ pub enum CliAction {
     },
     /// Local registry discovery; never observes installations or contacts the daemon.
     Adapters,
+    /// Read-only harness model catalog discovery; never contacts the daemon.
+    Models(super::models::ModelsRequest),
     /// `contract-id [--harness H]`: the native hook payload contract ids;
     /// local only.
     ContractId {
@@ -766,6 +768,7 @@ pub fn dispatch<B: CliBackend>(
         | CliAction::Skill
         | CliAction::LegacyPurge { .. }
         | CliAction::Adapters
+        | CliAction::Models(_)
         | CliAction::ContractId { .. }
         | CliAction::Watch(_)
         | CliAction::WatchAck(_)
@@ -1398,6 +1401,10 @@ stream_ended exits 0. Spawned by a push-channel mod."
     Watch(WatchArgs),
     /// Discover built-in adapters and their declared tooling metadata. Local only.
     Adapters,
+    /// List selectable model IDs and reasoning/effort metadata for a harness. Local only;
+    /// never contacts the daemon or modifies user configuration.
+    #[command(after_help = super::help::models_help())]
+    Models(ModelsArgs),
     /// Print the contract id of each harness's native hook payload (the
     /// declared event kinds, required fields and JSON types the hook parsers
     /// consume). With `--json`: `{"claude": ID, "codex": ID, "normalize":
@@ -2290,6 +2297,22 @@ struct SetupArgs {
 }
 
 #[derive(Args)]
+struct ModelsArgs {
+    /// Registered harness to query.
+    #[arg(long)]
+    kind: String,
+    /// Explicit profile/config directory where supported by the harness launch policy.
+    #[arg(long, value_name = "DIR")]
+    profile_dir: Option<std::path::PathBuf>,
+    /// Absolute harness executable path (default: resolved on PATH).
+    #[arg(long, value_name = "PATH")]
+    harness_binary: Option<String>,
+    /// Include hidden or deprecated/disabled catalog entries.
+    #[arg(long)]
+    include_hidden: bool,
+}
+
+#[derive(Args)]
 struct LaunchArgs {
     #[command(flatten)]
     selector: super::panes::PaneSelector,
@@ -2300,7 +2323,7 @@ struct LaunchArgs {
     /// harness's executable on PATH, which Herdr starts by name).
     #[arg(long, value_name = "PATH")]
     harness_binary: Option<String>,
-    /// Model for the launched agent, mapped to the harness's own model option.
+    /// Model for the launched agent, mapped to the harness's own model option (discover with `models --kind`).
     #[arg(long, value_name = "MODEL")]
     model: Option<String>,
     /// Herdr agent name (default: the pane's Herdr label, else the compact
@@ -2375,7 +2398,7 @@ struct HandoffArgs {
     kind: Option<String>,
     #[arg(long)]
     harness_binary: Option<String>,
-    /// Model for the launched agent, mapped to the harness's own model option.
+    /// Model for the launched agent, mapped to the harness's own model option (discover with `models --kind`).
     #[arg(long, conflicts_with = "existing")]
     model: Option<String>,
     /// Herdr agent name, distinct from --thread-name.
@@ -4604,6 +4627,15 @@ fn parse_cli_in_registry(
             }
         },
         Top::Adapters => CliAction::Adapters,
+        Top::Models(args) => CliAction::Models(super::models::ModelsRequest {
+            harness: harness_arg(&args.kind, registry)?,
+            profile_dir: args
+                .profile_dir
+                .map(normalize_handoff_directory)
+                .transpose()?,
+            harness_binary: args.harness_binary,
+            include_hidden: args.include_hidden,
+        }),
         Top::ContractId { harness } => CliAction::ContractId {
             harness: harness
                 .as_deref()

@@ -661,6 +661,67 @@ pub fn launch_request_frames() -> Vec<(&'static str, Vec<u8>)> {
         .collect()
 }
 
+/// Whether this release preserves `LaunchState.note` across `PeerFrame::decode` -> `encode`.
+/// Older releases (`2.0.4`..`4.1.1`) drop or ignore it and keep their exact existing `session.jsonl`.
+fn supports_launch_reply_note() -> bool {
+    let probe = br#"{"t":"launch_reply","id":"00000000-0000-0000-0000-000000000001","state":{"k":"launched","seat":"sAbc12345678","pane":"w1:p2","note":"n"}}"#;
+    let Ok(frame) = PeerFrame::decode(probe) else {
+        return false;
+    };
+    let Ok(reencoded) = frame.encode() else {
+        return false;
+    };
+    let Ok(value) = serde_json::from_slice::<Value>(&reencoded) else {
+        return false;
+    };
+    value.get("t").and_then(Value::as_str) == Some("launch_reply")
+        && value
+            .get("state")
+            .and_then(|s| s.get("note"))
+            .and_then(Value::as_str)
+            == Some("n")
+}
+
+/// Deterministic `launch_reply` frames covering `LaunchState::{Running, Launched}` both without
+/// and with `note`, emitted only on releases that support `LaunchState.note` (`v4.2.0+`).
+pub fn launch_reply_frames() -> Vec<(&'static str, Vec<u8>)> {
+    if !supports_launch_reply_note() {
+        return Vec::new();
+    }
+    let note = "herdr-threads: note: codex model=gpt-future-remote unverified (models_cache.json absent or unreadable)";
+    let inputs = [
+        json!({
+            "t": "launch_reply",
+            "id": "00000000-0000-0000-0000-000000000101",
+            "state": { "k": "running", "pane": "w1:p2" },
+        }),
+        json!({
+            "t": "launch_reply",
+            "id": "00000000-0000-0000-0000-000000000102",
+            "state": { "k": "running", "pane": "w1:p3", "note": note },
+        }),
+        json!({
+            "t": "launch_reply",
+            "id": "00000000-0000-0000-0000-000000000103",
+            "state": { "k": "launched", "seat": SEAT_B, "pane": "w1:p2" },
+        }),
+        json!({
+            "t": "launch_reply",
+            "id": "00000000-0000-0000-0000-000000000104",
+            "state": { "k": "launched", "seat": SEAT_B, "pane": "w1:p3", "note": note },
+        }),
+    ];
+    inputs
+        .into_iter()
+        .map(|input| {
+            let bytes = serde_json::to_vec(&input).expect("launch_reply json");
+            let decoded = PeerFrame::decode(&bytes).expect("launch_reply decodes");
+            let encoded = decoded.encode().expect("launch_reply encodes");
+            ("b>a", encoded)
+        })
+        .collect()
+}
+
 /// Write `session.jsonl`, `envelopes.jsonl` and `kinds.txt` into `out`.
 /// Lines are built by concatenation so each frame and wire envelope keeps the
 /// exact text the codec emitted.
@@ -675,6 +736,7 @@ pub fn write_fixture(out: &Path) {
     for (dir, frame) in session(&envelopes)
         .into_iter()
         .chain(launch_request_frames())
+        .chain(launch_reply_frames())
     {
         session_text.push_str(&format!(
             "{{\"dir\":\"{dir}\",\"frame\":{}}}\n",

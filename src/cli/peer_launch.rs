@@ -714,6 +714,7 @@ fn run_remote_timed<C: crate::ports::LocalClient + ?Sized, W: Write>(
         |code: ErrorCode, detail: String| -> RunError { ApiError::new(code, detail).into() };
     let started = std::time::Instant::now();
     let mut announced = false;
+    let mut observed_note: Option<String> = None;
     loop {
         let reply = client.call(
             // By the node's full uuid: a node-table change mid-poll never retargets it.
@@ -753,7 +754,14 @@ fn run_remote_timed<C: crate::ports::LocalClient + ?Sized, W: Write>(
         let label = label_of(&node);
         let pending = match answer {
             RemoteLaunchAnswer::Answered { state } => match state {
-                LaunchState::Launched { seat, pane } => {
+                LaunchState::Launched { seat, pane, note } => {
+                    if let Some(note) = note
+                        .as_deref()
+                        .or(observed_note.as_deref())
+                        .filter(|s| !s.is_empty())
+                    {
+                        writeln!(stderr, "{}", one_line(note))?;
+                    }
                     let ids = handoff.then(|| HandoffIds {
                         thread: direct_thread_id(
                             &SeatId::new(requester_seat.unwrap_or_default()),
@@ -826,7 +834,12 @@ fn run_remote_timed<C: crate::ports::LocalClient + ?Sized, W: Write>(
                         ),
                     ));
                 }
-                LaunchState::Running { .. } => "running".to_owned(),
+                LaunchState::Running { note, .. } => {
+                    if observed_note.is_none() {
+                        observed_note = note.filter(|s| !s.is_empty());
+                    }
+                    "running".to_owned()
+                }
                 LaunchState::Unavailable { reason } => one_line(&reason),
                 LaunchState::Unknown => "unknown answer".to_owned(),
             },
@@ -860,7 +873,12 @@ fn run_remote_timed<C: crate::ports::LocalClient + ?Sized, W: Write>(
             }
             RemoteLaunchAnswer::Unreachable { .. } => "unreachable".to_owned(),
             RemoteLaunchAnswer::Timeout { secs } => format!("no answer in {secs}s"),
-            RemoteLaunchAnswer::NotReplicated { .. } => "launched; waiting for its seat".to_owned(),
+            RemoteLaunchAnswer::NotReplicated { note, .. } => {
+                if observed_note.is_none() {
+                    observed_note = note.filter(|s| !s.is_empty());
+                }
+                "launched; waiting for its seat".to_owned()
+            }
             // The sender's ledger answered; each terminal answer settles the request file.
             RemoteLaunchAnswer::HandoffLedger { outcome } => match outcome {
                 HandoffLedgerOutcome::Linked {
@@ -868,6 +886,9 @@ fn run_remote_timed<C: crate::ports::LocalClient + ?Sized, W: Write>(
                     thread,
                     message,
                 } => {
+                    if let Some(note) = observed_note.as_deref() {
+                        writeln!(stderr, "{}", one_line(note))?;
+                    }
                     return Ok(Launched {
                         seat,
                         pane: String::new(),
@@ -1246,6 +1267,7 @@ mod tests {
                             state: crate::sync::frame::LaunchState::Launched {
                                 seat: "sQ0Vseat0001".into(),
                                 pane: "w1:p2".into(),
+                                note: None,
                             },
                         },
                         handoff_message: None,
@@ -1597,6 +1619,7 @@ mod tests {
         let launched = answered(crate::sync::frame::LaunchState::Launched {
             seat: "sQ0Vseat0001".into(),
             pane: "w1:p2".into(),
+            note: None,
         });
         let script = Script::new(true, vec![(launched, Some(MSG.into()))]);
         let hand = handoff_remote("t", "s", None);
@@ -1623,6 +1646,7 @@ mod tests {
                 answered(crate::sync::frame::LaunchState::Launched {
                     seat: "sQ0Vseat0001".into(),
                     pane: "w1:p2".into(),
+                    note: None,
                 }),
                 None,
             )],
@@ -1644,6 +1668,7 @@ mod tests {
                 answered(crate::sync::frame::LaunchState::Launched {
                     seat: "sQ0Vseat0001".into(),
                     pane: "w1:p2".into(),
+                    note: None,
                 }),
                 Some(MSG.into()),
             )],
@@ -1717,6 +1742,7 @@ mod tests {
                 answered(crate::sync::frame::LaunchState::Launched {
                     seat: "sQ0Vseat0001".into(),
                     pane: "w1:p2".into(),
+                    note: None,
                 }),
                 Some(MSG.into()),
             )],
@@ -1836,6 +1862,7 @@ mod tests {
         let launched = answered(LaunchState::Launched {
             seat: "sQ0Vseat0001".into(),
             pane: "w1:p2".into(),
+            note: None,
         });
         let script = Script::new(
             true,
@@ -1941,6 +1968,7 @@ mod tests {
                         answered(crate::sync::frame::LaunchState::Launched {
                             seat: "sQ0Vseat0001".into(),
                             pane: "w1:p2".into(),
+                            note: None,
                         }),
                         Some(MSG.into()),
                     ),
@@ -2032,6 +2060,7 @@ mod tests {
         let launched = answered(crate::sync::frame::LaunchState::Launched {
             seat: "sQ0Vseat0001".into(),
             pane: "w1:p2".into(),
+            note: None,
         });
 
         // With `plan.model = None` (e.g. full ID folded into argv), stale local daemon without

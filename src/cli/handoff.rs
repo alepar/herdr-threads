@@ -441,6 +441,12 @@ pub trait HandoffLauncher {
             native_argv: self.native_input(effective)?,
         })
     }
+    fn validate_handoff_model(
+        &mut self,
+        _request: &LaunchRequest,
+    ) -> Result<crate::harness::models::ModelValidation, RunError> {
+        Ok(crate::harness::models::ModelValidation::NotSelected)
+    }
     fn preflight(&mut self, request: &LaunchRequest) -> Result<SeatId, RunError>;
     /// `gate(true)` precedes submission. `gate(false)` is permitted only
     /// with adapter-proven NotSubmitted evidence, never a guessed error code.
@@ -457,6 +463,15 @@ pub trait HandoffLauncher {
 /// `gate(true)` that records a possible start) the shared pipeline needs.
 pub(crate) struct StartedByCreation;
 impl HandoffLauncher for StartedByCreation {
+    fn validate_handoff_model(
+        &mut self,
+        request: &LaunchRequest,
+    ) -> Result<crate::harness::models::ModelValidation, RunError> {
+        super::models::preflight_handoff_model_standalone(
+            crate::harness::registry::builtins(),
+            request,
+        )
+    }
     fn preflight(&mut self, _: &LaunchRequest) -> Result<SeatId, RunError> {
         Err(super::invalid_request("a created target has no preflight"))
     }
@@ -852,6 +867,8 @@ fn start_automatic<C: LocalClient + ?Sized, W: Write>(
         journal,
         &super::handoff_delivery::automatic_envelope(&claim, prospective)?,
     )?;
+    let harness_name = request.launch.harness.as_str().to_owned();
+    let model_validation = launcher.validate_handoff_model(&request.launch)?;
     let prepared = launcher.preflight_startup(&request.launch, &envelope.request)?;
     validate_whole_input(&envelope, &prepared.native_argv)?;
     let delivery =
@@ -889,6 +906,7 @@ fn start_automatic<C: LocalClient + ?Sized, W: Write>(
         output,
         writer,
     )?;
+    super::models::emit_unverified_model_note(&model_validation, &harness_name);
     Ok(())
 }
 
@@ -937,6 +955,8 @@ pub fn start<C: LocalClient + ?Sized, W: Write>(
     )?;
     let input = launcher.native_input(&envelope.request)?;
     validate_whole_input(&envelope, &input)?;
+    let harness_name = request.launch.harness.as_str().to_owned();
+    let model_validation = launcher.validate_handoff_model(&request.launch)?;
     let prepared = launcher.preflight_startup(&request.launch, &envelope.request)?;
     validate_whole_input(&envelope, &prepared.native_argv)?;
     let recipient = prepared.recipient;
@@ -962,7 +982,9 @@ pub fn start<C: LocalClient + ?Sized, W: Write>(
     let reference = journal.record(scope.clone(), semantic, clock.utc_now().0)?;
     resume(
         journal, &reference, &scope, client, launcher, clock, output, writer,
-    )
+    )?;
+    super::models::emit_unverified_model_note(&model_validation, &harness_name);
+    Ok(())
 }
 
 fn write_report<W: Write>(
@@ -2330,6 +2352,17 @@ impl HandoffLauncher for NativeLauncher<'_> {
         Ok(
             super::launch::prepare_native_input_with_registry(self.registry, request, &self.parts)?
                 .argv,
+        )
+    }
+    fn validate_handoff_model(
+        &mut self,
+        request: &LaunchRequest,
+    ) -> Result<crate::harness::models::ModelValidation, RunError> {
+        super::models::preflight_handoff_model_with_parts(
+            self.registry,
+            request,
+            self.parts.env,
+            self.parts.shell_probe,
         )
     }
     fn preflight_startup(

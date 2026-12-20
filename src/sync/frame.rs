@@ -674,6 +674,9 @@ pub enum LaunchState {
     Running {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pane: Option<String>,
+        /// Optional one-line invoking-CLI note captured at acceptance.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        note: Option<String>,
     },
     /// Started: `seat` is the receiving node's seat on `pane`.
     Launched {
@@ -681,6 +684,9 @@ pub enum LaunchState {
         seat: String,
         #[serde(default)]
         pane: String,
+        /// Optional one-line invoking-CLI note (e.g. unverified model selection).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        note: Option<String>,
     },
     /// Not launched, and asking again cannot change it.
     Refused {

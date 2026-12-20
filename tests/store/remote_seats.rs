@@ -934,7 +934,13 @@ fn peer_requests_record_once_settle_once_and_fail_interrupted_runs() {
     assert!(inserted);
     let (again, inserted) = peer_requests::insert_or_get(&f.db, &request(id1, now + 5)).unwrap();
     assert!(!inserted, "one row per id");
-    assert_eq!(again.answer(), LaunchState::Running { pane: None });
+    assert_eq!(
+        again.answer(),
+        LaunchState::Running {
+            pane: None,
+            note: None
+        }
+    );
     assert!(
         peer_requests::record(
             &f.db,
@@ -955,7 +961,8 @@ fn peer_requests_record_once_settle_once_and_fail_interrupted_runs() {
         peer_requests::get(&f.db, id1).unwrap().unwrap().answer(),
         LaunchState::Launched {
             seat: "sAAAseat0001".into(),
-            pane: "w1:p2".into()
+            pane: "w1:p2".into(),
+            note: None,
         }
     );
     peer_requests::insert_or_get(&f.db, &request(id2, now + 10)).unwrap();
@@ -1193,7 +1200,8 @@ mod peer_answer_staged {
             answer(&f.db, "00000000-0000-0000-0000-000000000025"),
             LaunchState::Launched {
                 seat: "sAAA".into(),
-                pane: "w1:p2".into()
+                pane: "w1:p2".into(),
+                note: None,
             }
         );
     }

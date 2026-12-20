@@ -42,6 +42,7 @@ herdr-threads overdue [PAGE]
 herdr-threads diagnostics [--seat SEAT] [--thread THREAD] [PAGE]
 herdr-threads daemon health
 herdr-threads doctor
+herdr-threads models --kind HARNESS [--profile-dir DIR] [--harness-binary PATH] [--include-hidden] [--json]
 herdr-threads view [--once] [PAGE]
 ```
 
@@ -394,7 +395,21 @@ bytes), never native argv. Repeat `--agent-arg=OPTION` for native launch options
 `HERDR_THREADS_CODEX_OPTS` / `HERDR_THREADS_CLAUDE_OPTS` prepend arguments using
 shell-style quotes and escapes without variable or command expansion; unset or
 empty adds nothing. Launch handoff freezes the combined argv before preflight,
-and retry uses those saved arguments even if the environment changes. Explicit ordinary
+and retry uses those saved arguments even if the environment changes. Run
+`herdr-threads models --kind HARNESS` (adding `--profile-dir DIR` or
+`--harness-binary PATH` where applicable, and `--json` for structured output)
+to inspect exact selectable model IDs, aliases and reasoning efforts without
+contacting the daemon or modifying user configuration. Fresh launching handoffs
+(`--new-tab`, `--new-terminal`, `--pane`, and remote `@MACHINE` destinations on
+the destination node) validate the effective model and effort selector after
+argv and profile composition before creating tabs, terminals, seats, threads or
+messages: authoritative unsupported selectors refuse with selectable IDs and the
+`models` listing command, while unavailable, stale or non-exhaustive catalogs
+degrade to `unverified` (reported as one compact `herdr-threads: note: ...
+unverified (...)` line on stderr when the caller explicitly selected a model or
+effort, with zero extra output on verified or unselected launches) and allow
+custom IDs through; frozen retries never
+re-probe live catalogs. Explicit ordinary
 channels invite when needed; automatic channels use Ensure for their initial
 invitation only. Handoff stages an addressed message; launch modes then
 perform guarded launch. Startup gets fixed scoped inbox instructions and the

@@ -715,6 +715,8 @@ pub enum RemoteLaunchAnswer {
     NotReplicated {
         #[serde(default)]
         seat: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        note: Option<String>,
     },
     /// The sender's handoff ledger answered (local only, never on the peer wire).
     HandoffLedger {

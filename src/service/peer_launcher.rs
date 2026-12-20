@@ -752,12 +752,28 @@ impl PeerLaunchService {
                 return Ok(self.refuse(from, &row, &error.detail));
             }
         }
+        let mut model_note: Option<String> = None;
+        if resolved_plan.handoff().is_some() {
+            match crate::cli::models::preflight_remote_handoff_model(
+                &resolved_plan,
+                target_path.as_deref(),
+                Arc::clone(&self.clock),
+            ) {
+                Ok(validation) => {
+                    model_note = validation
+                        .unverified_note(&resolved_plan.kind)
+                        .map(|n| clamp_detail(&n));
+                }
+                Err(error) => return Ok(self.refuse(from, &row, &error.detail)),
+            }
+        }
         let resolved_plan_text = serde_json::to_string(&resolved_plan).unwrap_or_default();
         // A pane launch names its pane from the start, so an interruption at any
         // point reads as unconfirmed (the launch child may have started).
         let row = PeerRequest {
             plan: resolved_plan_text,
             pane: (!new_tab).then(|| placement.target.clone()),
+            detail: model_note,
             handoff_prompt,
             ..row
         };
@@ -771,6 +787,7 @@ impl PeerLaunchService {
                 // Another decision for this id is in flight: it answers.
                 return Ok(LaunchState::Running {
                     pane: row.pane.clone(),
+                    note: row.detail.clone(),
                 });
             }
             Err(Claim::Full(running)) => {
@@ -800,6 +817,7 @@ impl PeerLaunchService {
             plan.kind,
             placement.target
         ));
+        let accepted_note = row.detail.clone();
         let pane = (!new_tab).then(|| placement.target.clone());
         let worker = Worker {
             slot,
@@ -835,7 +853,10 @@ impl PeerLaunchService {
                 staged: None,
             });
         }
-        Ok(LaunchState::Running { pane })
+        Ok(LaunchState::Running {
+            pane,
+            note: accepted_note,
+        })
     }
 }
 

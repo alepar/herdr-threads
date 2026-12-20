@@ -236,7 +236,7 @@ impl Host {
                             continue;
                         }
                         let kind = request["params"]["kind"].as_str().unwrap();
-                        assert!(matches!(kind, "claude" | "codex" | "agy"));
+                        assert!(matches!(kind, "claude" | "codex" | "agy" | "opencode"));
                         let argv: Vec<String> =
                             serde_json::from_value(request["params"]["args"].clone()).unwrap();
                         // Native start carries kind+args, not the admitted binary path.
@@ -247,6 +247,7 @@ impl Host {
                             .env("HOME", root.join("home"))
                             .env("CLAUDE_CONFIG_DIR", root.join("claude-config"))
                             .env("CODEX_HOME", root.join("codex-home"))
+                            .env("OPENCODE_CONFIG_DIR", root.join("opencode-config"))
                             .stdin(Stdio::null())
                             .stdout(Stdio::piped())
                             .stderr(Stdio::piped());
@@ -361,7 +362,7 @@ impl Fixture {
     }
     fn with_layout(copied: Option<&Fixture>, long_state: bool) -> Self {
         let iso = TestIsolation::new("handoff-topology-cli");
-        for dir in ["claude-config", "codex-home", "cwd"] {
+        for dir in ["claude-config", "codex-home", "opencode-config", "cwd"] {
             fs::create_dir(iso.path(dir)).unwrap();
         }
         let python = spawn::command("/usr/bin/which")
@@ -378,6 +379,7 @@ impl Fixture {
         install_helper(&iso.path("claude"), &script);
         install_helper(&iso.path("codex"), &script);
         install_helper(&iso.path("agy"), &script);
+        install_helper(&iso.path("opencode"), &script);
         install_helper(
             &iso.path("shell"),
             "#!/bin/sh\nprintf '%s\\n' probe >> \"$HT_SMOKE_SHELL_LOG\"\nprintf '%s' HT_PANE_ENV_BEGINHT_PANE_ENV_END\n",
@@ -417,6 +419,7 @@ impl Fixture {
             .arg(context.host_endpoint.clone().unwrap())
             .env("CLAUDE_CONFIG_DIR", iso.path("claude-config"))
             .env("CODEX_HOME", iso.path("codex-home"))
+            .env("OPENCODE_CONFIG_DIR", iso.path("opencode-config"))
             .stdout(fs::File::create(iso.path("daemon.stdout")).unwrap())
             .stderr(fs::File::create(iso.path("daemon.stderr")).unwrap());
         let mut daemon = cmd.spawn_owned().unwrap();
@@ -617,6 +620,7 @@ impl Fixture {
             .arg(host)
             .env("CLAUDE_CONFIG_DIR", self.iso.path("claude-config"))
             .env("CODEX_HOME", self.iso.path("codex-home"))
+            .env("OPENCODE_CONFIG_DIR", self.iso.path("opencode-config"))
             .env("PATH", self.owned_path())
             .env("SHELL", self.iso.path("shell"))
             .env("HT_SMOKE_SHELL_LOG", self.iso.path("shell.log"))
@@ -679,6 +683,7 @@ impl Fixture {
             .env("PATH", self.owned_path())
             .env("CLAUDE_CONFIG_DIR", self.iso.path("claude-config"))
             .env("CODEX_HOME", self.iso.path("codex-home"))
+            .env("OPENCODE_CONFIG_DIR", self.iso.path("opencode-config"))
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
@@ -2964,4 +2969,785 @@ fn directory_search_discovers_canonical_name_with_unrelated_topic() {
     let text = output.to_string();
     assert!(text.contains(&thread), "{text}");
     assert!(text.contains("psa-global"), "{text}");
+}
+
+fn now_ms_for_catalog() -> i64 {
+    i64::try_from(
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis(),
+    )
+    .unwrap()
+}
+
+fn seed_codex_catalog(
+    dir: &Path,
+    fetched_at_ms: i64,
+    chatgpt_oauth: bool,
+    config_toml: Option<&str>,
+    models: Value,
+) {
+    fs::create_dir_all(dir).unwrap();
+    if chatgpt_oauth {
+        fs::write(
+            dir.join("auth.json"),
+            serde_json::to_vec(&json!({
+                "auth_mode": "chatgpt",
+                "tokens": {
+                    "account_id": "acct-handoff-preflight",
+                    "access_token": "tok-handoff-preflight"
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+    }
+    match config_toml {
+        Some(cfg) => fs::write(dir.join("config.toml"), cfg).unwrap(),
+        None => {
+            let _ = fs::remove_file(dir.join("config.toml"));
+        }
+    }
+    fs::write(
+        dir.join("models_cache.json"),
+        serde_json::to_vec(&json!({
+            "fetched_at": herdr_threads::harness::manifest::format_rfc3339_utc(fetched_at_ms),
+            "client_version": "0.163.0",
+            "models": models,
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+}
+
+#[test]
+fn handoff_model_preflight_refuses_authoritative_unsupported_before_effects_and_preserves_unverified_and_retry()
+ {
+    let f = Fixture::new();
+    f.setup("codex");
+    let fresh_ms = now_ms_for_catalog();
+    let default_models = json!([
+        {
+            "slug": "gpt-6.3-astra",
+            "display_name": "GPT 6.3 Astra",
+            "default_reasoning_level": "xhigh",
+            "supported_reasoning_levels": [
+                {"effort": "low"},
+                {"effort": "medium"},
+                {"effort": "high"},
+                {"effort": "xhigh"}
+            ],
+            "visibility": "list"
+        },
+        {
+            "slug": "gpt-5.4",
+            "display_name": "gpt-5.4",
+            "default_reasoning_level": "medium",
+            "supported_reasoning_levels": [
+                {"effort": "low"},
+                {"effort": "medium"},
+                {"effort": "high"}
+            ],
+            "visibility": "list"
+        }
+    ]);
+    seed_codex_catalog(
+        &f.iso.path("codex-home"),
+        fresh_ms,
+        true,
+        None,
+        default_models.clone(),
+    );
+
+    let prof_b = f.iso.path("codex-prof-b");
+    seed_codex_catalog(
+        &prof_b,
+        fresh_ms,
+        true,
+        None,
+        json!([
+            {
+                "slug": "gpt-5.4-mini",
+                "display_name": "gpt-5.4-mini",
+                "default_reasoning_level": "medium",
+                "supported_reasoning_levels": [{"effort": "low"}, {"effort": "medium"}],
+                "visibility": "list"
+            }
+        ]),
+    );
+
+    let codex_bin = f.iso.path("codex");
+    let codex_bin = codex_bin.to_str().unwrap();
+    let initial_seats = f.count("SELECT count(*) FROM seats");
+    let initial_threads = f.count("SELECT count(*) FROM threads");
+
+    let assert_zero_effects = |out: &Output, label: &str| {
+        assert!(
+            !out.status.success(),
+            "{label} unexpectedly succeeded: {}",
+            String::from_utf8_lossy(&out.stdout)
+        );
+        assert!(
+            out.stdout.is_empty(),
+            "{label} wrote unexpected stdout: {}",
+            String::from_utf8_lossy(&out.stdout)
+        );
+        assert_eq!(
+            f.effect_counts(),
+            (0, 0, 0, 0),
+            "{label} caused side effects: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_eq!(f.count("SELECT count(*) FROM seats"), initial_seats);
+        assert_eq!(f.count("SELECT count(*) FROM threads"), initial_threads);
+        assert_eq!(f.count("SELECT count(*) FROM bootstrap_handoffs"), 0);
+        assert!(f.original_bytes().is_empty(), "{label} wrote journal files");
+    };
+
+    // 1. Automatic `--new-tab` with `--model <unsupported>` refuses before tab, seat, thread, message, or journal.
+    let out = f.run(
+        &[
+            "handoff",
+            "--new-tab",
+            "Peer",
+            "--summary",
+            "Auto preflight",
+            "--kind",
+            "codex",
+            "--harness-binary",
+            codex_bin,
+            "--model",
+            "gpt-ht-invalid-model-proof-20261216",
+            "--",
+            BODY,
+        ],
+        "",
+    );
+    assert_zero_effects(&out, "auto --new-tab invalid --model");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("gpt-ht-invalid-model-proof-20261216")
+            && stderr.contains("gpt-6.3-astra")
+            && stderr.contains("gpt-5.4")
+            && stderr.contains("herdr-threads models --kind codex"),
+        "{stderr}"
+    );
+
+    // 2. Explicit-channel `--new-tab --new-thread` with `--agent-arg=-m --agent-arg=<unsupported>`.
+    let out = f.run(
+        &[
+            "handoff",
+            "--new-tab",
+            "Peer",
+            "--new-thread",
+            "--topic",
+            "Model gate",
+            "--goal",
+            "Preflight refusal",
+            "--kind",
+            "codex",
+            "--harness-binary",
+            codex_bin,
+            "--agent-arg=-m",
+            "--agent-arg=gpt-ht-invalid-model-proof-20261216",
+            "--",
+            BODY,
+        ],
+        "",
+    );
+    assert_zero_effects(&out, "explicit --new-tab invalid --agent-arg");
+
+    // 3. Existing-pane `--pane w4:p2` with `HERDR_THREADS_CODEX_OPTS="-m <unsupported>"`.
+    let out = f.run(
+        &[
+            "handoff",
+            "--pane",
+            "w4:p2",
+            "--summary",
+            "Pane preflight",
+            "--kind",
+            "codex",
+            "--harness-binary",
+            codex_bin,
+            "--",
+            BODY,
+        ],
+        "-m gpt-ht-invalid-model-proof-20261216",
+    );
+    assert_zero_effects(&out, "--pane invalid HERDR_THREADS_CODEX_OPTS");
+
+    // 4. Destination `--profile-dir <prof_b>` validates against `prof_b` (where `gpt-6.3-astra` is absent),
+    //    never against caller's default `CODEX_HOME`.
+    let out = f.run(
+        &[
+            "handoff",
+            "--new-tab",
+            "Peer",
+            "--summary",
+            "Profile isolation",
+            "--kind",
+            "codex",
+            "--harness-binary",
+            codex_bin,
+            "--profile-dir",
+            prof_b.to_str().unwrap(),
+            "--model",
+            "gpt-6.3-astra",
+            "--",
+            BODY,
+        ],
+        "",
+    );
+    assert_zero_effects(&out, "--profile-dir cross-profile refusal");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("gpt-5.4-mini") && stderr.contains("--profile-dir"),
+        "{stderr}"
+    );
+
+    // 5. Unsupported reasoning effort (`-c model_reasoning_effort=ultra`) on a valid model refuses naming valid efforts.
+    let out = f.run(
+        &[
+            "handoff",
+            "--new-tab",
+            "Peer",
+            "--summary",
+            "Effort refusal",
+            "--kind",
+            "codex",
+            "--harness-binary",
+            codex_bin,
+            "--model",
+            "gpt-6.3-astra",
+            "--agent-arg=-c",
+            "--agent-arg=model_reasoning_effort=ultra",
+            "--",
+            BODY,
+        ],
+        "",
+    );
+    assert_zero_effects(&out, "unsupported reasoning effort");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("ultra") && stderr.contains("low, medium, high, xhigh"),
+        "{stderr}"
+    );
+
+    // 6. Invalid `model` in `config.toml` refuses when unoverridden, and succeeds when overridden by `--model gpt-6.3-astra`.
+    let existing_cfg =
+        fs::read_to_string(f.iso.path("codex-home").join("config.toml")).unwrap_or_default();
+    let bad_cfg = format!("model = \"gpt-invalid-from-config\"\n{existing_cfg}");
+    fs::write(f.iso.path("codex-home").join("config.toml"), &bad_cfg).unwrap();
+    let out = f.run(
+        &[
+            "handoff",
+            "--new-tab",
+            "Peer",
+            "--summary",
+            "Config model refusal",
+            "--kind",
+            "codex",
+            "--harness-binary",
+            codex_bin,
+            "--",
+            BODY,
+        ],
+        "",
+    );
+    assert_zero_effects(&out, "config.toml invalid model");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("gpt-invalid-from-config"), "{stderr}");
+
+    let ok_override_run = f.run(
+        &[
+            "handoff",
+            "--pane",
+            "w4:p2",
+            "--summary",
+            "CLI overrides bad config model",
+            "--kind",
+            "codex",
+            "--harness-binary",
+            codex_bin,
+            "--model",
+            "gpt-6.3-astra",
+            "--",
+            BODY,
+        ],
+        "",
+    );
+    assert!(
+        ok_override_run.stderr.is_empty(),
+        "verified model handoff must add zero stderr output: {}",
+        String::from_utf8_lossy(&ok_override_run.stderr)
+    );
+    let ok_override = successful(ok_override_run);
+    assert_eq!(ok_override["handoff"]["outcome"], "started");
+    assert_eq!(f.effect_counts(), (0, 1, 0, 1));
+
+    // 7. Stale (>24h old) and custom `model_provider` catalogs succeed and report `unverified` on stderr
+    //    when an explicit model/effort is selected, while no-selection launches remain silent.
+    let f_unverified = Fixture::new();
+    f_unverified.setup("codex");
+    let setup_cfg = fs::read_to_string(f_unverified.iso.path("codex-home").join("config.toml"))
+        .unwrap_or_default();
+    let stale_cfg_with_default = format!("model = \"gpt-5.4\"\n{setup_cfg}");
+    seed_codex_catalog(
+        &f_unverified.iso.path("codex-home"),
+        fresh_ms - 48 * 3600 * 1000,
+        true,
+        Some(&stale_cfg_with_default),
+        default_models.clone(),
+    );
+    let bin_u = f_unverified.iso.path("codex");
+    let no_select_run = f_unverified.run(
+        &[
+            "handoff",
+            "--new-tab",
+            "Peer",
+            "--summary",
+            "No explicit CLI model selection stays silent",
+            "--kind",
+            "codex",
+            "--harness-binary",
+            bin_u.to_str().unwrap(),
+            "--",
+            BODY,
+        ],
+        "",
+    );
+    assert!(
+        no_select_run.stderr.is_empty(),
+        "no-selection handoff must emit zero unverified notes: {}",
+        String::from_utf8_lossy(&no_select_run.stderr)
+    );
+    assert_eq!(successful(no_select_run)["bootstrap"]["outcome"], "started");
+
+    let stale_run = f_unverified.run(
+        &[
+            "handoff",
+            "--pane",
+            "w4:p2",
+            "--summary",
+            "Stale catalog unverified pass-through",
+            "--kind",
+            "codex",
+            "--harness-binary",
+            bin_u.to_str().unwrap(),
+            "--model",
+            "gpt-future-unlisted",
+            "--",
+            BODY,
+        ],
+        "",
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&stale_run.stderr),
+        "herdr-threads: note: codex model=gpt-future-unlisted unverified (stale: models_cache.json >24h old)\n"
+    );
+    let stale_ok = successful(stale_run);
+    assert_eq!(stale_ok["handoff"]["outcome"], "started");
+
+    let f_custom = Fixture::new();
+    f_custom.setup("codex");
+    let custom_setup_cfg =
+        fs::read_to_string(f_custom.iso.path("codex-home").join("config.toml")).unwrap_or_default();
+    let custom_cfg = format!("model_provider = \"ollama\"\n{custom_setup_cfg}");
+    seed_codex_catalog(
+        &f_custom.iso.path("codex-home"),
+        fresh_ms,
+        true,
+        Some(&custom_cfg),
+        default_models.clone(),
+    );
+    let bin_c = f_custom.iso.path("codex");
+    let custom_run = f_custom.run(
+        &[
+            "handoff",
+            "--pane",
+            "w4:p2",
+            "--summary",
+            "Custom provider pass-through",
+            "--kind",
+            "codex",
+            "--harness-binary",
+            bin_c.to_str().unwrap(),
+            "--model",
+            "llama3.3-local",
+            "--",
+            BODY,
+        ],
+        "",
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&custom_run.stderr),
+        "herdr-threads: note: codex model=llama3.3-local unverified (non_exhaustive: custom provider or API key)\n"
+    );
+    let custom_ok = successful(custom_run);
+    assert_eq!(custom_ok["handoff"]["outcome"], "started");
+
+    // 8. Frozen `retry REF` replays the published intent without re-probing or printing unverified notes.
+    let f_retry = Fixture::new();
+    f_retry.setup("codex");
+    let retry_setup_cfg =
+        fs::read_to_string(f_retry.iso.path("codex-home").join("config.toml")).unwrap_or_default();
+    seed_codex_catalog(
+        &f_retry.iso.path("codex-home"),
+        fresh_ms,
+        true,
+        Some(&retry_setup_cfg),
+        default_models,
+    );
+    f_retry.host.state.lock().unwrap().lose_after_publication =
+        Some(("pane.get", f_retry.journal()));
+    let bin_r = f_retry.iso.path("codex");
+    let first = f_retry.run(
+        &[
+            "handoff",
+            "--new-tab",
+            "Peer",
+            "--new-thread",
+            "--topic",
+            "Frozen retry",
+            "--goal",
+            "Preserve frozen model",
+            "--kind",
+            "codex",
+            "--harness-binary",
+            bin_r.to_str().unwrap(),
+            "--model",
+            "gpt-6.3-astra",
+            "--",
+            BODY,
+        ],
+        "",
+    );
+    assert!(!first.status.success());
+    let reference = f_retry.reference();
+    // Remove `gpt-6.3-astra` and delete `models_cache.json` before running `retry`.
+    let _ = fs::remove_file(f_retry.iso.path("codex-home").join("models_cache.json"));
+    let retried_run = f_retry.run(&["retry", &reference], "'malformed");
+    assert!(
+        retried_run.stderr.is_empty(),
+        "frozen retry must not re-probe or emit unverified note: {}",
+        String::from_utf8_lossy(&retried_run.stderr)
+    );
+    let retried = successful(retried_run);
+    assert_eq!(retried["handoff"]["outcome"], "started");
+}
+
+#[test]
+fn agy_claude_and_opencode_handoff_preflight_refusals_and_passthroughs() {
+    let f = Fixture::new();
+    f.setup("agy");
+    f.setup("claude");
+    f.setup("opencode");
+
+    // Install an owned stand-in `agy` that serves an authoritative `agy models` list and captures launches.
+    let python = spawn::command("/usr/bin/which")
+        .arg("python3")
+        .output()
+        .unwrap();
+    let python = String::from_utf8(python.stdout).unwrap();
+    let agy_script = format!(
+        "#!{}\nimport json,os,sys\nif sys.argv[1:] == ['models']:\n    print('gemini-5-neon-high\\ngemini-5-carbon-medium')\n    sys.exit(0)\nprint(json.dumps({{'argv':sys.argv[1:],'home':os.environ['HOME'],'claude':os.environ['CLAUDE_CONFIG_DIR'],'codex':os.environ['CODEX_HOME'],'cwd':os.getcwd()}}))\n",
+        python.trim()
+    );
+    let agy_bin = f.iso.path("agy");
+    let _ = fs::remove_file(&agy_bin);
+    executable(&agy_bin, &agy_script);
+
+    // Seed Claude picker cache with one enabled effort model, one disabled model, and one `thinking: none` model.
+    let claude_dir = f.iso.path("claude-config");
+    let cache_dir = claude_dir.join("cache/model-catalog");
+    fs::create_dir_all(&cache_dir).unwrap();
+    let org = "0572b1a4-7a6e-4e97-9464-48215a0da040";
+    let acct = "8a52c606-aa21-4b27-b680-52345d03dc03";
+    let hash12 = &format!("{:x}", Sha256::digest(acct.as_bytes()))[..12];
+    fs::write(
+        claude_dir.join("oauth-account.json"),
+        serde_json::to_vec(&json!({"organizationUuid": org, "accountUuid": acct})).unwrap(),
+    )
+    .unwrap();
+    fs::write(
+        cache_dir.join(format!("{org}-{hash12}-cc.json")),
+        serde_json::to_vec(&json!({
+            "version": 2,
+            "fetchedAt": now_ms_for_catalog(),
+            "catalog": {
+                "config": {
+                    "provider_alias_targets": {
+                        "opus": {"default": "claude-opus-5-5"},
+                        "haiku": {"default": "claude-haiku-4-5-20251001"}
+                    },
+                    "models": [
+                        {
+                            "id": "claude-opus-5-5",
+                            "name": "Opus 5.5",
+                            "disabled": false,
+                            "thinking": {"type": "effort"},
+                            "runtime": {
+                                "effort_levels": ["low", "medium", "high", "xhigh", "max"],
+                                "default_effort": "xhigh"
+                            }
+                        },
+                        {
+                            "id": "claude-sonnet-4-6",
+                            "name": "Sonnet 4.6",
+                            "disabled": true
+                        },
+                        {
+                            "id": "claude-haiku-4-5-20251001",
+                            "name": "Haiku 4.5",
+                            "disabled": false,
+                            "thinking": {"type": "none"}
+                        }
+                    ]
+                }
+            }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    let claude_bin = f.iso.path("claude");
+    let opencode_bin = f.iso.path("opencode");
+    let initial_seats = f.count("SELECT count(*) FROM seats");
+
+    // 1. agy refuses unlisted full model IDs on both `--new-tab` and `--pane` before any effects.
+    for target_args in [
+        vec!["--new-tab", "Peer", "--model", "gemini-4-bogus-high"],
+        vec!["--pane", "w4:p2", "--agent-arg=--model=gemini-4-bogus-high"],
+    ] {
+        let mut args = vec!["handoff"];
+        args.extend(target_args);
+        args.extend([
+            "--summary",
+            "agy refusal",
+            "--kind",
+            "agy",
+            "--harness-binary",
+            agy_bin.to_str().unwrap(),
+            "--",
+            BODY,
+        ]);
+        let out = f.run(&args, "");
+        assert!(!out.status.success());
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains("gemini-4-bogus-high")
+                && stderr.contains("gemini-5-neon-high")
+                && stderr.contains("herdr-threads models --kind agy"),
+            "{stderr}"
+        );
+        assert_eq!(f.effect_counts(), (0, 0, 0, 0));
+    }
+
+    // 2. Claude refuses disabled model and incompatible `--effort` on `thinking: none` model before effects.
+    let disabled_out = f.run(
+        &[
+            "handoff",
+            "--new-tab",
+            "Peer",
+            "--summary",
+            "claude disabled refusal",
+            "--kind",
+            "claude",
+            "--harness-binary",
+            claude_bin.to_str().unwrap(),
+            "--model",
+            "claude-sonnet-4-6",
+            "--",
+            BODY,
+        ],
+        "",
+    );
+    assert!(!disabled_out.status.success());
+    assert!(
+        String::from_utf8_lossy(&disabled_out.stderr).contains("disabled"),
+        "{}",
+        String::from_utf8_lossy(&disabled_out.stderr)
+    );
+    assert_eq!(f.effect_counts(), (0, 0, 0, 0));
+
+    let haiku_effort_out = f.run(
+        &[
+            "handoff",
+            "--new-tab",
+            "Peer",
+            "--summary",
+            "claude haiku effort refusal",
+            "--kind",
+            "claude",
+            "--harness-binary",
+            claude_bin.to_str().unwrap(),
+            "--model",
+            "claude-haiku-4-5-20251001",
+            "--agent-arg=--effort",
+            "--agent-arg=high",
+            "--",
+            BODY,
+        ],
+        "",
+    );
+    assert!(!haiku_effort_out.status.success());
+    assert!(
+        String::from_utf8_lossy(&haiku_effort_out.stderr).contains("thinking"),
+        "{}",
+        String::from_utf8_lossy(&haiku_effort_out.stderr)
+    );
+    assert_eq!(f.effect_counts(), (0, 0, 0, 0));
+
+    // 3. opencode refuses malformed `<model>` without `<provider>/<model>` before effects.
+    let bad_opencode = f.run(
+        &[
+            "handoff",
+            "--new-tab",
+            "Peer",
+            "--summary",
+            "opencode malformed refusal",
+            "--kind",
+            "opencode",
+            "--harness-binary",
+            opencode_bin.to_str().unwrap(),
+            "--model",
+            "gpt-5-without-provider",
+            "--",
+            BODY,
+        ],
+        "",
+    );
+    assert!(!bad_opencode.status.success());
+    assert!(
+        String::from_utf8_lossy(&bad_opencode.stderr).contains("<provider>/<model>"),
+        "{}",
+        String::from_utf8_lossy(&bad_opencode.stderr)
+    );
+    assert_eq!(f.effect_counts(), (0, 0, 0, 0));
+    assert_eq!(f.count("SELECT count(*) FROM seats"), initial_seats);
+    assert!(f.original_bytes().is_empty());
+
+    // 4. Unlisted Claude custom snapshot ID passes through (`unverified`), reports it on stderr, and launches cleanly.
+    let custom_claude_run = f.run(
+        &[
+            "handoff",
+            "--pane",
+            "w4:p2",
+            "--summary",
+            "claude custom snapshot pass-through",
+            "--kind",
+            "claude",
+            "--harness-binary",
+            claude_bin.to_str().unwrap(),
+            "--model",
+            "claude-custom-snapshot-20261219",
+            "--",
+            BODY,
+        ],
+        "",
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&custom_claude_run.stderr),
+        "herdr-threads: note: claude model=claude-custom-snapshot-20261219 unverified (non_exhaustive: unlisted custom or snapshot id)\n"
+    );
+    let custom_claude = successful(custom_claude_run);
+    assert_eq!(custom_claude["handoff"]["outcome"], "started");
+    assert_eq!(f.effect_counts(), (0, 1, 0, 1));
+
+    // 5. Well-formed `opencode --model openai/gpt-5.4` passes through (`unverified`), reports it on stderr, and launches cleanly.
+    let f_oc = Fixture::new();
+    f_oc.setup("opencode");
+    let oc_bin = f_oc.iso.path("opencode");
+    let ok_oc_run = f_oc.run(
+        &[
+            "handoff",
+            "--pane",
+            "w4:p2",
+            "--summary",
+            "opencode provider/model pass-through",
+            "--kind",
+            "opencode",
+            "--harness-binary",
+            oc_bin.to_str().unwrap(),
+            "--model",
+            "openai/gpt-5.4",
+            "--",
+            BODY,
+        ],
+        "",
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&ok_oc_run.stderr),
+        "herdr-threads: note: opencode model=openai/gpt-5.4 unverified (non_exhaustive: opencode provider catalog)\n"
+    );
+    let ok_oc = successful(ok_oc_run);
+    assert_eq!(ok_oc["handoff"]["outcome"], "started");
+}
+
+#[test]
+fn local_handoff_unverified_explicit_model_reports_stderr_note_while_unselected_is_silent() {
+    let f = Fixture::new();
+    f.setup("codex");
+    let fresh_ms = now_ms_for_catalog();
+    let setup_cfg =
+        fs::read_to_string(f.iso.path("codex-home").join("config.toml")).unwrap_or_default();
+    let stale_cfg_with_default = format!("model = \"gpt-5.4\"\n{setup_cfg}");
+    seed_codex_catalog(
+        &f.iso.path("codex-home"),
+        fresh_ms - 48 * 3600 * 1000,
+        true,
+        Some(&stale_cfg_with_default),
+        json!([{"slug": "gpt-5.4", "visibility": "list"}]),
+    );
+    let bin = f.iso.path("codex");
+
+    // 1. Unselected CLI invocation stays silent even when profile config has a default model on a stale cache.
+    let unselected = f.run(
+        &[
+            "handoff",
+            "--new-tab",
+            "Peer",
+            "--summary",
+            "Unselected CLI model stays silent",
+            "--kind",
+            "codex",
+            "--harness-binary",
+            bin.to_str().unwrap(),
+            "--",
+            BODY,
+        ],
+        "",
+    );
+    assert!(
+        unselected.stderr.is_empty(),
+        "unselected handoff must emit zero unverified notes: {}",
+        String::from_utf8_lossy(&unselected.stderr)
+    );
+    assert_eq!(successful(unselected)["bootstrap"]["outcome"], "started");
+
+    // 2. Explicit `--model` on stale catalog passes through (`started`) AND prints the compact unverified note.
+    let unverified = f.run(
+        &[
+            "handoff",
+            "--pane",
+            "w4:p2",
+            "--summary",
+            "Explicit stale catalog model reports unverified",
+            "--kind",
+            "codex",
+            "--harness-binary",
+            bin.to_str().unwrap(),
+            "--model",
+            "gpt-future-unlisted",
+            "--",
+            BODY,
+        ],
+        "",
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&unverified.stderr),
+        "herdr-threads: note: codex model=gpt-future-unlisted unverified (stale: models_cache.json >24h old)\n"
+    );
+    assert_eq!(successful(unverified)["handoff"]["outcome"], "started");
 }

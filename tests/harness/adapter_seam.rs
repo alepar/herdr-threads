@@ -275,7 +275,7 @@ fn adapter_seam_registry_refuses_a_settings_kind_of_another_harness() {
 #[test]
 fn adapter_seam_registry_bounds_adapter_text() {
     type Field = fn(&'static str) -> AdapterText;
-    let fields: [Field; 7] = [
+    let fields: [Field; 8] = [
         |s| AdapterText {
             setup_scope: s,
             ..AdapterText::NONE
@@ -290,6 +290,10 @@ fn adapter_seam_registry_bounds_adapter_text() {
         },
         |s| AdapterText {
             launch_notes: s,
+            ..AdapterText::NONE
+        },
+        |s| AdapterText {
+            models_notes: s,
             ..AdapterText::NONE
         },
         |s| AdapterText {
@@ -409,6 +413,7 @@ fn registration(id: &str) -> &'static Registration {
 fn adapter_seam_text_fragments_reach_the_assembled_help() {
     let registry = builtins();
     let launch_help = crate::cli::help::launch_help_in(registry);
+    let models_help = crate::cli::help::models_help_in(registry);
     let setup_help = crate::cli::help::setup_help_in(registry);
     let setup_source = include_str!("../../src/cli/setup.rs");
     for id in ["claude", "codex", "hermes"] {
@@ -422,6 +427,7 @@ fn adapter_seam_text_fragments_reach_the_assembled_help() {
             ),
             ("setup_notes", text.setup_notes, setup_help.as_str()),
             ("launch_notes", text.launch_notes, launch_help.as_str()),
+            ("models_notes", text.models_notes, models_help.as_str()),
             (
                 "config_root_hint",
                 text.config_root_hint,
@@ -486,6 +492,7 @@ fn adapter_seam_test_adapter_reaches_markers_and_help_without_core_edits() {
                 setup_foreground: "Probe: turn off its daemon.",
                 setup_notes: "Probe notes: confirm trust.",
                 launch_notes: "Probe launches report `probe`.",
+                models_notes: "  probe: reads $PROBE_HOME/models.json.",
                 config_root_hint: "PROBE_HOME",
                 ..AdapterText::NONE
             },
@@ -560,8 +567,13 @@ fn adapter_seam_test_adapter_reaches_markers_and_help_without_core_edits() {
         "{launch}"
     );
     assert!(
-        launch.contains("registry.\n\nProbe launches report `probe`.\n\nExit status:"),
+        launch.contains("efforts.\n\nProbe launches report `probe`.\n\nExit status:"),
         "{launch}"
+    );
+    let models = help::models_help_in(&registry);
+    assert!(
+        models.contains("  probe: reads $PROBE_HOME/models.json."),
+        "{models}"
     );
 }
 

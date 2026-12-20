@@ -11,6 +11,7 @@
 //! a `PreToolUse` group on every tool whose output is `additionalContext` and
 //! never a permission decision or `updatedInput`.
 pub mod doctor;
+pub mod model;
 pub mod pane_env;
 pub mod permission_rules;
 pub mod permissions;
@@ -1369,6 +1370,7 @@ else `profile` in config.toml, else default). Codex CLI commands use approved
 outside-sandbox execution, without a network/socket allowance. Unsupported Codex subcommands,
 an explicit `--daemon`, a caller `--no-daemon` after the subcommand and a caller `-c hooks.*`
 override are refused.",
+    models_notes: model::MODELS_NOTES,
     config_root_hint: "CODEX_HOME",
     trust_reminder_label: "codex hook trust",
     version_history_note: "historical attributed metadata; rollout creator does not identify the current runtime",
@@ -1685,6 +1687,9 @@ impl HarnessAdapter for CodexAdapter {
     }
     fn composer_policy(&self) -> Option<&dyn ComposerPolicy> {
         Some(&composer::NativeComposer)
+    }
+    fn model_catalog(&self) -> Option<&dyn super::models::ModelCatalogPolicy> {
+        Some(&model::CodexModelCatalog)
     }
     fn turn_state_edge(&self, event: &DecodedEvent) -> Option<TurnEdge> {
         match event.metadata.native_event.as_str() {

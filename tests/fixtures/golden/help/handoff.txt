@@ -63,7 +63,7 @@ Options:
       --harness-binary <HARNESS_BINARY>
           
       --model <MODEL>
-          Model for the launched agent, mapped to the harness's own model option
+          Model for the launched agent, mapped to the harness's own model option (discover with `models --kind`)
       --name <NAME>
           Herdr agent name, distinct from --thread-name
       --agent-arg <AGENT_ARGS>
@@ -129,6 +129,7 @@ is unchanged. HERDR_THREADS_CLAUDE_OPTS / HERDR_THREADS_CODEX_OPTS / HERDR_THREA
 arguments using shell-style quotes and escapes without variable or command
 expansion. Unset or empty adds nothing. Launch handoff freezes the combined options
 before preflight; retry uses saved arguments even if the environment changes.
+Run `herdr-threads models --kind HARNESS` (with `--profile-dir` where supported) to list exact selectable model IDs and efforts; launching handoffs refuse definitively unsupported effective model or effort selections before creating topology, seats or messages, and report `unverified` on stderr for explicitly selected models/efforts when catalog evidence is unavailable, stale or non-exhaustive.
 Explicit ordinary channels stage an invitation when needed; automatic channels
 auto-join both seats of a new pair (no invitation). Handoff stages a message addressed to the exact
 recipient; launch modes then perform guarded launch. Startup gets fixed inbox

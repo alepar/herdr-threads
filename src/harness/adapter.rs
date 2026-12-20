@@ -241,6 +241,9 @@ pub trait HarnessAdapter: Send + Sync + 'static {
     fn composer_policy(&self) -> Option<&dyn ComposerPolicy> {
         None
     }
+    fn model_catalog(&self) -> Option<&dyn super::models::ModelCatalogPolicy> {
+        None
+    }
     /// Native runtime artifacts about the event's session, read by the runner after the pure
     /// decode and folded with [`LocalEvidence::refine`]. Default: none.
     fn local_evidence(&self, _: &LocalEvidenceRequest<'_>) -> Result<LocalEvidence, DecodeFailure> {
@@ -460,6 +463,8 @@ pub struct AdapterText {
     pub setup_notes: &'static str,
     /// Paragraph(s) appended to the launch help.
     pub launch_notes: &'static str,
+    /// Paragraph(s) appended to the models help.
+    pub models_notes: &'static str,
     /// For example `CLAUDE_CONFIG_DIR`; used in launch and setup messages.
     pub config_root_hint: &'static str,
     /// For example `codex hook trust`; empty renders `<id> setup trust`.
@@ -473,17 +478,19 @@ impl AdapterText {
         setup_foreground: "",
         setup_notes: "",
         launch_notes: "",
+        models_notes: "",
         config_root_hint: "",
         trust_reminder_label: "",
         version_history_note: "",
     };
     /// Every field, for registry validation.
-    pub fn fields(&self) -> [&'static str; 7] {
+    pub fn fields(&self) -> [&'static str; 8] {
         [
             self.setup_scope,
             self.setup_foreground,
             self.setup_notes,
             self.launch_notes,
+            self.models_notes,
             self.config_root_hint,
             self.trust_reminder_label,
             self.version_history_note,

@@ -10,6 +10,7 @@
 //! only the 2.1.287 recipe admits compact (spec §9). Model receipt and
 //! durable receipts remain separate, unqualified gates.
 pub mod doctor;
+pub mod model;
 pub mod permission_rules;
 pub mod permissions;
 pub mod prompt_suggestion;
@@ -913,6 +914,7 @@ user settings.json, or set its env.CLAUDE_CODE_DISABLE_AGENT_VIEW to `1`.",
 prompt suggestions from typed drafts on Herdr and tmux, so setup leaves `promptSuggestionEnabled`
 untouched by default. Pass --disable-prompt-suggestions to turn them off explicitly (recorded
 and reverted by unsetup), or --keep-prompt-suggestions to leave the setting unchanged explicitly.",
+    models_notes: model::MODELS_NOTES,
     config_root_hint: "CLAUDE_CONFIG_DIR",
     version_history_note: "runtime metadata source: newest runtime-written Claude transcript entry (optional)",
     ..AdapterText::NONE
@@ -1155,6 +1157,9 @@ impl HarnessAdapter for ClaudeAdapter {
     }
     fn composer_policy(&self) -> Option<&dyn ComposerPolicy> {
         Some(&composer::NativeComposer)
+    }
+    fn model_catalog(&self) -> Option<&dyn super::models::ModelCatalogPolicy> {
+        Some(&model::ClaudeModelCatalog)
     }
     fn delivery_policy(&self) -> Option<&dyn DeliveryPolicy> {
         Some(&delivery::ClaudeDelivery)

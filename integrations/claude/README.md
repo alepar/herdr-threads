@@ -57,6 +57,17 @@ Ownership:
 
 The public `plan_claude` proposal (private `--settings` JSON) composes hook groups only and adds no rule. Setup changes no other permission rule and no file other than that `settings.json` and its backups (plus its private manifests under `<state>/setup/`); the only other key it may write there is `promptSuggestionEnabled`, and only when `--disable-prompt-suggestions` is passed (see [Prompt suggestions](#prompt-suggestions)). The hook command records the Herdr instance (`--state-dir`, `--host-endpoint`), and in any Claude session that is not a pane of that instance it prints nothing, runs no harness version probe, starts no daemon and exits 0; it still reads the payload (for at most 200 ms) and, when its per-session gate says so, sends one best-effort harness evidence note (300 ms budget) to a daemon that is already running (see [Version evidence](../../docs/compatibility/harnesses.md#version-evidence)). A Claude session with another `CLAUDE_CONFIG_DIR`, or `--setting-sources` without `user`, does not load the hooks; such a launch can add the owned file explicitly with `--settings <that settings.json>` (the native demo driver does this for its scratch setup).
 
+## Model discovery and preflight validation
+
+`herdr-threads models --kind claude [--profile-dir DIR] [--harness-binary PATH] [--include-hidden] [--json]`
+reads `$CLAUDE_CONFIG_DIR/cache/model-catalog/<orgUuid>-<sha256(accountUuid)[..12]>-cc.json`
+read-only when present, falling back to an isolated scratch SDK `initialize` control request (zero
+network calls, zero writes to user configuration) for built-in tier aliases. Because Claude Code
+also accepts dated snapshot IDs, `[1m]` context suffixes and third-party gateway models, the
+catalog is `non_exhaustive` (`stale` when older than 24 hours): launching handoffs refuse
+account-disabled entries and incompatible `--effort` levels before creating tabs, seats or
+messages while allowing unlisted custom IDs through `unverified`.
+
 ## Prompt suggestions
 
 Claude Code draws a dim prompt suggestion in its input box after every turn (`promptSuggestionEnabled`, default `true`; [settings reference](https://code.claude.com/docs/en/settings-reference#promptsuggestionenabled)). Plain detection text cannot tell that suggestion from text a person typed, so when it shows composer text herdr-threads reads the composer once more with styles (`agent read --source recent --format ansi` on Herdr, `capture-pane -e` on tmux): dim-only text is a suggestion or placeholder and reads empty, so wakes and soft-deadline pokes reach the pane, while unstyled text is a draft (TRUST-POLICY A4, captures in [`docs/evidence/ansi-composer/`](../../docs/evidence/ansi-composer/README.md)). Only where the styled read fails does the suggestion count as typed text and defer delivery to the hard-deadline warning.

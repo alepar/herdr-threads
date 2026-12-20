@@ -443,6 +443,19 @@ pub(crate) fn try_run_automatic_new_with_ports(
     identity
         .validate_local_admission(journal.root())
         .map_err(super::invalid_request)?;
+    let model_check = {
+        let p = &identity.plan.payload;
+        super::launch::LaunchRequest {
+            directory_context: p.directory_context.clone(),
+            target: identity.claim.target.clone(),
+            harness: p.launch.harness.into(),
+            harness_binary: p.launch.binary.clone(),
+            name: p.launch.name.clone(),
+            pane_label: Some(p.label.clone()),
+            argv: p.launch.argv.clone(),
+        }
+    };
+    let model_validation = launcher.validate_handoff_model(&model_check)?;
     let witness = preflight(&identity)?;
     let context = HostCallContext {
         budget: super::cooperative_budget(clock),
@@ -468,6 +481,7 @@ pub(crate) fn try_run_automatic_new_with_ports(
         output,
         &mut writer,
     )?;
+    super::models::emit_unverified_model_note(&model_validation, model_check.harness.as_str());
     Ok(true)
 }
 
@@ -748,6 +762,7 @@ pub(crate) fn run(
     let mut output = parsed.output.clone();
     output.context.state_dir = Some(selected.state_dir.to_string_lossy().into_owned());
     output.context.host = Some(ns.host_endpoint.to_string_lossy().into_owned());
+    let mut model_validation = crate::harness::models::ModelValidation::NotSelected;
     let reference = match &parsed.action {
         CliAction::TopologyHandoff(request) if request.automatic && !request.existing => {
             let cwd = std::env::current_dir()?;
@@ -927,6 +942,17 @@ pub(crate) fn run(
                 host,
                 clock.as_ref(),
                 |launcher, _| {
+                    use super::handoff::HandoffLauncher as _;
+                    let unprompted = super::launch::LaunchRequest {
+                        directory_context: identity.payload.directory_context.clone(),
+                        target: identity.claim.target.clone(),
+                        harness: identity.payload.launch.harness.into(),
+                        harness_binary: identity.payload.launch.binary.clone(),
+                        name: identity.payload.launch.name.clone(),
+                        pane_label: Some(identity.payload.label.clone()),
+                        argv: identity.payload.launch.argv.clone(),
+                    };
+                    model_validation = launcher.validate_handoff_model(&unprompted)?;
                     let effective = super::topology_handoff::preflight_launch_request(&identity)?;
                     verify_frozen_native_input(
                         launcher,
@@ -1245,7 +1271,12 @@ pub(crate) fn run(
             )?;
             Ok(())
         },
-    )
+    )?;
+    super::models::emit_unverified_model_note(
+        &model_validation,
+        identity.payload.launch.harness.as_str(),
+    );
+    Ok(())
 }
 
 pub(crate) fn run_operator(

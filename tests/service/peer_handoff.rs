@@ -75,6 +75,7 @@ impl RequestSender for Fake {
             .pop_front()
             .unwrap_or(Some(LaunchAnswer::Answered(LaunchState::Running {
                 pane: None,
+                note: None,
             })))
     }
 }
@@ -256,6 +257,7 @@ fn launched(seat: &str) -> Option<LaunchAnswer> {
     Some(LaunchAnswer::Answered(LaunchState::Launched {
         seat: seat.into(),
         pane: "w1:p2".into(),
+        note: None,
     }))
 }
 
@@ -836,7 +838,10 @@ impl RequestSender for Gated {
         }
         drop(open);
         self.in_flight.lock().unwrap().remove(&id);
-        Some(LaunchAnswer::Answered(LaunchState::Running { pane: None }))
+        Some(LaunchAnswer::Answered(LaunchState::Running {
+            pane: None,
+            note: None,
+        }))
     }
 }
 
@@ -981,7 +986,10 @@ impl RequestSender for Slow {
             while !*open {
                 open = self.open.1.wait(open).unwrap();
             }
-            return Some(LaunchAnswer::Answered(LaunchState::Running { pane: None }));
+            return Some(LaunchAnswer::Answered(LaunchState::Running {
+                pane: None,
+                note: None,
+            }));
         }
         self.later
             .lock()

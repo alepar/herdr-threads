@@ -49,6 +49,7 @@ Known-arity model/provider options and chat -q/--query are supported in their na
 positions. Resume, TUI/native/oneshot, arbitrary subcommands, plugin suppression and
 approval bypass forms refuse. Launch never enables a plugin or grants native consent.
 A hint or observed launch is neither callback activation nor model consumption. No composer stash/restore.",
+    models_notes: "hermes: native read-only model discovery is unavailable; models --kind hermes reports unavailable.",
     ..AdapterText::NONE
 };
 static METADATA: AdapterMetadata = AdapterMetadata {

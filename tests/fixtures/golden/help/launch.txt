@@ -29,7 +29,7 @@ Options:
       --cooperative-seat <COOPERATIVE_SEAT>
           Explicit seat ID for a cooperative agent call; requires all four --cooperative-* options
       --model <MODEL>
-          Model for the launched agent, mapped to the harness's own model option
+          Model for the launched agent, mapped to the harness's own model option (discover with `models --kind`)
       --cooperative-target <COOPERATIVE_TARGET>
           Exact live pane ID or scoped name bound to the cooperative seat
       --name <NAME>
@@ -96,7 +96,7 @@ started process, or when the launched agent has already checked in.
 A harness that exits right after the start (for example a harness refusing its arguments)
 fails launch at once with invalid_request and the pane's last lines.
 
-Harness choices come from the same-binary registry.
+Harness choices come from the same-binary registry. Run `herdr-threads models --kind HARNESS` to inspect selectable model IDs and efforts.
 
 Codex launches report
 `codex`: the effective CODEX_HOME, its config.toml and the selected profile (-p/--profile,

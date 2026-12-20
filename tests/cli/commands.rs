@@ -4885,6 +4885,7 @@ fn every_help_page_is_harness_neutral() {
             text.setup_foreground,
             text.setup_notes,
             text.launch_notes,
+            text.models_notes,
         ] {
             if !fragment.is_empty() {
                 supplied.push(fragment.to_owned());

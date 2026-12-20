@@ -19,7 +19,10 @@ selection, session directory, extension and skill options. A provider requires a
 model. Noninteractive, extension-disabling, secret-bearing and unknown arguments
 are refused. Handoff owns its single positional startup prompt; the assignment
 body remains in the thread. Credentials stay with Pi's provider configuration.
-No exact Pi version is an admission requirement.
+No exact Pi version is an admission requirement. `herdr-threads models --kind pi [--profile-dir DIR]
+[--harness-binary PATH] [--json]` runs `pi --offline --no-extensions --no-mcp --no-skills
+--list-models` in an ephemeral scratch `PI_CODING_AGENT_DIR` with read-only copies of `auth.json`,
+`settings.json` and `models.json` (`status=non_exhaustive`).
 
 Only an explicit native `tui` context enrolls. RPC/JSON/print, arbitrary SDK hosts,
 unknown/child roles and inherited foreign owner PID claims do not enroll. The

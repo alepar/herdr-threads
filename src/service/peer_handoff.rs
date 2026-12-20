@@ -486,7 +486,7 @@ impl Requester<'_> {
             });
         }
         if let RemoteLaunchAnswer::Answered {
-            state: LaunchState::Launched { seat, .. },
+            state: LaunchState::Launched { seat, note, .. },
         } = &mapped
         {
             self.write(budget, |tx, _, _| {
@@ -501,7 +501,10 @@ impl Requester<'_> {
                 budget,
             )? {
                 return Ok(Settled {
-                    answer: RemoteLaunchAnswer::NotReplicated { seat: seat.clone() },
+                    answer: RemoteLaunchAnswer::NotReplicated {
+                        seat: seat.clone(),
+                        note: note.clone(),
+                    },
                     failed: None,
                 });
             }

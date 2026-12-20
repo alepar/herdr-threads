@@ -623,3 +623,318 @@ fn mixed_version_peer_without_model_cap_allows_full_id_and_refuses_alias() {
 
     let _ = std::fs::remove_dir_all(&fx.root);
 }
+
+#[test]
+fn remote_handoff_validates_destination_catalog_for_agy_full_id_and_codex_profile() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let target_script = models_script(TARGET_CATALOG);
+    let fx = AgyCluster::start(
+        "mn-dest-model-preflight",
+        "gemini-4-neon-high\n",
+        Some(&target_script),
+        Vec::new(),
+    );
+
+    // Install a stand-in `codex` on destination node 1's target-bin PATH and prepare a destination
+    // Codex profile directory with an authoritative ChatGPT OAuth `models_cache.json`.
+    let target_codex = fx.root.join("target-bin/codex");
+    std::fs::write(&target_codex, "#!/bin/sh\nexit 0\n").unwrap();
+    std::fs::set_permissions(&target_codex, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+    let dest_codex_prof = fx.root.join("dest-codex-profile");
+    std::fs::create_dir_all(&dest_codex_prof).unwrap();
+    let now_ms = i64::try_from(
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis(),
+    )
+    .unwrap();
+    std::fs::write(
+        dest_codex_prof.join("auth.json"),
+        serde_json::to_vec(&serde_json::json!({
+            "auth_mode": "chatgpt",
+            "tokens": {
+                "account_id": "acct-remote-dest",
+                "access_token": "tok-remote-dest"
+            }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    std::fs::write(
+        dest_codex_prof.join("models_cache.json"),
+        serde_json::to_vec(&serde_json::json!({
+            "fetched_at": herdr_threads::harness::manifest::format_rfc3339_utc(now_ms),
+            "client_version": "0.163.0",
+            "models": [
+                {
+                    "slug": "gpt-6.3-astra",
+                    "display_name": "GPT 6.3 Astra",
+                    "default_reasoning_level": "xhigh",
+                    "supported_reasoning_levels": [
+                        {"effort": "low"},
+                        {"effort": "medium"},
+                        {"effort": "high"},
+                        {"effort": "xhigh"}
+                    ],
+                    "visibility": "list"
+                }
+            ]
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    let before = (fx.cluster.kinds(0), fx.cluster.kinds(1));
+    let space = format!("w1@{}", fx.tag);
+
+    // 1. `gemini-4-neon-high` IS present in sender's catalog, but NOT in destination's catalog:
+    //    remote handoff must validate on the destination node and refuse before creation/staging.
+    let (code, _, stderr) = fx.run_with_sender_path(
+        &[
+            "handoff",
+            "--new-tab",
+            "sender-only-agy",
+            "--space",
+            &space,
+            "--cwd",
+            "/tmp",
+            "--kind",
+            "agy",
+            "--model",
+            "gemini-4-neon-high",
+            "--summary",
+            "sender-only full agy id",
+            "--",
+            "should refuse on destination",
+        ],
+        true,
+    );
+    assert_ne!(code, 0);
+    assert!(
+        stderr.contains("gemini-4-neon-high") && stderr.contains("gemini-5-neon-high"),
+        "{stderr}"
+    );
+    assert!(calls(&fx.log).is_empty());
+    assert_eq!((fx.cluster.kinds(0), fx.cluster.kinds(1)), before);
+
+    // 2. Remote Codex handoff with `--profile-dir <dest_codex_prof>` refuses `--model gpt-bogus-remote`
+    //    against destination's profile catalog before target creation or `PeerHandoffStage`.
+    let (code, _, stderr) = fx.run_with_sender_path(
+        &[
+            "handoff",
+            "--new-tab",
+            "bad-remote-codex",
+            "--space",
+            &space,
+            "--cwd",
+            "/tmp",
+            "--kind",
+            "codex",
+            "--profile-dir",
+            dest_codex_prof.to_str().unwrap(),
+            "--model",
+            "gpt-bogus-remote",
+            "--summary",
+            "invalid remote codex model",
+            "--",
+            "should refuse on destination",
+        ],
+        true,
+    );
+    assert_ne!(code, 0);
+    assert!(
+        stderr.contains("gpt-bogus-remote") && stderr.contains("gpt-6.3-astra"),
+        "{stderr}"
+    );
+    assert!(calls(&fx.log).is_empty());
+    assert_eq!((fx.cluster.kinds(0), fx.cluster.kinds(1)), before);
+
+    // 3. `gemini-5-neon-high` is absent on sender (`gemini-4-neon-high\n`), but valid on destination:
+    //    remote handoff succeeds without any `unverified` note.
+    let (code, stdout, stderr) = fx.run_with_sender_path(
+        &[
+            "handoff",
+            "--new-tab",
+            "dest-valid-agy",
+            "--space",
+            &space,
+            "--cwd",
+            "/tmp",
+            "--kind",
+            "agy",
+            "--model",
+            "gemini-5-neon-high",
+            "--summary",
+            "target-only full agy id",
+            "--",
+            "runs on destination",
+        ],
+        true,
+    );
+    assert_eq!(code, 0, "{stdout}{stderr}");
+    assert!(
+        !stderr.contains("unverified"),
+        "verified destination agy model must not print unverified note: {stderr}"
+    );
+
+    // 4. Remote Codex handoff with `--profile-dir <dest_codex_prof>` and `--model gpt-6.3-astra` succeeds
+    //    without any `unverified` note.
+    let _ = std::fs::remove_file(fx.log.join("launch-record"));
+    let (code, stdout, stderr) = fx.run_with_sender_path(
+        &[
+            "handoff",
+            "--new-tab",
+            "dest-valid-codex",
+            "--space",
+            &space,
+            "--cwd",
+            "/tmp",
+            "--kind",
+            "codex",
+            "--profile-dir",
+            dest_codex_prof.to_str().unwrap(),
+            "--model",
+            "gpt-6.3-astra",
+            "--summary",
+            "valid remote codex model",
+            "--",
+            "runs on destination",
+        ],
+        true,
+    );
+    assert_eq!(code, 0, "{stdout}{stderr}");
+    assert!(
+        !stderr.contains("unverified"),
+        "verified destination codex model must not print unverified note: {stderr}"
+    );
+    let record: serde_json::Value =
+        fx.cluster
+            .wait_until("codex launch record", crate::WAIT, || {
+                std::fs::read_to_string(fx.log.join("launch-record"))
+                    .ok()
+                    .and_then(|t| serde_json::from_str(&t).ok())
+            });
+    let argv: Vec<String> = serde_json::from_value(record["argv"].clone()).unwrap();
+    assert!(
+        argv.windows(2).any(|w| w == ["-m", "gpt-6.3-astra"]),
+        "expected -m gpt-6.3-astra in remote codex launch record, got: {argv:?}"
+    );
+
+    // 5. Destination Codex profile with missing `models_cache.json`:
+    //    - explicit `--model gpt-future-remote` succeeds and surfaces `unverified` at the invoking CLI;
+    //    - no-selection remote handoff succeeds without any `unverified` note.
+    let dest_empty_prof = fx.root.join("dest-empty-codex-profile");
+    std::fs::create_dir_all(&dest_empty_prof).unwrap();
+    let (code, stdout, stderr) = fx.run_with_sender_path(
+        &[
+            "handoff",
+            "--new-tab",
+            "dest-unverified-codex",
+            "--space",
+            &space,
+            "--cwd",
+            "/tmp",
+            "--kind",
+            "codex",
+            "--profile-dir",
+            dest_empty_prof.to_str().unwrap(),
+            "--model",
+            "gpt-future-remote",
+            "--summary",
+            "unverified remote codex model",
+            "--",
+            "runs unverified on destination",
+        ],
+        true,
+    );
+    assert_eq!(code, 0, "{stdout}{stderr}");
+    assert!(
+        stderr.contains(
+            "herdr-threads: note: codex model=gpt-future-remote unverified (models_cache.json absent or unreadable)"
+        ),
+        "expected destination unverified note at invoking CLI, got: {stderr}"
+    );
+
+    let (code, stdout, stderr) = fx.run_with_sender_path(
+        &[
+            "handoff",
+            "--new-tab",
+            "dest-unselected-codex",
+            "--space",
+            &space,
+            "--cwd",
+            "/tmp",
+            "--kind",
+            "codex",
+            "--profile-dir",
+            dest_empty_prof.to_str().unwrap(),
+            "--summary",
+            "unselected remote codex model",
+            "--",
+            "runs silently on destination",
+        ],
+        true,
+    );
+    assert_eq!(code, 0, "{stdout}{stderr}");
+    assert!(
+        !stderr.contains("unverified"),
+        "no-selection remote handoff must not print unverified note: {stderr}"
+    );
+
+    let _ = std::fs::remove_dir_all(&fx.root);
+}
+
+#[test]
+fn remote_handoff_unverified_destination_model_reports_stderr_note_at_invoking_cli() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let target_script = models_script(TARGET_CATALOG);
+    let fx = AgyCluster::start(
+        "mn-dest-unverified-note",
+        "gemini-4-neon-high\n",
+        Some(&target_script),
+        Vec::new(),
+    );
+    let target_codex = fx.root.join("target-bin/codex");
+    std::fs::write(&target_codex, "#!/bin/sh\nexit 0\n").unwrap();
+    std::fs::set_permissions(&target_codex, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+    let dest_empty_prof = fx.root.join("dest-empty-codex-profile");
+    std::fs::create_dir_all(&dest_empty_prof).unwrap();
+    let space = format!("w1@{}", fx.tag);
+
+    let (code, stdout, stderr) = fx.run_with_sender_path(
+        &[
+            "handoff",
+            "--new-tab",
+            "dest-unverified-only",
+            "--space",
+            &space,
+            "--cwd",
+            "/tmp",
+            "--kind",
+            "codex",
+            "--profile-dir",
+            dest_empty_prof.to_str().unwrap(),
+            "--model",
+            "gpt-future-remote",
+            "--summary",
+            "unverified remote codex model",
+            "--",
+            "runs unverified on destination",
+        ],
+        true,
+    );
+    assert_eq!(code, 0, "{stdout}{stderr}");
+    assert!(
+        stderr.contains(
+            "herdr-threads: note: codex model=gpt-future-remote unverified (models_cache.json absent or unreadable)"
+        ),
+        "expected destination unverified note at invoking CLI, got: {stderr}"
+    );
+
+    let _ = std::fs::remove_dir_all(&fx.root);
+}
