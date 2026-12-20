@@ -2,6 +2,13 @@
 
 ## Current release status
 
+[v4.2.0 is published](https://github.com/alepar/herdr-threads/releases/tag/v4.2.0) from source `5930ae9a8`. Adds `herdr-threads models` for profile-scoped model and effort discovery, and preflight validation of fresh launching handoffs (ht-jddl). Authoritative catalog refusals precede topology and message creation. Unavailable, stale, or non-exhaustive catalogs permit custom IDs with an unverified note. The updated agent skill explains discovery before handoff. Local protocol 10 and node schema 24 continue to apply. The optional peer reply note is covered by a v4.1.1 shadow decoder and new wire fixtures.
+
+- Local qualification on `14a090e4f` passed formatting, harness neutrality, wire compatibility, both Clippy variants, default features, release-proof checks, the release build, the Herdr 0.9.1–0.9.5 smoke matrix, the isolated package lifecycle, and installer checks. All 10,077 runnable tests passed with 67 skipped in 921 seconds against the 300-second target. Leak checks passed.
+- The authenticated Herdr 0.9.5 wake matrix passed 120/120 cases, with 60 each for Claude and Codex and clean leak checks.
+- The initial candidate failed a timed-wait inventory test. ht-zox2 corrected the probe wait and added cancellation coverage. The corrected candidate's CI shard was rerun successfully for a reproducible pre-existing Hermes callback timing race (ht-xyfp). The final source adds frozen wire fixtures to the qualified tree; regeneration from the tag matched the recorded payload bytes. [Candidate CI](https://github.com/alepar/herdr-threads/actions/runs/50574289402) and [release workflow](https://github.com/alepar/herdr-threads/actions/runs/50576076039) passed.
+- All four release archives matched `SHA256SUMS` and GitHub's digests. Their 14 files, permissions, versions, targets, licenses, and tagged installer matched expectations. The credential scan found no matches.
+
 [v4.1.1 is published](https://github.com/alepar/herdr-threads/releases/tag/v4.1.1) from source `c2152e988`. Remote agy launch and handoff now resolve family and effort aliases on the target machine (ht-oygt). An older target can still receive a full model ID. The new optional peer wire field is capability-gated and covered by new frozen wire fixtures and a v4.1.0 shadow decoder. Local protocol 10 and node schema 24 are unchanged.
 
 - Local qualification on `7c1034fae` passed formatting, harness and wire checks, both Clippy variants, default features, release-proof checks, the release build, the Herdr 0.9.1–0.9.5 smoke matrix, the isolated package lifecycle, and installer checks. Nextest passed all 10,063 runnable tests with 67 skipped. It took 939 seconds against the 300-second timing target. Leak checks passed.
