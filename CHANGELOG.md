@@ -1,5 +1,11 @@
 # Changelog
 
+## v4.2.0
+
+### Added
+
+- **Model discovery and handoff preflight (ht-jddl).** Run `herdr-threads models --kind HARNESS` with optional `--profile-dir DIR`, `--harness-binary PATH`, and `--json` to discover exact model IDs and reasoning efforts. Fresh launching handoffs validate effective model and effort selectors against the destination catalog before creating tabs, seats, threads, or messages. Unsupported selections are refused when authoritative evidence is available. Unavailable, stale, or non-exhaustive catalogs result in a compact unverified note and allow custom IDs. The agent skill documents model discovery. Local protocol 10 and node schema 24 are unchanged.
+
 ## v4.1.1
 
 ### Fixed
