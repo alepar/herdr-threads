@@ -23,6 +23,8 @@
 use super::instance::{InstanceInputs, resolve_host_endpoint, resolve_state_dir};
 use crate::harness::adapter::*;
 use crate::harness::registry::{AdmittedHandle, Registration, builtins};
+#[cfg(test)]
+use crate::protocol::time::MonoInstant;
 use crate::{
     app::SystemClock,
     client::local::LocalSocketClient,
@@ -46,7 +48,7 @@ use crate::{
         output::{ContinuationContext, OutputFormat, OutputSpec},
         pagination::{MAX_PAGE_BYTES, PageRequest},
         results::{ApiError, CommandResult, ErrorCode, KEY_CONFLICT_CAUSE},
-        time::{CallBudget, Cancellation, Clock, MonoInstant},
+        time::{CallBudget, Cancellation, Clock},
     },
 };
 use std::{
@@ -1542,14 +1544,8 @@ fn report_parse_failure_to_daemon(
 /// `deadline` must be in `clock`'s domain: derive it from `clock.instant_now()`, never from
 /// `Instant::now()` (with a held test clock that would inflate the budget).
 pub(super) fn budget(deadline: Instant, clock: &dyn Clock) -> CallBudget {
-    let remaining = deadline.saturating_duration_since(clock.instant_now());
     CallBudget {
-        deadline: MonoInstant(
-            clock
-                .monotonic_now()
-                .0
-                .saturating_add(remaining.as_millis() as u64),
-        ),
+        deadline: clock.monotonic_at(deadline),
         cancellation: Cancellation::default(),
     }
 }

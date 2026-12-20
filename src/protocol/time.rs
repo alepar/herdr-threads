@@ -46,6 +46,23 @@ pub trait Clock: Send + Sync {
     fn instant_now(&self) -> std::time::Instant {
         std::time::Instant::now()
     }
+    /// Convert an `Instant` in this clock's domain directly to its [`MonoInstant`]
+    /// without a second sub-millisecond truncation against `instant_now()`. Clocks
+    /// anchored on a fixed origin `Instant` override this so `budget(deadline)`
+    /// cannot lose 1 ms when `frac(now - origin) > frac(deadline - origin)`.
+    fn monotonic_at(&self, at: std::time::Instant) -> MonoInstant {
+        let now = self.instant_now();
+        let mono = self.monotonic_now().0;
+        if at >= now {
+            MonoInstant(mono.saturating_add(
+                u64::try_from(at.duration_since(now).as_millis()).unwrap_or(u64::MAX),
+            ))
+        } else {
+            MonoInstant(mono.saturating_sub(
+                u64::try_from(now.duration_since(at).as_millis()).unwrap_or(u64::MAX),
+            ))
+        }
+    }
 }
 
 type Waker = Arc<dyn Fn() + Send + Sync>;

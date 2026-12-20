@@ -726,7 +726,10 @@ fn poll_fd(
             return Err(err);
         }
         if rc == 0 {
-            return Ok(PollOutcome::TimedOut);
+            if Instant::now() >= deadline {
+                return Ok(PollOutcome::TimedOut);
+            }
+            continue;
         }
         if cancellation.is_cancelled() || fds[1].revents != 0 {
             return Ok(PollOutcome::Cancelled);

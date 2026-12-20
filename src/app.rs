@@ -101,6 +101,12 @@ impl Clock for SystemClock {
     fn monotonic_now(&self) -> MonoInstant {
         MonoInstant(u64::try_from(self.started.elapsed().as_millis()).unwrap_or(u64::MAX))
     }
+    fn monotonic_at(&self, at: Instant) -> MonoInstant {
+        MonoInstant(
+            u64::try_from(at.saturating_duration_since(self.started).as_millis())
+                .unwrap_or(u64::MAX),
+        )
+    }
 }
 
 /// Upper bound on the retirement-summary read inside one Health request.

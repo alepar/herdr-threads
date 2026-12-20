@@ -7820,6 +7820,7 @@ mod registered_resume {
     struct Held {
         utc: UtcMillis,
         at: Instant,
+        mono: MonoInstant,
         running: bool,
         step: Option<Step>,
     }
@@ -7836,9 +7837,12 @@ mod registered_resume {
             let utc = SystemClock::new()
                 .utc_now()
                 .max(held.map_or(UtcMillis(0), |h| h.utc));
+            let at = Instant::now();
+            let mono = MonoInstant(at.duration_since(self.base).as_millis() as u64);
             *held = Some(Held {
                 utc,
-                at: Instant::now(),
+                at,
+                mono,
                 running: false,
                 step: None,
             });
@@ -7892,12 +7896,18 @@ mod registered_resume {
             }
             match *held {
                 None => SystemClock::new().utc_now(),
-                Some(h) if h.running => UtcMillis(h.utc.0 + h.at.elapsed().as_millis() as i64),
+                Some(h) if h.running => {
+                    let mono_now = Instant::now().duration_since(self.base).as_millis() as u64;
+                    UtcMillis(h.utc.0 + mono_now.saturating_sub(h.mono.0) as i64)
+                }
                 Some(h) => h.utc,
             }
         }
         fn monotonic_now(&self) -> MonoInstant {
             MonoInstant(self.instant_now().duration_since(self.base).as_millis() as u64)
+        }
+        fn monotonic_at(&self, at: Instant) -> MonoInstant {
+            MonoInstant(at.saturating_duration_since(self.base).as_millis() as u64)
         }
         fn instant_now(&self) -> Instant {
             let mut held = self.held.lock().unwrap();
