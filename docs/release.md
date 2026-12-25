@@ -2,6 +2,12 @@
 
 ## Current release status
 
+[v4.2.1 is published](https://github.com/alepar/herdr-threads/releases/tag/v4.2.1) from source `e9309400`. The agent skill now directs agents to look up missing thread names and workspace, tab, and pane labels before replying. Local protocol 10 and node schema 24 still apply. The release reuses the v4.2.0 peer wire fixtures.
+
+- Local qualification passed formatting, harness neutrality, wire compatibility, both Clippy variants, default features, release proof, the release build, the Herdr 0.9.1–0.9.5 smoke matrix, the isolated package lifecycle, and installer checks. The full suite passed all 10,077 runnable tests, with 67 skipped, in 922 seconds against the 300-second target. Leak checks passed.
+- Authenticated wake on Herdr 0.9.5 covered 60/60 Claude cases and 60/60 Codex cases across the qualification and rechecks. Initial Codex attempts encountered onboarding, seat resolution, and account model availability issues. With an available model, Codex passed 59/60 in the full run, and the one mixed-order screen-marker miss passed at all three thresholds on isolated recheck (ht-lruk). Leak checks passed.
+- [Candidate CI](https://github.com/alepar/herdr-threads/actions/runs/51692998575) and the [release workflow](https://github.com/alepar/herdr-threads/actions/runs/51703578099) passed. All four archives matched `SHA256SUMS` and GitHub's digests. Each contained the expected 14 files, permissions, version, target, licenses, and tagged installer. The credential scan found no matches.
+
 [v4.2.0 is published](https://github.com/alepar/herdr-threads/releases/tag/v4.2.0) from source `5930ae9a8`. Adds `herdr-threads models` for profile-scoped model and effort discovery, and preflight validation of fresh launching handoffs (ht-jddl). Authoritative catalog refusals precede topology and message creation. Unavailable, stale, or non-exhaustive catalogs permit custom IDs with an unverified note. The updated agent skill explains discovery before handoff. Local protocol 10 and node schema 24 continue to apply. The optional peer reply note is covered by a v4.1.1 shadow decoder and new wire fixtures.
 
 - Local qualification on `14a090e4f` passed formatting, harness neutrality, wire compatibility, both Clippy variants, default features, release-proof checks, the release build, the Herdr 0.9.1–0.9.5 smoke matrix, the isolated package lifecycle, and installer checks. All 10,077 runnable tests passed with 67 skipped in 921 seconds against the 300-second target. Leak checks passed.
