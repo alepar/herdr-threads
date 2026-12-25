@@ -345,6 +345,9 @@ pub enum RedactedFailure {
     /// Herdr is unavailable: nothing was invalidated, state is frozen.
     ObservationFrozen(HostInvalidationReason),
     ObservationReconciliation(ErrorCode),
+    /// The archival lane's read-only legacy journal scan failed without a
+    /// store error; carries no `ErrorCode` so Health never claims store damage.
+    ArchivalLegacyScan(crate::archival_legacy::LegacyScanFailureKind),
     /// A lane reported a failed pass through `WorkerStatus::record_failure`.
     LaneFailure(&'static str, ErrorCode),
     /// A lane's thread failed to spawn; the lane is absent.
@@ -355,7 +358,8 @@ pub enum RedactedFailure {
 }
 impl RedactedFailure {
     /// The typed code behind the failure; `None` for the variants that carry
-    /// none (an invalidation reason, a spawn failure, a poisoned status).
+    /// none (an invalidation reason, a legacy journal scan failure, a spawn
+    /// failure, a poisoned status).
     pub fn code(&self) -> Option<&ErrorCode> {
         match self {
             Self::DeadlineDrive(code)
@@ -371,6 +375,7 @@ impl RedactedFailure {
             | Self::LaneFailure(_, code) => Some(code),
             Self::ObservationInvalidated(_)
             | Self::ObservationFrozen(_)
+            | Self::ArchivalLegacyScan(_)
             | Self::LaneSpawn(_)
             | Self::StatusPoisoned => None,
         }
@@ -412,6 +417,12 @@ impl RedactedFailure {
             }
             Self::ObservationReconciliation(code) => {
                 format!("host observation reconciliation failed: {code:?}")
+            }
+            Self::ArchivalLegacyScan(kind) => {
+                format!(
+                    "lane archival legacy journal scan failed: {}",
+                    kind.as_str()
+                )
             }
             Self::LaneFailure(lane, code) => format!("lane {lane} failed: {code:?}"),
             Self::LaneSpawn(lane) => format!("lane {lane} failed to start"),
@@ -712,6 +723,38 @@ impl WorkerStatus {
             Some((
                 RedactedFailure::LaneFailure(lane.name(), error.code.clone()),
                 error_diagnostic(lane.name(), error),
+            )),
+        );
+    }
+    /// Records a read-only legacy journal scan failure on the archival lane:
+    /// logs first with the cause-keyed limiter, then records the non-corrupt
+    /// typed failure under `FailureKey::LaneFailure`.
+    pub fn record_archival_legacy_scan_failure(
+        &self,
+        error: &crate::archival_legacy::LegacyScanError,
+    ) {
+        let crate::archival_legacy::LegacyScanError::Failed {
+            kind,
+            io_kind,
+            detail,
+        } = error
+        else {
+            return;
+        };
+        let log = self.error_log.lock().ok().and_then(|slot| slot.clone());
+        let attempt = self.retry().map_or(0, |(attempts, _)| attempts);
+        if let Some(log) = log {
+            log.record_archival_legacy_scan_failure(*kind, *io_kind, detail, attempt);
+        }
+        self.record(
+            FailureKey::LaneFailure,
+            Some((
+                RedactedFailure::ArchivalLegacyScan(*kind),
+                diagnostic(format!(
+                    "{}: legacy_scan({}): {detail}",
+                    Lane::Archival.name(),
+                    kind.as_str()
+                )),
             )),
         );
     }

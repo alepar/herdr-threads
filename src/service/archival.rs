@@ -1,6 +1,6 @@
 //! Cancellation-owned channel lifecycle lane. All host/filesystem I/O is outside writer ownership.
 use crate::{
-    archival_legacy::Source,
+    archival_legacy::{LegacyScanError, Source},
     ports::{ArchivalEvidence, HostId, HostPort, StorePort},
     protocol::{
         results::{ApiError, ErrorCode},
@@ -97,6 +97,19 @@ fn with_host_evidence<'a, R>(
     })
 }
 
+/// Outcome error of one archival lane page: either a typed API/store/host
+/// error or a typed read-only legacy journal scan failure.
+#[derive(Debug)]
+pub enum ArchivalPassError {
+    Api(ApiError),
+    LegacyScan(LegacyScanError),
+}
+impl From<ApiError> for ArchivalPassError {
+    fn from(error: ApiError) -> Self {
+        Self::Api(error)
+    }
+}
+
 /// The node-wide archival lane. Its evidence and sampling are per host
 /// (`HostArchivalEvidence`); the decision stays node-wide.
 pub struct ArchivalWorker {
@@ -152,29 +165,31 @@ impl ArchivalWorker {
             }),
         )
     }
-    pub fn run_page(&mut self) -> Result<bool, ApiError> {
+    pub fn run_page_outcome(&mut self) -> Result<bool, ArchivalPassError> {
         if self.cancellation.is_cancelled() {
-            return Err(ApiError::new(
-                ErrorCode::Cancelled,
+            return Err(ArchivalPassError::Api(ApiError::cancelled(
                 "archival lane cancelled",
-            ));
+            )));
         }
         if self.after_ms == 0 {
             return Ok(false);
         }
-        let scan = self.source.scan(|| self.cancellation.is_cancelled());
-        let scan_error = scan.as_ref().err().map(|e| {
-            ApiError::new(
-                if e.kind() == std::io::ErrorKind::Interrupted {
-                    ErrorCode::Cancelled
-                } else {
-                    ErrorCode::StoreCorrupt
-                },
-                "legacy journal coverage unavailable",
-            )
-        });
-        let scan = scan.unwrap_or_default();
         let result = (|| {
+            let scan = match self.source.scan(|| self.cancellation.is_cancelled()) {
+                Ok(scan) => scan,
+                Err(LegacyScanError::Cancelled) => {
+                    return Err(ArchivalPassError::Api(ApiError::cancelled(
+                        "archival lane cancelled",
+                    )));
+                }
+                Err(err @ LegacyScanError::Failed { .. }) => {
+                    let budget = self.budget();
+                    self.deciding(&budget, None, |rt| {
+                        self.store.archival_pass(rt, &[], &budget)
+                    })?;
+                    return Err(ArchivalPassError::LegacyScan(err));
+                }
+            };
             // Source validation is filesystem I/O and deliberately precedes writer
             // admission. New protocol compounds are protected canonically before effects.
             let coverage = self.source.filter_coverage(scan.coverage);
@@ -182,9 +197,6 @@ impl ArchivalWorker {
             let progress = self.deciding(&budget, coverage.clone(), |rt| {
                 self.store.archival_pass(rt, &scan.hints, &budget)
             })?;
-            if let Some(error) = scan_error {
-                return Err(error);
-            }
             let mut has_more = scan.pending || progress.has_more;
             let before = self.evidence();
             if !before.iter().any(|h| h.coherent) {
@@ -255,6 +267,15 @@ impl ArchivalWorker {
         }
         result
     }
+    pub fn run_page(&mut self) -> Result<bool, ApiError> {
+        self.run_page_outcome().map_err(|err| match err {
+            ArchivalPassError::Api(error) => error,
+            ArchivalPassError::LegacyScan(LegacyScanError::Cancelled) => {
+                ApiError::cancelled("archival lane cancelled")
+            }
+            ArchivalPassError::LegacyScan(error) => ApiError::store_busy(error.detail().to_owned()),
+        })
+    }
 }
 /// How long the lane waits after a commit kick before its next pass.
 pub const KICK_SETTLE: Duration = Duration::from_millis(250);
@@ -271,14 +292,20 @@ pub fn start(
             let _origin = kicks::enter_lane(Lane::Archival);
             let _guard = status.lane_guard(&worker.cancellation);
             while !worker.cancellation.is_cancelled() {
-                let more = match worker.run_page() {
+                let more = match worker.run_page_outcome() {
                     Ok(more) => {
                         pacer.on_success();
                         status.record_success(worker.store.clock().utc_now());
                         more
                     }
                     Err(_) if worker.cancellation.is_cancelled() => break,
-                    Err(error) => {
+                    Err(ArchivalPassError::LegacyScan(LegacyScanError::Cancelled)) => break,
+                    Err(ArchivalPassError::LegacyScan(error)) => {
+                        pacer.on_failure();
+                        status.record_archival_legacy_scan_failure(&error);
+                        false
+                    }
+                    Err(ArchivalPassError::Api(error)) => {
                         pacer.on_failure();
                         status.record_failure(Lane::Archival, &error);
                         false

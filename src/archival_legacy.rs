@@ -83,6 +83,86 @@ pub struct Scan {
     pub hints: Vec<Hint>,
     pub coverage: Option<String>,
     pub pending: bool,
+    pub generation_changed: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum LegacyScanFailureKind {
+    UnsafeRoot,
+    UnsafeInstanceRoot,
+    InaccessibleDirectory,
+    Io,
+}
+impl LegacyScanFailureKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::UnsafeRoot => "unsafe_root",
+            Self::UnsafeInstanceRoot => "unsafe_instance_root",
+            Self::InaccessibleDirectory => "inaccessible_dir",
+            Self::Io => "io_error",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LegacyScanError {
+    Cancelled,
+    Failed {
+        kind: LegacyScanFailureKind,
+        io_kind: Option<io::ErrorKind>,
+        detail: String,
+    },
+}
+impl LegacyScanError {
+    pub fn is_cancelled(&self) -> bool {
+        matches!(self, Self::Cancelled)
+    }
+    pub fn kind(&self) -> Option<LegacyScanFailureKind> {
+        match self {
+            Self::Cancelled => None,
+            Self::Failed { kind, .. } => Some(*kind),
+        }
+    }
+    pub fn io_kind(&self) -> Option<io::ErrorKind> {
+        match self {
+            Self::Cancelled => None,
+            Self::Failed { io_kind, .. } => *io_kind,
+        }
+    }
+    pub fn detail(&self) -> &str {
+        match self {
+            Self::Cancelled => "legacy scan cancelled",
+            Self::Failed { detail, .. } => detail,
+        }
+    }
+}
+impl std::fmt::Display for LegacyScanError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.detail())
+    }
+}
+impl std::error::Error for LegacyScanError {}
+
+enum OpenDirectory {
+    Opened(Directory),
+    Vanished,
+}
+
+fn classify_dir_io(context: &str, error: io::Error) -> LegacyScanError {
+    let io_kind = Some(error.kind());
+    if error.kind() == io::ErrorKind::PermissionDenied {
+        LegacyScanError::Failed {
+            kind: LegacyScanFailureKind::InaccessibleDirectory,
+            io_kind,
+            detail: format!("inaccessible legacy directory: {error}"),
+        }
+    } else {
+        LegacyScanError::Failed {
+            kind: LegacyScanFailureKind::Io,
+            io_kind,
+            detail: format!("{context}: {error}"),
+        }
+    }
 }
 fn stamp(meta: &Metadata) -> String {
     format!(
@@ -111,65 +191,103 @@ impl Drop for Directory {
     }
 }
 impl Directory {
-    fn open(path: &std::path::Path) -> io::Result<Self> {
-        let file = OpenOptions::new()
+    fn open(path: &std::path::Path) -> Result<OpenDirectory, LegacyScanError> {
+        let file = match OpenOptions::new()
             .read(true)
             .custom_flags(libc::O_NOFOLLOW | libc::O_DIRECTORY | libc::O_NONBLOCK)
-            .open(path)?;
-        let metadata = file.metadata()?;
+            .open(path)
+        {
+            Ok(file) => file,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                return Ok(OpenDirectory::Vanished);
+            }
+            Err(error)
+                if matches!(error.raw_os_error(), Some(libc::ELOOP | libc::ENOTDIR))
+                    || error.kind() == io::ErrorKind::NotADirectory =>
+            {
+                return Err(LegacyScanError::Failed {
+                    kind: LegacyScanFailureKind::UnsafeRoot,
+                    io_kind: Some(error.kind()),
+                    detail: format!("unsafe legacy root: {error}"),
+                });
+            }
+            Err(error) => return Err(classify_dir_io("open legacy directory", error)),
+        };
+        let metadata = file
+            .metadata()
+            .map_err(|error| classify_dir_io("stat legacy directory", error))?;
         if metadata.uid() != unsafe { libc::geteuid() } || metadata.mode() & 0o400 == 0 {
-            return Err(io::Error::other("inaccessible legacy directory"));
+            return Err(LegacyScanError::Failed {
+                kind: LegacyScanFailureKind::InaccessibleDirectory,
+                io_kind: None,
+                detail: "inaccessible legacy directory".to_owned(),
+            });
         }
         let duplicate = unsafe { libc::fcntl(file.as_raw_fd(), libc::F_DUPFD_CLOEXEC, 0) };
         if duplicate < 0 {
-            return Err(io::Error::last_os_error());
+            return Err(classify_dir_io(
+                "duplicate legacy directory fd",
+                io::Error::last_os_error(),
+            ));
         }
         let entries = unsafe { libc::fdopendir(duplicate) };
         if entries.is_null() {
+            let error = io::Error::last_os_error();
             unsafe { libc::close(duplicate) };
-            return Err(io::Error::last_os_error());
+            return Err(classify_dir_io("fdopendir legacy directory", error));
         }
-        Ok(Self {
+        Ok(OpenDirectory::Opened(Self {
             file,
             entries,
             #[cfg(test)]
             reads: std::cell::Cell::new([0; 3]),
-        })
+        }))
     }
-    fn next(&mut self) -> io::Result<Option<OsString>> {
-        #[cfg(target_os = "macos")]
-        let errno = unsafe { libc::__error() };
-        #[cfg(not(target_os = "macos"))]
-        let errno = unsafe { libc::__errno_location() };
-        unsafe { *errno = 0 };
-        let entry = unsafe { libc::readdir(self.entries) };
-        if entry.is_null() {
-            return if unsafe { *errno } == 0 {
-                Ok(None)
-            } else {
-                Err(io::Error::last_os_error())
-            };
+    fn next(&mut self) -> Result<Option<OsString>, LegacyScanError> {
+        loop {
+            #[cfg(target_os = "macos")]
+            let errno = unsafe { libc::__error() };
+            #[cfg(not(target_os = "macos"))]
+            let errno = unsafe { libc::__errno_location() };
+            unsafe { *errno = 0 };
+            let entry = unsafe { libc::readdir(self.entries) };
+            if entry.is_null() {
+                if unsafe { *errno } == 0 {
+                    return Ok(None);
+                }
+                let error = io::Error::last_os_error();
+                if error.kind() == io::ErrorKind::Interrupted {
+                    continue;
+                }
+                return Err(classify_dir_io("read legacy directory", error));
+            }
+            let name = unsafe { CStr::from_ptr((*entry).d_name.as_ptr()) };
+            return Ok(Some(OsString::from_vec(name.to_bytes().to_vec())));
         }
-        let name = unsafe { CStr::from_ptr((*entry).d_name.as_ptr()) };
-        Ok(Some(OsString::from_vec(name.to_bytes().to_vec())))
     }
     fn read(&self, name: &std::ffi::OsStr, cap: usize) -> io::Result<Option<Vec<u8>>> {
         let name = CString::new(name.as_bytes()).map_err(io::Error::other)?;
-        let fd = unsafe {
-            libc::openat(
-                self.file.as_raw_fd(),
-                name.as_ptr(),
-                libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC,
-            )
-        };
-        if fd < 0 {
-            let error = io::Error::last_os_error();
-            return if error.kind() == io::ErrorKind::NotFound {
-                Ok(None)
-            } else {
-                Err(error)
+        let fd = loop {
+            let fd = unsafe {
+                libc::openat(
+                    self.file.as_raw_fd(),
+                    name.as_ptr(),
+                    libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC,
+                )
             };
-        }
+            if fd < 0 {
+                let error = io::Error::last_os_error();
+                if error.kind() == io::ErrorKind::Interrupted {
+                    continue;
+                }
+                return if error.kind() == io::ErrorKind::NotFound {
+                    Ok(None)
+                } else {
+                    Err(error)
+                };
+            }
+            break fd;
+        };
         let mut file = unsafe { File::from_raw_fd(fd) };
         let before = file.metadata()?;
         if !before.is_file()
@@ -184,7 +302,11 @@ impl Directory {
         let mut bytes = vec![0; before.len() as usize + 1];
         let mut used = 0;
         while used < bytes.len() {
-            let read = file.read(&mut bytes[used..])?;
+            let read = match file.read(&mut bytes[used..]) {
+                Ok(read) => read,
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+                Err(error) => return Err(error),
+            };
             if read == 0 {
                 break;
             }
@@ -245,14 +367,31 @@ struct ChildLookup {
     reference: Option<IntentRef>,
     parent_name: Option<OsString>,
 }
-fn check_cancelled(cancelled: &dyn Fn() -> bool) -> io::Result<()> {
+fn check_cancelled(cancelled: &dyn Fn() -> bool) -> Result<(), LegacyScanError> {
     if cancelled() {
-        Err(io::Error::new(
-            io::ErrorKind::Interrupted,
-            "legacy scan cancelled",
-        ))
+        Err(LegacyScanError::Cancelled)
     } else {
         Ok(())
+    }
+}
+
+enum EntryError {
+    Cancelled,
+    Veto,
+}
+impl EntryError {
+    fn veto(_reason: &'static str) -> Self {
+        Self::Veto
+    }
+}
+impl From<io::Error> for EntryError {
+    fn from(_: io::Error) -> Self {
+        Self::Veto
+    }
+}
+impl From<serde_json::Error> for EntryError {
+    fn from(_: serde_json::Error) -> Self {
+        Self::Veto
     }
 }
 fn intent_name(reference: &IntentRef) -> OsString {
@@ -308,8 +447,10 @@ struct BundleBudget<'a> {
     elapsed: bool,
 }
 impl BundleBudget<'_> {
-    fn check(&mut self) -> io::Result<()> {
-        check_cancelled(self.cancelled)?;
+    fn check(&mut self) -> Result<(), EntryError> {
+        if (self.cancelled)() {
+            return Err(EntryError::Cancelled);
+        }
         self.elapsed |= Instant::now() >= self.deadline;
         Ok(())
     }
@@ -320,7 +461,7 @@ fn bundle_read(
     cap: usize,
     bytes: &mut usize,
     budget: &mut BundleBudget<'_>,
-) -> io::Result<Option<Vec<u8>>> {
+) -> Result<Option<Vec<u8>>, EntryError> {
     budget.check()?;
     // Elapsed cooperative time stops the next entry, never truncates this bundle.
     let data = dir.read(name, cap)?;
@@ -342,7 +483,7 @@ fn bootstrap_hint(
     context: &ContinuationContext,
     database_path: &Path,
     veto: Arc<AtomicBool>,
-) -> io::Result<Hint> {
+) -> Result<Hint, EntryError> {
     let terminal = match terminal {
         Some(terminal) => Some(terminal),
         None => bundle_read(
@@ -354,7 +495,7 @@ fn bootstrap_hint(
         )?
         .map(|data| {
             topology_handoff::decode_bootstrap_terminal(reference, &data)
-                .map_err(|e| io::Error::other(format!("{e:?}")))
+                .map_err(|_| EntryError::Veto)
         })
         .transpose()?,
     };
@@ -373,7 +514,7 @@ fn bootstrap_hint(
         .zip(terminal.as_ref())
         .is_some_and(|(original, terminal)| original.as_slice() != terminal.original.as_bytes())
     {
-        return Err(io::Error::other(
+        return Err(EntryError::veto(
             "bootstrap surviving original contradiction",
         ));
     }
@@ -384,13 +525,13 @@ fn bootstrap_hint(
                 .as_ref()
                 .map(|terminal| terminal.original.as_bytes())
         })
-        .ok_or_else(|| io::Error::other("bootstrap origin missing"))?;
+        .ok_or_else(|| EntryError::veto("bootstrap origin missing"))?;
     let pending = Journal::decode_bootstrap_origin(reference, origin)?;
     let SemanticMutation::Frozen { claim, mutation } = pending.semantic else {
-        return Err(io::Error::other("bootstrap not frozen"));
+        return Err(EntryError::veto("bootstrap not frozen"));
     };
     let SemanticMutation::HandoffBootstrap(plan) = *mutation else {
-        return Err(io::Error::other("bootstrap original shape"));
+        return Err(EntryError::veto("bootstrap original shape"));
     };
     let identity = BootstrapIdentity {
         compound: plan.payload.handoff.keys.compound.clone(),
@@ -399,7 +540,7 @@ fn bootstrap_hint(
         digest: pending.header.semantic_digest,
         payload: plan.payload,
     };
-    identity.validate().map_err(io::Error::other)?;
+    identity.validate().map_err(|_| EntryError::Veto)?;
     let selected = namespace(context)?;
     let runtime = crate::daemon::paths::RuntimeContext::explicit(
         selected.0.clone(),
@@ -412,7 +553,7 @@ fn bootstrap_hint(
         ))? != selected
         || NodePaths::resolve_read_only(&runtime.state_dir)?.database_path != database_path
     {
-        return Err(io::Error::other("bootstrap selected namespace mismatch"));
+        return Err(EntryError::veto("bootstrap selected namespace mismatch"));
     }
     let progress = bundle_read(
         dir,
@@ -433,14 +574,11 @@ fn bootstrap_hint(
         bytes,
         budget,
     )?
-    .map(|data| {
-        topology_handoff::decode_child_progress(&data)
-            .map_err(|e| io::Error::other(format!("{e:?}")))
-    })
+    .map(|data| topology_handoff::decode_child_progress(&data).map_err(|_| EntryError::Veto))
     .transpose()?;
     if let Some(child) = &child {
         if serde_json::to_value(&child.identity)? != serde_json::to_value(&identity)? {
-            return Err(io::Error::other("bootstrap child original mismatch"));
+            return Err(EntryError::veto("bootstrap child original mismatch"));
         }
         if let Some(terminal) = &terminal
             && (serde_json::to_value(&child.attachment)?
@@ -448,7 +586,7 @@ fn bootstrap_hint(
                 || child.progress.thread.as_ref() != Some(&terminal.completed.retained.thread)
                 || child.progress.launch.as_ref() != Some(&terminal.completed.retained.report))
         {
-            return Err(io::Error::other("bootstrap terminal child contradiction"));
+            return Err(EntryError::veto("bootstrap terminal child contradiction"));
         }
     }
     if let Some(progress) = &progress {
@@ -467,7 +605,7 @@ fn bootstrap_hint(
                 || progress.not_submitted
                 || !matching_creation
             {
-                return Err(io::Error::other(
+                return Err(EntryError::veto(
                     "bootstrap surviving submission contradiction",
                 ));
             }
@@ -520,22 +658,59 @@ impl Source {
             last_reads: [0; 3],
         }
     }
-    fn generation(&self) -> io::Result<String> {
+    fn generation(&self) -> Result<String, LegacyScanError> {
         match fs::symlink_metadata(&self.root) {
             Ok(meta) if meta.is_dir() => Ok(stamp(&meta)),
-            Ok(_) => Err(io::Error::other("unsafe legacy root")),
+            Ok(meta) => Err(LegacyScanError::Failed {
+                kind: LegacyScanFailureKind::UnsafeRoot,
+                io_kind: None,
+                detail: if meta.file_type().is_symlink() {
+                    "unsafe legacy root: symlink".to_owned()
+                } else {
+                    "unsafe legacy root: not a directory".to_owned()
+                },
+            }),
             Err(e) if e.kind() == io::ErrorKind::NotFound => {
-                let parent = fs::symlink_metadata(self.root.parent().unwrap())?;
+                let Some(parent_path) = self.root.parent() else {
+                    return Err(LegacyScanError::Failed {
+                        kind: LegacyScanFailureKind::UnsafeInstanceRoot,
+                        io_kind: None,
+                        detail: "unsafe instance root".to_owned(),
+                    });
+                };
+                let parent = fs::symlink_metadata(parent_path)
+                    .map_err(|err| classify_dir_io("stat legacy instance directory", err))?;
                 if !parent.is_dir() {
-                    return Err(io::Error::other("unsafe instance root"));
+                    return Err(LegacyScanError::Failed {
+                        kind: LegacyScanFailureKind::UnsafeInstanceRoot,
+                        io_kind: None,
+                        detail: "unsafe instance root".to_owned(),
+                    });
                 }
                 Ok(format!("absent:{}", stamp(&parent)))
             }
-            Err(e) => Err(e),
+            Err(e) => Err(classify_dir_io("stat legacy directory", e)),
         }
     }
     pub fn validate(&self, coverage: &str) -> bool {
         self.generation().is_ok_and(|current| current == coverage)
+    }
+    pub fn abort_traversal(&mut self) {
+        self.directory = None;
+        self.child_lookup = None;
+        self.generation = None;
+        self.has_hints = false;
+        self.veto = true;
+        self.deciding_veto.store(true, Ordering::Release);
+    }
+    fn aborted_generation_change(&mut self) -> Scan {
+        self.abort_traversal();
+        Scan {
+            hints: Vec::new(),
+            coverage: None,
+            pending: false,
+            generation_changed: true,
+        }
     }
     /// A consumed page that never reaches a deciding store is still uncertain.
     /// Preserve its cursor and marker; only a fresh traversal can clear the veto.
@@ -547,28 +722,19 @@ impl Source {
     pub(crate) fn filter_coverage(&self, coverage: Option<String>) -> Option<String> {
         coverage.filter(|stamp| !self.deciding_veto.load(Ordering::Acquire) && self.validate(stamp))
     }
-    pub fn scan(&mut self, cancelled: impl Fn() -> bool) -> io::Result<Scan> {
+    pub fn scan(&mut self, cancelled: impl Fn() -> bool) -> Result<Scan, LegacyScanError> {
         #[cfg(test)]
         {
             self.last_reads = [0; 3];
         }
         let result = self.scan_page(&cancelled);
         if result.is_err() {
-            self.directory = None;
-            self.child_lookup = None;
-            self.generation = None;
-            self.veto = true;
-            self.deciding_veto.store(true, Ordering::Release);
+            self.abort_traversal();
         }
         result
     }
-    fn scan_page(&mut self, cancelled: &impl Fn() -> bool) -> io::Result<Scan> {
-        if cancelled() {
-            return Err(io::Error::new(
-                io::ErrorKind::Interrupted,
-                "legacy scan cancelled",
-            ));
-        }
+    fn scan_page(&mut self, cancelled: &impl Fn() -> bool) -> Result<Scan, LegacyScanError> {
+        check_cancelled(cancelled)?;
         let generation = self.generation()?;
         if self.generation.as_ref() != Some(&generation) {
             self.directory = None;
@@ -590,17 +756,25 @@ impl Source {
             });
         }
         if self.directory.is_none() {
-            self.directory = Some(Directory::open(&self.root)?);
+            let OpenDirectory::Opened(directory) = Directory::open(&self.root)? else {
+                return Ok(self.aborted_generation_change());
+            };
+            self.directory = Some(directory);
             self.veto = false;
             self.deciding_veto = Arc::new(AtomicBool::new(false));
             self.has_hints = false;
         }
         let deadline = Instant::now() + Duration::from_millis(10);
         let deferred = if let Some(lookup) = self.child_lookup.as_mut() {
-            if stamp(&lookup.directory.file.metadata()?) != generation {
-                return Err(io::Error::other("legacy child lookup directory replaced"));
+            let lookup_meta =
+                lookup.directory.file.metadata().map_err(|error| {
+                    classify_dir_io("stat legacy child lookup directory", error)
+                })?;
+            if stamp(&lookup_meta) != generation {
+                return Ok(self.aborted_generation_change());
             }
             let mut finished = false;
+            let mut lookup_veto = false;
             for _ in 0..ENTRIES_PER_PAGE {
                 check_cancelled(cancelled)?;
                 if Instant::now() >= deadline {
@@ -619,21 +793,29 @@ impl Source {
                 if !matched {
                     continue;
                 }
-                let reference = bootstrap_parent_reference(text)?;
+                let Ok(reference) = bootstrap_parent_reference(text) else {
+                    lookup_veto = true;
+                    break;
+                };
                 if lookup
                     .reference
                     .as_ref()
                     .is_some_and(|previous| previous != &reference)
                 {
-                    return Err(io::Error::other("ambiguous bootstrap child parent"));
+                    lookup_veto = true;
+                    break;
                 }
                 lookup.reference = Some(reference);
                 lookup.parent_name = Some(name);
             }
-            if !self.validate(&generation) {
-                return Err(io::Error::other("legacy source generation changed"));
+            if self.generation()? != generation {
+                return Ok(self.aborted_generation_change());
             }
-            if !finished {
+            if lookup_veto {
+                self.child_lookup = None;
+                self.veto = true;
+                None
+            } else if !finished {
                 return Ok(Scan {
                     pending: true,
                     hints: if self.has_hints {
@@ -645,13 +827,14 @@ impl Source {
                     },
                     ..Default::default()
                 });
-            }
-            let lookup = self.child_lookup.take().unwrap();
-            match lookup.parent_name {
-                Some(name) => Some(name),
-                None => {
-                    self.veto = true;
-                    None
+            } else {
+                let lookup = self.child_lookup.take().unwrap();
+                match lookup.parent_name {
+                    Some(name) => Some(name),
+                    None => {
+                        self.veto = true;
+                        None
+                    }
                 }
             }
         } else {
@@ -660,8 +843,12 @@ impl Source {
         let dir = self.directory.as_mut().unwrap();
         #[cfg(test)]
         dir.reads.set([0; 3]);
-        if stamp(&dir.file.metadata()?) != generation {
-            return Err(io::Error::other("legacy directory replaced"));
+        let dir_meta = dir
+            .file
+            .metadata()
+            .map_err(|error| classify_dir_io("stat legacy directory", error))?;
+        if stamp(&dir_meta) != generation {
+            return Ok(self.aborted_generation_change());
         }
         let mut result = Scan {
             pending: true,
@@ -676,12 +863,7 @@ impl Source {
         let associated = deferred.is_some();
         let mut deferred = deferred;
         for _ in 0..if associated { 1 } else { ENTRIES_PER_PAGE } {
-            if cancelled() {
-                return Err(io::Error::new(
-                    io::ErrorKind::Interrupted,
-                    "legacy scan cancelled",
-                ));
-            }
+            check_cancelled(cancelled)?;
             if ((Instant::now() >= deadline || bundle_budget.elapsed) && deferred.is_none())
                 || bytes >= PAGE_BYTES
             {
@@ -703,22 +885,24 @@ impl Source {
                 continue;
             }
             if text.starts_with("bootstrap-child-") {
-                let operation = text
+                let Some(operation) = text
                     .strip_prefix("bootstrap-child-")
                     .and_then(|v| v.strip_suffix(".progress"))
                     .filter(|v| uuid::Uuid::parse_str(v).is_ok())
-                    .ok_or_else(|| io::Error::other("invalid bootstrap child filename"));
-                match operation {
-                    Ok(operation) => {
+                else {
+                    self.veto = true;
+                    break;
+                };
+                match Directory::open(&self.root)? {
+                    OpenDirectory::Opened(directory) => {
                         self.child_lookup = Some(ChildLookup {
                             operation: crate::protocol::ids::OperationId::new(operation),
-                            directory: Directory::open(&self.root)?,
+                            directory,
                             reference: None,
                             parent_name: None,
-                        })
+                        });
                     }
-                    Err(error) if error.kind() == io::ErrorKind::Interrupted => return Err(error),
-                    Err(_) => self.veto = true,
+                    OpenDirectory::Vanished => return Ok(self.aborted_generation_change()),
                 }
                 break;
             }
@@ -731,7 +915,7 @@ impl Source {
             }
             // Reading the complete capped record is bounded; even a perfectly valid
             // noncompound is a coverage veto. Never trust its discriminator alone.
-            let parsed = (|| {
+            let parsed = (|| -> Result<Hint, EntryError> {
                 if text.starts_with("bootstrap-") {
                     let reference = bootstrap_parent_reference(text)?;
                     let data = bundle_read(
@@ -741,9 +925,9 @@ impl Source {
                         &mut bytes,
                         &mut bundle_budget,
                     )?
-                    .ok_or_else(|| io::Error::other("bootstrap terminal vanished"))?;
+                    .ok_or_else(|| EntryError::veto("bootstrap terminal vanished"))?;
                     let terminal = topology_handoff::decode_bootstrap_terminal(&reference, &data)
-                        .map_err(|e| io::Error::other(format!("{e:?}")))?;
+                        .map_err(|_| EntryError::Veto)?;
                     return bootstrap_hint(
                         dir,
                         &reference,
@@ -761,25 +945,25 @@ impl Source {
                 let (data, terminal) = if let Some(reference) = &terminal_reference {
                     let data = dir
                         .read(&name, MAX_DELIVERY_TERMINAL_BYTES)?
-                        .ok_or_else(|| io::Error::other("legacy terminal vanished"))?;
+                        .ok_or_else(|| EntryError::veto("legacy terminal vanished"))?;
                     bytes += data.len();
                     let terminal = read_terminal(dir, reference, &data, &mut bytes)?;
                     (terminal.original.as_bytes().to_vec(), Some(terminal))
                 } else {
                     let data = dir
                         .read(&name, MAX_BOOTSTRAP_ORIGIN_BYTES)?
-                        .ok_or_else(|| io::Error::other("legacy intent vanished"))?;
+                        .ok_or_else(|| EntryError::veto("legacy intent vanished"))?;
                     bytes += data.len();
                     (data, None)
                 };
                 let split = data
                     .iter()
                     .position(|b| *b == b'\n')
-                    .ok_or_else(|| io::Error::other("legacy header cap"))?;
+                    .ok_or_else(|| EntryError::veto("legacy header cap"))?;
                 let header: IntentHeader = serde_json::from_slice(&data[..split])?;
                 if header.kind == IntentKind::HandoffBootstrap {
                     if text != intent_name(&header.reference).to_string_lossy() {
-                        return Err(io::Error::other("bootstrap filename mismatch"));
+                        return Err(EntryError::veto("bootstrap filename mismatch"));
                     }
                     return bootstrap_hint(
                         dir,
@@ -799,7 +983,7 @@ impl Source {
                     _ => RECORD_CAP,
                 };
                 if data.len() > record_cap || split > HEADER_CAP {
-                    return Err(io::Error::other("legacy record or header cap"));
+                    return Err(EntryError::veto("legacy record or header cap"));
                 }
                 if !matches!(
                     header.kind,
@@ -807,7 +991,7 @@ impl Source {
                         | IntentKind::HandoffBootstrap
                         | IntentKind::HandoffDelivery
                 ) {
-                    return Err(io::Error::other("published noncompound coverage veto"));
+                    return Err(EntryError::veto("published noncompound coverage veto"));
                 }
                 if terminal_reference
                     .as_ref()
@@ -820,13 +1004,13 @@ impl Source {
                                 header.reference.operation.as_str()
                             ))
                 {
-                    return Err(io::Error::other("legacy filename mismatch"));
+                    return Err(EntryError::veto("legacy filename mismatch"));
                 }
                 if header.kind != IntentKind::Handoff
                     && (header.reference.ordinal == 0
                         || uuid::Uuid::parse_str(header.reference.operation.as_str()).is_err())
                 {
-                    return Err(io::Error::other("invalid modern journal reference"));
+                    return Err(EntryError::veto("invalid modern journal reference"));
                 }
                 let semantic: SemanticMutation = serde_json::from_slice(&data[split + 1..])?;
                 semantic.validate()?;
@@ -835,7 +1019,7 @@ impl Source {
                     || format!("{:x}", Sha256::digest(serde_json::to_vec(&semantic)?))
                         != header.semantic_digest
                 {
-                    return Err(io::Error::other("legacy digest or shape mismatch"));
+                    return Err(EntryError::veto("legacy digest or shape mismatch"));
                 }
                 if header.kind != IntentKind::Handoff
                     && (serde_json::from_slice::<serde_json::Value>(&data[..split])?
@@ -843,10 +1027,10 @@ impl Source {
                         || serde_json::from_slice::<serde_json::Value>(&data[split + 1..])?
                             != serde_json::to_value(&semantic)?)
                 {
-                    return Err(io::Error::other("unexpected legacy compound fields"));
+                    return Err(EntryError::veto("unexpected legacy compound fields"));
                 }
                 let SemanticMutation::Frozen { claim, mutation } = semantic else {
-                    return Err(io::Error::other("legacy compound is not frozen"));
+                    return Err(EntryError::veto("legacy compound is not frozen"));
                 };
                 if header.scope
                     != (IntentScope::Cooperative {
@@ -856,7 +1040,7 @@ impl Source {
                     })
                     || claim.instance != self.instance
                 {
-                    return Err(io::Error::other("legacy original scope mismatch"));
+                    return Err(EntryError::veto("legacy original scope mismatch"));
                 }
                 let selected = namespace(&self.context)?;
                 let runtime = crate::daemon::paths::RuntimeContext::explicit(
@@ -867,7 +1051,7 @@ impl Source {
                 if NodePaths::resolve_read_only(&runtime.state_dir)?.database_path
                     != self.database_path
                 {
-                    return Err(io::Error::other("legacy selected source paths mismatch"));
+                    return Err(EntryError::veto("legacy selected source paths mismatch"));
                 }
                 let source = HintSource {
                     namespace: HandoffNamespace {
@@ -884,10 +1068,10 @@ impl Source {
                         context(&plan.payload.handoff.namespace)
                     }
                     SemanticMutation::HandoffDelivery(plan) => context(&plan.payload.namespace),
-                    _ => return Err(io::Error::other("legacy compound shape")),
+                    _ => return Err(EntryError::veto("legacy compound shape")),
                 };
                 if namespace(&frozen_context)? != namespace(&self.context)? {
-                    return Err(io::Error::other("legacy namespace mismatch"));
+                    return Err(EntryError::veto("legacy namespace mismatch"));
                 }
                 let progress_name = OsString::from(format!(
                     "handoff-{}.progress",
@@ -964,7 +1148,7 @@ impl Source {
                             retained_completion: terminal.map(|t| t.completed),
                         })
                     }
-                    _ => Err(io::Error::other("legacy compound shape")),
+                    _ => Err(EntryError::veto("legacy compound shape")),
                 }
             })();
             match parsed {
@@ -972,8 +1156,8 @@ impl Source {
                     self.has_hints = true;
                     result.hints.push(hint);
                 }
-                Err(error) if error.kind() == io::ErrorKind::Interrupted => return Err(error),
-                Err(_) => self.veto = true,
+                Err(EntryError::Cancelled) => return Err(LegacyScanError::Cancelled),
+                Err(EntryError::Veto) => self.veto = true,
             }
         }
         #[cfg(test)]
@@ -981,8 +1165,8 @@ impl Source {
             self.last_reads = dir.reads.get();
         }
         check_cancelled(cancelled)?;
-        if !self.validate(&generation) {
-            return Err(io::Error::other("legacy source generation changed"));
+        if self.generation()? != generation {
+            return Ok(self.aborted_generation_change());
         }
         if !result.pending {
             self.directory = None;

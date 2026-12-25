@@ -2333,6 +2333,146 @@ fn lane_failure_is_logged_before_health_reports_it() {
     }
 }
 
+/// Kills (gh-5 / ht-uh9m): a legacy journal scan failure in the archival lane
+/// reporting `StoreCorrupt` or `"the store is damaged"`, leaking private paths
+/// into Health, reporting Health degraded before `daemon.log` receives the
+/// line, failing to clear on `record_success`, or preventing a genuine SQLite
+/// `StoreCorrupt` from superseding it.
+#[test]
+fn archival_legacy_scan_failure_redacts_in_production_health_and_never_claims_store_damage() {
+    use crate::archival_legacy::{LegacyScanError, LegacyScanFailureKind};
+
+    struct HealthAtScanLog {
+        status: Mutex<std::sync::Weak<WorkerStatus>>,
+        seen: Mutex<Vec<Option<String>>>,
+    }
+    impl crate::daemon::logs::LaneErrorLog for HealthAtScanLog {
+        fn record(&self, _lane: crate::service::kicks::Lane, _error: &ApiError) {}
+        fn record_archival_legacy_scan_failure(
+            &self,
+            _kind: LegacyScanFailureKind,
+            _io_kind: Option<std::io::ErrorKind>,
+            _detail: &str,
+            _attempt: u32,
+        ) {
+            let status = self.status.lock().unwrap().upgrade().unwrap();
+            self.seen.lock().unwrap().push(status.last_error());
+        }
+    }
+
+    let archival = Arc::new(WorkerStatus::default());
+    let log = Arc::new(HealthAtScanLog {
+        status: Mutex::new(Arc::downgrade(&archival)),
+        seen: Mutex::new(Vec::new()),
+    });
+    archival.set_error_log(log.clone());
+
+    let dir = ScratchDir::new();
+    let clock = Arc::new(TestClock(AtomicU64::new(10_000)));
+    let instance = crate::node::NodeUuid::new_v4();
+    let store: Arc<dyn StorePort> = Arc::new(
+        crate::store::SqliteStore::new(
+            crate::store::connection::StoreContext::new(dir.0.join("db"), clock.clone())
+                .with_test_host()
+                .with_node_seed(crate::test_support::node_seed_for(instance)),
+            instance.to_string(),
+            crate::store::StoreSettings::default(),
+        )
+        .unwrap(),
+    );
+    // `Lane::ALL` order puts archival at index 5.
+    let workers = vec![
+        Arc::new(WorkerStatus::default()),
+        Arc::new(WorkerStatus::default()),
+        Arc::new(WorkerStatus::default()),
+        Arc::new(WorkerStatus::default()),
+        Arc::new(WorkerStatus::default()),
+        Arc::clone(&archival),
+    ];
+    let provider = crate::app::elected_health_provider(
+        instance,
+        uuid::Uuid::new_v4(),
+        crate::service::config::ServiceConfig::default().health_settings(),
+        clock.clone(),
+        store,
+        workers,
+        crate::app::ElectedHostEvidence {
+            status: Default::default(),
+            incarnation_witness: CapabilityState::Unknown,
+            safe_prompt: CapabilityState::Unsupported,
+            harnesses: Default::default(),
+            release: Default::default(),
+        },
+    );
+    let assemble = || {
+        let budget = CallBudget {
+            deadline: MonoInstant(clock.0.load(Ordering::SeqCst) + 1_000),
+            cancellation: Cancellation::default(),
+        };
+        let mut inputs = provider(&budget);
+        inputs.log_path = Some(dir.0.join("daemon.log"));
+        inputs.assemble()
+    };
+
+    let scan_err = LegacyScanError::Failed {
+        kind: LegacyScanFailureKind::InaccessibleDirectory,
+        io_kind: Some(std::io::ErrorKind::PermissionDenied),
+        detail: "inaccessible legacy directory: /secret/private/path Permission denied".into(),
+    };
+    archival.record_archival_legacy_scan_failure(&scan_err);
+    assert_eq!(
+        *log.seen.lock().unwrap(),
+        [None],
+        "log receives line before Health degrades"
+    );
+
+    let health = assemble();
+    let serialized = serde_json::to_string(&health).unwrap();
+    assert!(
+        serialized.contains(
+            "scheduler degraded: lane archival legacy journal scan failed: inaccessible_dir"
+        ),
+        "{serialized}"
+    );
+    assert!(
+        serialized.contains("degraded: temporary; retry the command; see "),
+        "{serialized}"
+    );
+    for forbidden in [
+        "StoreCorrupt",
+        "the store is damaged",
+        "back up",
+        "/secret/private/path",
+        "Permission denied",
+    ] {
+        assert!(
+            !serialized.contains(forbidden),
+            "forbidden text {forbidden:?} in Health: {serialized}"
+        );
+    }
+
+    // Genuine SQLite StoreCorrupt supersedes ArchivalLegacyScan under FailureKey::LaneFailure.
+    archival.record_failure(
+        crate::service::kicks::Lane::Archival,
+        &api_error(ErrorCode::StoreCorrupt, "SQLite: real btree corruption"),
+    );
+    let corrupt_serialized = serde_json::to_string(&assemble()).unwrap();
+    assert!(
+        corrupt_serialized.contains("scheduler degraded: lane archival failed: StoreCorrupt"),
+        "{corrupt_serialized}"
+    );
+    assert!(
+        corrupt_serialized.contains("degraded: the store is damaged; see "),
+        "{corrupt_serialized}"
+    );
+
+    // Next good pass clears FailureKey::LaneFailure completely.
+    archival.record_success(UtcMillis(200));
+    let recovered = serde_json::to_string(&assemble()).unwrap();
+    assert!(!recovered.contains("scheduler degraded:"), "{recovered}");
+    assert!(!recovered.contains("degraded: "), "{recovered}");
+}
+
 /// A store-only lane on the fake clock: `store_only` starts empty, so the first pass publishes it.
 struct StoreOnlyRig {
     production: Production,

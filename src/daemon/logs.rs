@@ -63,6 +63,18 @@ pub trait LaneErrorLog: Send + Sync {
         _reason: crate::ports::StaleReason,
     ) {
     }
+
+    /// A read-only legacy journal directory scan failure in the archival lane,
+    /// keyed by cause so distinct failures do not share one throttle bucket.
+    /// The default records nothing.
+    fn record_archival_legacy_scan_failure(
+        &self,
+        _kind: crate::archival_legacy::LegacyScanFailureKind,
+        _io_kind: Option<std::io::ErrorKind>,
+        _detail: &str,
+        _attempt: u32,
+    ) {
+    }
 }
 
 /// The default lane error log: records nothing.
@@ -324,6 +336,27 @@ impl LaneErrorLog for RateLimitedLaneLog {
         reason: crate::ports::StaleReason,
     ) {
         self.note_reconciliation_refusal(seat, reason);
+    }
+
+    fn record_archival_legacy_scan_failure(
+        &self,
+        kind: crate::archival_legacy::LegacyScanFailureKind,
+        io_kind: Option<std::io::ErrorKind>,
+        detail: &str,
+        attempt: u32,
+    ) {
+        let code = match (kind, io_kind) {
+            (crate::archival_legacy::LegacyScanFailureKind::Io, Some(io_kind)) => {
+                format!("legacy_scan(io_error:{io_kind:?})")
+            }
+            _ => format!("legacy_scan({})", kind.as_str()),
+        };
+        self.note(
+            format!("lane {}", crate::service::kicks::Lane::Archival.name()),
+            code,
+            detail,
+            attempt,
+        );
     }
 }
 

@@ -2347,7 +2347,7 @@ mod live {
                 Ok(page) => assert!(page.pending, "cancel during consumed bundle"),
             }
         };
-        assert_eq!(error.kind(), std::io::ErrorKind::Interrupted);
+        assert!(error.is_cancelled());
         assert_eq!(f.peer.status(), before);
         assert_eq!(launcher.starts, 1);
     }

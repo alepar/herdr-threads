@@ -1991,3 +1991,133 @@ fn archival_legacy_main539_join_intent_vetoes_without_authorizing_or_rewriting()
     journal.complete(&reference).unwrap();
     assert!(complete_scan(&mut source).coverage.is_some());
 }
+
+#[test]
+fn archival_legacy_four_way_scan_classification_and_mid_scan_error_propagation() {
+    use herdr_threads::archival_legacy::{LegacyScanError, LegacyScanFailureKind};
+    use std::os::unix::fs::{PermissionsExt, symlink};
+
+    // Class 1: explicit cancellation.
+    let (_dir, _paths, mut source) = self::source();
+    let cancelled = source.scan(|| true).err().expect("cancelled scan");
+    assert!(cancelled.is_cancelled());
+    assert_eq!(cancelled.kind(), None);
+    assert_eq!(cancelled.io_kind(), None);
+    assert_eq!(cancelled.detail(), "legacy scan cancelled");
+    assert_eq!(cancelled.to_string(), "legacy scan cancelled");
+
+    // Class 4a: UnsafeRoot (symlink and non-directory file).
+    let (dir, paths, mut source) = self::source();
+    let root = paths.node_dir.join("intents");
+    symlink(dir.path(), &root).unwrap();
+    let err = source.scan(|| false).err().expect("symlink root refused");
+    assert!(!err.is_cancelled());
+    assert_eq!(err.kind(), Some(LegacyScanFailureKind::UnsafeRoot));
+    assert_eq!(err.kind().unwrap().as_str(), "unsafe_root");
+    std::fs::remove_file(&root).unwrap();
+    std::fs::write(&root, b"file").unwrap();
+    let err = source
+        .scan(|| false)
+        .err()
+        .expect("regular file root refused");
+    assert_eq!(err.kind(), Some(LegacyScanFailureKind::UnsafeRoot));
+    std::fs::remove_file(&root).unwrap();
+
+    // Class 4b: UnsafeInstanceRoot (node_dir is a symlink when intents/ is absent).
+    let target_dir = dir.path().join("redirected-node");
+    std::fs::create_dir(&target_dir).unwrap();
+    std::fs::remove_dir_all(&paths.node_dir).unwrap();
+    symlink(&target_dir, &paths.node_dir).unwrap();
+    let err = source
+        .scan(|| false)
+        .err()
+        .expect("symlink instance root refused");
+    assert_eq!(err.kind(), Some(LegacyScanFailureKind::UnsafeInstanceRoot));
+    assert_eq!(err.kind().unwrap().as_str(), "unsafe_instance_root");
+    std::fs::remove_file(&paths.node_dir).unwrap();
+    std::fs::create_dir_all(&paths.node_dir).unwrap();
+
+    // Class 4c: InaccessibleDirectory (mode 0000).
+    std::fs::create_dir(&root).unwrap();
+    std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o000)).unwrap();
+    if unsafe { libc::geteuid() } != 0 {
+        let err = source
+            .scan(|| false)
+            .err()
+            .expect("unreadable directory refused");
+        std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700)).unwrap();
+        assert_eq!(
+            err.kind(),
+            Some(LegacyScanFailureKind::InaccessibleDirectory)
+        );
+        assert_eq!(err.kind().unwrap().as_str(), "inaccessible_dir");
+    } else {
+        std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
+
+    // Class 2 vs Class 4 mid-scan in main loop (:984) and child_lookup (:633):
+    // ordinary generation drift aborts quietly with generation_changed = true,
+    // whereas a real structural failure surfacing mid-scan propagates as Err(Class 4).
+    for in_child_lookup in [false, true] {
+        let (dir, paths, mut source) = self::source();
+        let root = paths.node_dir.join("intents");
+        std::fs::create_dir(&root).unwrap();
+        let op = uuid::Uuid::new_v4();
+        if in_child_lookup {
+            std::fs::write(
+                root.join(format!("bootstrap-child-{op}.progress")),
+                b"child",
+            )
+            .unwrap();
+            // Advance page 1 so ChildLookup is opened for page 2.
+            let first = source.scan(|| false).unwrap();
+            assert!(first.pending);
+        } else {
+            std::fs::write(root.join("handoff-1.progress"), b"orphan").unwrap();
+        }
+
+        // Mid-scan generation drift -> Ok(Scan { generation_changed: true, coverage: None, pending: false }).
+        let calls = std::cell::Cell::new(0);
+        let drifted = source
+            .scan(|| {
+                let n = calls.get();
+                calls.set(n + 1);
+                if n == 1 {
+                    std::fs::write(root.join("handoff-drift.progress"), b"drift").unwrap();
+                }
+                false
+            })
+            .expect("generation drift must return Ok");
+        assert!(drifted.generation_changed);
+        assert!(drifted.coverage.is_none());
+        assert!(!drifted.pending);
+        assert!(drifted.hints.is_empty());
+
+        // Mid-scan UnsafeRoot (intents/ replaced by symlink before end-of-page generation check)
+        // must NOT be swallowed as generation drift; it must propagate as Class 4 Err.
+        if in_child_lookup {
+            let first = source.scan(|| false).unwrap();
+            assert!(first.pending);
+        }
+        let calls = std::cell::Cell::new(0);
+        let mid_err = source
+            .scan(|| {
+                let n = calls.get();
+                calls.set(n + 1);
+                if n == 1 {
+                    std::fs::remove_dir_all(&root).unwrap();
+                    symlink(dir.path(), &root).unwrap();
+                }
+                false
+            })
+            .err()
+            .expect("mid-scan symlink replacement must propagate as LegacyScanError");
+        assert!(matches!(
+            mid_err,
+            LegacyScanError::Failed {
+                kind: LegacyScanFailureKind::UnsafeRoot,
+                ..
+            }
+        ));
+    }
+}

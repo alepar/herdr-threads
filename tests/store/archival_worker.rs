@@ -457,7 +457,6 @@ fn archival_worker_failure_reports_health_and_cancellation_ends_backoff() {
         0
     );
 }
-
 #[test]
 fn archival_worker_negative_survives_failed_persistence_before_next_final_decision() {
     use herdr_threads::store::archival::{self, Runtime};
@@ -1085,4 +1084,261 @@ fn sample_for_seat_without_session_marks_nothing_else_uncertain() {
         .unwrap(),
         0
     );
+}
+
+#[test]
+fn archival_worker_gh5_concurrent_intents_mutation_suspends_coverage_quietly() {
+    let (_dir, paths, mut source) = super::archival_legacy::source();
+    let root = paths.node_dir.join("intents");
+    std::fs::create_dir(&root).unwrap();
+    std::fs::write(root.join("handoff-1.progress"), b"orphan").unwrap();
+    let calls = std::cell::Cell::new(0);
+    let page = source
+        .scan(|| {
+            let n = calls.get();
+            calls.set(n + 1);
+            if n == 1 {
+                std::fs::write(root.join("handoff-2.progress"), b"concurrent").unwrap();
+            }
+            false
+        })
+        .expect("concurrent intents/ mutation mid-scan must not fail the scan");
+    assert!(page.coverage.is_none());
+    assert!(!page.pending);
+}
+
+#[test]
+fn archival_worker_gh5_child_lookup_anomalies_veto_quietly() {
+    for anomalous_parents in [
+        vec!["bad"],
+        vec!["00000000000000000001", "00000000000000000002"],
+    ] {
+        let (mut worker, _host, db, _directory, paths) = journal_worker_fixture();
+        drain_worker_traversal(&mut worker);
+        assert!(!legacy_veto(&db));
+
+        let root = paths.node_dir.join("intents");
+        std::fs::create_dir(&root).unwrap();
+        let op = uuid::Uuid::new_v4();
+        std::fs::write(
+            root.join(format!("bootstrap-child-{op}.progress")),
+            b"orphan-child",
+        )
+        .unwrap();
+        for prefix in anomalous_parents {
+            std::fs::write(root.join(format!("{prefix}-{op}.intent")), b"malformed").unwrap();
+        }
+        drain_worker_traversal(&mut worker);
+        assert!(
+            legacy_veto(&db),
+            "child_lookup anomaly must suspend coverage via bootstrap_veto without failing the pass"
+        );
+    }
+}
+
+#[test]
+fn archival_worker_gh5_root_failure_logs_by_cause_and_never_fabricates_store_corrupt() {
+    use herdr_threads::{
+        daemon::logs::RateLimitedLaneLog,
+        service::{pacer::Pacer, workers::WorkerStatus},
+    };
+    use std::{
+        os::unix::fs::{PermissionsExt, symlink},
+        sync::{Mutex, mpsc},
+        time::{Duration, Instant},
+    };
+    struct OwnedLane(Cancellation, Option<std::thread::JoinHandle<()>>);
+    impl Drop for OwnedLane {
+        fn drop(&mut self) {
+            self.0.cancel();
+            if let Some(handle) = self.1.take() {
+                let _ = handle.join();
+            }
+        }
+    }
+
+    let (mut worker, _host, db, _directory, paths) = journal_worker_fixture();
+    drain_worker_traversal(&mut worker);
+    assert!(!legacy_veto(&db));
+
+    let root = paths.node_dir.join("intents");
+    symlink(paths.state_dir.join("nowhere"), &root).unwrap();
+
+    // Direct worker calls: `run_page_outcome` exposes the typed `LegacyScan` failure
+    // while `run_page` maps it to `StoreBusy` (never `StoreCorrupt`), and both
+    // persist `bootstrap_veto = 1` first.
+    match worker.run_page_outcome().unwrap_err() {
+        herdr_threads::service::archival::ArchivalPassError::LegacyScan(err) => {
+            assert_eq!(
+                err.kind(),
+                Some(herdr_threads::archival_legacy::LegacyScanFailureKind::UnsafeRoot)
+            );
+        }
+        other => panic!("expected LegacyScan, got {other:?}"),
+    }
+    assert!(legacy_veto(&db));
+    assert_eq!(worker.run_page().unwrap_err().code, ErrorCode::StoreBusy);
+
+    let clock = Arc::new(RunningClock(Instant::now()));
+    let lines: Arc<Mutex<Vec<String>>> = Arc::default();
+    let sink = Arc::clone(&lines);
+    let log = Arc::new(RateLimitedLaneLog::new(
+        clock.clone(),
+        Arc::new(move |line: &str| sink.lock().unwrap().push(line.to_owned())),
+    ));
+    let status = Arc::new(WorkerStatus::default());
+    status.set_error_log(log);
+    let cancellation = worker.cancellation.clone();
+    let pacer = Arc::new(Pacer::new("archival", clock, cancellation.clone()));
+    let (idle_tx, idle_rx) = mpsc::channel();
+    pacer.set_idle_hook(Box::new(move |_| {
+        let _ = idle_tx.send(());
+    }));
+    let lane = OwnedLane(
+        cancellation,
+        Some(
+            herdr_threads::service::archival::start(worker, pacer.clone(), status.clone()).unwrap(),
+        ),
+    );
+
+    idle_rx
+        .recv_timeout(Duration::from_secs(2))
+        .expect("failed pass parks in backoff");
+    assert!(
+        legacy_veto(&db),
+        "Class 4 scan failure must still persist bootstrap_veto = 1 in SQLite"
+    );
+    let health = status.health().expect("lane must report degraded");
+    assert_eq!(
+        health.failure.as_ref().unwrap().code(),
+        None,
+        "legacy scan failure must never carry ErrorCode::StoreCorrupt: {:?}",
+        status.last_error()
+    );
+    let summary = status.last_error().unwrap();
+    assert!(!summary.contains("StoreCorrupt"), "{summary}");
+    assert!(
+        summary.starts_with("lane archival legacy journal scan failed: unsafe_root"),
+        "{summary}"
+    );
+    assert!(
+        lines
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|line| line.starts_with("lane archival: legacy_scan(unsafe_root):")),
+        "{:?}",
+        lines.lock().unwrap()
+    );
+
+    // Distinct cause inside the same 30s throttle window logs immediately under its own key.
+    std::fs::remove_file(&root).unwrap();
+    std::fs::create_dir(&root).unwrap();
+    std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o000)).unwrap();
+    let second_res = if unsafe { libc::geteuid() } != 0 {
+        pacer.kick();
+        Some(idle_rx.recv_timeout(Duration::from_secs(2)))
+    } else {
+        None
+    };
+    // Restore permissions before asserting so Temp::drop always cleans up.
+    std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700)).unwrap();
+    if let Some(waited) = second_res {
+        waited.expect("second cause parks");
+        assert!(
+            lines
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|line| line.starts_with("lane archival: legacy_scan(inaccessible_dir):")),
+            "{:?}",
+            lines.lock().unwrap()
+        );
+    }
+
+    // Restored permissions clear Health and lift bootstrap_veto on the next pass.
+    pacer.kick();
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while status.health().is_some() && Instant::now() < deadline {
+        let _ = idle_rx.recv_timeout(Duration::from_millis(50));
+    }
+    assert!(status.health().is_none(), "{:?}", status.last_error());
+    assert!(!legacy_veto(&db));
+    drop(lane);
+}
+
+#[test]
+fn archival_worker_gh5_genuine_sqlite_corrupt_still_reports_store_corrupt() {
+    use herdr_threads::{
+        daemon::logs::RateLimitedLaneLog,
+        service::{pacer::Pacer, workers::WorkerStatus},
+    };
+    use std::{
+        os::unix::fs::symlink,
+        sync::{Mutex, mpsc},
+        time::{Duration, Instant},
+    };
+    struct OwnedLane(Cancellation, Option<std::thread::JoinHandle<()>>);
+    impl Drop for OwnedLane {
+        fn drop(&mut self) {
+            self.0.cancel();
+            if let Some(handle) = self.1.take() {
+                let _ = handle.join();
+            }
+        }
+    }
+
+    let (worker, _host, db, _directory, paths) = journal_worker_fixture();
+    // Even if intents/ is simultaneously broken (UnsafeRoot), genuine SQLite corruption
+    // from archival_pass must take precedence and report ErrorCode::StoreCorrupt.
+    symlink(
+        paths.state_dir.join("nowhere"),
+        paths.node_dir.join("intents"),
+    )
+    .unwrap();
+    db.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")
+        .unwrap();
+    drop(db);
+    std::fs::write(&paths.database_path, vec![0xA5; 16_384]).unwrap();
+
+    let clock = Arc::new(RunningClock(Instant::now()));
+    let lines: Arc<Mutex<Vec<String>>> = Arc::default();
+    let sink = Arc::clone(&lines);
+    let log = Arc::new(RateLimitedLaneLog::new(
+        clock.clone(),
+        Arc::new(move |line: &str| sink.lock().unwrap().push(line.to_owned())),
+    ));
+    let status = Arc::new(WorkerStatus::default());
+    status.set_error_log(log);
+    let cancellation = worker.cancellation.clone();
+    let pacer = Arc::new(Pacer::new("archival", clock, cancellation.clone()));
+    let (idle_tx, idle_rx) = mpsc::channel();
+    pacer.set_idle_hook(Box::new(move |_| {
+        let _ = idle_tx.send(());
+    }));
+    let lane = OwnedLane(
+        cancellation,
+        Some(herdr_threads::service::archival::start(worker, pacer, status.clone()).unwrap()),
+    );
+
+    idle_rx
+        .recv_timeout(Duration::from_secs(2))
+        .expect("corrupt store pass parks");
+    let health = status.health().expect("lane must report degraded");
+    assert_eq!(
+        health.failure.as_ref().unwrap().code(),
+        Some(&ErrorCode::StoreCorrupt),
+        "{:?}",
+        status.last_error()
+    );
+    assert!(
+        lines
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|line| line.starts_with("lane archival: StoreCorrupt:")),
+        "{:?}",
+        lines.lock().unwrap()
+    );
+    drop(lane);
 }

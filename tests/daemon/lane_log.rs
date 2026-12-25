@@ -263,3 +263,66 @@ fn reconciliation_refusal_lines_name_seat_and_reason() {
         ]
     );
 }
+
+/// Kills (gh-5 / ht-uh9m): collapsing distinct legacy journal scan causes into
+/// one throttle bucket, dropping the real OS detail on first occurrence, or
+/// forgetting the Pacer attempt count on the 30s summary line.
+#[test]
+fn archival_legacy_scan_failures_are_rate_limited_per_cause_and_io_kind() {
+    use crate::archival_legacy::LegacyScanFailureKind;
+    use std::io::ErrorKind;
+
+    let (clock, log, lines) = limiter();
+    for ms in [0, 2_000, 5_000] {
+        at(&clock, ms);
+        log.record_archival_legacy_scan_failure(
+            LegacyScanFailureKind::InaccessibleDirectory,
+            Some(ErrorKind::PermissionDenied),
+            "inaccessible legacy directory: Permission denied (os error 13)",
+            3,
+        );
+    }
+    // Distinct structural and io::ErrorKind causes inside the same 30s window get their own lines.
+    log.record_archival_legacy_scan_failure(
+        LegacyScanFailureKind::UnsafeRoot,
+        None,
+        "unsafe legacy root: symlink",
+        4,
+    );
+    log.record_archival_legacy_scan_failure(
+        LegacyScanFailureKind::Io,
+        Some(ErrorKind::StorageFull),
+        "read legacy directory: No space left on device",
+        5,
+    );
+    log.record_archival_legacy_scan_failure(
+        LegacyScanFailureKind::Io,
+        Some(ErrorKind::TimedOut),
+        "read legacy directory: Connection timed out",
+        6,
+    );
+    log.record_archival_legacy_scan_failure(
+        LegacyScanFailureKind::Io,
+        None,
+        "read legacy directory: synthetic io",
+        7,
+    );
+    at(&clock, 31_000);
+    log.record_archival_legacy_scan_failure(
+        LegacyScanFailureKind::InaccessibleDirectory,
+        Some(ErrorKind::PermissionDenied),
+        "inaccessible legacy directory: Permission denied (os error 13)",
+        8,
+    );
+    assert_eq!(
+        lines.lock().unwrap().clone(),
+        vec![
+            "lane archival: legacy_scan(inaccessible_dir): inaccessible legacy directory: Permission denied (os error 13)".to_owned(),
+            "lane archival: legacy_scan(unsafe_root): unsafe legacy root: symlink".to_owned(),
+            "lane archival: legacy_scan(io_error:StorageFull): read legacy directory: No space left on device".to_owned(),
+            "lane archival: legacy_scan(io_error:TimedOut): read legacy directory: Connection timed out".to_owned(),
+            "lane archival: legacy_scan(io_error): read legacy directory: synthetic io".to_owned(),
+            "lane archival: legacy_scan(inaccessible_dir) repeated 3 times in the last 30s (attempt 8)".to_owned(),
+        ]
+    );
+}
