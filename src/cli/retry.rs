@@ -292,20 +292,10 @@ where
     S: FnOnce(Command) -> Result<Result<CommandResult, ApiError>, ApiError>,
     W: Write,
 {
-    let cooperative = matches!(scope, IntentScope::Cooperative { .. });
-    let operator = matches!(scope, IntentScope::Operator { .. });
-    let definitive = move |code: &ErrorCode| {
-        if cooperative {
-            is_deterministic_rejection(code)
-        } else if operator {
-            is_deterministic_rejection(code) || *code == ErrorCode::ThreadNotOrphaned
-        } else {
-            *code != ErrorCode::UnknownOutcome
-        }
-    };
     let reference = journal
         .record(scope.clone(), semantic, created_at_millis)
         .map_err(RetryFailure::Local)?;
+    let discard_scope = scope.clone();
     let result = run_retry_inner(
         journal,
         &reference,
@@ -313,7 +303,7 @@ where
         proof,
         |command| match submit(command) {
             Ok(Ok(result)) => Ok(result),
-            Ok(Err(rejection)) if definitive(&rejection.code) => {
+            Ok(Err(rejection)) if is_deterministic_rejection(&discard_scope, &rejection.code) => {
                 Err(Submitted::Rejected(rejection))
             }
             Ok(Err(uncertain)) | Err(uncertain) => Err(Submitted::Kept(uncertain)),
@@ -338,59 +328,248 @@ where
     }
 }
 
-/// Codes a cooperative mutation answers from the frozen request plus committed
-/// durable state, inside the mutation's own transaction and before anything is
-/// committed under the operation key, so an identical retry with the same key
-/// is refused identically unless another operation changes durable state
-/// first. A transient, host, timing, budget or daemon-build condition does not
-/// qualify, and a code no cooperative mutation can reach stays unlisted.
+/// Exhaustive per-scope first-submission rejection classifier. Every `ErrorCode`
+/// and `IntentScope` is matched without a wildcard so a new variant cannot
+/// compile without an explicit keep-or-discard decision.
 ///
-/// Request-shaped codes left out:
-/// - `Unsupported` is not answered to a cooperative mutation by this daemon
-///   build; an older build lacking the route answers it, and `retry` succeeds
-///   after an upgrade.
-/// - `UnsupportedHarness` is emitted only by the scheduler and client-side
-///   setup/launch.
-/// - `ThreadNotOrphaned` is operator orphan invite only (the operator scope
-///   adds it in `run_new_api_to_writer_discarding_rejection`).
-/// - `RequiredInvitationNeedsManagedThread` is service-operation invite only.
-///
-/// Every other unlisted code keeps the intent (keep-on-doubt).
-fn is_deterministic_rejection(code: &ErrorCode) -> bool {
-    matches!(
-        code,
+/// For cooperative mutations, codes answered before anything commits under the
+/// operation key (request-shaped refusals plus pre-commit claim/mapping
+/// refusals `SeatNameInUse`, `SessionClaimRequired`,
+/// `LivenessFingerprintRequired`, `InheritedSeatName` and `TargetUnresolved`)
+/// discard the fresh intent; `CallerUnverified` and transient/uncertain codes
+/// keep it (keep-on-doubt). Operator mutations keep `TargetUnresolved` and add
+/// `ThreadNotOrphaned`. Seat resolution commits nothing before deciding, so
+/// every correlated rejection except `UnknownOutcome` discards.
+pub(crate) fn is_deterministic_rejection(scope: &IntentScope, code: &ErrorCode) -> bool {
+    match scope {
+        IntentScope::Cooperative { .. } | IntentScope::Native { .. } => {
+            is_cooperative_first_submission_rejection(code)
+        }
+        IntentScope::Operator { .. } => is_operator_first_submission_rejection(code),
+        IntentScope::ServiceAllocation { .. } => {
+            is_service_allocation_first_submission_rejection(code)
+        }
+        IntentScope::Continuity { .. } => is_continuity_refusal(code),
+    }
+}
+
+fn is_cooperative_first_submission_rejection(code: &ErrorCode) -> bool {
+    match code {
         ErrorCode::InvalidRequest
-            | ErrorCode::Unauthorized
-            | ErrorCode::SubagentReadOnly
-            | ErrorCode::Archived
-            | ErrorCode::Conflict
-            | ErrorCode::OperationPayloadMismatch
-            | ErrorCode::MembershipRequired
-            | ErrorCode::NotFound
-            | ErrorCode::StaleRequirementAcceptance
-    )
+        | ErrorCode::Unauthorized
+        | ErrorCode::SubagentReadOnly
+        | ErrorCode::Archived
+        | ErrorCode::Conflict
+        | ErrorCode::OperationPayloadMismatch
+        | ErrorCode::MembershipRequired
+        | ErrorCode::NotFound
+        | ErrorCode::StaleRequirementAcceptance
+        | ErrorCode::SeatNameInUse
+        | ErrorCode::SessionClaimRequired
+        | ErrorCode::LivenessFingerprintRequired
+        | ErrorCode::InheritedSeatName
+        | ErrorCode::TargetUnresolved => true,
+        ErrorCode::Unsupported
+        | ErrorCode::UnknownWireVersion
+        | ErrorCode::DaemonVersionMismatch
+        | ErrorCode::InstanceMismatch
+        | ErrorCode::DaemonBootChanged
+        | ErrorCode::CursorStale
+        | ErrorCode::InvalidCursor
+        | ErrorCode::InvalidBudget
+        | ErrorCode::ReadBudgetExhausted
+        | ErrorCode::SequenceExhausted
+        | ErrorCode::CallerUnverified
+        | ErrorCode::PermitExpired
+        | ErrorCode::StaleHostObservation
+        | ErrorCode::TargetUnsafe
+        | ErrorCode::TargetAlreadyOwned
+        | ErrorCode::ContinuityKeyPending
+        | ErrorCode::ThreadNotOrphaned
+        | ErrorCode::StoreBusy
+        | ErrorCode::StoreCorrupt
+        | ErrorCode::StoreFull
+        | ErrorCode::IncompatibleSchema
+        | ErrorCode::HostUnavailable
+        | ErrorCode::UnknownOutcome
+        | ErrorCode::MissingHook
+        | ErrorCode::UnsupportedHarness
+        | ErrorCode::Cancelled
+        | ErrorCode::DeadlineExceeded
+        | ErrorCode::ServiceBusy
+        | ErrorCode::ServiceNotRegistered
+        | ErrorCode::StaleServiceGeneration
+        | ErrorCode::IncompatibleOwnership
+        | ErrorCode::RequiredInvitationNeedsManagedThread
+        | ErrorCode::TransportDenied
+        | ErrorCode::ManagedDaemonRefused => false,
+    }
+}
+
+fn is_operator_first_submission_rejection(code: &ErrorCode) -> bool {
+    match code {
+        ErrorCode::InvalidRequest
+        | ErrorCode::Unauthorized
+        | ErrorCode::SubagentReadOnly
+        | ErrorCode::Archived
+        | ErrorCode::Conflict
+        | ErrorCode::OperationPayloadMismatch
+        | ErrorCode::MembershipRequired
+        | ErrorCode::NotFound
+        | ErrorCode::StaleRequirementAcceptance
+        | ErrorCode::ThreadNotOrphaned => true,
+        ErrorCode::Unsupported
+        | ErrorCode::UnknownWireVersion
+        | ErrorCode::DaemonVersionMismatch
+        | ErrorCode::InstanceMismatch
+        | ErrorCode::DaemonBootChanged
+        | ErrorCode::CursorStale
+        | ErrorCode::InvalidCursor
+        | ErrorCode::InvalidBudget
+        | ErrorCode::ReadBudgetExhausted
+        | ErrorCode::SequenceExhausted
+        | ErrorCode::CallerUnverified
+        | ErrorCode::PermitExpired
+        | ErrorCode::StaleHostObservation
+        | ErrorCode::TargetUnresolved
+        | ErrorCode::TargetUnsafe
+        | ErrorCode::TargetAlreadyOwned
+        | ErrorCode::ContinuityKeyPending
+        | ErrorCode::StoreBusy
+        | ErrorCode::StoreCorrupt
+        | ErrorCode::StoreFull
+        | ErrorCode::IncompatibleSchema
+        | ErrorCode::HostUnavailable
+        | ErrorCode::UnknownOutcome
+        | ErrorCode::MissingHook
+        | ErrorCode::UnsupportedHarness
+        | ErrorCode::Cancelled
+        | ErrorCode::DeadlineExceeded
+        | ErrorCode::ServiceBusy
+        | ErrorCode::ServiceNotRegistered
+        | ErrorCode::StaleServiceGeneration
+        | ErrorCode::IncompatibleOwnership
+        | ErrorCode::RequiredInvitationNeedsManagedThread
+        | ErrorCode::TransportDenied
+        | ErrorCode::SessionClaimRequired
+        | ErrorCode::LivenessFingerprintRequired
+        | ErrorCode::ManagedDaemonRefused
+        | ErrorCode::SeatNameInUse
+        | ErrorCode::InheritedSeatName => false,
+    }
+}
+
+fn is_service_allocation_first_submission_rejection(code: &ErrorCode) -> bool {
+    match code {
+        ErrorCode::UnknownOutcome => false,
+        ErrorCode::Unsupported
+        | ErrorCode::InvalidRequest
+        | ErrorCode::UnknownWireVersion
+        | ErrorCode::DaemonVersionMismatch
+        | ErrorCode::InstanceMismatch
+        | ErrorCode::DaemonBootChanged
+        | ErrorCode::CursorStale
+        | ErrorCode::InvalidCursor
+        | ErrorCode::InvalidBudget
+        | ErrorCode::ReadBudgetExhausted
+        | ErrorCode::SequenceExhausted
+        | ErrorCode::Unauthorized
+        | ErrorCode::CallerUnverified
+        | ErrorCode::PermitExpired
+        | ErrorCode::StaleHostObservation
+        | ErrorCode::TargetUnresolved
+        | ErrorCode::TargetUnsafe
+        | ErrorCode::TargetAlreadyOwned
+        | ErrorCode::ContinuityKeyPending
+        | ErrorCode::ThreadNotOrphaned
+        | ErrorCode::Archived
+        | ErrorCode::NotFound
+        | ErrorCode::OperationPayloadMismatch
+        | ErrorCode::StoreBusy
+        | ErrorCode::StoreCorrupt
+        | ErrorCode::StoreFull
+        | ErrorCode::IncompatibleSchema
+        | ErrorCode::HostUnavailable
+        | ErrorCode::MissingHook
+        | ErrorCode::UnsupportedHarness
+        | ErrorCode::Cancelled
+        | ErrorCode::DeadlineExceeded
+        | ErrorCode::Conflict
+        | ErrorCode::ServiceBusy
+        | ErrorCode::ServiceNotRegistered
+        | ErrorCode::StaleServiceGeneration
+        | ErrorCode::IncompatibleOwnership
+        | ErrorCode::RequiredInvitationNeedsManagedThread
+        | ErrorCode::MembershipRequired
+        | ErrorCode::StaleRequirementAcceptance
+        | ErrorCode::TransportDenied
+        | ErrorCode::SessionClaimRequired
+        | ErrorCode::LivenessFingerprintRequired
+        | ErrorCode::SubagentReadOnly
+        | ErrorCode::ManagedDaemonRefused
+        | ErrorCode::SeatNameInUse
+        | ErrorCode::InheritedSeatName => true,
+    }
 }
 
 /// A continuity refusal that depends on durable state and identical retry
 /// would repeat (no match, several matches, owned target, an unusable
-/// target). Transient, store, host, uncertain and not-yet-reconciled codes
-/// (`ServiceBusy`, `StaleHostObservation`: a fresh observation or a finished
-/// reconciliation can succeed) keep the intent, which the next resume in the
-/// pane or `herdr-threads retry` replays under the same operation key.
+/// target, or a held/inherited seat name). Transient, store, host, uncertain
+/// and not-yet-reconciled codes (`ServiceBusy`, `StaleHostObservation`: a
+/// fresh observation or a finished reconciliation can succeed) keep the
+/// intent, which the next resume in the pane or `herdr-threads retry` replays
+/// under the same operation key. Exhaustive on purpose.
 pub(crate) fn is_continuity_refusal(code: &ErrorCode) -> bool {
-    is_deterministic_rejection(code)
-        || matches!(
-            code,
-            ErrorCode::NotFound
-                | ErrorCode::TargetAlreadyOwned
-                | ErrorCode::TargetUnresolved
-                | ErrorCode::TargetUnsafe
-                | ErrorCode::CallerUnverified
-                | ErrorCode::Unsupported
-                | ErrorCode::SequenceExhausted
-                | ErrorCode::LivenessFingerprintRequired
-                | ErrorCode::ContinuityKeyPending
-        )
+    match code {
+        ErrorCode::InvalidRequest
+        | ErrorCode::Unauthorized
+        | ErrorCode::SubagentReadOnly
+        | ErrorCode::Archived
+        | ErrorCode::Conflict
+        | ErrorCode::OperationPayloadMismatch
+        | ErrorCode::MembershipRequired
+        | ErrorCode::NotFound
+        | ErrorCode::StaleRequirementAcceptance
+        | ErrorCode::TargetAlreadyOwned
+        | ErrorCode::TargetUnresolved
+        | ErrorCode::TargetUnsafe
+        | ErrorCode::CallerUnverified
+        | ErrorCode::Unsupported
+        | ErrorCode::SequenceExhausted
+        | ErrorCode::LivenessFingerprintRequired
+        | ErrorCode::ContinuityKeyPending
+        | ErrorCode::SeatNameInUse
+        | ErrorCode::InheritedSeatName => true,
+        ErrorCode::UnknownWireVersion
+        | ErrorCode::DaemonVersionMismatch
+        | ErrorCode::InstanceMismatch
+        | ErrorCode::DaemonBootChanged
+        | ErrorCode::CursorStale
+        | ErrorCode::InvalidCursor
+        | ErrorCode::InvalidBudget
+        | ErrorCode::ReadBudgetExhausted
+        | ErrorCode::PermitExpired
+        | ErrorCode::StaleHostObservation
+        | ErrorCode::ThreadNotOrphaned
+        | ErrorCode::StoreBusy
+        | ErrorCode::StoreCorrupt
+        | ErrorCode::StoreFull
+        | ErrorCode::IncompatibleSchema
+        | ErrorCode::HostUnavailable
+        | ErrorCode::UnknownOutcome
+        | ErrorCode::MissingHook
+        | ErrorCode::UnsupportedHarness
+        | ErrorCode::Cancelled
+        | ErrorCode::DeadlineExceeded
+        | ErrorCode::ServiceBusy
+        | ErrorCode::ServiceNotRegistered
+        | ErrorCode::StaleServiceGeneration
+        | ErrorCode::IncompatibleOwnership
+        | ErrorCode::RequiredInvitationNeedsManagedThread
+        | ErrorCode::TransportDenied
+        | ErrorCode::SessionClaimRequired
+        | ErrorCode::ManagedDaemonRefused => false,
+    }
 }
 
 enum Submitted {

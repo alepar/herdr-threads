@@ -328,44 +328,138 @@ fn archival_legacy_unknown_or_distinct_full_namespaces_veto() {
     assert!(complete_scan(&mut source).coverage.is_some());
 }
 #[test]
-fn archival_legacy_valid_noncompound_is_a_transient_coverage_veto() {
-    use herdr_threads::cli::journal::{IntentScope, Journal, SemanticMutation};
+fn archival_legacy_valid_noncompound_does_not_veto_coverage() {
+    use herdr_threads::cli::{
+        direct_send::{Plan, Request},
+        journal::{IntentScope, Journal, SemanticMutation},
+    };
     let (_dir, paths, mut source) = source();
     let journal = Journal::open(paths.node_dir.join("intents")).unwrap();
     let id = super::handoff_fences::identity();
-    let reference = journal
+    let scope = IntentScope::Cooperative {
+        host: herdr_threads::test_support::test_host_locator(),
+        instance: "34750f98bd59fcfc946da45aaabe933b".into(),
+        seat: id.claim.seat.clone(),
+    };
+    // Include a JSON-escaped body whose serialized `.intent` record exceeds RECORD_CAP (64 KiB)
+    // while staying within MAX_BODY_BYTES (64 KiB UTF-8).
+    let escaped_body = "\"".repeat(65_536);
+    let send_ref = journal
         .record(
-            IntentScope::Cooperative {
-                host: herdr_threads::test_support::test_host_locator(),
-                instance: "34750f98bd59fcfc946da45aaabe933b".into(),
-                seat: id.claim.seat.clone(),
-            },
+            scope.clone(),
             SemanticMutation::freeze(
                 SemanticMutation::SendMessage {
                     delivery_mode: herdr_threads::protocol::commands::DeliveryMode::Ordinary,
                     priority: None,
                     user_intent: None,
                     thread: herdr_threads::protocol::ids::ThreadId::new("t"),
-                    body: "work".into(),
+                    body: escaped_body,
                     direct_recipient: None,
                     invited_recipients: vec![],
                     deadline_millis: None,
                     relays_user: false,
                 },
+                id.claim.clone(),
+            )
+            .unwrap(),
+            0,
+        )
+        .unwrap();
+    let send_path = paths.node_dir.join("intents").join(format!(
+        "{:020}-{}.intent",
+        send_ref.ordinal,
+        send_ref.operation.as_str()
+    ));
+    assert!(
+        std::fs::metadata(&send_path).unwrap().len() as usize
+            > herdr_threads::archival_legacy::RECORD_CAP
+    );
+
+    let direct_ref = journal
+        .record(
+            scope,
+            SemanticMutation::freeze(
+                SemanticMutation::DirectSend(Box::new(Plan {
+                    creation_policy: Some(
+                        herdr_threads::protocol::commands::EnsureCreationPolicy {
+                            confirmation:
+                                herdr_threads::protocol::commands::InvitationConfirmation::Lazy,
+                            deadline_millis: None,
+                        },
+                    ),
+                    namespace: herdr_threads::protocol::handoff::HandoffNamespace {
+                        instance: "34750f98bd59fcfc946da45aaabe933b".into(),
+                        state_dir: paths.state_dir.clone(),
+                        host_endpoint: std::path::PathBuf::from(
+                            herdr_threads::test_support::test_host_locator().as_str(),
+                        ),
+                    },
+                    request: Request {
+                        target: herdr_threads::protocol::ids::SeatId::new("peer"),
+                        body: "direct work".into(),
+                        delivery_mode: herdr_threads::protocol::commands::DeliveryMode::Ordinary,
+                        priority: None,
+                        user_intent: None,
+                        require_ack: vec![],
+                        deadline_millis: None,
+                        relays_user: false,
+                    },
+                    ensure_key: herdr_threads::protocol::ids::OperationId::new(
+                        uuid::Uuid::new_v4().to_string(),
+                    ),
+                    send_key: herdr_threads::protocol::ids::OperationId::new(
+                        uuid::Uuid::new_v4().to_string(),
+                    ),
+                })),
                 id.claim,
             )
             .unwrap(),
             0,
         )
         .unwrap();
+    let direct_path = paths.node_dir.join("intents").join(format!(
+        "{:020}-{}.intent",
+        direct_ref.ordinal,
+        direct_ref.operation.as_str()
+    ));
+    let original_direct = std::fs::read(&direct_path).unwrap();
+
     let scan = complete_scan(&mut source);
-    assert!(scan.coverage.is_none());
+    assert!(
+        scan.coverage.is_some(),
+        "verified noncompound SendMessage and DirectSend intents must not veto archival coverage"
+    );
     assert!(scan.hints.is_empty());
     assert!(
-        journal.load(&reference).is_ok(),
-        "importer must not remove intent"
+        journal.load(&send_ref).is_ok() && journal.load(&direct_ref).is_ok(),
+        "importer must not modify or remove intents"
     );
-    journal.complete(&reference).unwrap();
+    assert_eq!(std::fs::read(&direct_path).unwrap(), original_direct);
+
+    // Tampering with the DirectSend body (digest mismatch) MUST still veto coverage.
+    let tampered = String::from_utf8(original_direct.clone())
+        .unwrap()
+        .replace("\"direct work\"", "\"tampered\"");
+    std::fs::write(&direct_path, tampered).unwrap();
+    assert!(
+        complete_scan(&mut source).coverage.is_none(),
+        "tampered DirectSend intent must still veto coverage"
+    );
+
+    // Restoring exact bytes and scanning against a foreign instance MUST also veto coverage.
+    std::fs::write(&direct_path, &original_direct).unwrap();
+    let mut foreign = herdr_threads::archival_legacy::Source::new(
+        &paths,
+        "11111111111111111111111111111111".into(),
+        context(&paths),
+    );
+    assert!(
+        complete_scan(&mut foreign).coverage.is_none(),
+        "foreign-instance noncompound intent must still veto coverage"
+    );
+
+    journal.complete(&send_ref).unwrap();
+    journal.complete(&direct_ref).unwrap();
     assert!(complete_scan(&mut source).coverage.is_some());
 }
 #[test]
@@ -1956,7 +2050,7 @@ fn archival_legacy_modern_header_rejects_nonjournal_reference() {
 }
 
 #[test]
-fn archival_legacy_main539_join_intent_vetoes_without_authorizing_or_rewriting() {
+fn archival_legacy_main539_join_intent_allows_coverage_without_authorizing_or_rewriting() {
     use herdr_threads::cli::journal::{IntentScope, Journal, SemanticMutation};
     let (_dir, paths, mut source) = source();
     let journal = Journal::open(paths.node_dir.join("intents")).unwrap();
@@ -1985,7 +2079,7 @@ fn archival_legacy_main539_join_intent_vetoes_without_authorizing_or_rewriting()
     ));
     let before = std::fs::read(&path).unwrap();
     let scan = complete_scan(&mut source);
-    assert!(scan.coverage.is_none());
+    assert!(scan.coverage.is_some());
     assert!(scan.hints.is_empty());
     assert_eq!(std::fs::read(&path).unwrap(), before);
     journal.complete(&reference).unwrap();

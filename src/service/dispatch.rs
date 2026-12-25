@@ -2549,6 +2549,20 @@ impl LocalService for DomainService {
                 }
                 Ok(CommandResult::WakeQuarantineCleared(reply))
             }
+            Command::OperatorOperationStatus(query) => {
+                let _actor = self
+                    .operator_owner_uid
+                    .and_then(|uid| OperatorActor::from_peer(peer, uid))
+                    .ok_or_else(|| {
+                        error(
+                            ErrorCode::Unauthorized,
+                            "operator peer does not match elected owner",
+                        )
+                    })?;
+                self.store
+                    .operator_operation_status(&query, budget)
+                    .map(CommandResult::OperatorOperationStatus)
+            }
             Command::LocateCaller(request) => Ok(self.locate_caller(&request, peer, budget)),
             Command::DeliveryPullV2(pull) => self.presentation_pull(&pull, peer, budget),
             Command::DeliveryPresentationConfirmV2(confirm) => {

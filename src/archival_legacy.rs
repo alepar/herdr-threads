@@ -6,7 +6,7 @@ use crate::{
         handoff_delivery::MAX_DELIVERY_TERMINAL_BYTES,
         journal::{
             IntentHeader, IntentRef, IntentScope, Journal, MAX_BOOTSTRAP_ORIGIN_BYTES,
-            MAX_DELIVERY_ORIGIN_BYTES, SemanticMutation,
+            MAX_DELIVERY_ORIGIN_BYTES, SemanticMutation, scope_matches,
         },
         topology_handoff,
     },
@@ -913,9 +913,9 @@ impl Source {
                 self.veto = true;
                 continue;
             }
-            // Reading the complete capped record is bounded; even a perfectly valid
-            // noncompound is a coverage veto. Never trust its discriminator alone.
-            let parsed = (|| -> Result<Hint, EntryError> {
+            // Read and validate the complete capped record before classifying it;
+            // never trust a header discriminator alone.
+            let parsed = (|| -> Result<Option<Hint>, EntryError> {
                 if text.starts_with("bootstrap-") {
                     let reference = bootstrap_parent_reference(text)?;
                     let data = bundle_read(
@@ -939,7 +939,8 @@ impl Source {
                         &self.context,
                         &self.database_path,
                         self.deciding_veto.clone(),
-                    );
+                    )
+                    .map(Some);
                 }
                 let terminal_reference = terminal_reference(text)?;
                 let (data, terminal) = if let Some(reference) = &terminal_reference {
@@ -976,22 +977,18 @@ impl Source {
                         &self.context,
                         &self.database_path,
                         self.deciding_veto.clone(),
-                    );
+                    )
+                    .map(Some);
                 }
                 let record_cap = match header.kind {
-                    IntentKind::Handoff | IntentKind::HandoffDelivery => MAX_DELIVERY_ORIGIN_BYTES,
+                    IntentKind::Handoff
+                    | IntentKind::HandoffDelivery
+                    | IntentKind::SendMessage
+                    | IntentKind::DirectSend => MAX_DELIVERY_ORIGIN_BYTES,
                     _ => RECORD_CAP,
                 };
                 if data.len() > record_cap || split > HEADER_CAP {
                     return Err(EntryError::veto("legacy record or header cap"));
-                }
-                if !matches!(
-                    header.kind,
-                    IntentKind::Handoff
-                        | IntentKind::HandoffBootstrap
-                        | IntentKind::HandoffDelivery
-                ) {
-                    return Err(EntryError::veto("published noncompound coverage veto"));
                 }
                 if terminal_reference
                     .as_ref()
@@ -1018,6 +1015,8 @@ impl Source {
                     || semantic.thread() != header.thread.as_ref()
                     || format!("{:x}", Sha256::digest(serde_json::to_vec(&semantic)?))
                         != header.semantic_digest
+                    || !scope_matches(&header.scope, &semantic)
+                    || header.scope.instance() != self.instance
                 {
                     return Err(EntryError::veto("legacy digest or shape mismatch"));
                 }
@@ -1028,6 +1027,9 @@ impl Source {
                             != serde_json::to_value(&semantic)?)
                 {
                     return Err(EntryError::veto("unexpected legacy compound fields"));
+                }
+                if terminal_reference.is_none() && !semantic.is_compound() {
+                    return Ok(None);
                 }
                 let SemanticMutation::Frozen { claim, mutation } = semantic else {
                     return Err(EntryError::veto("legacy compound is not frozen"));
@@ -1094,7 +1096,7 @@ impl Source {
                             .as_deref()
                             .map(serde_json::from_slice::<LegacyProgress>)
                             .transpose()?;
-                        Ok(Hint::Handoff {
+                        Ok(Some(Hint::Handoff {
                             identity: Box::new(HandoffIdentity {
                                 compound: header.reference.operation,
                                 digest: header.semantic_digest,
@@ -1108,7 +1110,7 @@ impl Source {
                             progress_thread: progress.and_then(|p| p.thread),
                             source: Some(source),
                             retained_completion: None,
-                        })
+                        }))
                     }
                     SemanticMutation::HandoffDelivery(plan) => {
                         let terminal = if let Some(terminal) = terminal {
@@ -1132,7 +1134,7 @@ impl Source {
                                 .map(strict::<DeliveryProgress>)
                                 .transpose()?
                         };
-                        Ok(Hint::Handoff {
+                        Ok(Some(Hint::Handoff {
                             identity: Box::new(HandoffIdentity {
                                 compound: plan.payload.keys.compound,
                                 digest: header.semantic_digest,
@@ -1146,16 +1148,17 @@ impl Source {
                             progress_thread: progress.and_then(|p| p.staged.thread),
                             source: Some(source),
                             retained_completion: terminal.map(|t| t.completed),
-                        })
+                        }))
                     }
                     _ => Err(EntryError::veto("legacy compound shape")),
                 }
             })();
             match parsed {
-                Ok(hint) => {
+                Ok(Some(hint)) => {
                     self.has_hints = true;
                     result.hints.push(hint);
                 }
+                Ok(None) => {}
                 Err(EntryError::Cancelled) => return Err(LegacyScanError::Cancelled),
                 Err(EntryError::Veto) => self.veto = true,
             }

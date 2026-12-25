@@ -1463,6 +1463,15 @@ pub trait StorePort: ModStoreReads + Send + Sync {
         seat: Option<&SeatId>,
         budget: &CallBudget,
     ) -> Result<crate::protocol::results::WakeIntentsListReply, ApiError>;
+    fn operator_operation_status(
+        &self,
+        _query: &crate::protocol::commands::OperatorOperationStatusQuery,
+        _budget: &CallBudget,
+    ) -> Result<crate::protocol::results::OperatorOperationStatusReply, ApiError> {
+        Err(ApiError::unsupported(
+            "operator operation status unavailable",
+        ))
+    }
     fn clear_wake_quarantine(
         &self,
         seat: Option<&SeatId>,

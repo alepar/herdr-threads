@@ -6,7 +6,7 @@ Eligible channels require a full uninterrupted hour of quiet activity and repeat
 
 Legacy handoffs in this instance's pending-operation journal conservatively protect their channel, or the instance while an unresolved new-thread handoff has no canonical attachment. Completed canonical handoff identities are retained so exact cleanup-only retries cannot revive protection or launch again.
 
-Every other published pending intent, even a valid Send or ACK, currently blocks legacy coverage and therefore automatic archival. Use the normal pending-ops and retry/recovery flow; the archival importer never changes or deletes journal files. Once the record is recovered or absent, a complete fresh scan can establish coverage. Malformed, inaccessible, oversized and partially scanned journals also keep channels open.
+Verified noncompound pending intents of this instance (such as `send`, `direct_send`, `join` or `ack`, after full filename, header, semantic, digest and scope validation) are skipped without blocking coverage and without modifying or deleting journal files. Malformed, tampered, foreign-instance, inaccessible, oversized and partially scanned journals still veto coverage and keep channels open.
 
 Coverage follows the journal's immutable publication contract: intents and progress publish by atomic rename, and completion removes the intent. Each read checks file metadata stability; source generations follow directory publication, removal and replacement. Arbitrary external in-place file changes after inspection are outside that publication contract. Files confer no action authority, binding evidence or receipt provenance.
 

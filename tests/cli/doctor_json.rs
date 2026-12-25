@@ -2089,3 +2089,77 @@ fn doctor_report_carries_the_programmatic_wake_fields_end_to_end() {
         "{text}"
     );
 }
+
+#[test]
+fn doctor_report_surfaces_pending_ops_and_active_archival_bootstrap_veto() {
+    let case = PathCase::new("pending-ops-veto");
+    let state = case.dir.join("state");
+    std::fs::create_dir_all(&state).unwrap();
+    let endpoint = case.dir.join("herdr.sock");
+    let node = crate::daemon::paths::node_dir(&state);
+    std::fs::create_dir_all(&node).unwrap();
+
+    // Clean node: no `pending_ops` field, no `intents/` created, no advisory text.
+    let (clean_report, _) = report(Some(state.clone()), Some(endpoint.clone()));
+    assert!(clean_report.get("pending_ops").is_none(), "{clean_report}");
+    assert!(!node.join("intents").exists());
+    let clean_text = render_text(&clean_report);
+    assert!(!clean_text.contains("pending_ops:"), "{clean_text}");
+    assert!(!clean_text.contains("archival_veto:"), "{clean_text}");
+
+    // Populate one pending `.intent` and an active archival `bootstrap_veto = 1` row.
+    let journal = crate::cli::journal::Journal::open(node.join("intents")).unwrap();
+    journal
+        .record(
+            crate::cli::journal::IntentScope::ServiceAllocation {
+                instance: "34750f98bd59fcfc946da45aaabe933b".into(),
+                target: crate::protocol::ids::HostTargetId::new("w1:p1"),
+            },
+            crate::cli::journal::SemanticMutation::ResolveSeat {
+                target: crate::protocol::ids::HostTargetId::new("w1:p1"),
+                host: crate::test_support::test_host_locator(),
+                continuity_key: None,
+            },
+            0,
+        )
+        .unwrap();
+    let context = crate::store::connection::StoreContext::new(
+        node.join(crate::daemon::paths::DATABASE_FILE),
+        Arc::new(crate::app::SystemClock::new()),
+    )
+    .with_test_host();
+    let db = context.open_writer().unwrap();
+    db.execute(
+        "INSERT INTO archival_instances(instance_id,runtime_boot,policy_ms,last_mono,last_utc,bootstrap_veto) VALUES((SELECT id FROM local_node),'boot-1',3600000,100,100,1)",
+        [],
+    )
+    .unwrap();
+    drop(db);
+
+    let (vetoed, _) = report(Some(state), Some(endpoint));
+    assert_eq!(vetoed["pending_ops"]["count"], 1, "{vetoed}");
+    assert_eq!(
+        vetoed["pending_ops"]["archival_bootstrap_veto"], true,
+        "{vetoed}"
+    );
+    let summary = render_text(&vetoed);
+    assert!(
+        summary.contains(
+            "pending_ops: 1 pending local intent(s); inspect `herdr-threads pending-ops`"
+        ),
+        "{summary}"
+    );
+    assert!(
+        summary.contains("archival_veto: bootstrap_veto active"),
+        "{summary}"
+    );
+    let debug = render_debug_text(&vetoed);
+    assert!(
+        debug.contains("pending_ops: 1 pending local intent(s)"),
+        "{debug}"
+    );
+    assert!(
+        debug.contains("archival_veto: bootstrap_veto active"),
+        "{debug}"
+    );
+}

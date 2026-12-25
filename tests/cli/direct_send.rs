@@ -46,40 +46,59 @@ impl LocalClient for Client {
         self.call(command, budget)
     }
     fn call(&self, command: Command, budget: &CallBudget) -> Result<CommandResult, ApiError> {
+        match self.call_definitive(command, budget)? {
+            Ok(result) => Ok(result),
+            Err(rejection) => Err(rejection),
+        }
+    }
+    fn call_definitive(
+        &self,
+        command: Command,
+        budget: &CallBudget,
+    ) -> Result<Result<CommandResult, ApiError>, ApiError> {
         self.calls.lock().unwrap().push(command.clone());
         if *self.lose.lock().unwrap() == Some("unavailable") {
             return Err(ApiError::host_unavailable("injected unavailable daemon"));
         }
         if matches!(command, Command::Capabilities) {
-            return Ok(CommandResult::Capabilities(CapabilityList {
+            return Ok(Ok(CommandResult::Capabilities(CapabilityList {
                 capabilities: herdr_threads::protocol::capabilities::ADVERTISED
                     .iter()
                     .map(|name| (*name).into())
                     .collect(),
-            }));
+            })));
         }
         let phase = match &command {
             Command::EnsureDirectThread(_) => "ensure",
             Command::SendMessage(_) => "send",
             _ => "read",
         };
+        if phase == "ensure" && *self.lose.lock().unwrap() == Some("before_ensure") {
+            *self.lose.lock().unwrap() = None;
+            return Err(ApiError::host_unavailable(
+                "injected transport error before ensure",
+            ));
+        }
         if phase == "send" && *self.lose.lock().unwrap() == Some("before_send") {
             *self.lose.lock().unwrap() = None;
             return Err(ApiError::unknown_outcome(
                 "injected crash after progress sync",
             ));
         }
-        let result = self.service.handle(
+        let result = match self.service.handle(
             command,
             herdr_threads::test_support::peer_identity(501),
             budget,
-        )?;
+        ) {
+            Ok(result) => result,
+            Err(rejection) => return Ok(Err(rejection)),
+        };
         let mut lose = self.lose.lock().unwrap();
         if *lose == Some(phase) {
             *lose = None;
             return Err(ApiError::unknown_outcome("injected lost committed reply"));
         }
-        Ok(result)
+        Ok(Ok(result))
     }
 }
 impl Fixture {
@@ -113,6 +132,7 @@ impl Fixture {
             SqliteStore::new(context, instance.to_string(), StoreSettings::default()).unwrap(),
         );
         let service = DomainService::new(instance.to_string(), store, clock)
+            .with_operator_owner(501)
             .with_cooperative_owner(501, Arc::new(FairWriter::new(32)));
         let directory = root.join("contexts");
         std::fs::create_dir(&directory).unwrap();
@@ -1642,4 +1662,892 @@ fn json_output_uses_the_versioned_send_envelope_with_the_thread() {
         serde_json::from_value::<CommandResult>(direct["result"].clone()).unwrap(),
         CommandResult::MessageSent(herdr_threads::protocol::ids::MessageId::new(message))
     );
+}
+
+#[test]
+fn gh6_seat_name_in_use_on_direct_send_discards_first_submission_intent() {
+    use herdr_threads::{
+        ports::{ProcessInfo, ProcessRecord},
+        protocol::results::ErrorCode,
+    };
+
+    struct LiveHolderProcesses;
+    impl ProcessInfo for LiveHolderProcesses {
+        fn process(&self, pid: u32) -> Option<ProcessRecord> {
+            match pid {
+                1000 => Some(ProcessRecord {
+                    pid,
+                    parent: None,
+                    start: 10,
+                    argv: Vec::new(),
+                }),
+                999_999 => Some(ProcessRecord {
+                    pid,
+                    parent: None,
+                    start: 777,
+                    argv: Vec::new(),
+                }),
+                _ => None,
+            }
+        }
+    }
+
+    let root = herdr_threads::test_support::scratch::temp_path(format!(
+        "ht-direct-gh6-{}",
+        uuid::Uuid::new_v4()
+    ));
+    std::fs::create_dir(&root).unwrap();
+    let root = root.canonicalize().unwrap();
+    let clock: Arc<dyn Clock> = Arc::new(SlowMonotonicClock::new());
+    let instance = herdr_threads::node::NodeUuid::from_u128(1);
+    let directory = root.join("contexts");
+    std::fs::create_dir(&directory).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&directory, std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    let occupant = OccupantContext {
+        format_version: 1,
+        instance,
+        seat: "seat-a".into(),
+        target: "seat-a".into(),
+        harness: Harness::Codex,
+        binding_generation: 1,
+        execution: uuid::Uuid::parse_str("00000000-0000-4000-8000-000000000002").unwrap(),
+        session: SessionReference::Native("session".into()),
+        role: Role::TopLevel,
+    };
+    let contexts = ContextJournal::open(&directory, instance, "seat-a", Duration::from_secs(1))
+        .map(|journal| journal.with_host(isolated_host()))
+        .unwrap()
+        .with_agent_caller(
+            occupant,
+            herdr_threads::protocol::authority::LivenessFingerprint {
+                pid: 1000,
+                start: 10,
+            },
+        )
+        .unwrap();
+
+    let context = StoreContext::new(root.join("store.db"), clock.clone())
+        .with_test_host()
+        .with_node_seed(herdr_threads::test_support::node_seed_for(instance))
+        .with_processes(Arc::new(LiveHolderProcesses));
+    context
+        .hosts()
+        .publish_for_test(isolated_host(), herdr_threads::test_support::test_host_id());
+    let db = context.open_writer().unwrap();
+    db.execute("UPDATE herdr_hosts SET host_boot='b',host_epoch=1", [])
+        .unwrap();
+    for seat in ["seat-a", "seat-b"] {
+        db.execute(
+            "INSERT INTO seats(id,instance_id,state,role,target_id,generation,target_generation,created_at,home_node,is_local,host_id,name) VALUES(?1,?2,'resolved','native',?1,1,1,0,(SELECT id FROM local_node),1,(SELECT min(host_id) FROM herdr_hosts),CASE WHEN ?1='seat-a' THEN 'worker' ELSE NULL END)",
+            rusqlite::params![seat, instance.to_string()],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO observed_targets(host_id,target_id,host_boot,epoch,generation,observed_at,provenance,terminal_id,incarnation,incarnation_source_kind,connection_epoch) VALUES ((SELECT min(host_id) FROM herdr_hosts WHERE node_id=?1),?2,'b',1,1,0,'fresh','term-'||?2,'inc','coherent_enumeration',1)",
+            rusqlite::params![instance.to_string(), seat],
+        )
+        .unwrap();
+    }
+    // Another unrelated live top-level session currently holds named seat `worker` (`seat-a`).
+    db.execute(
+        "INSERT INTO occupant_bindings(seat_id,generation,target_id,host_boot,host_epoch,target_generation,harness,native_session,execution_id,observation_provenance,observed_at,registered_at,liveness,liveness_pid,liveness_start,terminal_id,incarnation) VALUES('seat-a',1,'seat-a','b',1,1,'codex','other-holder','00000000-0000-4000-8000-000000000099','cooperative_top_level',0,0,'connected',999999,777,'term-seat-a','inc')",
+        [],
+    )
+    .unwrap();
+    db.execute(
+        "INSERT INTO occupant_bindings(seat_id,generation,target_id,host_boot,host_epoch,target_generation,harness,native_session,execution_id,observation_provenance,observed_at,terminal_id,incarnation) VALUES('seat-b',1,'seat-b','b',1,1,'codex','session-b','00000000-0000-4000-8000-000000000003','cooperative_top_level',0,'term-seat-b','inc')",
+        [],
+    )
+    .unwrap();
+    let store = Arc::new(
+        SqliteStore::new(context, instance.to_string(), StoreSettings::default()).unwrap(),
+    );
+    let service = DomainService::new(instance.to_string(), store, clock)
+        .with_operator_owner(501)
+        .with_cooperative_owner(501, Arc::new(FairWriter::new(32)));
+    let journal = Journal::open(root.join("intents")).unwrap();
+    let f = Fixture {
+        root,
+        journal,
+        contexts,
+        db,
+        client: Client {
+            service,
+            lose: Mutex::new(None),
+            calls: Mutex::new(vec![]),
+        },
+    };
+
+    let error = f
+        .run(
+            &["send", "--seat", "seat-b", "--body", "gh-6 refused send"],
+            &mut vec![],
+        )
+        .unwrap_err();
+    let RunError::Api(api) = error else {
+        panic!("expected typed ApiError, got {error:?}");
+    };
+    assert_eq!(api.code, ErrorCode::SeatNameInUse);
+    assert!(
+        !api.detail.contains("recover with"),
+        "definitively refused first-submission direct send must not print retry guidance: {}",
+        api.detail
+    );
+    assert_eq!(api.restart_argv, None);
+    assert!(
+        f.journal
+            .page(&Default::default())
+            .unwrap()
+            .items
+            .is_empty(),
+        "definitively refused first-submission direct send must not leak a pending .intent"
+    );
+    assert_eq!(f.count("direct_threads"), 0);
+    assert_eq!(f.count("messages"), 0);
+    assert_eq!(f.count("operations"), 0);
+}
+
+#[test]
+fn gh6_valid_direct_send_intent_does_not_veto_archival_coverage() {
+    let f = Fixture::new(false);
+    *f.client.lose.lock().unwrap() = Some("before_ensure");
+    assert!(
+        f.run(
+            &["send", "--seat", "seat-b", "--body", "uncertain transport"],
+            &mut vec![],
+        )
+        .is_err()
+    );
+    assert_eq!(f.journal.page(&Default::default()).unwrap().items.len(), 1);
+
+    let node_dir = f.root.join("node");
+    std::fs::create_dir_all(&node_dir).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&f.root, std::fs::Permissions::from_mode(0o700)).unwrap();
+        std::fs::set_permissions(&node_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    std::fs::write(
+        node_dir.join("node.uuid"),
+        format!("{}\n", herdr_threads::node::NodeUuid::from_u128(1)),
+    )
+    .unwrap();
+    std::fs::rename(f.root.join("intents"), node_dir.join("intents")).unwrap();
+    let paths = herdr_threads::daemon::paths::NodePaths::resolve_read_only(&f.root).unwrap();
+    let mut source = herdr_threads::archival_legacy::Source::new(
+        &paths,
+        herdr_threads::node::NodeUuid::from_u128(1).to_string(),
+        herdr_threads::protocol::output::ContinuationContext {
+            state_dir: Some(f.root.to_string_lossy().into_owned()),
+            host: Some("/isolated-host.sock".into()),
+        },
+    );
+    let scan = source.scan(|| false).unwrap();
+    assert!(!scan.pending);
+    assert!(scan.hints.is_empty());
+    assert!(
+        scan.coverage.is_some(),
+        "verified noncompound DirectSend intent must not veto node-wide archival coverage"
+    );
+}
+
+#[test]
+fn gh6_direct_send_phase1_discards_only_cooperative_precommit_rejections() {
+    use herdr_threads::protocol::results::ErrorCode;
+
+    struct ScriptedEnsure<'a> {
+        base: &'a Client,
+        ensure_reply: Result<Result<CommandResult, ApiError>, ApiError>,
+    }
+    impl LocalClient for ScriptedEnsure<'_> {
+        fn call(&self, command: Command, budget: &CallBudget) -> Result<CommandResult, ApiError> {
+            match self.call_definitive(command, budget)? {
+                Ok(result) => Ok(result),
+                Err(error) => Err(error),
+            }
+        }
+        fn call_with_output(
+            &self,
+            command: Command,
+            _: &herdr_threads::protocol::output::OutputSpec,
+            budget: &CallBudget,
+        ) -> Result<CommandResult, ApiError> {
+            self.call(command, budget)
+        }
+        fn call_definitive(
+            &self,
+            command: Command,
+            budget: &CallBudget,
+        ) -> Result<Result<CommandResult, ApiError>, ApiError> {
+            if matches!(command, Command::EnsureDirectThread(_)) {
+                return self.ensure_reply.clone();
+            }
+            self.base.call_definitive(command, budget)
+        }
+    }
+
+    for (reply, expect_kept) in [
+        (
+            Ok(Err(ApiError::new(ErrorCode::SeatNameInUse, "m7"))),
+            false,
+        ),
+        (
+            Ok(Err(ApiError::new(
+                ErrorCode::SessionClaimRequired,
+                "no session",
+            ))),
+            false,
+        ),
+        (
+            Ok(Err(ApiError::new(
+                ErrorCode::LivenessFingerprintRequired,
+                "no fp",
+            ))),
+            false,
+        ),
+        (
+            Ok(Err(ApiError::new(ErrorCode::InheritedSeatName, "m6"))),
+            false,
+        ),
+        (
+            Ok(Err(ApiError::new(
+                ErrorCode::TargetUnresolved,
+                "unresolved",
+            ))),
+            false,
+        ),
+        (
+            Ok(Err(ApiError::new(ErrorCode::CallerUnverified, "doubt"))),
+            true,
+        ),
+        (Ok(Err(ApiError::new(ErrorCode::StoreBusy, "busy"))), true),
+        (
+            Err(ApiError::new(ErrorCode::SeatNameInUse, "transport")),
+            true,
+        ),
+    ] {
+        let f = Fixture::new(false);
+        let client = ScriptedEnsure {
+            base: &f.client,
+            ensure_reply: reply.clone(),
+        };
+        let state = f.root.to_str().unwrap();
+        let parsed = parse_argv_exact_seats(vec![
+            "ht",
+            "--state-dir",
+            state,
+            "--host-endpoint",
+            "/isolated-host.sock",
+            "send",
+            "--seat",
+            "seat-b",
+            "--body",
+            "probe",
+        ])
+        .unwrap();
+        let err = run_cooperative(
+            parsed,
+            &herdr_threads::cli::CooperativeContext::top_level(&f.journal, &f.contexts),
+            &client,
+            &SlowMonotonicClock::new(),
+            &mut vec![],
+        )
+        .unwrap_err();
+        let RunError::Api(api) = err else {
+            panic!("expected ApiError, got {err:?}");
+        };
+        let items = f.journal.page(&Default::default()).unwrap().items;
+        assert_eq!(items.len(), usize::from(expect_kept), "{reply:?}");
+        assert_eq!(
+            api.detail.contains("recover with"),
+            expect_kept,
+            "{reply:?}: {}",
+            api.detail
+        );
+        assert_eq!(api.restart_argv.is_some(), expect_kept, "{reply:?}");
+    }
+}
+
+#[test]
+fn gh6_pending_ops_discard_handles_uncommitted_staged_committed_compound_and_all_scopes() {
+    use herdr_threads::{
+        cli::{
+            commands::parse_argv,
+            journal::{IntentScope, SemanticMutation},
+            pending_ops::discard_with_client,
+        },
+        daemon::paths::NodePaths,
+        protocol::ids::{HostTargetId, OperationId, SeatId, ThreadId},
+    };
+
+    let prepare_node = |f: &Fixture| -> NodePaths {
+        let node_dir = f.root.join("node");
+        std::fs::create_dir_all(&node_dir).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&f.root, std::fs::Permissions::from_mode(0o700)).unwrap();
+            std::fs::set_permissions(&node_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        std::fs::write(
+            node_dir.join("node.uuid"),
+            format!("{}\n", herdr_threads::node::NodeUuid::from_u128(1)),
+        )
+        .unwrap();
+        if f.root.join("intents").exists() && !node_dir.join("intents").exists() {
+            std::fs::rename(f.root.join("intents"), node_dir.join("intents")).unwrap();
+        }
+        if f.root.join("contexts").exists() && !node_dir.join("contexts").exists() {
+            std::fs::rename(f.root.join("contexts"), node_dir.join("contexts")).unwrap();
+        }
+        NodePaths::resolve_read_only(&f.root).unwrap()
+    };
+
+    // 1. Agent invocation without `human` is refused at parse; agent-session env marker is refused at runtime.
+    assert!(parse_argv(["herdr-threads", "pending-ops", "discard", "local:1"]).is_err());
+
+    // 2. Uncommitted DirectSend (transport lost before Ensure, target retired) -> dry-run + `--yes` discard.
+    {
+        let f = Fixture::new(false);
+        *f.client.lose.lock().unwrap() = Some("before_ensure");
+        assert!(
+            f.run(
+                &["send", "--seat", "seat-b", "--body", "uncommitted"],
+                &mut vec![]
+            )
+            .is_err()
+        );
+        f.db.execute(
+            "UPDATE seats SET state='retired', retired_at=1, retired_seq=1, generation=2 WHERE id='seat-b'",
+            [],
+        )
+        .unwrap();
+        let paths = prepare_node(&f);
+        let node_journal = Journal::open(paths.node_dir.join("intents")).unwrap();
+        let instance = herdr_threads::node::NodeUuid::from_u128(1);
+        let state = f.root.to_str().unwrap();
+
+        let dry_parsed = parse_argv([
+            "herdr-threads",
+            "human",
+            "--state-dir",
+            state,
+            "pending-ops",
+            "discard",
+            "local:1",
+        ])
+        .unwrap();
+        // Refused when an agent session marker is present in env.
+        let marker = herdr_threads::harness::registry::builtins().agent_session_markers()[0];
+        assert!(
+            discard_with_client(
+                &dry_parsed,
+                &["local:1".into()],
+                false,
+                &paths,
+                instance,
+                &f.client,
+                &SlowMonotonicClock::new(),
+                [(marker, "1")],
+                &mut vec![],
+            )
+            .is_err()
+        );
+
+        // Fails closed when daemon is unreachable.
+        *f.client.lose.lock().unwrap() = Some("unavailable");
+        assert!(
+            discard_with_client(
+                &dry_parsed,
+                &["local:1".into()],
+                true,
+                &paths,
+                instance,
+                &f.client,
+                &SlowMonotonicClock::new(),
+                std::iter::empty::<(&str, &str)>(),
+                &mut vec![],
+            )
+            .is_err()
+        );
+        *f.client.lose.lock().unwrap() = None;
+        assert_eq!(
+            node_journal.page(&Default::default()).unwrap().items.len(),
+            1
+        );
+
+        let mut dry_out = Vec::new();
+        let dry_report = discard_with_client(
+            &dry_parsed,
+            &["local:1".into()],
+            false,
+            &paths,
+            instance,
+            &f.client,
+            &SlowMonotonicClock::new(),
+            std::iter::empty::<(&str, &str)>(),
+            &mut dry_out,
+        )
+        .unwrap();
+        assert!(!dry_report.applied);
+        assert_eq!(dry_report.discarded, 1);
+        let dry_text = String::from_utf8(dry_out).unwrap();
+        assert!(
+            dry_text.contains("pending_ops_discard dry_run\n"),
+            "{dry_text}"
+        );
+        assert!(
+            dry_text.contains("intent local:1 discard kind=direct_send scope=seat:seat-a target=seat-b thread=- operations=uncommitted"),
+            "{dry_text}"
+        );
+        assert!(
+            dry_text.contains("pending-ops discard local:1 --yes"),
+            "{dry_text}"
+        );
+        assert_eq!(
+            node_journal.page(&Default::default()).unwrap().items.len(),
+            1
+        );
+
+        let yes_parsed = parse_argv([
+            "herdr-threads",
+            "human",
+            "--state-dir",
+            state,
+            "pending-ops",
+            "discard",
+            "local:1",
+            "--yes",
+        ])
+        .unwrap();
+        let mut yes_out = Vec::new();
+        let applied = discard_with_client(
+            &yes_parsed,
+            &["local:1".into()],
+            true,
+            &paths,
+            instance,
+            &f.client,
+            &SlowMonotonicClock::new(),
+            std::iter::empty::<(&str, &str)>(),
+            &mut yes_out,
+        )
+        .unwrap();
+        assert!(applied.applied);
+        assert_eq!(applied.discarded, 1);
+        assert!(
+            node_journal
+                .page(&Default::default())
+                .unwrap()
+                .items
+                .is_empty()
+        );
+    }
+
+    // 3. Staged DirectSend (Ensure committed + progress file present, Send uncommitted) -> discards intent & progress, preserves pair thread.
+    {
+        let f = Fixture::new(false);
+        *f.client.lose.lock().unwrap() = Some("before_send");
+        assert!(
+            f.run(
+                &["send", "--seat", "seat-b", "--body", "staged"],
+                &mut vec![]
+            )
+            .is_err()
+        );
+        let paths = prepare_node(&f);
+        let node_journal = Journal::open(paths.node_dir.join("intents")).unwrap();
+        let reference = node_journal.resolve_recovery_ref("local:1").unwrap();
+        let progress_file = paths
+            .node_dir
+            .join("intents")
+            .join(format!("handoff-{}.progress", reference.operation.as_str()));
+        assert!(progress_file.exists());
+        let instance = herdr_threads::node::NodeUuid::from_u128(1);
+        let state = f.root.to_str().unwrap();
+
+        let dry_parsed = parse_argv([
+            "herdr-threads",
+            "human",
+            "--state-dir",
+            state,
+            "pending-ops",
+            "discard",
+            "local:1",
+        ])
+        .unwrap();
+        let mut dry_out = Vec::new();
+        discard_with_client(
+            &dry_parsed,
+            &["local:1".into()],
+            false,
+            &paths,
+            instance,
+            &f.client,
+            &SlowMonotonicClock::new(),
+            std::iter::empty::<(&str, &str)>(),
+            &mut dry_out,
+        )
+        .unwrap();
+        let dry_text = String::from_utf8(dry_out).unwrap();
+        assert!(
+            dry_text.contains("operations=ensure_committed,send_uncommitted; staged pair thread exists and will be preserved"),
+            "{dry_text}"
+        );
+
+        let yes_parsed = parse_argv([
+            "herdr-threads",
+            "human",
+            "--state-dir",
+            state,
+            "pending-ops",
+            "discard",
+            "local:1",
+            "--yes",
+        ])
+        .unwrap();
+        discard_with_client(
+            &yes_parsed,
+            &["local:1".into()],
+            true,
+            &paths,
+            instance,
+            &f.client,
+            &SlowMonotonicClock::new(),
+            std::iter::empty::<(&str, &str)>(),
+            &mut vec![],
+        )
+        .unwrap();
+        assert!(
+            node_journal
+                .page(&Default::default())
+                .unwrap()
+                .items
+                .is_empty()
+        );
+        assert!(
+            !progress_file.exists(),
+            "handoff progress file must be cleaned up"
+        );
+        assert_eq!(
+            f.count("direct_threads"),
+            1,
+            "staged pair thread must be preserved"
+        );
+    }
+
+    // 4. Committed DirectSend (SendMessage committed, output lost) -> REFUSES discard on `--yes` and keeps intent for `retry`.
+    {
+        let f = Fixture::new(false);
+        assert!(
+            f.run(
+                &["send", "--seat", "seat-b", "--body", "committed"],
+                &mut LostOutput
+            )
+            .is_err()
+        );
+        let paths = prepare_node(&f);
+        let node_journal = Journal::open(paths.node_dir.join("intents")).unwrap();
+        let instance = herdr_threads::node::NodeUuid::from_u128(1);
+        let state = f.root.to_str().unwrap();
+
+        let yes_parsed = parse_argv([
+            "herdr-threads",
+            "human",
+            "--state-dir",
+            state,
+            "pending-ops",
+            "discard",
+            "local:1",
+            "--yes",
+        ])
+        .unwrap();
+        let mut out = Vec::new();
+        let err = discard_with_client(
+            &yes_parsed,
+            &["local:1".into()],
+            true,
+            &paths,
+            instance,
+            &f.client,
+            &SlowMonotonicClock::new(),
+            std::iter::empty::<(&str, &str)>(),
+            &mut out,
+        )
+        .unwrap_err();
+        assert!(matches!(err, RunError::Exit(1)), "{err:?}");
+        let text = String::from_utf8(out).unwrap();
+        assert!(text.contains("intent local:1 skip: committed"), "{text}");
+        assert!(text.contains("retry local:1"), "{text}");
+        assert_eq!(
+            node_journal.page(&Default::default()).unwrap().items.len(),
+            1
+        );
+    }
+
+    // 5. All other actor_scope formats (`operator:<instance>:local-user:<uid>`, `service-allocation:<instance>`,
+    //    `continuity:<instance>`) + compound Handoff refusal.
+    {
+        let f = Fixture::new(false);
+        let current_occ = f.contexts.current().unwrap().unwrap();
+        let claim = f.contexts.claim(&current_occ).unwrap();
+        let paths = prepare_node(&f);
+        let node_journal = Journal::open(paths.node_dir.join("intents")).unwrap();
+        let instance = herdr_threads::node::NodeUuid::from_u128(1);
+        let inst_str = instance.to_string();
+        let state = f.root.to_str().unwrap();
+
+        let op_ref = node_journal
+            .record(
+                IntentScope::Operator {
+                    instance: inst_str.clone(),
+                    local_user_uid: 501,
+                },
+                SemanticMutation::OperatorRetire {
+                    seat: SeatId::new("seat-b"),
+                },
+                0,
+            )
+            .unwrap();
+        let alloc_ref = node_journal
+            .record(
+                IntentScope::ServiceAllocation {
+                    instance: inst_str.clone(),
+                    target: HostTargetId::new("w1:p9"),
+                },
+                SemanticMutation::ResolveSeat {
+                    target: HostTargetId::new("w1:p9"),
+                    host: isolated_host(),
+                    continuity_key: None,
+                },
+                0,
+            )
+            .unwrap();
+        let cont_ref = node_journal
+            .record(
+                IntentScope::Continuity {
+                    instance: inst_str.clone(),
+                    target: HostTargetId::new("w1:p9"),
+                },
+                SemanticMutation::ContinuityCheckIn {
+                    target: HostTargetId::new("w1:p9"),
+                    host: isolated_host(),
+                    harness: Harness::Codex.occupant(),
+                    native_session: herdr_threads::protocol::ids::NativeSessionId::new("sess-c"),
+                    source: "resume".into(),
+                    event_id: "ev-1".into(),
+                    execution: herdr_threads::protocol::ids::ExecutionId::new(
+                        "00000000-0000-4000-8000-000000000011",
+                    ),
+                    liveness: None,
+                    continuity_key: None,
+                },
+                0,
+            )
+            .unwrap();
+        let compound_ref = node_journal
+            .record(
+                IntentScope::Cooperative {
+                    instance: inst_str.clone(),
+                    host: isolated_host(),
+                    seat: SeatId::new("seat-a"),
+                },
+                SemanticMutation::freeze(
+                    SemanticMutation::Handoff(Box::new(herdr_threads::cli::handoff::HandoffPlan {
+                        startup_input: None,
+                        bootstrap_input: None,
+                        summary_prompt: None,
+                        sender_prompt: None,
+                        request: herdr_threads::cli::handoff::HandoffRequest {
+                            summary: None,
+                            policy: None,
+                            automatic: false,
+                            thread: Some(ThreadId::new("t-c")),
+                            thread_name: None,
+                            topic: None,
+                            goal: None,
+                            body: "compound".into(),
+                            launch: herdr_threads::cli::launch::LaunchRequest {
+                                directory_context: None,
+                                target: HostTargetId::new("w1:p2"),
+                                harness: Harness::Codex,
+                                harness_binary: None,
+                                argv: vec!["work".into()],
+                                name: None,
+                                pane_label: None,
+                            },
+                        },
+                        context: herdr_threads::protocol::output::ContinuationContext {
+                            state_dir: Some(state.into()),
+                            host: Some("/isolated-host.sock".into()),
+                        },
+                        recipient: SeatId::new("seat-b"),
+                        create_key: OperationId::new(uuid::Uuid::new_v4().to_string()),
+                        invite_key: OperationId::new(uuid::Uuid::new_v4().to_string()),
+                        send_key: OperationId::new(uuid::Uuid::new_v4().to_string()),
+                    })),
+                    claim.clone(),
+                )
+                .unwrap(),
+                0,
+            )
+            .unwrap();
+
+        use sha2::{Digest, Sha256};
+        let seat_ctx_dir = paths
+            .node_dir
+            .join("contexts")
+            .join(format!("{:x}", Sha256::digest(b"seat-a")));
+        std::fs::create_dir_all(&seat_ctx_dir).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&seat_ctx_dir, std::fs::Permissions::from_mode(0o700))
+                .unwrap();
+        }
+        let seat_contexts =
+            ContextJournal::open(&seat_ctx_dir, instance, "seat-a", Duration::from_secs(1))
+                .map(|j| j.with_host(isolated_host()))
+                .unwrap();
+        let checkin_ref = node_journal
+            .record_check_in(
+                IntentScope::Cooperative {
+                    instance: inst_str.clone(),
+                    host: isolated_host(),
+                    seat: SeatId::new("seat-a"),
+                },
+                "checkin-ev-1",
+                0,
+                || {
+                    Ok((
+                        claim.clone(),
+                        herdr_threads::protocol::commands::CheckInMode::Lifecycle {
+                            expected_binding_generation: 1,
+                        },
+                    ))
+                },
+            )
+            .unwrap();
+        seat_contexts
+            .prepare(herdr_threads::harness::context::PendingCheckIn {
+                event_id: "checkin-ev-1".into(),
+                operation_id: uuid::Uuid::parse_str(checkin_ref.operation.as_str()).unwrap(),
+                mode: herdr_threads::harness::context::CheckInMode::Lifecycle,
+                context: current_occ,
+                expected_generation: Some(1),
+                payload_version: 1,
+                payload: b"{}".to_vec(),
+            })
+            .unwrap();
+        assert!(seat_contexts.pending().unwrap().is_some());
+
+        // Mark all three noncompound scopes committed in SQLite using the exact daemon actor_scope strings.
+        for (scope_key, op_id) in [
+            (
+                format!("operator:{inst_str}:local-user:501"),
+                op_ref.operation.as_str(),
+            ),
+            (
+                format!("service-allocation:{inst_str}"),
+                alloc_ref.operation.as_str(),
+            ),
+            (
+                format!("continuity:{inst_str}"),
+                cont_ref.operation.as_str(),
+            ),
+        ] {
+            f.db.execute(
+                "INSERT INTO operations(actor_scope,operation_key,digest,result_json,decided_at) VALUES(?1,?2,zeroblob(32),'{\"kind\":\"seat_resolved\",\"data\":\"seat-b\"}',0)",
+                rusqlite::params![scope_key, op_id],
+            )
+            .unwrap();
+        }
+
+        let refs = vec![
+            op_ref.recovery_ref(),
+            alloc_ref.recovery_ref(),
+            cont_ref.recovery_ref(),
+            compound_ref.recovery_ref(),
+        ];
+        let dry_parsed = parse_argv([
+            "herdr-threads",
+            "human",
+            "--state-dir",
+            state,
+            "pending-ops",
+            "discard",
+            &refs[0],
+            &refs[1],
+            &refs[2],
+            &refs[3],
+        ])
+        .unwrap();
+        let mut dry_out = Vec::new();
+        let report = discard_with_client(
+            &dry_parsed,
+            &refs,
+            false,
+            &paths,
+            instance,
+            &f.client,
+            &SlowMonotonicClock::new(),
+            std::iter::empty::<(&str, &str)>(),
+            &mut dry_out,
+        )
+        .unwrap();
+        assert_eq!(report.discarded, 0);
+        assert_eq!(report.skipped, 3, "{report:?}");
+        assert_eq!(report.refused, 1, "{report:?}");
+        let dry_text = String::from_utf8(dry_out).unwrap();
+        assert!(dry_text.contains("refused: compound"), "{dry_text}");
+
+        // Delete the 3 `operations` rows -> now all 4 noncompound intents (including CheckIn) discard cleanly!
+        f.db.execute("DELETE FROM operations", []).unwrap();
+        let noncompound_refs = vec![
+            op_ref.recovery_ref(),
+            alloc_ref.recovery_ref(),
+            cont_ref.recovery_ref(),
+            checkin_ref.recovery_ref(),
+        ];
+        let yes_parsed = parse_argv([
+            "herdr-threads",
+            "human",
+            "--state-dir",
+            state,
+            "pending-ops",
+            "discard",
+            &noncompound_refs[0],
+            &noncompound_refs[1],
+            &noncompound_refs[2],
+            &noncompound_refs[3],
+            "--yes",
+        ])
+        .unwrap();
+        let applied = discard_with_client(
+            &yes_parsed,
+            &noncompound_refs,
+            true,
+            &paths,
+            instance,
+            &f.client,
+            &SlowMonotonicClock::new(),
+            std::iter::empty::<(&str, &str)>(),
+            &mut vec![],
+        )
+        .unwrap();
+        assert_eq!(applied.discarded, 4);
+        assert!(
+            seat_contexts.pending().unwrap().is_none(),
+            "discarding CheckIn must abandon matching pending ContextJournal entry"
+        );
+        assert_eq!(
+            node_journal.page(&Default::default()).unwrap().items.len(),
+            1
+        );
+    }
 }

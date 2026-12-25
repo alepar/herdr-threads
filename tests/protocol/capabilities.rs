@@ -266,6 +266,7 @@ fn capability_constants_are_stable() {
     );
     assert_eq!(HOST_PRUNE_V1, "host.prune_v1");
     assert_eq!(PEER_LAUNCH_MODEL_V1, "peer.launch_model_v1");
+    assert_eq!(OPERATOR_OPERATION_STATUS_V1, "operator.operation_status_v1");
     assert_eq!(
         ADVERTISED,
         &[
@@ -274,6 +275,7 @@ fn capability_constants_are_stable() {
             "wake.quarantine_clear_v1",
             "host.prune_v1",
             "peer.launch_model_v1",
+            "operator.operation_status_v1",
         ]
     );
 }
@@ -302,6 +304,7 @@ fn every_advertised_capability_has_a_handler() {
             WAKE_QUARANTINE_CLEAR_V1 => probe_wake_quarantine_clear(),
             HOST_PRUNE_V1 => probe_host_prune(),
             PEER_LAUNCH_MODEL_V1 => probe_peer_launch_model(),
+            OPERATOR_OPERATION_STATUS_V1 => probe_operator_operation_status(),
             other => panic!("{other} is advertised but has no handler probe here"),
         }
     }
@@ -2263,6 +2266,7 @@ fn v2_capability_is_negotiated_only_with_recorder() {
                     && **name != WAKE_QUARANTINE_CLEAR_V1
                     && **name != HOST_PRUNE_V1
                     && **name != PEER_LAUNCH_MODEL_V1
+                    && **name != OPERATOR_OPERATION_STATUS_V1
             })
             .copied()
             .collect::<Vec<_>>()
@@ -3315,5 +3319,97 @@ fn probe_wake_quarantine_clear() {
     assert!(
         Capabilities::from_list(advertised.capabilities).supports(WAKE_QUARANTINE_CLEAR_V1),
         "guarded DomainService daemon must advertise wake.quarantine_clear_v1"
+    );
+}
+
+fn probe_operator_operation_status() {
+    use crate::protocol::{commands::OperatorOperationStatusQuery, ids::OperationId};
+    let query = Command::OperatorOperationStatus(OperatorOperationStatusQuery {
+        actor_scope: "seat:seat-a".into(),
+        operations: vec![OperationId::new("op-1"), OperationId::new("op-2")],
+    });
+    assert!(query.validate().is_ok());
+    assert_eq!(
+        serde_json::from_value::<Command>(serde_json::to_value(&query).unwrap()).unwrap(),
+        query
+    );
+    assert!(
+        Command::OperatorOperationStatus(OperatorOperationStatusQuery {
+            actor_scope: String::new(),
+            operations: vec![OperationId::new("op-1")],
+        })
+        .validate()
+        .is_err()
+    );
+    assert!(
+        Command::OperatorOperationStatus(OperatorOperationStatusQuery {
+            actor_scope: "seat:seat-a".into(),
+            operations: vec![],
+        })
+        .validate()
+        .is_err()
+    );
+    let isolation = crate::test_support::isolation::TestIsolation::new("operator-op-status-cap");
+    let context = crate::store::connection::StoreContext::new(
+        isolation.path("store.db"),
+        Arc::new(FixedClock),
+    )
+    .with_test_host();
+    let db = context.open_writer().unwrap();
+    db.execute(
+        "INSERT INTO operations(actor_scope,operation_key,digest,result_json,decided_at) VALUES('seat:seat-a','op-1',zeroblob(32),'{\"kind\":\"left\",\"data\":\"t\"}',0)",
+        [],
+    )
+    .unwrap();
+    drop(db);
+    let store = Arc::new(
+        crate::store::SqliteStore::new(
+            context,
+            "34750f98bd59fcfc946da45aaabe933b",
+            Default::default(),
+        )
+        .unwrap(),
+    );
+    let domain = crate::service::dispatch::DomainService::new(
+        "34750f98bd59fcfc946da45aaabe933b".into(),
+        store,
+        Arc::new(FixedClock),
+    )
+    .with_operator_owner(501);
+    let unauthorized = domain
+        .handle(query.clone(), PeerIdentity::from_kernel(999), &budget())
+        .unwrap_err();
+    assert_eq!(unauthorized.code, ErrorCode::Unauthorized);
+    let CommandResult::OperatorOperationStatus(status) = domain
+        .handle(query, PeerIdentity::from_kernel(501), &budget())
+        .unwrap()
+    else {
+        panic!("expected OperatorOperationStatus result");
+    };
+    assert_eq!(status.actor_scope, "seat:seat-a");
+    assert_eq!(status.entries.len(), 2);
+    assert!(status.entries[0].committed);
+    assert!(!status.entries[1].committed);
+
+    let instance = crate::node::NodeUuid::new_v4();
+    let boot = Uuid::new_v4();
+    let guarded = ControlService::new_guarded(
+        StopController::new(instance, boot, Cancellation::default()),
+        move |_: &CallBudget| HealthInputs::unknown(instance, boot),
+        domain,
+    );
+    let CommandResult::Capabilities(advertised) = guarded
+        .handle(
+            Command::Capabilities,
+            PeerIdentity::from_kernel(501),
+            &budget(),
+        )
+        .unwrap()
+    else {
+        panic!("expected Capabilities result");
+    };
+    assert!(
+        Capabilities::from_list(advertised.capabilities).supports(OPERATOR_OPERATION_STATUS_V1),
+        "guarded DomainService daemon must advertise operator.operation_status_v1"
     );
 }

@@ -300,7 +300,7 @@ pub(crate) fn start<C: LocalClient + ?Sized, W: Write>(
     };
     let semantic = SemanticMutation::freeze(SemanticMutation::DirectSend(Box::new(p)), claim)?;
     let reference = journal.record(scope, semantic, clock.utc_now().0)?;
-    retry(journal, &reference, client, clock, output, writer)
+    execute(journal, &reference, client, clock, output, writer, true)
 }
 fn recover(
     error: RunError,
@@ -382,6 +382,19 @@ pub(crate) fn retry<C: LocalClient + ?Sized, W: Write>(
     output: &OutputSpec,
     writer: &mut W,
 ) -> Result<(), RunError> {
+    execute(journal, reference, client, clock, output, writer, false)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn execute<C: LocalClient + ?Sized, W: Write>(
+    journal: &Journal,
+    reference: &IntentRef,
+    client: &C,
+    clock: &dyn Clock,
+    output: &OutputSpec,
+    writer: &mut W,
+    first_submission: bool,
+) -> Result<(), RunError> {
     let original = journal.load(reference)?;
     let (p, claim) =
         plan(&original.semantic).ok_or_else(|| invalid("direct send needs frozen caller"))?;
@@ -391,15 +404,30 @@ pub(crate) fn retry<C: LocalClient + ?Sized, W: Write>(
     let result = (|| -> Result<(), RunError> {
         let mut progress: Progress = super::handoff::load_progress(journal, reference)?;
         progress.validate(p, claim)?;
-        let ensured = client.call(
-            Command::EnsureDirectThread(EnsureDirectThread {
-                creation_policy: p.creation_policy.clone(),
-                recipient: p.request.target.clone(),
-                operation: p.ensure_key.clone(),
-                claim: claim.clone(),
-            }),
-            &super::cooperative_budget(clock),
-        )?;
+        let ensure_command = Command::EnsureDirectThread(EnsureDirectThread {
+            creation_policy: p.creation_policy.clone(),
+            recipient: p.request.target.clone(),
+            operation: p.ensure_key.clone(),
+            claim: claim.clone(),
+        });
+        let ensured =
+            if first_submission && !super::handoff::progress_path(journal, reference).exists() {
+                match client.call_definitive(ensure_command, &super::cooperative_budget(clock)) {
+                    Ok(Ok(result)) => result,
+                    Ok(Err(rejection))
+                        if super::retry::is_deterministic_rejection(
+                            &original.header.scope,
+                            &rejection.code,
+                        ) =>
+                    {
+                        let _ = journal.complete(reference);
+                        return Err(RunError::Api(rejection));
+                    }
+                    Ok(Err(uncertain)) | Err(uncertain) => return Err(RunError::Api(uncertain)),
+                }
+            } else {
+                client.call(ensure_command, &super::cooperative_budget(clock))?
+            };
         let (thread, selection) = match ensured {
             CommandResult::ThreadCreated(thread) if p.creation_policy.is_none() => (thread, None),
             CommandResult::DirectThreadEnsured(actual)
@@ -495,7 +523,21 @@ pub(crate) fn retry<C: LocalClient + ?Sized, W: Write>(
         journal.complete(reference)?;
         Ok(())
     })();
-    result.map_err(|e| recover(e, journal, reference, p, claim))
+    match result {
+        Ok(()) => Ok(()),
+        Err(RunError::Api(rejection))
+            if first_submission
+                && !super::handoff::progress_path(journal, reference).exists()
+                && super::retry::is_deterministic_rejection(
+                    &original.header.scope,
+                    &rejection.code,
+                )
+                && journal.load(reference).is_err() =>
+        {
+            Err(RunError::Api(rejection))
+        }
+        Err(e) => Err(recover(e, journal, reference, p, claim)),
+    }
 }
 fn save(journal: &Journal, reference: &IntentRef, progress: &Progress) -> io::Result<()> {
     if serde_json::to_vec(progress)?.len() > 4 * 1024 * 1024 {

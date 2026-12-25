@@ -52,6 +52,18 @@ pub enum IntentScope {
     },
 }
 
+impl IntentScope {
+    pub(crate) fn instance(&self) -> &str {
+        match self {
+            Self::Cooperative { instance, .. }
+            | Self::Native { instance, .. }
+            | Self::Operator { instance, .. }
+            | Self::ServiceAllocation { instance, .. }
+            | Self::Continuity { instance, .. } => instance,
+        }
+    }
+}
+
 /// Actor of the validated durable payload, independent of today's binding.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OriginalActor {
@@ -561,6 +573,44 @@ impl SemanticMutation {
                 Err(invalid("too many explicit recipients"))
             }
             _ => Ok(()),
+        }
+    }
+    pub fn is_compound(&self) -> bool {
+        match self {
+            Self::Handoff(_)
+            | Self::HandoffBootstrap(_)
+            | Self::HandoffDelivery(_)
+            | Self::AutomaticHandoff(_)
+            | Self::AutomaticBootstrap(_)
+            | Self::AutomaticDelivery(_) => true,
+            Self::Frozen { mutation, .. } => mutation.is_compound(),
+            Self::DirectSend(_)
+            | Self::CooperativeCheckIn { .. }
+            | Self::ResolveSeat { .. }
+            | Self::ContinuityCheckIn { .. }
+            | Self::CheckIn
+            | Self::CreateThread { .. }
+            | Self::Invite { .. }
+            | Self::Join { .. }
+            | Self::Accept { .. }
+            | Self::Reject { .. }
+            | Self::AcceptRequired { .. }
+            | Self::SendMessage { .. }
+            | Self::Ack { .. }
+            | Self::AckDisplayed { .. }
+            | Self::CompleteInboxDelivery { .. }
+            | Self::Leave { .. }
+            | Self::SetThreadName { .. }
+            | Self::SetTopic { .. }
+            | Self::Archive { .. }
+            | Self::Reopen { .. }
+            | Self::OperatorRebind { .. }
+            | Self::OperatorFreshSeat { .. }
+            | Self::OperatorRetire { .. }
+            | Self::OperatorReplace { .. }
+            | Self::OperatorOrphanInvite { .. }
+            | Self::OperatorRecoverBootstrap(_)
+            | Self::OperatorRecoverAutomaticBootstrap(_) => false,
         }
     }
     pub fn is_operator(&self) -> bool {
@@ -1146,7 +1196,7 @@ impl Journal {
         Ok(journal)
     }
 
-    fn lock(&self) -> io::Result<AllocatorLock> {
+    pub(crate) fn lock(&self) -> io::Result<AllocatorLock> {
         let file = private_open(&self.root.join("allocator.lock"))?;
         let start = std::time::Instant::now();
         loop {
@@ -2028,18 +2078,11 @@ impl Journal {
         Ok(page)
     }
 }
-fn scope_matches(scope: &IntentScope, semantic: &SemanticMutation) -> bool {
-    if let Some(namespace) = semantic.namespace() {
-        let instance = match scope {
-            IntentScope::Cooperative { instance, .. }
-            | IntentScope::Native { instance, .. }
-            | IntentScope::Operator { instance, .. }
-            | IntentScope::ServiceAllocation { instance, .. }
-            | IntentScope::Continuity { instance, .. } => instance,
-        };
-        if namespace.instance != *instance {
-            return false;
-        }
+pub(crate) fn scope_matches(scope: &IntentScope, semantic: &SemanticMutation) -> bool {
+    if let Some(namespace) = semantic.namespace()
+        && namespace.instance != scope.instance()
+    {
+        return false;
     }
     match (scope, semantic) {
         (
@@ -2352,7 +2395,7 @@ fn read_intent_header(path: &Path) -> Option<IntentHeader> {
 }
 
 /// The held allocator lock; released on drop (with the file).
-struct AllocatorLock {
+pub(crate) struct AllocatorLock {
     _file: File,
 }
 impl AllocatorLock {

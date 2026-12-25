@@ -41,6 +41,7 @@ pub mod panes;
 pub mod peer;
 pub(crate) mod peer_locations;
 mod pending_hint;
+pub mod pending_ops;
 mod picker;
 pub mod pre_upgrade_backup;
 pub mod retry;
@@ -1172,6 +1173,9 @@ fn run_parsed_in_pane<W: Write>(
             writer,
         );
     }
+    if let CliAction::PendingOpsDiscard { refs, apply } = &parsed.action {
+        return pending_ops::run_discard(&parsed, refs, *apply, &paths, &clock, writer);
+    }
     if let CliAction::Launch(request) = &parsed.action {
         return run_launch(request, &parsed, &context, &paths, &clock, writer);
     }
@@ -1513,6 +1517,9 @@ fn run_parsed_in_pane<W: Write>(
             unreachable!("launch is handled after context resolution")
         }
         CliAction::MeInit { .. } => unreachable!("me init is handled after context resolution"),
+        CliAction::PendingOpsDiscard { .. } => {
+            unreachable!("pending-ops discard is handled after context resolution")
+        }
         CliAction::Picker(_) => unreachable!("picker is handled after context resolution"),
         CliAction::Follow(_) => unreachable!("follow is handled after context resolution"),
         CliAction::Summary(_) => unreachable!("summary always derives a caller selection"),
@@ -1946,6 +1953,17 @@ fn run_wire_result<C: LocalClient + ?Sized, W: Write>(
         return Err(RunError::Api(ApiError::unsupported(format!(
             "daemon does not advertise {}; upgrade the daemon first",
             crate::protocol::capabilities::WAKE_QUARANTINE_CLEAR_V1
+        ))));
+    }
+    if matches!(command, Command::OperatorOperationStatus(_))
+        && !client.supports_capability(
+            crate::protocol::capabilities::OPERATOR_OPERATION_STATUS_V1,
+            &budget(),
+        )
+    {
+        return Err(RunError::Api(ApiError::unsupported(format!(
+            "daemon does not advertise {}; upgrade the daemon first",
+            crate::protocol::capabilities::OPERATOR_OPERATION_STATUS_V1
         ))));
     }
     if matches!(command, Command::HostList | Command::HostPrune(_)) {

@@ -648,6 +648,57 @@ fn read_budget_error(error: ApiError, budget: &CallBudget, clock: &dyn Clock) ->
     }
 }
 
+/// Peer-UID-gated operator commit-status lookup over `operations` and the two bootstrap
+/// recovery decision tables (`operator.operation_status_v1`). Read-only; never mutates state.
+pub fn query_operator_operation_status(
+    store: &StoreContext,
+    instance: &str,
+    q: &crate::protocol::commands::OperatorOperationStatusQuery,
+    budget: &CallBudget,
+) -> Result<crate::protocol::results::OperatorOperationStatusReply, ApiError> {
+    q.validate()
+        .map_err(|detail| api_error(ErrorCode::InvalidRequest, detail))?;
+    if instance.is_empty() {
+        return Err(api_error(
+            ErrorCode::InvalidRequest,
+            "trusted instance required",
+        ));
+    }
+    let db = store.open_query(budget.clone())?;
+    db.execute_batch("BEGIN DEFERRED")
+        .map_err(|e| db.map_error(e))?;
+    let owned: bool = db
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM local_node WHERE id=?1)",
+            [instance],
+            |r| r.get(0),
+        )
+        .map_err(|e| db.map_error(e))?;
+    if !owned {
+        return Err(api_error(ErrorCode::NotFound, "instance not found"));
+    }
+    let mut entries = Vec::with_capacity(q.operations.len());
+    for operation in &q.operations {
+        let committed: bool = db
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM operations WHERE actor_scope=?1 AND operation_key=?2) \
+                 OR EXISTS(SELECT 1 FROM bootstrap_recovery_decisions d JOIN bootstrap_handoffs p ON p.id=d.parent_id WHERE p.instance_id=?3 AND p.actor_scope=?1 AND d.operation=?2) \
+                 OR EXISTS(SELECT 1 FROM automatic_bootstrap_recoveries r JOIN automatic_bootstrap_parents p ON p.id=r.parent_id WHERE p.instance_id=?3 AND p.actor_scope=?1 AND r.operation=?2)",
+                params![q.actor_scope, operation.as_str(), instance],
+                |r| r.get(0),
+            )
+            .map_err(|e| db.map_error(e))?;
+        entries.push(crate::protocol::results::OperatorOperationEntry {
+            operation: operation.clone(),
+            committed,
+        });
+    }
+    Ok(crate::protocol::results::OperatorOperationStatusReply {
+        actor_scope: q.actor_scope.clone(),
+        entries,
+    })
+}
+
 /// The facade supplies the actor scope from verified authority. It must never
 /// be read from the wire command or inferred from the operation key.
 pub fn query_operation_status(

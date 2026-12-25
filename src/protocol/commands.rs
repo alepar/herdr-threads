@@ -202,6 +202,8 @@ pub enum Command {
     /// Clear cross-restart quarantined wake intents (`wake.quarantine_clear_v1`): dry-run when
     /// `apply == false`, operator-gated when `apply == true`.
     WakeQuarantineClear(WakeQuarantineClear),
+    /// Peer-UID-gated operator read of canonical `operations` commit status (`operator.operation_status_v1`).
+    OperatorOperationStatus(OperatorOperationStatusQuery),
 }
 
 /// Longest peer request id `Command::PeerHandoffStage` names.
@@ -630,6 +632,37 @@ pub struct WakeQuarantineClear {
     pub attempt: Option<WakeAttemptId>,
     #[serde(default)]
     pub apply: bool,
+}
+
+pub const MAX_OPERATOR_OPERATION_KEYS: usize = 64;
+
+/// Peer-UID-gated operator query checking whether exact `(actor_scope, operations)` keys committed.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OperatorOperationStatusQuery {
+    pub actor_scope: String,
+    pub operations: Vec<OperationId>,
+}
+impl OperatorOperationStatusQuery {
+    pub fn validate(&self) -> Result<(), &'static str> {
+        if self.actor_scope.is_empty()
+            || self.actor_scope.len() > 256
+            || self.actor_scope.chars().any(char::is_control)
+        {
+            return Err("invalid operator operation status actor_scope");
+        }
+        if self.operations.is_empty() || self.operations.len() > MAX_OPERATOR_OPERATION_KEYS {
+            return Err("operator operation status batch size out of range");
+        }
+        if self.operations.iter().any(|op| {
+            op.as_str().is_empty()
+                || op.as_str().len() > 128
+                || op.as_str().chars().any(char::is_control)
+        }) {
+            return Err("invalid operator operation key");
+        }
+        Ok(())
+    }
 }
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -1899,6 +1932,7 @@ impl Command {
             {
                 Err("invalid wake attempt id")
             }
+            Self::OperatorOperationStatus(query) => query.validate(),
             _ => Ok(()),
         }
     }

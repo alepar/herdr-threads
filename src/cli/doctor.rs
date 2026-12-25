@@ -295,6 +295,56 @@ fn programmatic_wake_text(report: &Value) -> String {
     out
 }
 
+/// Count of published `*.intent` records in `node_dir/intents`, read-only without creating
+/// directories or lock files.
+fn pending_ops_count_report(node_dir: &std::path::Path) -> u64 {
+    let Ok(entries) = std::fs::read_dir(node_dir.join("intents")) else {
+        return 0;
+    };
+    let mut count = 0u64;
+    for entry in entries.flatten() {
+        if entry
+            .file_name()
+            .to_str()
+            .is_some_and(|name| name.ends_with(".intent"))
+        {
+            count = count.saturating_add(1);
+        }
+    }
+    count
+}
+
+/// Whether `archival_instances` records an active `bootstrap_veto = 1` from an archival pass
+/// (`policy_ms > 0 AND last_mono IS NOT NULL`), read-only from the store file.
+fn archival_bootstrap_veto_report(node_dir: &std::path::Path) -> bool {
+    let Some(conn) = open_store_read_only(node_dir) else {
+        return false;
+    };
+    conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM archival_instances WHERE instance_id=(SELECT id FROM local_node) AND policy_ms>0 AND last_mono IS NOT NULL AND bootstrap_veto=1)",
+        [],
+        |r| r.get::<_, bool>(0),
+    )
+    .unwrap_or(false)
+}
+
+/// Advisory lines surfacing pending local intents or an active archival `bootstrap_veto`.
+/// Empty on a clean node.
+fn pending_ops_text(report: &Value) -> String {
+    let mut out = String::new();
+    if let Some(count) = report["pending_ops"]["count"].as_u64().filter(|n| *n > 0) {
+        out.push_str(&format!(
+            "pending_ops: {count} pending local intent(s); inspect `herdr-threads pending-ops` (`retry` or `herdr-threads human pending-ops discard`)\n"
+        ));
+    }
+    if report["pending_ops"]["archival_bootstrap_veto"] == json!(true) {
+        out.push_str(
+            "archival_veto: bootstrap_veto active (automatic channel archival halted by unverified or compound local intents); inspect `herdr-threads pending-ops`\n",
+        );
+    }
+    out
+}
+
 /// How long doctor waits for one stored host's socket to classify itself.
 const DOCTOR_PROBE_BUDGET: std::time::Duration = std::time::Duration::from_millis(500);
 
@@ -1181,6 +1231,18 @@ fn report_captured(
             if !programmatic_seats.is_empty() {
                 report["programmatic_wake_seats"] = json!(programmatic_seats);
             }
+            let pending_ops_count = pending_ops_count_report(&paths.node_dir);
+            let archival_veto = archival_bootstrap_veto_report(&paths.node_dir);
+            if pending_ops_count > 0 || archival_veto {
+                let mut pending = serde_json::Map::new();
+                if pending_ops_count > 0 {
+                    pending.insert("count".into(), json!(pending_ops_count));
+                }
+                if archival_veto {
+                    pending.insert("archival_bootstrap_veto".into(), json!(true));
+                }
+                report["pending_ops"] = Value::Object(pending);
+            }
             agent_status = agent_status_report(&paths.node_dir, clock);
             report["daemon_log"] = json!(daemon_log_path(&paths).display().to_string());
             report["harness_manifest"] = harness_manifest_report(
@@ -1606,6 +1668,7 @@ pub(crate) fn render_debug_text_in(
             out.push_str(&update_check_text(&report["update_check"]));
         }
         out.push_str(&programmatic_wake_text(report));
+        out.push_str(&pending_ops_text(report));
         let daemon = &report["daemon"];
         out.push_str(&format!("daemon: {}\n", scalar(&daemon["state"])));
         for key in [
@@ -1720,6 +1783,7 @@ pub(crate) fn render_text_in(
     }
     out.push_str(&wake_text(report, false));
     out.push_str(&programmatic_wake_text(report));
+    out.push_str(&pending_ops_text(report));
     out.push_str(&super::legacy::report_lines(&report["legacy"]));
     for registration in &adapters {
         let hooks = &report["hooks"][registration.metadata().id];

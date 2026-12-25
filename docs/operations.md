@@ -172,7 +172,7 @@ The daemon's retention lane keeps the database bounded without touching anything
 
 ## Channel archival
 
-The staged [automatic channel lifecycle](channel-archival.md) uses `auto_archive_after_ms` (default one hour, zero disables) and preserves memberships and obligations. Human or uncertain occupants, active protected work and incomplete legacy-journal coverage keep channels open. A valid pending noncompound intent also vetoes coverage until recovered or absent; the importer never changes it. The dedicated lane reports failures through ordinary scheduler health and stops with its daemon. Production activation follows combined schema23/wire6 integration.
+The staged [automatic channel lifecycle](channel-archival.md) uses `auto_archive_after_ms` (default one hour, zero disables) and preserves memberships and obligations. Human or uncertain occupants, active protected work and incomplete or unverified legacy-journal coverage keep channels open. Fully verified noncompound pending intents of this instance are skipped without vetoing coverage; the importer never changes or deletes journal files. The dedicated lane reports failures through ordinary scheduler health and stops with its daemon. Production activation follows combined schema23/wire6 integration.
 
 ## Bounded reads and continuations
 
@@ -196,6 +196,7 @@ Each mutation gets a durable operation key. The CLI records the intent in a priv
 2. Run `pending-ops` to list unresolved intents and their `local:` references.
 3. Run `retry LOCAL_REF` from the same pane, or with the same `--cooperative-*` flags. It resubmits the original key and payload. A retry for another seat's intent is refused.
 4. Confirm the result with `read`, `delivery inspect MESSAGE` and `pending-receipts`.
+5. If an uncommitted noncompound intent can no longer succeed on `retry` (for example, a direct send whose target seat was later retired before `SendMessage` committed), an operator can inspect and abandon it with `herdr-threads human pending-ops discard LOCAL_REF` (dry-run) and `--yes`. It verifies against the live daemon (`operator.operation_status_v1`) that the operation has not committed (failing closed if the daemon is unreachable), refuses committed operations (which must be replayed with `retry LOCAL_REF`), and refuses compound handoffs/bootstraps (which use `retry` or `herdr-threads human handoff recover`).
 
 The local reference is not a message ID and cannot be ACKed. The same key with a different payload is rejected (`operation_payload_mismatch`). To send a deliberate second copy, run a new `send`.
 

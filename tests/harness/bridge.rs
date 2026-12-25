@@ -1449,6 +1449,11 @@ fn cooperative_typed_rejection_discards_intent_but_transport_failure_keeps_it() 
         ErrorCode::MembershipRequired,
         ErrorCode::NotFound,
         ErrorCode::StaleRequirementAcceptance,
+        ErrorCode::SeatNameInUse,
+        ErrorCode::SessionClaimRequired,
+        ErrorCode::LivenessFingerprintRequired,
+        ErrorCode::InheritedSeatName,
+        ErrorCode::TargetUnresolved,
     ];
     type Reply = Result<Result<CommandResult, ApiError>, ApiError>;
     let mut answers: Vec<(Reply, usize)> = ErrorCode::ALL

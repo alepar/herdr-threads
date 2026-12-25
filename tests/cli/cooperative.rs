@@ -2506,6 +2506,9 @@ mod scoped_runtime {
                         Command::ActiveWarnings(_) => Ok(CommandResult::ActiveWarnings(empty())),
                         Command::Inbox(_) => Ok(CommandResult::Inbox(empty())),
                         Command::PendingReceipts(_) => Ok(CommandResult::PendingReceipts(empty())),
+                        Command::EnsureDirectThread(_) => {
+                            Err(ApiError::store_busy("fixture ensure busy"))
+                        }
                         other => Err(ApiError::invalid_request(format!(
                             "unexpected fixture daemon command {other:?}"
                         ))),
@@ -4944,8 +4947,8 @@ mod scoped_runtime {
         fn retry_after_relabel(selector: &str, label: &str) {
             let runtime = caller_runtime();
             runtime.snapshot.lock().unwrap()["panes"][1]["label"] = json!(label);
-            // The fake daemon refuses the direct thread, so the journaled intent stays pending
-            // and the error names the retry.
+            // The fake daemon answers `store_busy` on `EnsureDirectThread` (transient), so the
+            // journaled intent stays pending and the error names the retry.
             let error = api_error(as_caller(
                 &runtime,
                 &["send", "--seat", selector, "--body", "hi"],

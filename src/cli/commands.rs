@@ -438,6 +438,10 @@ pub enum CliAction {
     Wire(WireCommand),
     Mutation(MutationSpec),
     PendingOps(PageRequest),
+    PendingOpsDiscard {
+        refs: Vec<String>,
+        apply: bool,
+    },
     Retry(LocalRecoveryRef),
     View {
         once: bool,
@@ -764,6 +768,7 @@ pub fn dispatch<B: CliBackend>(
         | CliAction::Handoff(_)
         | CliAction::TopologyHandoff(_)
         | CliAction::TopologyRecover(_)
+        | CliAction::PendingOpsDiscard { .. }
         | CliAction::MeInit { .. }
         | CliAction::Skill
         | CliAction::LegacyPurge { .. }
@@ -1303,8 +1308,10 @@ enum Top {
     /// does not prove native callback delivery or launch support.
     #[command(after_help = super::help::setup_help())]
     SetupStatus(SetupArgs),
-    /// List local mutations whose outcome is still unknown.
-    PendingOps(PageArgs),
+    /// List local mutations whose outcome is still unknown, or discard verified uncommitted
+    /// noncompound intents (`herdr-threads human pending-ops discard <REF...> [--yes]`).
+    #[command(args_conflicts_with_subcommands = true)]
+    PendingOps(PendingOpsArgs),
     /// Retry a local recovery reference from pending-ops.
     Retry { recovery_ref: String },
     /// Show a local attention view of threads and actions.
@@ -1553,6 +1560,28 @@ enum WakeSub {
         attempt: Option<String>,
         /// Apply the quarantine clear (`herdr-threads human wake clear-quarantine --yes`);
         /// asserts no prior-boot helper is live and clears every eligible row if unscoped.
+        #[arg(long)]
+        yes: bool,
+    },
+}
+
+#[derive(Args)]
+struct PendingOpsArgs {
+    #[command(flatten)]
+    page: PageArgs,
+    #[command(subcommand)]
+    command: Option<PendingOpsSub>,
+}
+
+#[derive(Subcommand)]
+enum PendingOpsSub {
+    /// Abandon verified uncommitted noncompound local intents (`herdr-threads human pending-ops discard <REF...> [--yes]`).
+    /// Dry run unless `--yes`; refuses committed or compound intents.
+    Discard {
+        /// Local recovery references (`local:<ordinal>`).
+        #[arg(required = true, value_name = "REF")]
+        refs: Vec<String>,
+        /// Remove eligible uncommitted noncompound intents from the local journal.
         #[arg(long)]
         yes: bool,
     },
@@ -3110,6 +3139,7 @@ where
         || matches!(
             &parsed.action,
             CliAction::MeInit { .. }
+                | CliAction::PendingOpsDiscard { .. }
                 | CliAction::TopologyRecover(_)
                 | CliAction::Mutation(
                     MutationSpec::FreshSeat(_)
@@ -4442,7 +4472,12 @@ fn parse_cli_in_registry(
                 }
             }
         }
-        Top::PendingOps(args) => CliAction::PendingOps(page(args)?),
+        Top::PendingOps(args) => match args.command {
+            Some(PendingOpsSub::Discard { refs, yes }) => {
+                CliAction::PendingOpsDiscard { refs, apply: yes }
+            }
+            None => CliAction::PendingOps(page(args.page)?),
+        },
         Top::Peer { command } => CliAction::Wire(match command {
             PeerSub::Add {
                 ssh_dest,

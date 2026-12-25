@@ -167,6 +167,8 @@ pub enum CommandResult {
     WakeIntents(WakeIntentsListReply),
     /// Dry-run or applied quarantine clear over `wake_intents` (`wake.quarantine_clear_v1`).
     WakeQuarantineCleared(WakeQuarantineClearReply),
+    /// Canonical commit-status answer for `Command::OperatorOperationStatus` (`operator.operation_status_v1`).
+    OperatorOperationStatus(OperatorOperationStatusReply),
 }
 
 /// Canonical selection at Ensure time; replay never reinterprets the episode.
@@ -2009,6 +2011,22 @@ pub struct WakeQuarantineClearReply {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub attempt: Option<WakeAttemptId>,
     pub rows: Vec<WakeQuarantineClearRow>,
+}
+
+/// One `(actor_scope, operation_key)` commit status entry (`operator.operation_status_v1`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OperatorOperationEntry {
+    pub operation: OperationId,
+    pub committed: bool,
+}
+
+/// Answer to `Command::OperatorOperationStatus` (`operator.operation_status_v1`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OperatorOperationStatusReply {
+    pub actor_scope: String,
+    pub entries: Vec<OperatorOperationEntry>,
 }
 /// Canonical seat mapping. A local seat's topology labels are client-local
 /// (the CLI's own host read); a remote seat's come from its home node

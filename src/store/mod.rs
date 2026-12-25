@@ -3898,6 +3898,13 @@ impl StorePort for SqliteStore {
     ) -> Result<crate::protocol::results::WakeIntentsListReply, ApiError> {
         wake_intents::list(self, seat, budget)
     }
+    fn operator_operation_status(
+        &self,
+        query: &crate::protocol::commands::OperatorOperationStatusQuery,
+        budget: &CallBudget,
+    ) -> Result<crate::protocol::results::OperatorOperationStatusReply, ApiError> {
+        queries::query_operator_operation_status(&self.context, &self.instance, query, budget)
+    }
     fn clear_wake_quarantine(
         &self,
         seat: Option<&SeatId>,
