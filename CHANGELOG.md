@@ -1,5 +1,17 @@
 # Changelog
 
+## v4.3.0
+
+### Added
+
+- `ht human pending-ops discard` previews or discards definitively uncommitted noncompound operations. `doctor` reports pending operations and active archival vetoes (#6).
+
+### Fixed
+
+- Retry archival scans when the intent directory changes and distinguish journal scan failures from store corruption (#5).
+- Clear definitively refused first-stage direct sends and let valid noncompound intents coexist with channel archival (#6).
+- Deliver Claude mod messages once when a permission dialog is dismissed with Esc (#7).
+
 ## v4.2.1
 
 ### Changed
