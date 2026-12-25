@@ -1,5 +1,11 @@
 # Changelog
 
+## v4.2.1
+
+### Changed
+
+- The agent skill now directs agents to look up missing thread names and workspace, tab, and pane labels before replying to the user. It provides the read-only lookup commands and retains IDs for commands, receipts, and ambiguous or unlabeled targets.
+
 ## v4.2.0
 
 ### Added
