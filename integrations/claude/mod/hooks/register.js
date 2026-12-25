@@ -528,19 +528,15 @@ export function createCore(io) {
     disposed: false,
     sid: null,
     rec: emptyRec(),
-    turns: { open: [], assumedBusy: false, abortHoldSince: null, submitting: null, wake: null, provisional: [] },
+    turns: { open: [], assumedBusy: false, abortHoldSince: null, submitting: null, wake: null },
     loadedAt: 0,
     sawStart: false,
     turnRejected: false,
     queue: [],
-    // Batches attached to an isError main result ({ batch, turn }): settled by the next main turn.step of
-    // that turn, released by a main turn boundary first (a user reject ends the turn and its context is never
-    // read). Their ids are also kept in turns.provisional, so a reload's successor settles or releases them.
-    provisional: [],
-    // A predecessor's turns.provisional records ({ sid, turn, ids, ackable }), adopted at load.
-    heldProv: [],
     submitInflight: false,
     appendInflight: false,
+    appendPending: 0,
+    appendChain: Promise.resolve(),
     submitBackoffUntil: 0,
     // prompt.submit dispatches of other origins in flight (Enter to turn.start: the turn hooks run here)
     entering: 0,
@@ -575,7 +571,7 @@ export function createCore(io) {
   const cmd = (...rest) => [...(io.argv || [io.bin || 'herdr-threads']), ...rest]
   const key = (sid) => `delivered:${sid}`
   const busy = () => S.turns.open.length > 0 || S.turns.assumedBusy || S.pred != null
-  const predHas = (id) => (S.pred != null && S.pred.ids.includes(id)) || S.heldProv.some((h) => h.ids.includes(id))
+  const predHas = (id) => S.pred != null && S.pred.ids.includes(id)
 
   function ledger(kind, fields = {}) {
     const turn = S.turns.open.length ? S.turns.open[S.turns.open.length - 1] : null
@@ -668,10 +664,44 @@ export function createCore(io) {
         } catch {}
       }
     },
-    deferContextAck: true,
     ackLiveCheck: (rec) => S.rec === rec && !S.disposed,
     onAckSettled: saveRec,
   })
+
+  async function withAppendLock(fn) {
+    const lockGen = S.gen
+    const prev = S.appendChain
+    let release
+    const gate = new Promise((r) => {
+      release = r
+    })
+    S.appendChain = gate
+    const waited = S.appendPending > 0
+    S.appendPending++
+    S.appendInflight = true
+    try {
+      if (waited) await prev
+      return await fn(waited)
+    } finally {
+      if (lockGen === S.gen && S.appendPending > 0 && --S.appendPending === 0) {
+        S.appendInflight = false
+      }
+      release()
+    }
+  }
+
+  function invokeAppend(text) {
+    let p
+    try {
+      p = Promise.resolve(io.append(text))
+    } catch (err) {
+      p = Promise.reject(err)
+    }
+    return p.then(
+      (v) => v || {},
+      (err) => (err && err.apiMissing ? { missing: true } : { deny: `error:${String(err)}` }),
+    )
+  }
 
   function completeBatch(batch, via, row = null) {
     for (const item of batch.deferred) item.recoveryOffered = true
@@ -720,10 +750,11 @@ export function createCore(io) {
         if (io.now() - S.draftSince < DRAFT_WAIT_MS) return held('draft', ids)
       }
       S.draftSince = null
-      const batch = appendBatch(batchOrder(S.queue.filter((q) => !passive(q) && !q.inflight && !q.recoveryOffered && q.run === S.run && !predHas(q.id))), cmd())
+      const batch = appendBatch(batchOrder(S.queue.filter((q) => !passive(q) && !q.inflight && !q.recoveryOffered && !q.recoveryInflight && q.run === S.run && !predHas(q.id))), cmd())
       if (!batch.text && !S.turns.wake) return
       const gen = S.gen
       for (const it of batch) it.inflight = true
+      for (const it of batch.deferred) it.recoveryInflight = true
       S.submitInflight = true
       void deliverIdle(batch, gen)
     } finally {
@@ -746,25 +777,16 @@ export function createCore(io) {
     if (batch.text) {
       if (S.appendInflight) {
         S.submitInflight = false
+        for (const it of batch.deferred) it.recoveryInflight = false
         releaseBatch(batch)
         return
       }
-      S.appendInflight = true
-      let p
-      try {
-        p = Promise.resolve(io.append(batch.text))
-      } catch (err) {
-        p = Promise.reject(err)
-      }
-      const r = await p.then(
-        (v) => v || {},
-        (err) => (err && err.apiMissing ? { missing: true } : { deny: `error:${String(err)}` }),
-      )
+      const r = await withAppendLock(() => invokeAppend(batch.text))
       // a disposed core touches neither the record, the store nor acks
       if (S.disposed) return
       // a resolution from before a session change touches nothing
       if (gen !== S.gen) return
-      S.appendInflight = false
+      for (const it of batch.deferred) it.recoveryInflight = false
       releaseBatch(batch)
       if (r.missing) {
         S.submitInflight = false
@@ -840,26 +862,16 @@ export function createCore(io) {
   async function pumpLazy() {
     if (S.inert || S.disposed || S.appendInflight || !S.live) return
     if (io.now() < S.appendBackoffUntil) return
-    const batch = appendBatch(batchOrder(S.queue.filter((q) => passive(q) && !q.inflight && !q.recoveryOffered && q.run === S.run)), cmd())
+    const batch = appendBatch(batchOrder(S.queue.filter((q) => passive(q) && !q.inflight && !q.recoveryOffered && !q.recoveryInflight && q.run === S.run)), cmd())
     if (!batch.text) return
     const gen = S.gen
     for (const it of batch) it.inflight = true
-    S.appendInflight = true
+    for (const it of batch.deferred) it.recoveryInflight = true
     const ids = batch.map((i) => i.id)
-    let p
-    try {
-      p = Promise.resolve(io.append(batch.text))
-    } catch (err) {
-      p = Promise.reject(err)
-    }
-    void p
-      .then(
-        (r) => r || {},
-        (err) => (err && err.apiMissing ? { missing: true } : { deny: `error:${String(err)}` }),
-      )
+    void withAppendLock(() => invokeAppend(batch.text))
       .then((r) => {
         if (S.disposed || gen !== S.gen) return false
-        S.appendInflight = false
+        for (const it of batch.deferred) it.recoveryInflight = false
         releaseBatch(batch)
         if (r.missing) {
           goInert()
@@ -939,6 +951,7 @@ export function createCore(io) {
     try {
       recorded = await io.state.get()
     } catch {}
+    let shouldPersistTurns = false
     if (recorded && Array.isArray(recorded.open)) {
       S.turns = {
         open: recorded.open.slice(),
@@ -946,23 +959,41 @@ export function createCore(io) {
         abortHoldSince: recorded.abortHoldSince ?? null,
         submitting: null,
         wake: recorded.wake && typeof recorded.wake === 'object' && recorded.wake.sid ? recorded.wake : null,
-        provisional: [],
       }
+      if (Object.prototype.hasOwnProperty.call(recorded, 'provisional')) shouldPersistTurns = true
     } else {
-      S.turns = { open: [], assumedBusy: true, abortHoldSince: null, submitting: null, wake: null, provisional: [] }
-      persistTurns()
+      S.turns = { open: [], assumedBusy: true, abortHoldSince: null, submitting: null, wake: null }
+      shouldPersistTurns = true
     }
     const priorProv = recorded && Array.isArray(recorded.provisional) ? recorded.provisional : []
     const prior = recorded && recorded.submitting
     const hasPrior = prior && typeof prior === 'object' && prior.sid && Array.isArray(prior.ids) && prior.ids.length > 0
     await loadSession()
-    S.heldProv = priorProv.filter((h) => h && h.sid === S.sid && Array.isArray(h.ids))
-    if (priorProv.length) persistTurns()
+    if (priorProv.length) {
+      const fresh = []
+      for (const h of priorProv) {
+        if (!h || h.sid !== S.sid || !Array.isArray(h.ids)) continue
+        const ackSet = Array.isArray(h.ackable) ? h.ackable : []
+        for (const id of h.ids) {
+          if (typeof id !== 'string' || S.rec.delivered[id] !== undefined || fresh.includes(id)) continue
+          fresh.push(id)
+          S.rec.delivered[id] = 'context'
+          if (ackSet.includes(id)) S.rec.unacked[id] = 'context'
+        }
+      }
+      if (fresh.length) {
+        saveRec()
+        ledger('delivered', { ids: fresh, via: 'context', reason: 'predecessor_context' })
+        if (!S.turns.wake) S.turns.wake = { sid: S.sid, at: io.now() }
+      }
+      shouldPersistTurns = true
+    }
     if (hasPrior) {
       if (prior.sid === S.sid) S.pred = { ...prior, ackable: Array.isArray(prior.ackable) ? prior.ackable : [], issued: prior.issued !== false, since: io.now(), sawStart: false }
       // the record now belongs to this core as S.pred
-      persistTurns()
+      shouldPersistTurns = true
     }
+    if (shouldPersistTurns) persistTurns()
     startChild()
   }
 
@@ -1000,78 +1031,18 @@ export function createCore(io) {
     return true
   }
 
-  // A batch with no turn id (attached while assumed busy) belongs to whichever main turn steps next.
-  const sameTurn = (turn, e) => turn == null || turn === e.turnId
-
-  function recordProvisional() {
-    S.turns.provisional = S.provisional.map(({ batch, turn }) => ({
-      sid: S.sid,
-      turn,
-      ids: batch.filter((i) => i.kind === 'message' || i.kind === 'lazy').map((i) => i.id),
-      ackable: batch.filter((i) => i.ackable).map((i) => i.id),
-    })).filter((h) => h.ids.length)
-    persistTurns()
-  }
-
-  /** A main step began: context attached to an errored result of this turn rides its request. */
+  /** A main step began: its request sees every row appended during preceding tool calls. */
   function onTurnStep(e) {
     if (S.inert || !e || e.agentId) return
     S.turnRejected = false
-    const entries = S.provisional
-    const held = S.heldProv
-    if (!entries.length && !held.length) return
-    S.provisional = []
-    S.heldProv = []
-    for (const { batch, turn } of entries) {
-      if (!sameTurn(turn, e)) releaseOne(batch)
-      else {
-        for (const it of batch) it.inflight = false
-        void completeBatch(batch, 'context')
-      }
+    if (S.turns.wake) {
+      S.turns.wake = null
+      persistTurns()
     }
-    // A predecessor attached these: record them as its delivery, as settlePred does for a submit.
-    const fresh = []
-    const ackable = []
-    for (const h of held) {
-      if (!sameTurn(h.turn, e)) continue
-      for (const id of h.ids) {
-        if (S.rec.delivered[id] !== undefined || fresh.includes(id)) continue
-        fresh.push(id)
-        S.rec.delivered[id] = 'context'
-        if (h.ackable.includes(id)) {
-          S.rec.unacked[id] = 'context'
-          ackable.push(id)
-        }
-      }
-    }
-    if (fresh.length) {
-      S.queue = S.queue.filter((q) => !fresh.includes(q.id))
-      saveRec()
-      ledger('delivered', { ids: fresh, via: 'context', reason: 'predecessor_context' })
-      void ackIds(ackable)
-    }
-    recordProvisional()
-  }
-
-  /** No main step of its turn followed an errored result's context: it was never read, so its items are pending again. */
-  function releaseOne(batch) {
-    releaseBatch(batch)
-    const left = discardStale(batch, 'no_step')
-    if (left.length) ledger('refused', { ids: left.map((i) => i.id), via: 'context', reason: 'no_step' })
-  }
-
-  function releaseProvisional() {
-    if (!S.provisional.length && !S.heldProv.length) return
-    const entries = S.provisional
-    S.provisional = []
-    S.heldProv = []
-    for (const { batch } of entries) releaseOne(batch)
-    recordProvisional()
   }
 
   function onTurnStart(e) {
     if (S.inert || !e || e.agentId) return
-    releaseProvisional()
     S.sawStart = true
     S.turnRejected = false
     S.turns.open = [e.turnId]
@@ -1093,7 +1064,6 @@ export function createCore(io) {
 
   function onTurnComplete(e) {
     if (S.inert || !e || e.agentId) return
-    releaseProvisional()
     if (S.pred && (!S.pred.sawStart || S.pred.turnId === e.turnId)) {
       // rule (b) claims a delivery only for a submit that was issued (ht-j16.31)
       if (S.pred.issued) settlePred('turn_complete')
@@ -1132,28 +1102,59 @@ export function createCore(io) {
     pumpLater(1)
   }
 
-  // ctx.foreign: another plugin's own $.tool.call, whose result the engine gives no context;
-  // ctx.aborted: the dispatch was abandoned (an interrupt), so no request will read this result.
+  // ctx.foreign: another plugin's own $.tool.call; ctx.aborted: the dispatch was abandoned (an interrupt).
+  // Busy delivery appends stored rows ahead of the next turn.step and never attaches result.context.
   async function onToolCall(e, result, ctx = {}) {
     if (S.inert || !e || e.agentId || ctx.foreign) return result
     S.turnRejected = userRejected(result)
-    if (!busy()) return result
-    const answered =
-      result && result.result !== undefined && result.deny === undefined && result.isError !== true
-    // An errored result carries context too (a deny cannot), but it is settled only by the next main step.
-    const errored = !!result && result.isError === true && result.deny === undefined
-    if (!(answered || (errored && !ctx.aborted)) || !S.live) return result
-    const batch = appendBatch(batchOrder(S.queue.filter((q) => !passive(q) && !q.inflight && !q.recoveryOffered && q.run === S.run && !predHas(q.id))), cmd())
+    const eligible = !!result && result.deny === undefined && (result.result !== undefined || result.isError === true)
+    if (!busy() || !S.live || ctx.aborted || !eligible || io.now() < S.appendBackoffUntil) return result
+    const batch = appendBatch(
+      batchOrder(
+        S.queue.filter(
+          (q) => !passive(q) && !q.inflight && !q.recoveryOffered && !q.recoveryInflight && q.run === S.run && !predHas(q.id),
+        ),
+      ),
+      cmd(),
+    )
     if (!batch.text) return result
-    const output = { ...result, context: [...(result.context ?? []), batch.text] }
-    if (answered) {
-      void completeBatch(batch, 'context')
-    } else {
-      for (const it of batch) it.inflight = true
-      S.provisional.push({ batch, turn: S.turns.open.length ? S.turns.open[S.turns.open.length - 1] : null })
-      recordProvisional()
+    const gen = S.gen
+    const ids = batch.map((i) => i.id)
+    for (const it of batch) it.inflight = true
+    for (const it of batch.deferred) it.recoveryInflight = true
+    const staleBeforeAppend = () =>
+      batch.some((it) => it.run !== S.run) || batch.deferred.some((it) => it.run !== S.run || !S.queue.includes(it))
+    const r = await withAppendLock((waited) => {
+      if (waited && (S.disposed || S.inert || gen !== S.gen || !S.live || staleBeforeAppend() || io.now() < S.appendBackoffUntil)) {
+        return { skipped: true }
+      }
+      return invokeAppend(batch.text)
+    })
+    if (S.disposed || gen !== S.gen) return result
+    for (const it of batch.deferred) it.recoveryInflight = false
+    releaseBatch(batch)
+    if (r.skipped) {
+      discardStale(batch, 'before_append')
+      return result
     }
-    return output
+    if (r.missing) {
+      goInert()
+      return result
+    }
+    if (r.deny !== undefined) {
+      discardStale(batch, 'late_deny')
+      S.appendBackoffUntil = io.now() + DROP_BACKOFF_MS
+      ledger('refused', { ids, via: 'append', reason: `deny:${r.deny}` })
+      return result
+    }
+    void completeBatch(batch, 'append', rowOf(r))
+    S.turns.wake = { sid: S.sid, at: io.now() }
+    persistTurns()
+    await S.stateChain
+    if (S.disposed || gen !== S.gen) return result
+    void pumpLazy()
+    if (!busy()) void pump()
+    return result
   }
 
   function onSessionEnd(reason) {
@@ -1162,19 +1163,21 @@ export function createCore(io) {
     S.gen++
     S.submitInflight = false
     S.appendInflight = false
+    S.appendPending = 0
+    S.appendChain = Promise.resolve()
     S.entering = 0
     S.enteringSince = null
     S.settleUntil = 0
-    S.provisional = []
-    S.heldProv = []
     S.turns.open = []
     S.turns.assumedBusy = false
     S.turns.abortHoldSince = null
-    S.turns.provisional = []
     if (reason === 'clear') S.turns.wake = null
     S.turnRejected = false
     persistTurns()
-    for (const it of S.queue) it.inflight = false
+    for (const it of S.queue) {
+      it.inflight = false
+      it.recoveryInflight = false
+    }
     dropQueued(`session_end:${reason}`)
     S.stopped = false
     S.restartAt = null

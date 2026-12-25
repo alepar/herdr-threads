@@ -41,7 +41,7 @@ function prng(seed: number) {
   }
 }
 
-const totals = { submits: 0, contexts: 0, provisional: 0, appends: 0, acks: 0, drops: 0, holdBlocks: 0, reloads: 0, channelLost: 0, schedules: 0 }
+const totals = { submits: 0, toolAppends: 0, stepClears: 0, appends: 0, acks: 0, drops: 0, holdBlocks: 0, reloads: 0, channelLost: 0, schedules: 0 }
 
 function runSchedule(seed: number) {
   const r = prng(seed)
@@ -65,12 +65,11 @@ function runSchedule(seed: number) {
     denyRate: r.pick([0, 0.3]),
   }
   // model of what the engine told the mod
-  // provisional: `${sid}|${id}` keys attached to an errored main result, confirmed by the next main step
-  const m: Any = { mainOpen: null as string | null, lingering: [] as string[], hold: false, holdSince: 0, rejected: false, provisional: [] as string[], entering: 0, enteringSince: 0, settleUntil: 0 }
+  const m: Any = { mainOpen: null as string | null, lingering: [] as string[], hold: false, holdSince: 0, rejected: false, entering: 0, enteringSince: 0, settleUntil: 0 }
   const items = new Map<string, Any>() // streamed items by id
   const deliveredVia = new Map<string, string>() // `${sid}|${id}` -> via
   const settled = new Set<string>()
-  const okVia = { submit: new Set<string>(), append: new Set<string>(), context: new Set<string>() }
+  const okVia = { submit: new Set<string>(), append: new Set<string>() }
   const key = (sid: string, id: string) => `${sid}|${id}`
   let tn = 0
   let mn = 0
@@ -140,7 +139,7 @@ function runSchedule(seed: number) {
       const sidNow = core.snapshot().sid
       if (r.chance(world.denyRate)) return Promise.resolve({ deny: 'denied' })
       for (const id of ids) okVia.append.add(key(sidNow, id))
-      return Promise.resolve({})
+      return Promise.resolve(rs.chance(0.7) ? { uuid: `row-${totals.appends}` } : {})
     },
     run: async (argv: string[]) => {
       totals.acks++
@@ -204,7 +203,7 @@ function runSchedule(seed: number) {
           if (id.startsWith('attention:')) continue
           const k = key(sid, id)
           if (deliveredVia.has(k)) fail(`${id} delivered twice in session ${sid}`)
-          if (e.via === 'context' && m.provisional.includes(k)) fail(`${id} recorded delivered via context before a main step read it`)
+          if (e.via === 'context') fail(`${id} delivered via context instead of append`)
           deliveredVia.set(k, e.via)
         }
       }
@@ -284,7 +283,6 @@ function runSchedule(seed: number) {
       if (m.mainOpen !== null) m.lingering.push(m.mainOpen)
       m.mainOpen = id
       m.rejected = false
-      m.provisional = []
       core.onTurnStart({ turnId: id })
     }],
     [9, 'turn.complete', async () => {
@@ -306,7 +304,6 @@ function runSchedule(seed: number) {
         m.holdSince = world.t
       } else m.hold = false
       m.rejected = false
-      m.provisional = []
       m.settleUntil = Math.max(m.settleUntil, world.t + SETTLE_MS)
       core.onTurnComplete({ turnId: id, isAborted: aborted })
     }],
@@ -328,28 +325,47 @@ function runSchedule(seed: number) {
       if (r.chance(0.5)) core.onTurnComplete({ turnId: `sub${r.int(5)}`, agentId: 'a1', isAborted: r.chance(0.5) })
     }],
     [18, 'tool.call', async () => {
-      const sub = r.chance(0.2)
-      const kind = r.pick(['answered', 'answered', 'denied', 'error'])
-      const input: Any =
-        kind === 'answered' ? { result: { ok: 1 }, text: 'x', context: r.chance(0.3) ? ['pre'] : undefined } : kind === 'denied' ? { deny: 'no' } : { isError: true, text: 'boom' }
-      const e: Any = sub ? { tool: 'Bash', agentId: 'a1' } : { tool: 'Bash' }
-      if (!sub) m.rejected = kind !== 'answered'
-      const out = await core.onToolCall(e, input)
-      if (out !== input) {
-        if (sub || kind === 'denied') fail(`context attached to a ${sub ? 'subagent' : kind} result`)
-        const ctx = out.context[out.context.length - 1]
-        totals.contexts++
-        checkRun(idsOf(ctx))
-        const keys = idsOf(ctx).map((id) => key(core.snapshot().sid, id))
-        if (kind === 'answered') for (const k of keys) okVia.context.add(k)
-        else m.provisional.push(...keys)
+      const runOneCall = () => {
+        const sub = r.chance(0.2)
+        const kind = r.pick(['answered', 'answered', 'denied', 'error'])
+        const aborted = !sub && kind !== 'denied' && rs.chance(0.15)
+        const foreign = !sub && rs.chance(0.1)
+        const input: Any =
+          kind === 'answered' ? { result: { ok: 1 }, text: 'x', context: r.chance(0.3) ? ['pre'] : undefined } : kind === 'denied' ? { deny: 'no' } : { isError: true, text: 'boom' }
+        const e: Any = sub ? { tool: 'Bash', agentId: 'a1' } : { tool: 'Bash' }
+        if (!sub && !foreign) m.rejected = kind !== 'answered'
+        return { sub, kind, aborted, foreign, input, e, p: core.onToolCall(e, input, { aborted, foreign }) }
+      }
+      await flush()
+      const appendsBefore = totals.appends
+      const first = runOneCall()
+      const second = !first.sub && m.mainOpen !== null && rs.chance(0.25) ? runOneCall() : null
+      const calls = second ? [first, second] : [first]
+      let done = false
+      let outs: Any[] = []
+      const joined = Promise.all(calls.map((c) => c.p)).then((v) => {
+        outs = v
+        done = true
+      })
+      while (!done) {
+        await flush()
+        for (const release of world.pendingStates.splice(0)) release()
+      }
+      await joined
+      for (let idx = 0; idx < calls.length; idx++) {
+        if (outs[idx] !== calls[idx].input) fail('onToolCall mutated or replaced result')
+      }
+      const anyEligible = calls.some((c) => !c.sub && !c.foreign && !c.aborted && c.kind !== 'denied')
+      if (totals.appends > appendsBefore) {
+        if (!anyEligible) fail('append issued during ineligible tool.call')
+        totals.toolAppends += totals.appends - appendsBefore
       }
       // the loop's next request, which a user reject or an interrupt never makes
-      if (!sub && m.mainOpen !== null && r.chance(0.5)) {
+      const anyAbortedMain = calls.some((c) => !c.sub && !c.foreign && c.aborted)
+      if (calls.some((c) => !c.sub) && !anyAbortedMain && m.mainOpen !== null && r.chance(0.5)) {
         await flush()
         m.rejected = false
-        if (m.provisional.length) totals.provisional++
-        for (const k of m.provisional.splice(0)) okVia.context.add(k)
+        if (core.snapshot().turns.wake) totals.stepClears++
         core.onTurnStep({ turnId: m.mainOpen, index: r.int(4) })
       }
     }],
@@ -433,7 +449,6 @@ function runSchedule(seed: number) {
         }
         totals.reloads++
         m.rejected = false // the in-memory rejection flag does not survive a reload
-        // provisional ids survive in $.state: the successor settles them on the turn's next step
         core.dispose()
         for (const release of world.pendingStates.splice(0)) release()
         await flush()
@@ -471,7 +486,6 @@ function runSchedule(seed: number) {
       m.lingering = []
       m.hold = false
       m.rejected = false
-      m.provisional = []
       m.entering = 0
       m.settleUntil = 0
       core.onSessionEnd(reason === 'branch' ? 'resume' : reason)
@@ -577,9 +591,9 @@ test('randomized stress: no submit during a turn or hold, ids delivered and acke
   expect(totals.schedules).toBe(SCHEDULES)
   // the schedules must have exercised every path, or the invariants were vacuous
   expect(totals.submits).toBeGreaterThan(300)
-  expect(totals.contexts).toBeGreaterThan(300)
-  expect(totals.provisional).toBeGreaterThan(50)
-  expect(totals.appends).toBeGreaterThan(100)
+  expect(totals.toolAppends).toBeGreaterThan(200)
+  expect(totals.stepClears).toBeGreaterThan(50)
+  expect(totals.appends).toBeGreaterThan(300)
   expect(totals.acks).toBeGreaterThan(300)
   expect(totals.drops).toBeGreaterThan(50)
   expect(totals.holdBlocks).toBeGreaterThan(100)

@@ -19,7 +19,7 @@ Development only, never embedded: `README.md`, `tsconfig.json`, `tests/**`.
 
 ```
 herdr-threads watch --harness claude --session <id>
-herdr-threads watch ack --session <id> --via context|submit|append <ids...>
+herdr-threads watch ack --session <id> [--row <uuid>] --via append|context|submit <ids...>
 ```
 
 Environment: `HERDR_PANE_ID` and the state dir are inherited. `HERDR_THREADS_MOD_DELIVERY=off`
@@ -59,7 +59,7 @@ One object per line, `schema: 1`; consumers ignore unknown keys.
 Bodies over 8 KiB are cut at a char boundary, followed by an inbox continuation, with
 `truncated: true`; the mod never acks a truncated item. Text inbox automatically completes
 fully displayed messages and settles existing requested receipts.
-Every tool-context or append batch holds at most 32 items and 64 KiB of rendered UTF-8,
+Every append batch holds at most 32 items and 64 KiB of rendered UTF-8,
 including framing and a single routed inbox continuation when content remains.
 Unselected items stay queued for later opportunities. An individually oversized item
 gets recovery once per watch run and stays queued without blocking later items or claiming a receipt.
@@ -102,21 +102,24 @@ builds `io` from `$`. Rules (spec D5, D6):
   values, so the check is by calling: the store is probed at load, the others on first use.
 - **Busy.** The open main turn ids live in `$.state` (events with `agentId` are ignored). A
   `turn.start` replaces the open set; a `turn.complete` removes its id and any older one.
-- **Routing.** `message` and `attention` while busy ride the next main `tool.call` result as
-  `context` (a deny or a subagent call leaves them queued). On an answered result they are settled
-  at once. An errored result (`isError`: a failing tool, a hook deny, and also a user reject at a
-  permission dialog, which Claude Code reports the same way) carries them too, but they are settled
-  only when the next main `turn.step` (model request) of the same turn begins. If the main turn
-  completes, a new one starts, or a step of another turn comes first, the context was never read:
-  the items are pending again (ledger `refused` via `context`, reason `no_step`) and go out once by
-  the paths below. Their ids are kept in `$.state` (`turns.provisional`), so after a reload the
-  successor settles them on that step (ledger `delivered`, reason `predecessor_context`) or releases
-  them. No context rides an abandoned dispatch (`next.signal` aborted) or another plugin's own
-  `$.tool.call` (`next.origin` not the engine), whose result the engine gives no context. While idle (R18) they are appended as one batched `$.session.append` (hidden
-  rows, no turn), settled by that append (`watch ack --via append`), and then the content-free wake prompt
+- **Routing.** Delivery is unified on `$.session.append`: `onToolCall` never attaches `result.context`
+  and always returns `result` unchanged. While busy, waking items (`message`, `attention`, and waking
+  `invitation`/`lazy` rows) are appended as one batched `$.session.append` inside the next eligible main
+  `tool.call` (an answered or errored result with no `deny`, not `next.signal` aborted, not another plugin's
+  `$.tool.call`, and no `agentId`), awaited before `onToolCall` returns so the stored row lands ahead of the
+  turn's next `turn.step`. Selected items are marked in flight synchronously before any await and `$.session.append`
+  calls serialize across parallel `tool.call` hooks, passive appends and idle appends, so overlapping parallel
+  tools never duplicate an item or drop a batch behind an in-flight passive append. Each resolved waking append
+  settles its items (`watch ack --via append [--row <uuid>]`) and writes `turns.wake` (`sid`, time) to `$.state`.
+  The next main `turn.step` (model request) or any main `turn.start` reads the stored rows and clears `turns.wake`
+  (a main `turn.step` also clears the in-turn rejection flag so an ordinary failing tool sets no post-abort hold).
+  If the turn ends without a following main `turn.step` (such as partial-parallel tool calls interrupted by Esc,
+  or an older Claude Code build that reports `aborted: false` when Esc rejects a permission dialog), `turns.wake`
+  stays armed and submits the content-free wake once idle after the post-abort hold without re-appending. While idle (R18) waking items are appended as one batched `$.session.append` (hidden
+  rows, no turn), settled by that append (`watch ack --via append [--row <uuid>]`), and then the content-free wake prompt
   `wake up` is submitted (Claude Code labels it as a message from the herdr-threads plugin) with `$.prompt.submit`; the turn it starts sees the rows. The
-  append is awaited before the submit, so the order is append, then submit. A denied append submits no wake
-  (items stay queued, ledger `refused` via `append`, 30 s backoff). The submit is never awaited in a hook and
+  append is awaited before the submit, so the order is append, then submit. A denied append (busy or idle) leaves
+  items queued (ledger `refused` via `append`, 30 s backoff) and arms no wake. The submit is never awaited in a hook and
   never issued while a main turn is open (re-checked right before the call), nor while the engine already holds
   another prompt. Only the wake waits; the append is immediate, so the other prompt's turn reads the rows and
   its `turn.start` clears the wake. The two holds: a `prompt.submit` dispatch of another origin is in flight
@@ -126,7 +129,7 @@ builds `io` from `$`. Rules (spec D5, D6):
   or task notification starts first. The pump is re-run from `$.clock.after`, never inside the dispatch
   (`docs/validation/claude-wake-busy-2026-11-14.md`). Rows the daemon
   marks `wakes: false` (priority above the seat's nudge threshold; streamed as `lazy`) go to
-  `$.session.append` at once. Each context or append delivery logs one dim `$.ui.log` line
+  `$.session.append` at once. Each append delivery logs one dim `$.ui.log` line
   (`delivered N message(s)`; Claude Code adds the plugin-name prefix).
 - **Attention freshness.** A queued attention item is dropped (ledger `refused`, `attention_cleared`) when
   `watch` reports that nothing it pointed at is still pending: an accepted invitation, or notices a check-in
@@ -150,20 +153,23 @@ builds `io` from `$`. Rules (spec D5, D6):
   forgets the delivery so a re-stream is delivered); `retryable`, a non-zero exit or a missing
   line stay and are retried on every new stream line, after `status connected` and every 30 s
   while connected.
-- **Reload.** After an idle append the mod writes `turns.wake` (`sid`, time) to `$.state` and clears it when
-  the wake submit resolves without `drop`; a main `turn.start` clears it too (any turn sees the appended rows).
+- **Reload.** After a waking append (busy or idle) the mod writes `turns.wake` (`sid`, time) to `$.state` and clears it when
+  a main `turn.step` or `turn.start` runs, or when the wake submit resolves without `drop`.
   A successor that loads a `turns.wake` for its own session submits the wake once it is idle, and does not
   append the items again. If a main turn starts, a post-abort hold is set, the channel or session changes or
-  the core is disposed during the write, no wake is submitted by that core. New idle deliveries no longer
+  the core is disposed during the write, no wake is submitted by that core. If a reload upgrades from an older
+  mod instance that wrote `turns.provisional`, `onLoad` adopts any unrecorded IDs for its session once into
+  `delivered` (and `unacked` for ackable IDs) under `context` (ledger `delivered`, reason `predecessor_context`),
+  arms `turns.wake` if unset, and rewrites `$.state` without `provisional`. New idle deliveries also no longer
   write `turns.submitting`; the rest of this paragraph applies only to a record an older mod instance wrote
   (a reload that upgrades the mod can still find one). A core that loads such a record for its
-  session is busy and never re-submits or attaches those ids. A main `turn.start` whose prompt frames
+  session is busy and never re-submits or appends those ids. A main `turn.start` whose prompt frames
   them, or the `turn.complete` of a turn it never saw start (only for an issued record; an unissued
   one is released, ledger `predecessor_not_issued`), marks them delivered via `submit` (ledger
   reason `predecessor_submit`) and acks them. 120 s with no open turn, no turn start and an empty
   prompt box releases them for normal delivery (`predecessor_no_turn`).
-- **Persistence.** `$.store` key `delivered:<session id>` holds `{delivered, unacked,
-  attentionVersions}`. `session.end` `clear` discards the key (and the queue); `resume` keeps it
+- **Persistence.** `$.store` key `delivered:<session id>` holds `{delivered, unacked, rows,
+  attentionVersions, invitationVersions}`. `session.end` `clear` discards the key (and the queue); `resume` keeps it
   (a changed session id, as with `/branch`, starts an empty key: an accepted duplicate limit).
   Every `watch` restart re-reads `$.session.id()` first. The engine can still report the old id
   right after a `session.end` handler returns (2.1.295 after `/clear`). A changed id is adopted

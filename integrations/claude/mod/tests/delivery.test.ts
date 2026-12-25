@@ -162,37 +162,41 @@ const IDLE = { open: [], assumedBusy: false, abortHoldSince: null }
 const busyState = (id = 't1') => ({ open: [id], assumedBusy: false, abortHoldSince: null })
 const answered = { result: { ok: true }, text: 'out' }
 
-test('tool context bounds an ordered prefix and ACKs only that prefix', async () => {
+test('busy tool append bounds an ordered prefix and ACKs only that prefix', async () => {
   const h = await harness({ state: busyState() }).boot()
   for (let i = 0; i < 33; i++) h.line(msg(`tool-bound-${i}`))
   const first = await h.core.onToolCall({}, answered)
   await flush()
-  expect((first.context[0].match(/^\[herdr-threads\] message /gm) ?? []).length).toBe(32)
-  expect(first.context[0]).toContain('next: herdr-threads inbox')
+  expect(first).toBe(answered)
+  expect((h.appends[0].match(/^\[herdr-threads\] message /gm) ?? []).length).toBe(32)
+  expect(h.appends[0]).toContain('next: herdr-threads inbox')
   expect(h.core.snapshot().queue).toEqual(['tool-bound-32'])
   expect(Object.keys(h.core.snapshot().rec.delivered).length).toBe(32)
   const second = await h.core.onToolCall({}, answered)
   await flush()
-  expect(second.context[0]).toContain('tool-bound-32')
-  expect(second.context[0]).not.toContain('next:')
+  expect(second).toBe(answered)
+  expect(h.appends[1]).toContain('tool-bound-32')
+  expect(h.appends[1]).not.toContain('next:')
   expect(h.core.snapshot().queue).toEqual([])
   h.core.dispose()
 })
 
-test('oversized first context offers routed inbox recovery and permits later delivery without ACKing it', async () => {
+test('oversized first busy item offers routed inbox recovery and permits later delivery without ACKing it', async () => {
   const h = await harness({ state: busyState(), argv: ['/opt/ht', '--state-dir', '/my state'] }).boot()
   h.line(msg('huge', { body: '界'.repeat(65536) }))
   h.line(msg('after-huge'))
   const first = await h.core.onToolCall({}, answered)
   await flush()
-  expect(first.context[0]).toBe("next: /opt/ht --state-dir '/my state' inbox")
+  expect(first).toBe(answered)
+  expect(h.appends[0]).toBe("next: /opt/ht --state-dir '/my state' inbox")
   expect(h.ackRuns()).toEqual([])
   expect(h.core.snapshot().queue.length).toBe(2)
   const second = await h.core.onToolCall({}, answered)
   await flush()
-  expect(second.context[0]).toContain('after-huge')
+  expect(second).toBe(answered)
+  expect(h.appends[1]).toContain('after-huge')
   expect(h.core.snapshot().rec.delivered.huge).toBeUndefined()
-  expect(h.core.snapshot().rec.delivered['after-huge']).toBe('context')
+  expect(h.core.snapshot().rec.delivered['after-huge']).toBe('append')
   h.core.dispose()
 })
 
@@ -202,7 +206,8 @@ test('tool byte budget counts UTF8, quoted labels, framing and the overflow cont
   for (let i = 0; i < 4; i++) h.line(msg(`bytes-${i}`, { body, thread_name: 'quoted "界"' }))
   const r = await h.core.onToolCall({}, answered)
   await flush()
-  const text = r.context[0]
+  expect(r).toBe(answered)
+  const text = h.appends[0]
   expect(new TextEncoder().encode(text).length).toBeLessThanOrEqual(65536)
   expect(text).toContain('next: herdr-threads inbox')
   expect(text).toContain('quoted \\"界\\"')
@@ -216,12 +221,15 @@ test('exactly 32 complete tool items need no recovery; denial preserves every it
   for (let i = 0; i < 32; i++) h.line(msg(`exact-${i}`))
   expect(await h.core.onToolCall({}, { deny: 'no' })).toEqual({ deny: 'no' })
   expect(h.core.snapshot().queue.length).toBe(32)
+  expect(h.appends).toEqual([])
   expect(h.ackRuns()).toEqual([])
   const r = await h.core.onToolCall({}, answered)
   await flush()
-  expect(r.context[0]).not.toContain('next:')
+  expect(r).toBe(answered)
+  expect(h.appends[0]).not.toContain('next:')
   expect(Object.keys(h.core.snapshot().rec.delivered).length).toBe(32)
-  expect(await h.core.onToolCall({}, answered)).toEqual(answered)
+  expect(await h.core.onToolCall({}, answered)).toBe(answered)
+  expect(h.appends.length).toBe(1)
   h.core.dispose()
 })
 
@@ -238,8 +246,9 @@ test('overflow continuation bytes are reserved before selecting the complete pre
   h.line(msg('reserve-c', { body: 'c' }))
   const r = await h.core.onToolCall({}, answered)
   await flush()
-  expect(new TextEncoder().encode(r.context[0]).length).toBeLessThanOrEqual(65536)
-  expect(r.context[0]).toContain('next: herdr-threads inbox')
+  expect(r).toBe(answered)
+  expect(new TextEncoder().encode(h.appends[0]).length).toBeLessThanOrEqual(65536)
+  expect(h.appends[0]).toContain('next: herdr-threads inbox')
   expect(h.core.snapshot().queue).toEqual(['reserve-b', 'reserve-c'])
   h.core.dispose()
 })
@@ -251,26 +260,39 @@ test('truncated watch messages share one inbox continuation and never ACK', asyn
   }
   const r = await h.core.onToolCall({}, answered)
   await flush()
-  expect(r.context[0].split('next: herdr-threads inbox').length).toBe(2)
-  expect(r.context[0]).not.toContain(' ack ')
+  expect(r).toBe(answered)
+  expect(h.appends[0].split('next: herdr-threads inbox').length).toBe(2)
+  expect(h.appends[0]).not.toContain(' ack ')
   expect(h.ackRuns()).toEqual([])
   h.core.dispose()
 })
 
-test('a failed context result construction leaves messages queued and unACKed', async () => {
+test('a denied or throwing append inside onToolCall leaves messages queued, unACKed, and backed off', async () => {
   const h = await harness({ state: busyState() }).boot()
-  h.line(msg('context-failure'))
-  let failed = false
-  try {
-    await h.core.onToolCall({}, { ...answered, context: { [Symbol.iterator]() { throw new Error('context failed') } } })
-  } catch {
-    failed = true
-  }
+  h.appendResult = () => ({ deny: 'readonly' })
+  h.line(msg('append-failure'))
+  // result.context is never touched, even when non-iterable
+  const hostile = { ...answered, context: { [Symbol.iterator]() { throw new Error('context read') } } }
+  expect(await h.core.onToolCall({}, hostile)).toBe(hostile)
   await flush()
-  expect(failed).toBe(true)
-  expect(h.core.snapshot().queue).toEqual(['context-failure'])
+  expect(h.appends.length).toBe(1)
+  expect(h.core.snapshot().queue).toEqual(['append-failure'])
   expect(h.core.snapshot().rec.delivered).toEqual({})
+  expect(h.core.snapshot().turns.wake).toBeNull()
   expect(h.ackRuns()).toEqual([])
+  expect(h.entries.some((e: Any) => e.kind === 'refused' && e.via === 'append' && e.reason === 'deny:readonly')).toBe(true)
+  // within the 30 s backoff a sibling tool call skips append
+  h.appendResult = () => ({ uuid: 'row-ok' })
+  await h.elapse(29_000)
+  expect(await h.core.onToolCall({}, answered)).toBe(answered)
+  expect(h.appends.length).toBe(1)
+  await h.elapse(1000)
+  expect(await h.core.onToolCall({}, answered)).toBe(answered)
+  await flush()
+  expect(h.appends.length).toBe(2)
+  expect(h.core.snapshot().queue).toEqual([])
+  expect(h.core.snapshot().rec.delivered['append-failure']).toBe('append')
+  expect(h.ackRuns().map((r: string[]) => r.slice(5))).toEqual([['--row', 'row-ok', '--via', 'append', 'append-failure']])
   h.core.dispose()
 })
 
@@ -279,8 +301,9 @@ test('a partial invitation offers inbox recovery without acceptance or ACK autho
   h.line(queuedInvitation(1, { truncated: true, wakes: true }))
   const r = await h.core.onToolCall({}, answered)
   await flush()
-  expect(r.context[0]).toContain('next: herdr-threads inbox')
-  expect(r.context[0]).toContain('next: herdr-threads accept T1')
+  expect(r).toBe(answered)
+  expect(h.appends[0]).toContain('next: herdr-threads inbox')
+  expect(h.appends[0]).toContain('next: herdr-threads accept T1')
   expect(h.core.snapshot().rec.invitationVersions).toEqual({})
   expect(h.ackRuns()).toEqual([])
   h.core.dispose()
@@ -372,29 +395,37 @@ test('recorded state survives a reload: idle state is not assumed busy, an open 
   await open.advance(10_000)
   expect(open.submits.length).toBe(0)
   const r = await open.core.onToolCall({ tool: 'Bash' }, answered)
-  expect(r.context.length).toBe(1)
+  expect(r).toBe(answered)
+  expect(open.appends.length).toBe(1)
 })
 
-test('context never attaches to a denied or subagent tool result', async () => {
+test('busy tool delivery appends without mutating result.context and skips denied or subagent results', async () => {
   const h = await harness({ state: busyState() }).boot()
+  h.appendResult = () => ({ uuid: 'row-tool-1' })
   h.line(msg('m1'))
   const denied = { deny: 'no' }
   expect(await h.core.onToolCall({ tool: 'Bash' }, denied)).toBe(denied)
   expect(await h.core.onToolCall({ tool: 'Bash', agentId: 'sub1' }, answered)).toBe(answered)
+  expect(h.appends.length).toBe(0)
   expect(h.ackRuns().length).toBe(0)
-  const r = await h.core.onToolCall({ tool: 'Bash' }, { ...answered, context: ['earlier'] })
-  expect(r.result).toEqual(answered.result)
-  expect(r.context.length).toBe(2)
-  expect(r.context[0]).toBe('earlier')
-  expect(r.context[1]).toContain('message m1 in T1 "plans" from S1 "alice":')
-  expect(r.context[1]).toContain('body of m1')
+  const withEarlier = { ...answered, context: ['earlier'] }
+  const r = await h.core.onToolCall({ tool: 'Bash' }, withEarlier)
+  expect(r).toBe(withEarlier)
+  expect(r.context).toEqual(['earlier'])
+  expect(h.appends.length).toBe(1)
+  expect(h.appends[0]).toContain('message m1 in T1 "plans" from S1 "alice":')
+  expect(h.appends[0]).toContain('body of m1')
   await flush()
   expect(h.submits.length).toBe(0)
+  expect(h.core.snapshot().turns.wake?.sid).toBe('s1')
   expect(h.logs).toEqual(['delivered 1 message(s)'])
-  expect(h.ackRuns()).toEqual([['herdr-threads', 'watch', 'ack', '--session', 's1', '--via', 'context', 'm1']])
-  // delivered once: a second call carries nothing
+  expect(h.ackRuns()).toEqual([['herdr-threads', 'watch', 'ack', '--session', 's1', '--row', 'row-tool-1', '--via', 'append', 'm1']])
+  // delivered once: a second call appends nothing, and turn.step clears the pending wake
   const again = await h.core.onToolCall({ tool: 'Bash' }, answered)
   expect(again).toBe(answered)
+  expect(h.appends.length).toBe(1)
+  h.core.onTurnStep({ turnId: 't1', index: 1 })
+  expect(h.core.snapshot().turns.wake).toBeNull()
 })
 
 test('a turn that ends before a tool result delivers by append, then a wake submit', async () => {
@@ -519,30 +550,98 @@ const REJECTED = {
   text: "The user doesn't want to proceed with this tool use. The tool use was rejected",
 }
 
-test('Esc at a permission dialog holds the idle submit like an aborted turn', async () => {
+test('Esc at a permission dialog with aborted: false delivers each item once across retained tool results and appends (GH #7)', async () => {
   const h = await harness({ state: IDLE }).boot()
   h.core.onTurnStart({ turnId: 't1' })
   h.line(msg('m1'))
+  h.line(msg('m2'))
   await flush()
-  // the reject reaches tool.call like any errored result, so it carries the item for now
-  const out = await h.core.onToolCall({ tool: 'Bash' }, REJECTED)
-  expect(out.context[0]).toContain('body of m1')
-  // no main step follows: the turn ended at the reject and its context is never read
+  const retainedToolContexts: string[] = []
+  const out = await h.core.onToolCall({ tool: 'Bash' }, REJECTED, { aborted: false })
+  if (Array.isArray(out.context)) retainedToolContexts.push(...out.context)
+  // Esc ended the turn at the permission reject without a following main turn.step.
+  h.core.onTurnComplete({ turnId: 't1', isAborted: false, reason: 'answer', answer: '' })
+  await flush()
+  expect(h.submits).toEqual([])
+  await h.advance(120_000)
+  const nextModelRequest = [...retainedToolContexts, ...h.appends]
+  for (const id of ['m1', 'm2']) {
+    const copies = nextModelRequest.filter((text) => text.includes(`message ${id} in `)).length
+    expect(copies).toBe(1)
+  }
+  expect(h.submits).toEqual([WAKE])
+  expect(h.ackRuns().flatMap((r: string[]) => r.slice(r.indexOf('--via') + 2))).toEqual(['m1', 'm2'])
+})
+
+test('Esc at a permission dialog with aborted: false holds the wake submit, and an early user turn clears it without re-appending', async () => {
+  const h = await harness({ state: IDLE }).boot()
+  h.appendResult = () => ({ uuid: 'row-esc' })
+  h.core.onTurnStart({ turnId: 't1' })
+  h.line(msg('m1'))
+  await flush()
+  const out = await h.core.onToolCall({ tool: 'Bash' }, REJECTED, { aborted: false })
+  expect(out).toBe(REJECTED)
+  expect(h.appends.length).toBe(1)
+  expect(h.appends[0]).toContain('body of m1')
+  expect(h.core.snapshot().turns.wake?.sid).toBe('s1')
+  // no main step follows: the turn ended at the reject, so post_abort holds the pending wake
   h.core.onTurnComplete({ turnId: 't1', isAborted: false, reason: 'answer', answer: '' })
   await flush()
   expect(h.submits.length).toBe(0)
   expect(h.entries.some((e: Any) => e.kind === 'held' && e.reason === 'post_abort')).toBe(true)
-  expect(h.entries.some((e: Any) => e.kind === 'refused' && e.via === 'context' && e.reason === 'no_step')).toBe(true)
-  expect(h.core.snapshot().queue).toEqual(['m1'])
-  expect(h.core.snapshot().rec.delivered.m1).toBeUndefined()
+  expect(h.core.snapshot().queue).toEqual([])
+  expect(h.core.snapshot().rec.delivered.m1).toBe('append')
   await h.advance(60_000)
   expect(h.submits.length).toBe(0)
+  // user starts turn t2 early: t2 reads the stored row and clears turns.wake
   h.core.onTurnStart({ turnId: 't2' })
+  expect(h.core.snapshot().turns.wake).toBeNull()
   h.core.onTurnComplete({ turnId: 't2', isAborted: false })
   await h.elapse(500)
-  expect(h.submits.length).toBe(1)
+  await h.advance(1000)
+  expect(h.submits).toEqual([])
+  expect(h.appends.length).toBe(1)
+  expect(h.ackRuns().map((r: string[]) => r.slice(5))).toEqual([['--row', 'row-esc', '--via', 'append', 'm1']])
+})
+
+test('Esc at a permission dialog with aborted: true skips busy append, holds post_abort, and delivers once after 120 s idle or an early user turn', async () => {
+  // 120 s idle path
+  const h = await harness({ state: IDLE }).boot()
+  h.core.onTurnStart({ turnId: 't1' })
+  h.line(msg('m1'))
+  await flush()
+  expect(await h.core.onToolCall({ tool: 'Bash' }, REJECTED, { aborted: true })).toBe(REJECTED)
+  expect(h.appends).toEqual([])
+  expect(h.core.snapshot().turns.wake).toBeNull()
+  expect(h.core.snapshot().queue).toEqual(['m1'])
+  h.core.onTurnComplete({ turnId: 't1', isAborted: false, reason: 'answer', answer: '' })
+  await flush()
+  expect(h.submits).toEqual([])
+  expect(h.entries.some((e: Any) => e.kind === 'held' && e.reason === 'post_abort')).toBe(true)
+  await h.advance(119_000)
+  expect(h.appends).toEqual([])
+  expect(h.submits).toEqual([])
+  await h.advance(1000)
+  expect(h.appends.length).toBe(1)
   expect(h.appends[0]).toContain('body of m1')
+  expect(h.submits).toEqual([WAKE])
   expect(h.ackRuns().map((r: string[]) => r.slice(5))).toEqual([['--via', 'append', 'm1']])
+
+  // early user turn t2 path
+  const g = await harness({ state: IDLE }).boot()
+  g.core.onTurnStart({ turnId: 't1' })
+  g.line(msg('m2'))
+  await flush()
+  expect(await g.core.onToolCall({ tool: 'Bash' }, REJECTED, { aborted: true })).toBe(REJECTED)
+  g.core.onTurnComplete({ turnId: 't1', isAborted: false, reason: 'answer', answer: '' })
+  await g.advance(30_000)
+  expect(g.appends).toEqual([])
+  g.core.onTurnStart({ turnId: 't2' })
+  g.core.onTurnComplete({ turnId: 't2', isAborted: false })
+  await g.elapse(500)
+  expect(g.appends.length).toBe(1)
+  expect(g.appends[0]).toContain('body of m2')
+  expect(g.submits).toEqual([WAKE])
 })
 
 test('a rejected tool call followed by an answered one in the same turn sets no hold', async () => {
@@ -600,34 +699,35 @@ test('the rejected flag does not leak into the next turn', async () => {
 // (live probe on Claude Code 2.1.309, ht-mod-busy); only a following main turn.step tells them apart.
 const FAILED = { isError: true, result: 'Error: Exit code 1', text: 'Error: Exit code 1' }
 
-test('an errored main result carries waking items, settled once by the next main step', async () => {
+test('ordinary failing tool followed by turn.step appends in-turn, clears turnRejected and turns.wake, and submits no post-turn wake', async () => {
   const h = await harness({ state: busyState() }).boot()
+  h.appendResult = () => ({ uuid: 'row-fail-1' })
   h.line(msg('m1'))
   h.line(attention(3))
-  const out = await h.core.onToolCall({ tool: 'Bash' }, { ...FAILED, context: ['earlier'] })
-  expect(out.isError).toBe(true)
-  expect(out.text).toBe(FAILED.text)
-  expect(out.context[0]).toBe('earlier')
-  expect(out.context[1]).toContain('message m1 in T1 "plans" from S1 "alice":')
-  expect(out.context[1]).toContain('attention marker 3')
+  const withEarlier = { ...FAILED, context: ['earlier'] }
+  const out = await h.core.onToolCall({ tool: 'Bash' }, withEarlier)
+  expect(out).toBe(withEarlier)
+  expect(out.context).toEqual(['earlier'])
+  expect(h.appends.length).toBe(1)
+  expect(h.appends[0]).toContain('message m1 in T1 "plans" from S1 "alice":')
+  expect(h.appends[0]).toContain('attention marker 3')
+  expect(h.core.snapshot().turns.wake?.sid).toBe('s1')
   await flush()
-  // attached, not yet read: no record, no ACK, and no second copy on the next result
-  expect(h.ackRuns()).toEqual([])
-  expect(h.core.snapshot().rec.delivered.m1).toBeUndefined()
-  expect(h.kinds()).not.toContain('delivered')
-  expect(await h.core.onToolCall({ tool: 'Bash' }, FAILED)).toBe(FAILED)
-  h.core.onTurnStep({ turnId: 't1', index: 1, agentId: 'sub1' })
-  await flush()
-  expect(h.ackRuns()).toEqual([])
-  h.core.onTurnStep({ turnId: 't1', index: 1 })
-  await flush()
-  expect(h.core.snapshot().rec.delivered.m1).toBe('context')
-  expect(h.ackRuns()).toEqual([['herdr-threads', 'watch', 'ack', '--session', 's1', '--via', 'context', 'm1']])
+  expect(h.core.snapshot().rec.delivered.m1).toBe('append')
+  expect(h.ackRuns()).toEqual([['herdr-threads', 'watch', 'ack', '--session', 's1', '--row', 'row-fail-1', '--via', 'append', 'm1']])
   expect(h.core.snapshot().queue).toEqual([])
+  // a subagent step clears neither turnRejected nor turns.wake
+  h.core.onTurnStep({ turnId: 't1', index: 1, agentId: 'sub1' })
+  expect(h.core.snapshot().turns.wake?.sid).toBe('s1')
+  // the main step reads the stored row and clears both turnRejected and turns.wake
+  h.core.onTurnStep({ turnId: 't1', index: 1 })
+  expect(h.core.snapshot().turns.wake).toBeNull()
   expect(await h.core.onToolCall({ tool: 'Bash' }, answered)).toBe(answered)
-  h.core.onTurnComplete({ turnId: 't1' })
-  await flush()
-  expect(h.appends).toEqual([])
+  h.core.onTurnComplete({ turnId: 't1', isAborted: false, reason: 'answer' })
+  await h.elapse(500)
+  await h.advance(1000)
+  expect(h.core.snapshot().turns.abortHoldSince).toBeNull()
+  expect(h.appends.length).toBe(1)
   expect(h.submits).toEqual([])
 })
 
@@ -644,65 +744,126 @@ test('a failing last tool call followed by the final answer sets no hold', async
   expect(h.submits).toEqual([WAKE])
 })
 
-test('errored-result context still unread at the next main turn.start is pending again', async () => {
-  const h = await harness({ state: busyState() }).boot()
-  h.line(msg('m1'))
-  expect((await h.core.onToolCall({ tool: 'Bash' }, FAILED)).context.length).toBe(1)
-  // the turn.complete was lost; the new turn did not read the old turn's lost context
-  h.core.onTurnStart({ turnId: 't2' })
+test('parallel concurrent onToolCall dispatches deliver each item once and serialize io.append behind any active append', async () => {
+  // Same small batch: second parallel onToolCall sees items synchronously marked inflight and skips.
+  const a = await harness({ state: busyState(), appendMode: 'manual' }).boot()
+  a.line(msg('m1'))
+  a.line(msg('m2'))
+  const p1 = a.core.onToolCall({ tool: 'Read' }, answered)
+  const p2 = a.core.onToolCall({ tool: 'Read' }, answered)
+  expect(await p2).toBe(answered)
+  expect(a.pendingAppends.length).toBe(1)
+  a.pendingAppends[0].res({ uuid: 'row-par-1' })
+  expect(await p1).toBe(answered)
   await flush()
-  expect(h.core.snapshot().queue).toEqual(['m1'])
-  const r = await h.core.onToolCall({ tool: 'Bash' }, answered)
-  expect(r.context[0]).toContain('body of m1')
+  expect(a.appends.length).toBe(1)
+  expect(a.appends[0]).toContain('message m1 in ')
+  expect(a.appends[0]).toContain('message m2 in ')
+  expect(a.ackRuns().map((r: string[]) => r.slice(5))).toEqual([['--row', 'row-par-1', '--via', 'append', 'm1', 'm2']])
+
+  // >32 waking items behind an in-flight passive append: pumpLazy, tc1 (32 items) and tc2 (8 items) run one io.append at a time.
+  const b = await harness({ state: busyState(), appendMode: 'manual' }).boot()
+  b.line(lazy('l0'))
   await flush()
-  expect(h.ackRuns().map((x: string[]) => x.slice(5))).toEqual([['--via', 'context', 'm1']])
+  expect(b.pendingAppends.length).toBe(1)
+  for (let i = 0; i < 40; i++) b.line(msg(`par-${i}`))
+  let tc1Done = false
+  let tc2Done = false
+  const tc1 = b.core.onToolCall({ tool: 'Read' }, answered).then((r: Any) => {
+    tc1Done = true
+    return r
+  })
+  const tc2 = b.core.onToolCall({ tool: 'Read' }, answered).then((r: Any) => {
+    tc2Done = true
+    return r
+  })
+  await flush()
+  // Only pumpLazy's append is in flight; neither tool.call returned prematurely.
+  expect(b.pendingAppends.length).toBe(1)
+  expect(tc1Done).toBe(false)
+  expect(tc2Done).toBe(false)
+  b.pendingAppends[0].res({})
+  await flush()
+  // Now tc1's append (32 items) is the sole in-flight append.
+  expect(b.pendingAppends.length).toBe(2)
+  expect(tc1Done).toBe(false)
+  expect(tc2Done).toBe(false)
+  b.pendingAppends[1].res({ uuid: 'row-batch-1' })
+  await flush()
+  expect(await tc1).toBe(answered)
+  expect(tc1Done).toBe(true)
+  // Now tc2's append (remaining 8 items) is in flight.
+  expect(b.pendingAppends.length).toBe(3)
+  expect(tc2Done).toBe(false)
+  b.pendingAppends[2].res({ uuid: 'row-batch-2' })
+  await flush()
+  expect(await tc2).toBe(answered)
+  expect(tc2Done).toBe(true)
+  const deliveredIds = b.appends.slice(1).flatMap((text: string) =>
+    Array.from(text.matchAll(/^\[herdr-threads\] message (par-\d+) /gm), (m) => m[1]),
+  )
+  expect(deliveredIds.length).toBe(40)
+  expect(new Set(deliveredIds).size).toBe(40)
+  expect(Object.keys(b.core.snapshot().rec.delivered).length).toBe(41)
 })
 
-test('a session end forgets errored-result context; a later step settles nothing', async () => {
-  const h = await harness({ state: busyState() }).boot()
-  h.line(msg('m1'))
-  await h.core.onToolCall({ tool: 'Bash' }, FAILED)
-  h.core.onSessionEnd('resume')
-  h.core.onTurnStep({ turnId: 't1', index: 1 })
-  await flush()
-  expect(h.ackRuns()).toEqual([])
-  expect(h.core.snapshot().rec.delivered.m1).toBeUndefined()
+test('partial-parallel tool calls: answered tool followed by Esc on sibling tool preserves turns.wake and abortHoldSince', async () => {
+  for (const escAborted of [true, false]) {
+    const h = await harness({ state: IDLE }).boot()
+    h.core.onTurnStart({ turnId: 't1' })
+    h.line(msg('m1'))
+    await flush()
+    expect(await h.core.onToolCall({ tool: 'Read' }, answered, { aborted: false })).toBe(answered)
+    expect(h.appends.length).toBe(1)
+    expect(h.core.snapshot().turns.wake?.sid).toBe('s1')
+    expect(await h.core.onToolCall({ tool: 'Bash' }, REJECTED, { aborted: escAborted })).toBe(REJECTED)
+    expect(h.core.snapshot().turns.wake?.sid).toBe('s1')
+    // Turn ends without turn.step: m1 was appended, never read yet, and wake is held for 120 s.
+    h.core.onTurnComplete({ turnId: 't1', isAborted: false, reason: 'answer', answer: '' })
+    await flush()
+    expect(h.core.snapshot().turns.abortHoldSince).not.toBeNull()
+    expect(h.core.snapshot().turns.wake?.sid).toBe('s1')
+    expect(h.submits).toEqual([])
+    await h.advance(119_000)
+    expect(h.submits).toEqual([])
+    await h.advance(1000)
+    expect(h.appends.length).toBe(1)
+    expect(h.submits).toEqual([WAKE])
+    expect(h.core.snapshot().turns.wake).toBeNull()
+  }
 })
 
-test('a step of another turn releases errored-result context instead of settling it', async () => {
-  const h = await harness({ state: busyState('t1') }).boot()
-  h.line(msg('m1'))
-  await h.core.onToolCall({ tool: 'Bash' }, FAILED)
-  // a late result of an interrupted turn: the step that follows is not the request that carried it
-  h.core.onTurnStep({ turnId: 't9', index: 0 })
-  await flush()
-  expect(h.ackRuns()).toEqual([])
-  expect(h.core.snapshot().queue).toEqual(['m1'])
-  expect(h.entries.some((e: Any) => e.kind === 'refused' && e.reason === 'no_step')).toBe(true)
-})
-
-test('an abandoned dispatch or another plugin\'s own tool call carries nothing', async () => {
+test('an abandoned dispatch, foreign plugin tool call, or denied result skips busy append', async () => {
   const h = await harness({ state: busyState() }).boot()
   h.line(msg('m1'))
+  expect(await h.core.onToolCall({ tool: 'Bash' }, answered, { aborted: true })).toBe(answered)
   expect(await h.core.onToolCall({ tool: 'Bash' }, FAILED, { aborted: true })).toBe(FAILED)
   expect(await h.core.onToolCall({ tool: 'Bash' }, answered, { foreign: true })).toBe(answered)
   expect(await h.core.onToolCall({ tool: 'Bash' }, FAILED, { foreign: true })).toBe(FAILED)
+  expect(await h.core.onToolCall({ tool: 'Bash' }, { deny: 'blocked' })).toEqual({ deny: 'blocked' })
   h.core.onTurnStep({ turnId: 't1', index: 1 })
   await flush()
+  expect(h.appends).toEqual([])
   expect(h.ackRuns()).toEqual([])
   expect(h.core.snapshot().queue).toEqual(['m1'])
 })
 
-test('errored-result context from a run that ended is discarded, not requeued, at the turn boundary', async () => {
-  const h = await harness({ state: busyState() }).boot()
-  h.line(msg('m1'))
-  await h.core.onToolCall({ tool: 'Bash' }, FAILED)
-  h.line(status('closing', 'stalled', 0))
-  h.core.onTurnComplete({ turnId: 't1' })
+test('a queued onToolCall append bails cleanly if the watch channel closes before its turn in the append lock', async () => {
+  const h = await harness({ state: busyState(), appendMode: 'manual' }).boot()
+  h.line(lazy('l1'))
   await flush()
+  expect(h.pendingAppends.length).toBe(1)
+  h.line(msg('m1'))
+  const call = h.core.onToolCall({ tool: 'Read' }, answered)
+  // Channel closes while onToolCall is waiting behind l1's append.
+  h.line(status('closing', 'stalled', 0))
+  h.pendingAppends[0].res({})
+  expect(await call).toBe(answered)
+  await flush()
+  expect(h.appends.length).toBe(1)
   expect(h.core.snapshot().queue).toEqual([])
-  expect(h.entries.some((e: Any) => e.kind === 'refused' && e.reason === 'channel_lost:no_step' && e.ids.includes('m1'))).toBe(true)
-  expect(h.ackRuns()).toEqual([])
+  expect(h.core.snapshot().rec.delivered.m1).toBeUndefined()
+  expect(h.entries.some((e: Any) => e.kind === 'refused' && String(e.reason).startsWith('channel_lost:') && e.ids.includes('m1'))).toBe(true)
 })
 
 test('a draft in the prompt box delays an idle submit up to 120 s, then it submits', async () => {
@@ -1121,20 +1282,24 @@ test('attention is delivered like a message, never acked, once per version and o
   const h = await harness({ state: busyState() }).boot()
   h.line(attention(3))
   const r = await h.core.onToolCall({ tool: 'Bash' }, answered)
-  expect(r.context[0]).toContain('attention marker 3')
+  expect(r).toBe(answered)
+  expect(h.appends[0]).toContain('attention marker 3')
   await flush()
   expect(h.ackRuns().length).toBe(0)
   h.line(attention(3))
   expect(await h.core.onToolCall({ tool: 'Bash' }, answered)).toBe(answered)
+  expect(h.appends.length).toBe(1)
   h.line(attention(4))
   const r2 = await h.core.onToolCall({ tool: 'Bash' }, answered)
-  expect(r2.context[0]).toContain('attention marker 4')
+  expect(r2).toBe(answered)
+  expect(h.appends[1]).toContain('attention marker 4')
+  h.core.onTurnStep({ turnId: 't1', index: 1 })
   // idle attention submits
   h.core.onTurnComplete({ turnId: 't1' })
   h.line(attention(5))
   await h.elapse(500)
-  expect(h.appends.length).toBe(1)
-  expect(h.appends[0]).toContain('attention marker 5')
+  expect(h.appends.length).toBe(3)
+  expect(h.appends[2]).toContain('attention marker 5')
   expect(h.submits).toEqual([WAKE])
   expect(h.ackRuns().length).toBe(0)
   // after a watch restart the same version is delivered again
@@ -1144,7 +1309,7 @@ test('attention is delivered like a message, never acked, once per version and o
   await h.connect()
   h.line(attention(5))
   await h.elapse(500)
-  expect(h.appends.length).toBe(2)
+  expect(h.appends.length).toBe(4)
   expect(h.submits).toEqual([WAKE, WAKE])
   expect(h.ackRuns().length).toBe(0)
 })
@@ -1214,7 +1379,8 @@ test('a retraction from an ended run is ignored', async () => {
   h.spawns[0].cb.line(cleared(2))
   await flush()
   const r = await h.core.onToolCall({ tool: 'Bash' }, answered)
-  expect(r.context[0]).toContain('attention marker 1')
+  expect(r).toBe(answered)
+  expect(h.appends[0]).toContain('attention marker 1')
 })
 
 test('truncated items are delivered but never acked', async () => {
@@ -1252,7 +1418,7 @@ test('per-id ack results: only retryable ids stay for a retry', async () => {
   expect(Object.keys(h.core.snapshot().rec.unacked)).toEqual(['m2'])
   // stale_generation forgets the delivery so the re-streamed item is delivered again
   expect(h.core.snapshot().rec.delivered.m5).toBe(undefined)
-  expect(h.core.snapshot().rec.delivered.m1).toBe('context')
+  expect(h.core.snapshot().rec.delivered.m1).toBe('append')
 })
 
 test('an already-settled message line is delivered (appended, like a lazy row) and acked', async () => {
@@ -1663,18 +1829,19 @@ test('child exit with queued items: the reconnect re-stream delivers each item o
   }
   await h.connect()
   const reack = h.ackRuns().slice(before)
-  expect(reack.map((r: string[]) => r.slice(5))).toEqual([['--via', 'context', 'm0']])
+  expect(reack.map((r: string[]) => r.slice(5))).toEqual([['--via', 'append', 'm0']])
   h.line(msg('m1'))
   h.line(msg('m2'))
   const r = await h.core.onToolCall({ tool: 'Bash' }, answered)
-  expect(r.context.length).toBe(1)
-  const count = (s: string) => r.context[0].split(s).length - 1
+  expect(r).toBe(answered)
+  const count = (s: string) => h.appends[1].split(s).length - 1
   expect(count('message m1 in')).toBe(1)
   expect(count('message m2 in')).toBe(1)
+  h.core.onTurnStep({ turnId: 't1', index: 1 })
   h.core.onTurnComplete({ turnId: 't1' })
   await flush()
   expect(h.submits.length).toBe(0)
-  expect(h.ackRuns().slice(before + 1).map((x: string[]) => x.slice(5))).toEqual([['--via', 'context', 'm1', 'm2']])
+  expect(h.ackRuns().slice(before + 1).map((x: string[]) => x.slice(5))).toEqual([['--via', 'append', 'm1', 'm2']])
 })
 
 test('an in-flight append across a channel loss: success is delivered, a late deny is discarded unless re-streamed', async () => {
@@ -1847,7 +2014,7 @@ test('ledger lines carry at, kind, ids, via, turn and reason in decision order',
   expect(Object.keys(rec).sort()).toEqual(['at', 'ids', 'kind', 'reason', 'turn', 'via'])
   expect(rec.ids).toEqual(['m1'])
   expect(rec.turn).toBe('tt')
-  expect(del.via).toBe('context')
+  expect(del.via).toBe('append')
   expect(ack.reason).toBe('settled')
   const i = await harness({ state: IDLE }).boot()
   i.line(msg('m2'))
@@ -1980,7 +2147,8 @@ test('markers reach every delivery path', async () => {
   const b = await harness({ state: busyState() }).boot()
   b.line(msg('r3', { user_intent: 'query' }))
   const r = await b.core.onToolCall({ tool: 'Bash' }, answered)
-  expect(r.context[0]).toContain('from S1 "alice" [query]:\n')
+  expect(r).toBe(answered)
+  expect(b.appends[0]).toContain('from S1 "alice" [query]:\n')
   const n = await harness({ state: IDLE }).boot()
   n.line(msg('r4', { thread_name: null, sender_name: null }))
   await flush()
@@ -2161,7 +2329,7 @@ async function capturedWatchEngine($: Any, on: Any, state = busyState('capture-t
 
 const captureHeaders = (text: string) => text.split('\n').filter((line) => /^\[herdr-threads\] (?:lazy|message|invitation|notice|attention) /.test(line))
 
-test('register consumes captured active Watch order through passive append and tool context with only eligible ACKs', async ($, on) => {
+test('register consumes captured active Watch order through passive append and busy tool append with only eligible ACKs', async ($, on) => {
   const lines = capturedWatchLines()
   const h = await capturedWatchEngine($, on)
   try {
@@ -2173,49 +2341,52 @@ test('register consumes captured active Watch order through passive append and t
     for (const body of activationCapture.passiveBodies) expect(h.appends.join('\n')).toContain(body)
     expect(h.submits).toEqual([])
     expect(h.runs.flatMap((argv) => argv.slice(7))).toEqual([activationCapture.ids.lazy])
+    const passiveAppends = h.appends.length
     const result = await $.tool.call({ tool: 'Bash', command: 'true' })
-    expect(result.context[0]).toBe('existing tool context')
-    expect(captureHeaders(result.context[1])).toEqual(activationCapture.activeHeaders)
-    expect(result.context[1]).toContain('  activation ordinary ACK candidate')
-    expect(result.context[1]).toContain(activationCapture.attentionBody)
+    expect(result.context).toEqual(['existing tool context'])
+    expect(h.appends.length).toBe(passiveAppends + 1)
+    expect(captureHeaders(h.appends[passiveAppends])).toEqual(activationCapture.activeHeaders)
+    expect(h.appends[passiveAppends]).toContain('  activation ordinary ACK candidate')
+    expect(h.appends[passiveAppends]).toContain(activationCapture.attentionBody)
     await engineEventually(() => h.entries().some((entry) => entry.kind === 'acked' && entry.ids.includes(activationCapture.ids.message)))
     expect(h.runs.map((argv) => [argv[6], ...argv.slice(7)])).toEqual([
-      ['append', activationCapture.ids.lazy], ['context', activationCapture.ids.message],
+      ['append', activationCapture.ids.lazy], ['append', activationCapture.ids.message],
     ])
-    // The engine stored a row for each append; a lazy row's ack and the context ack carry none.
-    expect(h.storedRows.length).toBeGreaterThan(0)
+    // The engine stored a row for each append; a lazy row's ack carries none and an ordinary message's ack carries its stored row.
+    expect(h.storedRows.length).toBe(passiveAppends + 1)
     expect(h.storedRows.every((row) => /^[A-Za-z0-9_-]{1,128}$/.test(row))).toBe(true)
-    expect(h.ackRows).toEqual([null, null])
+    expect(h.ackRows).toEqual([null, h.storedRows[passiveAppends]])
     expect(h.submits).toEqual([])
-    // Replay of the same captured page cannot duplicate passive rows or context.
+    // Replay of the same captured page cannot duplicate passive or active rows.
     await h.feed(lines.slice(0, firstClear).map(({ raw }) => raw).join(''))
     const again = await $.tool.call({ tool: 'Bash', command: 'true' })
     expect(again.context).toEqual(['existing tool context'])
-    expect(h.appends.flatMap(captureHeaders)).toEqual(activationCapture.passiveHeaders)
+    expect(h.appends.length).toBe(passiveAppends + 1)
     expect(h.runs.length).toBe(2)
   } finally {
     await h.stop()
   }
 })
 
-test('register settles captured tool context on an errored result only when the next main step starts', async ($, on) => {
+test('register appends captured active items on an errored tool result and clears the wake on the next main step', async ($, on) => {
   const lines = capturedWatchLines()
   const h = await capturedWatchEngine($, on, busyState('capture-turn'), { ...FAILED, context: ['existing tool context'] })
   try {
     const firstClear = lines.findIndex(({ item }) => item.kind === 'attention_cleared')
     await h.feed(lines.slice(0, firstClear).map(({ raw }) => raw).join(''))
     await engineEventually(() => h.entries().filter((entry) => entry.kind === 'delivered' && entry.via === 'append').flatMap((entry) => entry.ids).length === 3)
+    const passiveAppends = h.appends.length
     const result = await $.tool.call({ tool: 'Bash', command: 'false' })
     expect(result.isError).toBe(true)
-    expect(result.context[0]).toBe('existing tool context')
-    expect(captureHeaders(result.context[1])).toEqual(activationCapture.activeHeaders)
-    await flush()
-    expect(h.runs.map((argv) => argv[6])).toEqual(['append'])
-    for await (const _chunk of $.turn.step({ turnId: 'capture-turn', index: 1, model: 'test', messageCount: 3 })) void _chunk
+    expect(result.context).toEqual(['existing tool context'])
+    expect(h.appends.length).toBe(passiveAppends + 1)
+    expect(captureHeaders(h.appends[passiveAppends])).toEqual(activationCapture.activeHeaders)
     await engineEventually(() => h.entries().some((entry) => entry.kind === 'acked' && entry.ids.includes(activationCapture.ids.message)))
     expect(h.runs.map((argv) => [argv[6], ...argv.slice(7)])).toEqual([
-      ['append', activationCapture.ids.lazy], ['context', activationCapture.ids.message],
+      ['append', activationCapture.ids.lazy], ['append', activationCapture.ids.message],
     ])
+    expect(h.ackRows).toEqual([null, h.storedRows[passiveAppends]])
+    for await (const _chunk of $.turn.step({ turnId: 'capture-turn', index: 1, model: 'test', messageCount: 3 })) void _chunk
     expect(h.submits).toEqual([])
   } finally {
     await h.stop()
@@ -2261,11 +2432,15 @@ test('register consumes captured scoped clear without retracting the queued ordi
   const h = await capturedWatchEngine($, on)
   try {
     await h.feed(lines.map(({ raw }) => raw).join(''))
-    await engineEventually(() => h.entries().some((entry) => entry.reason === 'attention_cleared'))
+    await engineEventually(() => h.entries().some((entry) => entry.reason === 'attention_cleared')
+      && h.entries().filter((entry) => entry.kind === 'delivered' && entry.via === 'append').flatMap((entry) => entry.ids).length === 3)
     expect(h.entries().filter((entry) => entry.reason === 'attention_cleared').flatMap((entry) => entry.ids)).toEqual([activationCapture.ids.attention])
+    const passiveAppends = h.appends.length
     const result = await $.tool.call({ tool: 'Bash', command: 'true' })
-    expect(captureHeaders(result.context[1])).toEqual(activationCapture.messageHeaders)
-    expect(result.context[1]).toContain('  activation ordinary ACK candidate')
+    expect(result.context).toEqual(['existing tool context'])
+    expect(h.appends.length).toBe(passiveAppends + 1)
+    expect(captureHeaders(h.appends[passiveAppends])).toEqual(activationCapture.messageHeaders)
+    expect(h.appends[passiveAppends]).toContain('  activation ordinary ACK candidate')
     await engineEventually(() => h.entries().some((entry) => entry.kind === 'acked' && entry.ids.includes(activationCapture.ids.message)))
     expect(h.runs.flatMap((argv) => argv.slice(7))).toEqual([activationCapture.ids.lazy, activationCapture.ids.message])
     expect(h.submits).toEqual([])
@@ -2287,42 +2462,89 @@ const reload = async (h: Any) => {
   await h.connect()
 }
 
-test('a reload before the step: the successor settles the predecessor\'s errored-result context once', async () => {
-  const h = await harness({ state: busyState('t1') }).boot()
-  h.line(msg('m1'))
-  expect((await h.core.onToolCall({ tool: 'Bash' }, FAILED)).context.length).toBe(1)
-  await flush()
-  await reload(h)
-  h.line(msg('m1')) // the watch replays the unacked item to the successor
+test('onLoad migrates a legacy recorded.provisional entry once, arms turns.wake, and purges provisional from $.state', async () => {
+  // Turn continues with a main step: wake is cleared and no post-turn wake submits.
+  const h = await harness({
+    state: {
+      open: ['t1'],
+      assumedBusy: false,
+      abortHoldSince: null,
+      provisional: [
+        { sid: 's1', turn: 't1', ids: ['m1', 'mAlready', 'mTrunc'], ackable: ['m1'] },
+        { sid: 'other-sid', turn: 't9', ids: ['mForeign'], ackable: ['mForeign'] },
+      ],
+    },
+    store: { 'delivered:s1': { delivered: { mAlready: 'append' }, unacked: {}, attentionVersions: [] } },
+  }).boot()
+  expect(Object.prototype.hasOwnProperty.call(h.stateVal, 'provisional')).toBe(false)
+  expect(Object.prototype.hasOwnProperty.call(h.core.snapshot().turns, 'provisional')).toBe(false)
+  expect(h.core.snapshot().turns.wake?.sid).toBe('s1')
+  expect(h.core.snapshot().rec.delivered).toEqual({ mAlready: 'append', m1: 'context', mTrunc: 'context' })
+  expect(h.ackRuns().map((r: string[]) => r.slice(5))).toEqual([['--via', 'context', 'm1']])
+  expect(
+    h.entries.some(
+      (e: Any) => e.kind === 'delivered' && e.via === 'context' && e.reason === 'predecessor_context' && e.ids.join(',') === 'm1,mTrunc',
+    ),
+  ).toBe(true)
+  h.line(msg('m1')) // replayed by watch: already adopted, never appended again
   await flush()
   expect(await h.core.onToolCall({ tool: 'Bash' }, answered)).toBe(answered)
   h.core.onTurnStep({ turnId: 't1', index: 1 })
-  await flush()
-  expect(h.core.snapshot().rec.delivered.m1).toBe('context')
-  expect(h.ackRuns().map((r: string[]) => r.slice(5))).toEqual([['--via', 'context', 'm1']])
-  expect(h.core.snapshot().queue).toEqual([])
-  expect(h.core.snapshot().turns.provisional).toEqual([])
+  expect(h.core.snapshot().turns.wake).toBeNull()
   h.core.onTurnComplete({ turnId: 't1' })
-  await flush()
+  await h.elapse(500)
   expect(h.appends).toEqual([])
   expect(h.submits).toEqual([])
+
+  // Turn ended on Esc without turn.step: migrated wake submits once idle after hold, with no duplicate append.
+  const g = await harness({
+    state: {
+      open: ['t1'],
+      assumedBusy: false,
+      abortHoldSince: null,
+      provisional: [{ sid: 's1', turn: 't1', ids: ['m2'], ackable: ['m2'] }],
+    },
+  }).boot()
+  expect(Object.prototype.hasOwnProperty.call(g.stateVal, 'provisional')).toBe(false)
+  g.line(msg('m2'))
+  g.core.onTurnComplete({ turnId: 't1', isAborted: true })
+  await flush()
+  expect(g.submits).toEqual([])
+  await g.advance(120_000)
+  expect(g.appends).toEqual([])
+  expect(g.submits).toEqual([WAKE])
+  expect(g.ackRuns().map((r: string[]) => r.slice(5))).toEqual([['--via', 'context', 'm2']])
 })
 
-test('a reload before a turn end with no step: the successor delivers the item once', async () => {
-  const h = await harness({ state: busyState('t1') }).boot()
-  h.line(msg('m1'))
-  await h.core.onToolCall({ tool: 'Bash' }, FAILED)
+test('a reload after a busy tool append preserves turns.wake across step or turn end without re-appending', async () => {
+  // Reload followed by turn.step: wake clears, no post-turn wake.
+  const a = await harness({ state: busyState('t1') }).boot()
+  a.line(msg('m1'))
+  await a.core.onToolCall({ tool: 'Bash' }, FAILED)
+  expect(a.appends.length).toBe(1)
+  await reload(a)
+  a.line(msg('m1'))
   await flush()
-  await reload(h)
-  h.line(msg('m1'))
-  h.core.onTurnComplete({ turnId: 't1', isAborted: true })
+  a.core.onTurnStep({ turnId: 't1', index: 1 })
+  a.core.onTurnComplete({ turnId: 't1' })
+  await a.elapse(500)
+  expect(a.appends.length).toBe(1)
+  expect(a.submits).toEqual([])
+
+  // Reload followed by aborted turn.complete with no step: persisted wake fires after 120 s hold with no second append.
+  const b = await harness({ state: busyState('t1') }).boot()
+  b.line(msg('m1'))
+  await b.core.onToolCall({ tool: 'Bash' }, FAILED)
+  expect(b.appends.length).toBe(1)
+  await reload(b)
+  b.line(msg('m1'))
+  b.core.onTurnComplete({ turnId: 't1', isAborted: true })
   await flush()
-  expect(h.submits).toEqual([])
-  await h.advance(120_000)
-  expect(h.appends.length).toBe(1)
-  expect(h.appends[0]).toContain('body of m1')
-  expect(h.submits).toEqual([WAKE])
-  expect(h.ackRuns().map((r: string[]) => r.slice(5))).toEqual([['--via', 'append', 'm1']])
+  expect(b.submits).toEqual([])
+  await b.advance(120_000)
+  expect(b.appends.length).toBe(1)
+  expect(b.submits).toEqual([WAKE])
+  expect(b.ackRuns().map((r: string[]) => r.slice(5))).toEqual([['--via', 'append', 'm1']])
 })
 
 // the record an older instance wrote before its frame submit
@@ -2986,10 +3208,11 @@ test('scoped clear removes only its queued epoch and preserves newer attention a
   h.line(epochCleared('9007199254740992'))
   h.line(epochCleared('9007199254740992'))
   const r = await h.core.onToolCall({ tool: 'Bash' }, answered)
-  expect(r.context[0]).not.toContain('episode 9007199254740992')
-  expect(r.context[0]).toContain('episode 9007199254740993')
-  expect(r.context[0]).toContain('body of between')
-  expect(r.context[0].indexOf('message between')).toBeLessThan(r.context[0].indexOf('attention attention:9007199254740993'))
+  expect(r).toBe(answered)
+  expect(h.appends[0]).not.toContain('episode 9007199254740992')
+  expect(h.appends[0]).toContain('episode 9007199254740993')
+  expect(h.appends[0]).toContain('body of between')
+  expect(h.appends[0].indexOf('message between')).toBeLessThan(h.appends[0].indexOf('attention attention:9007199254740993'))
 })
 
 test('old scoped clear after lost confirmation preserves newer delivered dedupe', async () => {
@@ -3004,10 +3227,12 @@ test('old scoped clear after lost confirmation preserves newer delivered dedupe'
   h.line(epochCleared('9007199254740992'))
   h.line(epochAttention('9007199254740993'))
   expect(await h.core.onToolCall({ tool: 'Bash' }, answered)).toBe(answered)
+  expect(h.appends.length).toBe(2)
   // Only the retired epoch's run key was removed, while delivered version history remains.
   h.line(epochAttention('9007199254740992'))
   const oldReplay = await h.core.onToolCall({ tool: 'Bash' }, answered)
-  expect(oldReplay.context[0]).toContain('episode 9007199254740992')
+  expect(oldReplay).toBe(answered)
+  expect(h.appends[2]).toContain('episode 9007199254740992')
   expect(h.core.snapshot().rec.attentionVersions).toEqual([7])
   expect(h.ackRuns()).toEqual([])
 })
@@ -3036,8 +3261,9 @@ test('present malformed presentation epochs are ignored without global-clear fal
     h.line({ ...cleared(7), presentation_epoch: epoch })
     h.line({ ...attention(8), presentation_epoch: epoch })
     const r = await h.core.onToolCall({ tool: 'Bash' }, answered)
-    expect(r.context[0]).toContain('episode 0')
-    expect(r.context[0]).not.toContain('attention marker 8')
+    expect(r).toBe(answered)
+    expect(h.appends[0]).toContain('episode 0')
+    expect(h.appends[0]).not.toContain('attention marker 8')
     expect(h.ackRuns()).toEqual([])
   }
 })
@@ -3048,9 +3274,11 @@ test('legacy omitted epoch retains global clear semantics across modern queued a
   h.line(attention(8))
   h.line(cleared(9))
   expect(await h.core.onToolCall({ tool: 'Bash' }, answered)).toBe(answered)
+  expect(h.appends).toEqual([])
   h.line(attention(8))
   const replay = await h.core.onToolCall({ tool: 'Bash' }, answered)
-  expect(replay.context[0]).toContain('attention marker 8')
+  expect(replay).toBe(answered)
+  expect(h.appends[0]).toContain('attention marker 8')
 })
 
 test('observed stream close drops queued controls and notices while preserving successful in-flight output', async () => {
@@ -3098,22 +3326,24 @@ test('a denied notice append remains passive on later idle retries', async () =>
   expect(h.ackRuns()).toEqual([])
 })
 
-test('a queued notice retains passive scheduling while busy tool context preserves active order', async () => {
+test('a queued notice retains passive scheduling while busy tool append preserves active order', async () => {
   const h = await harness({ state: busyState() }).boot()
   h.line(epochAttention('0'))
   h.appendResult = () => ({ deny: 'busy' })
   h.line(notice('tool'))
   await flush()
   h.line(msg('after-notice'))
-  const r = await h.core.onToolCall({ tool: 'Bash' }, answered)
-  expect(h.appends[0]).toContain('inspect tool')
-  expect(r.context[0]).not.toContain('inspect tool')
-  expect(r.context[0].indexOf('attention attention:0')).toBeLessThan(r.context[0].indexOf('message after-notice'))
-  expect(h.core.snapshot().queue).toEqual(['notice:tool'])
   h.appendResult = () => ({})
-  await h.advance(30_000)
-  expect(h.appends.length).toBe(2)
-  expect(h.appends[1]).toContain('inspect tool')
+  await h.elapse(30_000)
+  const r = await h.core.onToolCall({ tool: 'Bash' }, answered)
+  expect(r).toBe(answered)
+  expect(h.appends[0]).toContain('inspect tool')
+  expect(h.appends[1]).not.toContain('inspect tool')
+  expect(h.appends[1].indexOf('attention attention:0')).toBeLessThan(h.appends[1].indexOf('message after-notice'))
+  expect(h.core.snapshot().queue).toEqual(['notice:tool'])
+  await h.advance(1000)
+  expect(h.appends.length).toBe(3)
+  expect(h.appends[2]).toContain('inspect tool')
   await flush()
   expect(h.ackRuns().flat()).not.toContain('notice:tool')
   expect(h.submits).toEqual([])
@@ -3143,11 +3373,12 @@ test('wake path: an idle batch is framed in priority, deadline, arrival order', 
   expect(h.appends[0]).not.toContain('[p1]')
 })
 
-test('wake path: busy tool context is framed in the same order', async () => {
+test('wake path: busy tool append is framed in the same order', async () => {
   const h = await harness({ state: busyState() }).boot()
   for (const o of mixed()) h.line(o)
   const r = await h.core.onToolCall({ tool: 'Bash' }, answered)
-  expect(headerIds(r.context[0])).toEqual(SORTED)
+  expect(r).toBe(answered)
+  expect(headerIds(h.appends[0])).toEqual(SORTED)
 })
 
 test('passive path: a mixed batch of wakes:false rows is framed in the same order', async () => {
@@ -3170,7 +3401,8 @@ test('a priority-less message sorts as p0, a lazy row as p1, an invitation as p0
   h.line({ schema: 1, id: 'invitation:i1', kind: 'invitation', thread: 'T1', thread_name: 'plans', body: 'join', wakes: true })
   h.line(msg('plain2'))
   const r = await h.core.onToolCall({ tool: 'Bash' }, answered)
-  const order = Array.from(r.context[0].matchAll(/^\[herdr-threads\] (?:message|invitation) (\S+) /gm), (m: Any) => m[1])
+  expect(r).toBe(answered)
+  const order = Array.from(h.appends[0].matchAll(/^\[herdr-threads\] (?:message|invitation) (\S+) /gm), (m: Any) => m[1])
   expect(order).toEqual(['plain1', 'invitation:i1', 'plain2', 'lz1', 'p2'])
 })
 
@@ -3216,11 +3448,12 @@ test('fixture: the wake path frames the shared mixed set in the expected order',
   expect(h.appends[0]).toContain('message m-p1 in T1 "plans" from S1 "alice":')
 })
 
-test('fixture: busy tool context frames the shared mixed set in the expected order', async () => {
+test('fixture: busy tool append frames the shared mixed set in the expected order', async () => {
   const h = await harness({ state: busyState() }).boot()
   for (const o of fixtureLines()) h.line(o)
   const r = await h.core.onToolCall({ tool: 'Bash' }, answered)
-  expect(orderedIds(r.context[0])).toEqual((priorityOrderMixed as Any).expected)
+  expect(r).toBe(answered)
+  expect(orderedIds(h.appends[0])).toEqual((priorityOrderMixed as Any).expected)
 })
 
 // ---- ht-scfv regressions ------------------------------------------------------------
