@@ -797,14 +797,34 @@ fn poke_admissible(state: &WakeRunnerState, seat: &SeatId, now: MonoInstant) -> 
         && state.dispatch.can_reserve_poke(seat, now)
 }
 
+/// Maximum submitted wakes for one unchanged `(frontier, targets, programmatic_wake)` before the
+/// scheduler stops re-waking the seat (ht-elww). Covers the full four-step retry ladder
+/// (`30s -> 60s -> 120s -> 300s`), preserving legitimate multi-attempt retries (e.g. a parked
+/// notice successor needing a second wake after contact) while preventing an un-ACKable or
+/// ignored receipt from burning a full turn every 5 minutes forever. Lifts immediately on any
+/// newer item (`frontier.advanced_beyond`), target change, `programmatic_wake` flip,
+/// `programmatic_fallback_due`, or when actionable work clears.
+pub const MAX_SAME_FRONTIER_WAKES: u8 = 4;
+
 struct WakeRunnerState {
     dispatch: DispatchState,
     // Joined attempts retain a bounded ownership slot until durable settlement.
     pending: VecDeque<PendingCompletion>,
     /// Seats whose last wake this process submitted, until the session shows it ran.
     awaiting: HashMap<SeatId, AwaitingReceipt>,
+    /// Submitted wake count per seat for the current unchanged `(frontier, targets, programmatic_wake)`.
+    frontier_budgets: HashMap<SeatId, SameFrontierBudget>,
     /// The transport and outcome of a wake the last try sent, taken by the drive for the log.
     sent: HashMap<SeatId, (WakeTransport, WakeOutcome)>,
+}
+
+/// Process-local cap on repeated submitted wakes against one unchanged attention frontier.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct SameFrontierBudget {
+    targets: Vec<BindingId>,
+    frontier: crate::ports::LogicalAttentionFrontier,
+    programmatic_wake: bool,
+    submitted: u8,
 }
 
 /// A submitted wake whose receipt is not yet shown (ht-wake-loop). The session shows it by any
@@ -819,6 +839,13 @@ struct AwaitingReceipt {
     attempt: WakeAttemptId,
     since: UtcMillis,
     targets: Vec<BindingId>,
+    /// Sorted, deduplicated native sessions of the connected non-dormant targets, when every
+    /// target carried a real native session id. A native wake checks contact against these
+    /// sessions so a disconnected/superseded binding on the same seat never falsely settles a
+    /// wake targeting a different connected binding (ht-elww). `None` for dormant targets,
+    /// `managed_launch` placeholders, or fixtures without session data (falls back to
+    /// seat-scoped `contacted_since`).
+    target_sessions: Option<Vec<crate::protocol::ids::NativeSessionId>>,
     frontier: crate::ports::LogicalAttentionFrontier,
     /// The seat's `programmatic_wake` when it was reserved; a change lifts the suppression.
     programmatic_wake: bool,
@@ -828,7 +855,8 @@ struct AwaitingReceipt {
     marked: bool,
     /// The root native session a queue-delivered attempt went to: only a call from a binding with
     /// this session UUID is its receipt. `None` for a native attempt (including a queue-selected
-    /// one that fell back to native), which any binding of the seat receives.
+    /// one that fell back to native), which settles on `target_sessions` (or any binding of the
+    /// seat when `target_sessions` is `None`).
     root_session: Option<crate::protocol::ids::NativeSessionId>,
 }
 
@@ -836,6 +864,47 @@ fn target_bindings(targets: &[WakeTarget]) -> Vec<BindingId> {
     let mut bindings: Vec<BindingId> = targets.iter().map(|t| t.binding.clone()).collect();
     bindings.sort();
     bindings
+}
+
+fn target_sessions(targets: &[WakeTarget]) -> Option<Vec<crate::protocol::ids::NativeSessionId>> {
+    if targets.is_empty()
+        || targets
+            .iter()
+            .any(|t| t.dormant || t.native_session.is_none())
+    {
+        return None;
+    }
+    let mut sessions: Vec<crate::protocol::ids::NativeSessionId> = targets
+        .iter()
+        .filter_map(|t| t.native_session.clone())
+        .collect();
+    sessions.sort();
+    sessions.dedup();
+    Some(sessions)
+}
+
+fn awaiting_contacted(
+    hook_pull: &dyn HookPullOutlook,
+    seat: &SeatId,
+    awaiting: &AwaitingReceipt,
+) -> Option<bool> {
+    if let Some(root) = &awaiting.root_session {
+        return hook_pull.contacted_since_session(seat, root, awaiting.since);
+    }
+    if let Some(sessions) = &awaiting.target_sessions {
+        let mut all_known_false = true;
+        for session in sessions {
+            match hook_pull.contacted_since_session(seat, session, awaiting.since) {
+                Some(true) => return Some(true),
+                Some(false) => {}
+                None => all_known_false = false,
+            }
+        }
+        if all_known_false {
+            return Some(false);
+        }
+    }
+    hook_pull.contacted_since(seat, awaiting.since)
 }
 
 impl<'a, S: WakePort + ?Sized, N: NotificationPort + ?Sized> WakeRunner<'a, S, N> {
@@ -855,6 +924,7 @@ impl<'a, S: WakePort + ?Sized, N: NotificationPort + ?Sized> WakeRunner<'a, S, N
                 dispatch: DispatchState::new(config, boot_mono, daemon_boot),
                 pending: VecDeque::new(),
                 awaiting: HashMap::new(),
+                frontier_budgets: HashMap::new(),
                 sent: HashMap::new(),
             }),
         }
@@ -884,6 +954,7 @@ impl<'a, S: WakePort + ?Sized, N: NotificationPort + ?Sized> WakeRunner<'a, S, N
             if let Ok(mut state) = self.state.lock() {
                 state.dispatch.clear_refusal(&candidate.seat);
                 state.awaiting.remove(&candidate.seat);
+                state.frontier_budgets.remove(&candidate.seat);
             }
             return Ok(None);
         }
@@ -997,29 +1068,24 @@ impl<'a, S: WakePort + ?Sized, N: NotificationPort + ?Sized> WakeRunner<'a, S, N
         {
             return Ok(None);
         }
+        let targets = target_bindings(&candidate.targets);
+        let frontier = candidate
+            .attention_witness
+            .as_ref()
+            .expect("checked")
+            .frontier();
+        let programmatic_wake = candidate
+            .attention_witness
+            .as_ref()
+            .is_some_and(|w| w.programmatic_wake());
         // The retry is due: was the last submitted wake received?
         if let Some(awaiting) = state.awaiting.get(&seat).cloned() {
-            let frontier = candidate
-                .attention_witness
-                .as_ref()
-                .expect("checked")
-                .frontier();
-            let programmatic_wake = candidate
-                .attention_witness
-                .as_ref()
-                .is_some_and(|w| w.programmatic_wake());
             let silent = awaiting.armed
                 && !(candidate.programmatic_fallback_due && awaiting.root_session.is_some())
                 && awaiting.programmatic_wake == programmatic_wake
-                && awaiting.targets == target_bindings(&candidate.targets)
+                && awaiting.targets == targets
                 && !frontier.advanced_beyond(&awaiting.frontier)
-                && match &awaiting.root_session {
-                    Some(root) => {
-                        self.hook_pull
-                            .contacted_since_session(&seat, root, awaiting.since)
-                    }
-                    None => self.hook_pull.contacted_since(&seat, awaiting.since),
-                } == Some(false);
+                && awaiting_contacted(self.hook_pull, &seat, &awaiting) == Some(false);
             if !silent {
                 state.awaiting.remove(&seat);
             } else {
@@ -1034,6 +1100,20 @@ impl<'a, S: WakePort + ?Sized, N: NotificationPort + ?Sized> WakeRunner<'a, S, N
                 {
                     entry.marked = true;
                 }
+                return Ok(None);
+            }
+        }
+        // Bounded same-frontier cap (ht-elww): stop repeating wakes once the full ladder has
+        // submitted `MAX_SAME_FRONTIER_WAKES` prompts for one unchanged `(frontier, targets,
+        // programmatic_wake)`. Lifts on any newer item, target change, `programmatic_wake` flip,
+        // or due programmatic fallback.
+        if let Some(budget) = state.frontier_budgets.get(&seat) {
+            let same = budget.targets == targets
+                && budget.programmatic_wake == programmatic_wake
+                && !frontier.advanced_beyond(&budget.frontier);
+            if !same || candidate.programmatic_fallback_due {
+                state.frontier_budgets.remove(&seat);
+            } else if budget.submitted >= MAX_SAME_FRONTIER_WAKES {
                 return Ok(None);
             }
         }
@@ -1119,6 +1199,33 @@ impl<'a, S: WakePort + ?Sized, N: NotificationPort + ?Sized> WakeRunner<'a, S, N
             ) {
                 state.sent.insert(seat.clone(), (transport, outcome));
             }
+            if outcome == WakeOutcome::Submitted {
+                let targets = target_bindings(&candidate.targets);
+                let frontier = reservation.attention_witness.frontier();
+                let programmatic_wake = reservation.attention_witness.programmatic_wake();
+                let entry = state
+                    .frontier_budgets
+                    .entry(seat.clone())
+                    .or_insert_with(|| SameFrontierBudget {
+                        targets: targets.clone(),
+                        frontier,
+                        programmatic_wake,
+                        submitted: 0,
+                    });
+                if entry.targets != targets
+                    || entry.programmatic_wake != programmatic_wake
+                    || frontier.advanced_beyond(&entry.frontier)
+                {
+                    *entry = SameFrontierBudget {
+                        targets,
+                        frontier,
+                        programmatic_wake,
+                        submitted: 1,
+                    };
+                } else {
+                    entry.submitted = entry.submitted.saturating_add(1);
+                }
+            }
             if (transport == WakeTransport::Composer || root_session.is_some())
                 && matches!(
                     outcome,
@@ -1131,6 +1238,7 @@ impl<'a, S: WakePort + ?Sized, N: NotificationPort + ?Sized> WakeRunner<'a, S, N
                         attempt: reservation.attempt.clone(),
                         since: reservation.reserved_at_utc,
                         targets: target_bindings(&candidate.targets),
+                        target_sessions: target_sessions(&candidate.targets),
                         frontier: reservation.attention_witness.frontier(),
                         programmatic_wake: reservation.attention_witness.programmatic_wake(),
                         armed: outcome == WakeOutcome::Submitted,
@@ -1483,6 +1591,9 @@ impl<'a, S: WakePort + ?Sized, N: NotificationPort + ?Sized> WakeRunner<'a, S, N
             }
         }
         state.awaiting.retain(|seat, _| listed.contains(seat));
+        state
+            .frontier_budgets
+            .retain(|seat, _| listed.contains(seat));
         Ok(())
     }
 

@@ -178,6 +178,7 @@ fn the_outlook_is_asked_about_the_candidates_target_bindings() {
             provenance: String::new(),
             binding: BindingId::new(id),
             harness: "agy".to_owned(),
+            native_session: None,
             fingerprint_pid: None,
             dormant: false,
         })

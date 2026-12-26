@@ -442,6 +442,7 @@ fn the_inbox_marker_follows_the_composer_bindings_parking() {
                 provenance: String::new(),
                 binding: binding.clone(),
                 harness: "agy".to_owned(),
+                native_session: None,
                 fingerprint_pid: Some(pid),
                 dormant: false,
             })
@@ -488,6 +489,7 @@ fn hook_evidence_keeps_recovery_and_parked_inbox_hints() {
             targets: vec![crate::ports::WakeTarget {
                 binding: BindingId::new("binding"),
                 harness: harness.into(),
+                native_session: None,
                 provenance: provenance.into(),
                 fingerprint_pid: Some(111),
                 dormant: false,
@@ -553,6 +555,7 @@ fn claude_fallback(
         targets: vec![crate::ports::WakeTarget {
             binding: BindingId::new("binding"),
             harness: "claude".into(),
+            native_session: None,
             provenance: provenance.into(),
             fingerprint_pid: Some(111),
             dormant: false,

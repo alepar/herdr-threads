@@ -769,7 +769,7 @@ fn wake_target_rows(
     seat: &SeatId,
     scope: TargetScope,
 ) -> Result<Vec<TargetRow>, ApiError> {
-    const COLUMNS: &str = "SELECT binding_id,harness,liveness_pid,generation,target_generation,target_id,terminal_id,incarnation,registered_at IS NOT NULL,observation_provenance,liveness_start,liveness_boot,readonly<>0 FROM occupant_bindings";
+    const COLUMNS: &str = "SELECT binding_id,harness,liveness_pid,generation,target_generation,target_id,terminal_id,incarnation,registered_at IS NOT NULL,observation_provenance,liveness_start,liveness_boot,readonly<>0,native_session FROM occupant_bindings";
     let dormant = super::lazy_delivery::dormant_top_level(db, seat.as_str())?;
     let (sql, key) = match &dormant {
         Some(binding) => (format!("{COLUMNS} WHERE binding_id=?1"), binding.as_str()),
@@ -798,6 +798,7 @@ fn wake_target_rows(
                 r.get::<_, Option<i64>>(10)?,
                 r.get::<_, Option<String>>(11)?,
                 r.get::<_, bool>(12)?,
+                r.get::<_, String>(13)?,
             ))
         })
         .map_err(store_error)?
@@ -871,6 +872,7 @@ fn wake_target_rows(
             _,
             _,
             _,
+            native_session,
         ),
         ((seat_owed, unread), key),
     ) in rows.into_iter().zip(
@@ -889,11 +891,17 @@ fn wake_target_rows(
         if !owed {
             continue;
         }
+        let native_session = (dormant.is_none()
+            && !native_session.is_empty()
+            && !native_session
+                .starts_with(crate::protocol::authority::MANAGED_LAUNCH_PLACEHOLDER_PREFIX))
+        .then(|| crate::protocol::ids::NativeSessionId::new(native_session));
         targets.push(TargetRow {
             target: WakeTarget {
                 provenance,
                 binding,
                 harness,
+                native_session,
                 fingerprint_pid: pid.and_then(|pid| u32::try_from(pid).ok()),
                 dormant: dormant.is_some(),
             },

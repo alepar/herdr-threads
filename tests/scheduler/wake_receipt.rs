@@ -17,7 +17,7 @@ struct LadderStore {
     clock: Arc<FakeClock>,
     events: Arc<Mutex<Vec<String>>>,
     reserved: AtomicU64,
-    targets: Mutex<Vec<&'static str>>,
+    targets: Mutex<Vec<(&'static str, Option<&'static str>, bool)>>,
     /// The invitation frontier's decision sequence: a larger one is a newer item.
     newest: AtomicU64,
     /// The seat's `programmatic_wake` as the candidate's attention witness reports it.
@@ -33,7 +33,7 @@ impl LadderStore {
             clock: Arc::new(FakeClock(AtomicU64::new(1_000))),
             events,
             reserved: AtomicU64::new(0),
-            targets: Mutex::new(vec!["binding_a"]),
+            targets: Mutex::new(vec![("binding_a", None, false)]),
             newest: AtomicU64::new(1),
             programmatic: AtomicBool::new(false),
             programmatic_fallback_due: AtomicBool::new(false),
@@ -94,12 +94,13 @@ impl LadderStore {
             .lock()
             .unwrap()
             .iter()
-            .map(|binding| WakeTarget {
+            .map(|(binding, session, dormant)| WakeTarget {
                 provenance: String::new(),
                 binding: BindingId::new(*binding),
                 harness: if self.warning_only { "pi" } else { "codex" }.into(),
+                native_session: session.map(NativeSessionId::new),
                 fingerprint_pid: None,
-                dormant: false,
+                dormant: *dormant,
             })
             .collect();
         if reserved > 0 {
@@ -378,7 +379,7 @@ fn a_changed_target_set_gets_a_fresh_wake() {
             drain(&store.events),
             ["reserve attempt-1", "typed", "unreceived seat attempt-1"]
         );
-        *store.targets.lock().unwrap() = vec!["binding_b"];
+        *store.targets.lock().unwrap() = vec![("binding_b", None, false)];
         store.advance(STEPS[1]);
         assert_eq!(drive(), 1);
         assert_eq!(drain(&store.events), ["reserve attempt-2", "typed"]);
@@ -884,4 +885,229 @@ fn native_notice_channel(
         )
         .unwrap();
     channels
+}
+
+// Kills: an overdue/un-ACKable receipt or invitation whose woken session answers every wake with a
+// daemon call (e.g. UserPromptSubmit hook or inbox/read) re-waking the pane every 5 minutes forever
+// on the exact same unchanged frontier (ht-elww).
+#[test]
+fn same_frontier_wakes_cap_after_full_ladder_and_lift_on_new_item_or_target_change() {
+    run(Some(true), |drive, store, _| {
+        // Full 4-step ladder (attempts 1..=4): 0, +30s, +60s, +120s.
+        assert_eq!(drive(), 1);
+        store.advance(STEPS[0]);
+        assert_eq!(drive(), 1);
+        store.advance(STEPS[1]);
+        assert_eq!(drive(), 1);
+        store.advance(STEPS[2]);
+        assert_eq!(drive(), 1);
+        assert_eq!(
+            drain(&store.events),
+            [
+                "reserve attempt-1",
+                "typed",
+                "reserve attempt-2",
+                "typed",
+                "reserve attempt-3",
+                "typed",
+                "reserve attempt-4",
+                "typed",
+            ]
+        );
+        // Same unchanged frontier and targets: capped after 4 submitted wakes, no 5-min loop.
+        for _ in 0..3 {
+            store.advance(STEPS[3]);
+            assert_eq!(drive(), 0, "must not loop forever on unchanged frontier");
+        }
+        assert!(drain(&store.events).is_empty());
+
+        // A genuinely newer p0 item (advanced frontier) lifts the cap immediately.
+        store.newest.store(2, Ordering::SeqCst);
+        assert_eq!(drive(), 1, "newer p0 item must lift same-frontier cap");
+        assert_eq!(drain(&store.events), ["reserve attempt-5", "typed"]);
+
+        // Exhaust the new frontier's 4-wake budget (attempts 5..=8), then verify target change lifts it.
+        for _ in 0..3 {
+            store.advance(STEPS[3]);
+            assert_eq!(drive(), 1);
+        }
+        let _ = drain(&store.events);
+        store.advance(STEPS[3]);
+        assert_eq!(drive(), 0, "capped again on unchanged new frontier");
+
+        *store.targets.lock().unwrap() = vec![("binding_b", None, false)];
+        assert_eq!(drive(), 1, "target change must lift same-frontier cap");
+        assert_eq!(drain(&store.events), ["reserve attempt-9", "typed"]);
+
+        // Exhaust again, then verify `programmatic_wake` flip lifts the cap.
+        for _ in 0..3 {
+            store.advance(STEPS[3]);
+            assert_eq!(drive(), 1);
+        }
+        let _ = drain(&store.events);
+        store.advance(STEPS[3]);
+        assert_eq!(drive(), 0, "capped again on binding_b unchanged frontier");
+        store.programmatic.store(true, Ordering::SeqCst);
+        assert_eq!(drive(), 1, "programmatic_wake flip must lift cap");
+        assert_eq!(drain(&store.events), ["reserve attempt-13", "typed"]);
+    });
+}
+
+// Kills: calls from a disconnected/superseded session on the same seat (e.g. a pre-upgrade Claude
+// `/branch` whose binding is disconnected `superseded` while the old session remains the sole
+// connected wake target) falsely settling a native composer wake instead of marking it `unreceived`
+// and stopping the retry loop (ht-elww).
+#[test]
+fn non_target_session_contact_does_not_settle_native_wake_while_connected_target_or_dormant_does() {
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let notifier = SubmittingNotifier(events.clone(), false, Mutex::new(None));
+    let store = LadderStore::new(events.clone());
+    *store.targets.lock().unwrap() = vec![("binding_orig", Some("orig-session"), false)];
+    let due = FakeDeadlinePort {
+        clock: store.clock.clone(),
+        due_calls: AtomicU64::new(0),
+    };
+    let book = Book(Default::default());
+    let scheduler = Scheduler::new(
+        "i".into(),
+        &due,
+        &store,
+        &notifier,
+        RetryConfig::default(),
+        daemon_boot(),
+    )
+    .with_hook_pull(&book);
+    let drive = || scheduler.drive_wakes(&budget(&store)).unwrap().attempted;
+
+    // Wake #1 targets `binding_orig` (`orig-session`).
+    assert_eq!(drive(), 1);
+    assert_eq!(drain(&events), ["reserve attempt-1", "typed"]);
+
+    // Disconnected stale branch (`stale-branch`) runs a turn and contacts the daemon.
+    book.0.record_contact(
+        &SeatId::new("seat"),
+        &NativeSessionId::new("stale-branch"),
+        UtcMillis(RESERVED_AT_UTC + 50),
+    );
+    // Seat-scoped contact is now true, yet the target session `orig-session` never called.
+    assert_eq!(
+        book.contacted_since(&SeatId::new("seat"), UtcMillis(RESERVED_AT_UTC)),
+        Some(true)
+    );
+    assert_eq!(
+        book.contacted_since_session(
+            &SeatId::new("seat"),
+            &NativeSessionId::new("orig-session"),
+            UtcMillis(RESERVED_AT_UTC),
+        ),
+        Some(false)
+    );
+
+    // At the first retry, the wake is marked `unreceived` and NOT retyped.
+    store.advance(STEPS[0]);
+    assert_eq!(drive(), 0);
+    assert_eq!(drain(&events), ["unreceived seat attempt-1"]);
+    for _ in 0..3 {
+        store.advance(STEPS[3]);
+        assert_eq!(drive(), 0);
+    }
+    assert!(
+        drain(&events).is_empty(),
+        "never retyped while target stays silent"
+    );
+
+    // Genuine `/resume` reconnects `stale-branch` as the new target -> unreceived lifts.
+    *store.targets.lock().unwrap() = vec![("binding_branch", Some("stale-branch"), false)];
+    assert_eq!(drive(), 1);
+    assert_eq!(drain(&events), ["reserve attempt-2", "typed"]);
+
+    // Multi-target same-process wake (e.g. Codex root + connected /side): contact from ANY
+    // connected target session settles the native wake.
+    *store.targets.lock().unwrap() = vec![
+        ("binding_root", Some("root"), false),
+        ("binding_side", Some("side"), false),
+    ];
+    store.advance(STEPS[1]);
+    assert_eq!(drive(), 1);
+    assert_eq!(drain(&events), ["reserve attempt-3", "typed"]);
+    book.0.record_contact(
+        &SeatId::new("seat"),
+        &NativeSessionId::new("side"),
+        UtcMillis(RESERVED_AT_UTC * 3 + 50),
+    );
+    store.advance(STEPS[2]);
+    assert_eq!(
+        drive(),
+        1,
+        "connected sibling target contact settles native wake"
+    );
+    assert_eq!(drain(&events), ["reserve attempt-4", "typed"]);
+
+    // Dormant wake target: falls back to seat-scoped contact so a newly resumed session settles it.
+    *store.targets.lock().unwrap() = vec![("binding_dormant", Some("old-session"), true)];
+    store.newest.store(2, Ordering::SeqCst);
+    store.advance(STEPS[3]);
+    assert_eq!(drive(), 1);
+    assert_eq!(drain(&events), ["reserve attempt-5", "typed"]);
+    book.0.record_contact(
+        &SeatId::new("seat"),
+        &NativeSessionId::new("resumed-in-pane"),
+        UtcMillis(RESERVED_AT_UTC * 5 + 50),
+    );
+    store.advance(STEPS[3]);
+    assert_eq!(drive(), 1, "dormant wake settles on seat-scoped contact");
+    assert_eq!(drain(&events), ["reserve attempt-6", "typed"]);
+}
+
+// Kills: pre-send refusals (busy turn, typed draft, focused dwell) consuming the same-frontier
+// submitted wake cap (ht-elww).
+#[test]
+fn pre_send_refusals_do_not_consume_same_frontier_wake_budget() {
+    struct RefusingThenSubmitting {
+        events: Arc<Mutex<Vec<String>>>,
+        refusals_left: AtomicU64,
+    }
+    impl NotificationPort for RefusingThenSubmitting {
+        fn attempt_wake(
+            &self,
+            _: WakeReservation,
+            _: &HostCallContext,
+        ) -> Result<WakeOutcome, ApiError> {
+            if self.refusals_left.load(Ordering::SeqCst) > 0 {
+                self.refusals_left.fetch_sub(1, Ordering::SeqCst);
+                self.events.lock().unwrap().push("refused".into());
+                Ok(WakeOutcome::Refused(RefusalCause::Unsafe))
+            } else {
+                self.events.lock().unwrap().push("typed".into());
+                Ok(WakeOutcome::Submitted)
+            }
+        }
+    }
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let notifier = RefusingThenSubmitting {
+        events: events.clone(),
+        refusals_left: AtomicU64::new(6),
+    };
+    run_with(events, &notifier, Some(true), |drive, store, _| {
+        // 6 consecutive pre-send refusals (more than MAX_SAME_FRONTIER_WAKES = 4) must not cap.
+        for _ in 0..6 {
+            store.advance(STEPS[3]);
+            assert_eq!(drive(), 1);
+        }
+        let _ = drain(&store.events);
+        // The seat still gets all 4 submitted wakes after refusals clear.
+        for _ in 0..4 {
+            store.advance(STEPS[3]);
+            assert_eq!(drive(), 1);
+        }
+        assert_eq!(
+            drain(&store.events)
+                .into_iter()
+                .filter(|e| e == "typed")
+                .count(),
+            4
+        );
+        store.advance(STEPS[3]);
+        assert_eq!(drive(), 0, "capped only after 4 submitted wakes");
+    });
 }

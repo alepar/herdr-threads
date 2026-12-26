@@ -180,6 +180,15 @@ migration); `phase = 'armed'` and current-boot active rows are never cleared. Ac
 `Active`/`Unknown` `Add` row relies on the operator's assertion that no prior-boot helper is still live and accepts the
 risk of a duplicate or delayed programmatic wake on that `replay_scope` if one completes late.
 
+Amended 2026-12-26 for closed-loop wake target decorrelation and same-frontier wake cap (ht-elww): a native wake
+targeting connected non-placeholder bindings checks receipt contact against those target bindings' native sessions
+rather than any call claiming the seat (so a disconnected/superseded binding's calls never falsely settle a wake
+targeting a connected binding; dormant and `managed_launch` targets keep seat-scoped contact), and the scheduler caps
+submitted wakes at four (`MAX_SAME_FRONTIER_WAKES`) for one unchanged `(frontier, targets, programmatic_wake)` in
+memory, lifting immediately on any newer attention frontier, target change, `programmatic_wake` flip, due programmatic
+fallback, or clearing of actionable work (no new provenance, wire value, or schema migration; stale ACK refusal and
+genuine lifecycle recovery remain unchanged).
+
 ## Abstract
 
 herdr-threads gives coding agents in Herdr panes a durable mailbox: threads, invitations, messages that an
@@ -1591,11 +1600,20 @@ model open work, and summary closure never changes receipt state or installs glo
   attention frontier: a new invitation, receipt, warning or admitted row) gets its own wake (delivery contract
   rule 5), and any later contact, a changed target set, an end of the wake work, a Herdr reconnection (the wake
   lane's outage recovery) or a daemon restart resumes the ordinary ladder. The record is a hint (A2): it is keyed by the claim's
-  cooperative seat (and its native session, for a queued wake, below), never proves which session ran, grants
-  nothing and changes no receipt, binding or authority; it only withholds a retyped wake. A native wake is
-  received by any call claiming the seat; a queued wake (root session targeted while `/side` sessions are
-  present) only by a call from a binding carrying the root's native session UUID, so side contact neither
-  settles it nor lifts `unreceived`; a queue-selected attempt that fell back to native is seat-scoped. Soft-deadline pokes are unaffected.
+  cooperative seat and native session, never proves which session ran, grants
+  nothing and changes no receipt, binding or authority; it only withholds a retyped wake. A native wake targeting
+  connected non-placeholder bindings (`WakeTarget.native_session` set on every target) is received by a call from any
+  of those target sessions (so a disconnected/superseded binding's calls never falsely settle a wake targeting a
+  different connected binding, while multi-target same-process wakes such as root + `/side` settle on any connected
+  target's contact; dormant and `managed_launch` targets keep seat-scoped contact); a queued wake (root session
+  targeted while `/side` sessions are present) is received only by a call from a binding carrying the root's native
+  session UUID, so side contact neither settles it nor lifts `unreceived`; a queue-selected attempt that fell back to
+  native uses the native target rule above. In addition, the scheduler caps submitted wakes at four
+  (`MAX_SAME_FRONTIER_WAKES`, covering the four-step `[30s, 60s, 120s, 300s]` ladder) per unchanged
+  `(frontier, targets, programmatic_wake)` in memory (ht-elww): pre-send refusals and `OutcomeUnknown` do not count,
+  and the cap lifts immediately on any newer attention frontier (`frontier.advanced_beyond`), target change,
+  `programmatic_wake` flip, due programmatic fallback, or clearing of actionable work; overdue warnings, pending
+  receipts, in-turn/inbox delivery and soft-deadline pokes are unaffected.
 - *Unsubmitted wake clear*: after a wake is seen still held in the composer, a harness whose composer policy opts
   in (`clears_unsubmitted_wake`, today agy) gets at most two presses of its declared clear key, each only after
   a fresh composer read holds exactly the typed wake text and nothing else (an Enter taken as a newline leaves an

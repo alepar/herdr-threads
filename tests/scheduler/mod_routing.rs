@@ -365,6 +365,7 @@ fn target(id: &str, pid: u32) -> crate::ports::WakeTarget {
         provenance: String::new(),
         binding: crate::protocol::ids::BindingId::new(id),
         harness: "claude".into(),
+        native_session: None,
         fingerprint_pid: Some(pid),
         dormant: false,
     }

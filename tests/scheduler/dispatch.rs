@@ -5387,6 +5387,7 @@ fn a_dormant_target_is_prompted_on_the_panes_foreground_with_its_harness() {
                 )
                 .unwrap(),
                 harness: "codex".into(),
+                native_session: None,
                 fingerprint_pid: Some(4242),
                 dormant: true,
             }],
@@ -5470,6 +5471,7 @@ fn binding_target(id: &str, harness: &str, pid: Option<u32>) -> crate::ports::Wa
         provenance: String::new(),
         binding: crate::protocol::ids::BindingId::new(id),
         harness: harness.into(),
+        native_session: None,
         fingerprint_pid: pid,
         dormant: false,
     }
@@ -7230,6 +7232,7 @@ fn a_due_poke_does_not_ride_a_wake_to_a_dormant_target() {
             )
             .unwrap(),
             harness: "codex".into(),
+            native_session: None,
             fingerprint_pid: Some(4242),
             dormant: true,
         }],

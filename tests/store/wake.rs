@@ -2657,16 +2657,19 @@ fn batch_window_ignores_human_waived_receipts_and_clears_last_required_waiver() 
 
 /// The one connected binding's wake target, read back from the store.
 fn sole_target(store: &SqliteStore, harness: &str) -> crate::ports::WakeTarget {
-    let (id, pid): (String, Option<i64>) = store
+    let (id, pid, session): (String, Option<i64>, String) = store
         .context
         .open_writer()
         .unwrap()
         .query_row(
-            "SELECT binding_id,liveness_pid FROM occupant_bindings",
+            "SELECT binding_id,liveness_pid,native_session FROM occupant_bindings",
             [],
-            |r| Ok((r.get(0)?, r.get(1)?)),
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
         )
         .unwrap();
+    let native_session = (!session.is_empty()
+        && !session.starts_with(crate::protocol::authority::MANAGED_LAUNCH_PLACEHOLDER_PREFIX))
+    .then(|| crate::protocol::ids::NativeSessionId::new(session));
     crate::ports::WakeTarget {
         provenance: store
             .context
@@ -2680,6 +2683,7 @@ fn sole_target(store: &SqliteStore, harness: &str) -> crate::ports::WakeTarget {
             .unwrap(),
         binding: crate::protocol::ids::BindingId::new(id),
         harness: harness.into(),
+        native_session,
         fingerprint_pid: pid.map(|pid| u32::try_from(pid).unwrap()),
         dormant: false,
     }
@@ -2952,6 +2956,7 @@ fn composer_choice_is_pane_scoped_for_a_process_spanning_seats() {
         provenance: String::new(),
         binding: crate::protocol::ids::BindingId::new(binding),
         harness: harness.into(),
+        native_session: None,
         fingerprint_pid: Some(pid),
         dormant: false,
     };
@@ -3006,6 +3011,7 @@ fn root_composer_choice_matches_one_seat_spanning_target_of_the_root_harness() {
         provenance: String::new(),
         binding: crate::protocol::ids::BindingId::new(binding),
         harness: harness.into(),
+        native_session: None,
         fingerprint_pid: Some(pid),
         dormant: false,
     };
@@ -4624,5 +4630,54 @@ fn seat_alert_targets_exclude_readonly_bindings() {
     assert!(after.items.iter().all(|c| c.seat.as_str() != "s"));
 
     drop(store);
+    let _ = std::fs::remove_file(path);
+}
+
+#[test]
+fn wake_targets_carry_native_session_for_connected_and_none_for_dormant_or_launch() {
+    let path =
+        crate::test_support::scratch::temp_path(format!("herdr-wake-{}.db", uuid::Uuid::new_v4()));
+    let context = StoreContext::new(path.clone(), Arc::new(WakeClock)).with_test_host();
+    let db = context.open_writer().unwrap();
+    db.execute_batch("\
+        UPDATE herdr_hosts SET host_boot='host',host_epoch=1; UPDATE local_node SET decision_seq=5;\
+        INSERT INTO seats(id,instance_id,state,role,target_id,generation,target_generation,created_at,home_node,is_local,host_id) VALUES ('s','34750f98bd59fcfc946da45aaabe933b','resolved','native','pane',1,1,0,(SELECT id FROM local_node),1,(SELECT min(host_id) FROM herdr_hosts));\
+        INSERT INTO occupant_bindings(seat_id,generation,target_generation,target_id,host_boot,host_epoch,harness,native_session,execution_id,observation_provenance,observed_at,terminal_id,incarnation,binding_id,role,liveness,liveness_pid,liveness_start) VALUES ('s',1,1,'pane','host',1,'claude','sess-orig','exec-orig','cooperative_top_level',0,'term-pane','inc','b-orig','top_level','connected',10,1);\
+        INSERT INTO occupant_bindings(seat_id,generation,target_generation,target_id,host_boot,host_epoch,harness,native_session,execution_id,observation_provenance,observed_at,terminal_id,incarnation,binding_id,role,liveness,disconnected_at,disconnect_reason,liveness_pid,liveness_start) VALUES ('s',1,1,'pane','host',1,'claude','sess-stale','exec-stale','cooperative_env_session',1,'term-pane','inc','b-stale','top_level','disconnected',2,'superseded',10,1);\
+    ").unwrap();
+    let seat = SeatId::new("s");
+
+    // Connected live binding carries its native session; disconnected superseded binding is excluded.
+    let connected = wake::wake_targets(&db, &seat, true).unwrap();
+    assert_eq!(connected.len(), 1);
+    assert_eq!(connected[0].binding.as_str(), "b-orig");
+    assert_eq!(
+        connected[0].native_session.as_ref().map(|s| s.as_str()),
+        Some("sess-orig")
+    );
+    assert!(!connected[0].dormant);
+
+    // Managed launch placeholder (`launch:...`) omits native_session so seat-scoped fallback applies.
+    db.execute(
+        "UPDATE occupant_bindings SET native_session='launch:attempt-1', observation_provenance='managed_launch' WHERE binding_id='b-orig'",
+        [],
+    )
+    .unwrap();
+    let launch = wake::wake_targets(&db, &seat, true).unwrap();
+    assert_eq!(launch.len(), 1);
+    assert_eq!(launch[0].native_session, None);
+
+    // Dormant binding (`liveness_process_exit`, none connected) omits native_session.
+    db.execute(
+        "UPDATE occupant_bindings SET native_session='sess-orig', observation_provenance='cooperative_top_level', liveness='disconnected', disconnected_at=3, disconnect_reason='liveness_process_exit' WHERE binding_id='b-orig'",
+        [],
+    )
+    .unwrap();
+    let dormant = wake::wake_targets(&db, &seat, true).unwrap();
+    assert_eq!(dormant.len(), 1);
+    assert!(dormant[0].dormant);
+    assert_eq!(dormant[0].native_session, None);
+
+    drop(db);
     let _ = std::fs::remove_file(path);
 }

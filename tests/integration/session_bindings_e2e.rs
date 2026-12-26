@@ -644,3 +644,235 @@ fn claude_branch_fork_supersedes_prior_session_and_owns_delivery() {
         .unwrap();
     assert_eq!(promoted_prov, "cooperative_top_level");
 }
+
+/// Reproduces the pre-v4.3.1 stuck Claude `/branch` state (ht-elww):
+/// - `orig` lifecycle-enrolls on process P (`cooperative_top_level`, connected).
+/// - `branch` on the same process P missed its `SessionStart` `source: "fork"` before v4.3.1,
+///   enrolled via plain call (`cooperative_env_session`), and was disconnected `superseded` by
+///   the liveness worker while `orig` stayed the sole connected binding.
+/// - Plain `check-in` (`CheckInMode::Current`) prints `current` without reconnecting `branch`;
+///   `send`/`read` work; `ack` and default text `inbox` display-ACK refuse (`caller_unverified`);
+///   `SessionStart` `source: "compact"` is rejected by the production contract and never
+///   reconnects `branch`.
+/// - Genuine native resume (`SessionStart` `source: "resume"`, exact Claude 2.1.358 shape) in the
+///   same pane cleanly reconnects `branch`, promotes it to `cooperative_top_level`, supersedes
+///   `orig`, re-seeds `binding_pending` (surfacing missed lazy p0 mail), and allows `ack` to
+///   settle the pending receipt under `branch`'s binding.
+#[test]
+fn pre_upgrade_superseded_claude_branch_refuses_ack_compact_noop_and_resume_recovers() {
+    let Some(mut smoke) = Smoke::new("claude_stale_branch_resume") else {
+        return;
+    };
+    let (pane, peer_pane) = (smoke.pane(), smoke.pane());
+    let seat = smoke.seat(&pane);
+    let process = smoke.stand_in();
+    let orig = Agent::claude("orig-session-35d755d0", &pane).in_process(process);
+    let branch = Agent::claude("branch-session-6e60080e", &pane).in_process(process);
+    let peer = Agent::claude("peer-session", &peer_pane);
+
+    assert_eq!(
+        smoke
+            .hook(&orig, &claude_start(&orig.session, "startup"))
+            .code,
+        0
+    );
+    assert_eq!(
+        smoke
+            .hook(&peer, &claude_start(&peer.session, "startup"))
+            .code,
+        0
+    );
+    let thread = joined_thread(&smoke, &peer, &orig, &seat);
+
+    // Pre-v4.3.1 branch enrolled via plain call only (`cooperative_env_session`).
+    assert_eq!(smoke.text(&branch, &["inbox"]).code, 0);
+    // Within one liveness cadence, the same-PID lifecycle binding `orig` supersedes `branch`.
+    wait_until(
+        "plain-only branch binding to be disconnected as superseded",
+        Duration::from_secs(30),
+        || smoke.binding(&seat, "claude", &branch.session, "").liveness == "disconnected",
+    );
+    let branch_stuck = smoke.binding(&seat, "claude", &branch.session, "");
+    assert_eq!(branch_stuck.reason.as_deref(), Some("superseded"));
+    assert_eq!(
+        smoke.binding(&seat, "claude", &orig.session, "").liveness,
+        "connected"
+    );
+
+    // Peer sends both a p0 ACK-required message and a p0 lazy message (mirrors mnSGj9dXROjU + mnSGeoAKfcMM).
+    let receipt_msg = smoke
+        .cli(
+            &peer,
+            &[
+                "send",
+                &thread,
+                "--nudge",
+                "--body",
+                "overdue-receipt-body",
+                "--require-ack",
+                &seat,
+            ],
+        )
+        .data()
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let lazy_p0 = smoke
+        .cli(
+            &peer,
+            &["send", &thread, "--nudge", "--body", "related-lazy-p0-body"],
+        )
+        .data()
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert!(!lazy_p0.is_empty());
+
+    // Plain `check-in` reports `current` (seat mapping generation + CheckInMode::Current) without reconnecting.
+    let checkin = smoke.text(&branch, &["check-in"]);
+    assert_eq!(checkin.code, 0, "{}", checkin.text());
+    assert!(checkin.stdout.contains(" current"), "{}", checkin.text());
+    assert_eq!(
+        smoke.binding(&seat, "claude", &branch.session, "").liveness,
+        "disconnected"
+    );
+
+    // `send` still works on the disconnected binding, while `ack` is refused `caller_unverified`.
+    let sent = smoke.cli(&branch, &["send", &thread, "--body", "branch-reply"]);
+    assert!(!sent.data().as_str().unwrap().is_empty());
+    let refused_ack = smoke.text(&branch, &["ack", &receipt_msg]);
+    assert_ne!(refused_ack.code, 0, "stale branch ACK must be refused");
+    assert!(
+        refused_ack.stderr.contains("caller_unverified")
+            && refused_ack
+                .stderr
+                .contains("not after a supersede or end event"),
+        "{}",
+        refused_ack.text()
+    );
+    assert_eq!(
+        smoke.receipts(&receipt_msg, &seat),
+        vec![("pending".into(), None)]
+    );
+
+    // Default text `inbox` displays the seat-scoped receipt body (not the dropped lazy p0 view)
+    // and fails settlement without settling the receipt.
+    let stale_inbox = smoke.text(&branch, &["inbox"]);
+    assert!(
+        stale_inbox.stdout.contains("overdue-receipt-body"),
+        "{}",
+        stale_inbox.text()
+    );
+    assert!(
+        !stale_inbox.stdout.contains("related-lazy-p0-body"),
+        "disconnected binding has no binding_pending view: {}",
+        stale_inbox.text()
+    );
+    assert_eq!(
+        smoke.receipts(&receipt_msg, &seat),
+        vec![("pending".into(), None)]
+    );
+
+    // `SessionStart` `source: "compact"` is rejected by the production contract and never reconnects.
+    let compact = smoke.native_hook(
+        &branch,
+        &serde_json::json!({
+            "hook_event_name": "SessionStart",
+            "session_id": branch.session,
+            "source": "compact",
+            "model": "claude-haiku-4-5-20251001",
+            "prompt_id": "p-1",
+            "transcript_path": "/tmp/branch.jsonl",
+            "cwd": "/tmp"
+        }),
+    );
+    assert_eq!(compact.code, 0, "{}", compact.text());
+    assert!(
+        compact.stderr.contains("unsupported hook payload"),
+        "production contract must reject SessionStart:compact: {}",
+        compact.text()
+    );
+    assert_eq!(
+        smoke.binding(&seat, "claude", &branch.session, "").liveness,
+        "disconnected"
+    );
+    assert_eq!(
+        smoke.binding(&seat, "claude", &orig.session, "").liveness,
+        "connected"
+    );
+
+    // Genuine native resume (`SessionStart` `source: "resume"`, exact Claude 2.1.358 shape)
+    // reconnects `branch`, promotes it to `cooperative_top_level`, supersedes `orig`, re-seeds
+    // `binding_pending`, and allows ACK settlement.
+    let resume = smoke.native_hook(
+        &branch,
+        &serde_json::json!({
+            "hook_event_name": "SessionStart",
+            "session_id": branch.session,
+            "source": "resume",
+            "transcript_path": "/tmp/branch.jsonl",
+            "cwd": "/tmp"
+        }),
+    );
+    assert_eq!(resume.code, 0, "{}", resume.text());
+    assert!(resume.stderr.is_empty(), "{}", resume.text());
+
+    let branch_recovered = smoke.binding(&seat, "claude", &branch.session, "");
+    let orig_after = smoke.binding(&seat, "claude", &orig.session, "");
+    assert_eq!(branch_recovered.id, branch_stuck.id);
+    assert_eq!(branch_recovered.liveness, "connected");
+    assert_eq!(orig_after.liveness, "disconnected");
+    assert_eq!(orig_after.reason.as_deref(), Some("superseded"));
+    let recovered_prov: String = smoke
+        .db()
+        .query_row(
+            "SELECT observation_provenance FROM occupant_bindings WHERE binding_id=?1",
+            [&branch_recovered.id],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(recovered_prov, "cooperative_top_level");
+
+    // Re-seeded `binding_pending` + connected `branch` let the resume hook itself deliver both
+    // the overdue receipt and the previously invisible lazy p0, settling the receipt under
+    // `branch`'s binding automatically (`cooperative_hook_context`).
+    assert!(
+        resume.stdout.contains("overdue-receipt-body"),
+        "resume hook should deliver the pending receipt: {}",
+        resume.text()
+    );
+    assert!(
+        resume.stdout.contains("related-lazy-p0-body"),
+        "resume hook must surface re-seeded binding_pending lazy p0: {}",
+        resume.text()
+    );
+    assert_eq!(
+        smoke.receipts(&receipt_msg, &seat),
+        vec![("acked".into(), Some(branch_recovered.id.clone()))]
+    );
+
+    // Explicit `herdr-threads ack` on a subsequent receipt also succeeds under `branch`.
+    let second_receipt = smoke
+        .cli(
+            &peer,
+            &[
+                "send",
+                &thread,
+                "--nudge",
+                "--body",
+                "post-resume-receipt",
+                "--require-ack",
+                &seat,
+            ],
+        )
+        .data()
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let acked = smoke.text(&branch, &["ack", &second_receipt]);
+    assert_eq!(acked.code, 0, "{}", acked.text());
+    assert_eq!(
+        smoke.receipts(&second_receipt, &seat),
+        vec![("acked".into(), Some(branch_recovered.id))]
+    );
+}

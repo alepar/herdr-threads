@@ -95,6 +95,12 @@ pub struct WakeTarget {
     pub provenance: String,
     pub binding: crate::protocol::ids::BindingId,
     pub harness: String,
+    /// Native session id of a live, non-placeholder target binding, used by the scheduler's
+    /// closed-loop wake receipt check so calls from a disconnected/superseded session on the
+    /// same seat never falsely settle a wake targeting a different connected session (ht-elww).
+    /// `None` for dormant targets, `launch:` placeholders, or test fixtures without session data.
+    #[serde(skip)]
+    pub native_session: Option<crate::protocol::ids::NativeSessionId>,
     /// Pid of the fingerprint the binding was enrolled with; the composer wake matches it
     /// against Herdr's pane foreground process.
     pub fingerprint_pid: Option<u32>,

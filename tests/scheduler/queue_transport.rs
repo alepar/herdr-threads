@@ -282,6 +282,7 @@ fn hooked() -> WakeReservation {
         targets: vec![WakeTarget {
             binding: BindingId::new("binding"),
             harness: "codex".into(),
+            native_session: None,
             provenance: "cooperative_top_level".into(),
             fingerprint_pid: Some(111),
             dormant: false,
