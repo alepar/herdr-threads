@@ -1,5 +1,12 @@
 # Changelog
 
+## v4.3.1
+
+### Fixed
+
+- Recognize Claude composers with a session title in their top border so an empty prompt can receive a native wake while drafts stay protected (ht-jkz1).
+- Admit Claude's `SessionStart` event after `/branch` so the new session takes over the seat's delivery binding and the mod reconnects (ht-jkz1).
+
 ## v4.3.0
 
 ### Added
