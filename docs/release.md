@@ -2,6 +2,12 @@
 
 ## Current release status
 
+v4.3.2 is published from source `7fa454fb9`. Native wakes count contact from the targeted sessions, so calls from a superseded session no longer keep waking the pane. The scheduler permits up to four submissions for an unchanged wake frontier and target set. New urgent work or a changed target can wake again. The patch also fixes sub-millisecond deadline truncation in Hermes hook callbacks (ht-elww, ht-xyfp). Local protocol 10, node schema 24, and peer wire formats are unchanged. [v4.3.2 release](https://github.com/alepar/herdr-threads/releases/tag/v4.3.2)
+
+- Local qualification passed formatting, harness neutrality, wire compatibility, both Clippy variants, default features, release proof, the release build, the Herdr 0.9.1–0.9.5 smoke matrix, the package lifecycle, and installer checks. All 10,098 runnable tests passed, with 67 skipped, in 306 seconds against the 300-second target (ht-n4xh). Leak checks passed.
+- Authenticated wake on Herdr 0.9.5 passed all 60 Claude cases and all 60 Codex cases, with clean leak checks. The targeted regressions proved that stale-session contact cannot settle a targeted native wake, and that an actual resume permits an existing branch to ACK again.
+- All 19 automatic candidate CI jobs passed. Two shards passed every test on the first run but exceeded their five-minute runtime limits and passed on retry. All six release jobs succeeded. All four archives matched `SHA256SUMS` and GitHub's digests. File counts, permissions, versions, targets, licenses, and the tagged installer matched expectations. The credential scan found no matches. [Candidate CI](https://github.com/alepar/herdr-threads/actions/runs/51921569091) · [Release workflow](https://github.com/alepar/herdr-threads/actions/runs/51925682739)
+
 v4.3.1 is published from source `103e95492`. Claude composers with a titled top border can now receive a native wake when empty. Claude's `SessionStart` event after `/branch` enrolls the new session, supersedes the old binding, and lets the existing mod reattach (ht-jkz1). Local protocol 10, node schema 24, and peer wire formats are unchanged. [v4.3.1 release](https://github.com/alepar/herdr-threads/releases/tag/v4.3.1)
 
 - Isolated Claude Code 2.1.358 against the real daemon reproduced both failures. After the fix, native wake preserved a draft and submitted once the titled composer was empty. The mod reattached to the new branch, delivered one message and recorded its ACK.
