@@ -1,5 +1,12 @@
 # Changelog
 
+## v4.3.2
+
+### Fixed
+
+- Count native wake contact from the sessions actually targeted, and cap repeated submissions for unchanged pending work (ht-elww).
+- Preserve sub-millisecond callback budget precision when polling for a daemon reply (ht-xyfp).
+
 ## v4.3.1
 
 ### Fixed
