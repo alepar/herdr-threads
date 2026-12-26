@@ -264,9 +264,20 @@ fn claude_lifecycle_declared_child_is_suppressed_without_native_role_attestation
 
 #[test]
 fn claude_lifecycle_unqualified_sources_and_missing_native_fields_are_refused() {
+    // `/branch` emits SessionStart `source: "fork"` when switching the pane's active session.
+    let fork = claude::parse_event(
+        "2.1.283",
+        br#"{"hook_event_name":"SessionStart","source":"fork","session_id":"s"}"#,
+        "external",
+    )
+    .unwrap();
+    assert_eq!(fork.kind, EventKind::Startup);
+    assert_eq!(fork.source, "fork");
+    assert_eq!(fork.role, Role::TopLevel);
+    assert_eq!(fork.native_session.as_deref(), Some("s"));
+
     for input in [
         br#"{"hook_event_name":"SessionStart","source":"compact","session_id":"s"}"#.as_slice(),
-        br#"{"hook_event_name":"SessionStart","source":"fork","session_id":"s"}"#,
         br#"{"hook_event_name":"SessionStart","source":"unknown","session_id":"s"}"#,
         br#"{"hook_event_name":"SessionStart","source":"startup"}"#,
         br#"{"hook_event_name":"SessionStart","source":"startup","session_id":42}"#,

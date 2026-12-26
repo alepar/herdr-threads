@@ -1259,12 +1259,23 @@ fn claude_docs_list_exactly_the_declared_installed_hook_groups() {
 #[test]
 fn versionless_claude_contract_validates_core_input_without_compact_qualification() {
     let contract = crate::harness::claude::ClaudeContract::registered();
-    for source in ["startup", "clear", "resume"] {
-        let payload = serde_json::to_vec(
-            &json!({"hook_event_name":"SessionStart","source":source,"session_id":"s"}),
-        )
+    for (source, expected) in [
+        ("startup", crate::harness::context::EventKind::Startup),
+        ("fork", crate::harness::context::EventKind::Startup),
+        ("clear", crate::harness::context::EventKind::Clear),
+        ("resume", crate::harness::context::EventKind::Resume),
+    ] {
+        let payload = serde_json::to_vec(&json!({
+            "hook_event_name": "SessionStart",
+            "source": source,
+            "session_id": "s",
+            "session_title": "hello (Branch)",
+            "model": "claude-sonnet-4-6"
+        }))
         .unwrap();
         let event = claude::parse_event_for_contract(&payload, "event", &contract).unwrap();
+        assert_eq!(event.kind, expected, "source={source}");
+        assert_eq!(event.source, source);
         assert_eq!(
             event.capability,
             crate::harness::Capability::ContractValidatedInput

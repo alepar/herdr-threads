@@ -454,7 +454,11 @@ fn parse_hooks_2_1_283(
         "SessionStart" => {
             let source = field(&value, "source")?.ok_or(ContextError::Invalid)?;
             let kind = match source.as_str() {
-                "startup" => EventKind::Startup,
+                // `/branch` emits SessionStart `source: "fork"` when switching the pane's single
+                // active session to the new branch while preserving conversation history (not a
+                // concurrent `/side` session, and not a context reset): enroll as a lifecycle
+                // start so same-process supersede disconnects the prior session cleanly.
+                "startup" | "fork" => EventKind::Startup,
                 "clear" => EventKind::Clear,
                 "resume" => EventKind::Resume,
                 "compact" if compact == NativeSupport::Supported => EventKind::Compact,

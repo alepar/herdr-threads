@@ -480,3 +480,167 @@ fn codex_side_fork_reads_sends_and_settles_with_its_own_binding() {
         );
     }
 }
+
+/// Catches Claude `/branch` (`SessionStart` `source: "fork"`) failing to lifecycle-enroll and
+/// leaving the prior session connected while the branched session is downgraded/superseded.
+#[test]
+fn claude_branch_fork_supersedes_prior_session_and_owns_delivery() {
+    let Some(mut smoke) = Smoke::new("claude_branch_fork") else {
+        return;
+    };
+    let (pane, peer_pane) = (smoke.pane(), smoke.pane());
+    let seat = smoke.seat(&pane);
+    let process = smoke.stand_in();
+    let orig = Agent::claude("orig-session", &pane).in_process(process);
+    let branch = Agent::claude("branch-session", &pane).in_process(process);
+    let peer = Agent::claude("peer-session", &peer_pane);
+
+    assert_eq!(
+        smoke
+            .hook(&orig, &claude_start(&orig.session, "startup"))
+            .code,
+        0
+    );
+    assert_eq!(
+        smoke
+            .hook(&peer, &claude_start(&peer.session, "startup"))
+            .code,
+        0
+    );
+    let thread = joined_thread(&smoke, &peer, &orig, &seat);
+
+    let orig_before = smoke.binding(&seat, "claude", &orig.session, "");
+    assert_eq!(orig_before.liveness, "connected");
+
+    // Claude `/branch` emits SessionStart with `source: "fork"` and `session_title`.
+    let fork_payload = serde_json::json!({
+        "hook_event_name": "SessionStart",
+        "session_id": branch.session,
+        "source": "fork",
+        "session_title": "hello (Branch)",
+        "model": "claude-sonnet-4-6",
+        "transcript_path": "/tmp/branch.jsonl",
+        "cwd": "/tmp"
+    });
+    let branched = smoke.native_hook(&branch, &fork_payload);
+    assert_eq!(branched.code, 0, "{}", branched.text());
+    assert!(
+        branched.stderr.is_empty(),
+        "claude fork lifecycle refused: {}",
+        branched.text()
+    );
+
+    let orig_after = smoke.binding(&seat, "claude", &orig.session, "");
+    let branch_binding = smoke.binding(&seat, "claude", &branch.session, "");
+    assert_ne!(orig_after.id, branch_binding.id);
+    assert_eq!(orig_after.liveness, "disconnected");
+    assert_eq!(branch_binding.liveness, "connected");
+    assert_eq!(branch_binding.role, "top_level");
+
+    let (orig_reason, branch_prov, branch_concurrent): (Option<String>, String, bool) = {
+        let db = smoke.db();
+        let orig_reason: Option<String> = db
+            .query_row(
+                "SELECT disconnect_reason FROM occupant_bindings WHERE binding_id=?1",
+                [&orig_after.id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let (prov, concurrent): (String, bool) = db
+            .query_row(
+                "SELECT observation_provenance, concurrent_session FROM occupant_bindings WHERE binding_id=?1",
+                [&branch_binding.id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        (orig_reason, prov, concurrent)
+    };
+    assert_eq!(orig_reason.as_deref(), Some("superseded"));
+    assert_eq!(branch_prov, "cooperative_top_level");
+    assert!(!branch_concurrent);
+
+    // Subsequent plain calls from the branched session keep it connected as cooperative_top_level,
+    // and stale plain calls from the superseded original session cannot steal ownership back.
+    let turn = smoke.native_hook(
+        &branch,
+        &serde_json::json!({
+            "hook_event_name": "UserPromptSubmit",
+            "session_id": branch.session,
+            "prompt": "hi",
+            "transcript_path": "/tmp/branch.jsonl",
+            "cwd": "/tmp"
+        }),
+    );
+    assert_eq!(turn.code, 0, "{}", turn.text());
+    assert_eq!(smoke.text(&orig, &["inbox"]).code, 0);
+    assert_eq!(
+        smoke.binding(&seat, "claude", &orig.session, "").liveness,
+        "disconnected"
+    );
+    assert_eq!(
+        smoke.binding(&seat, "claude", &branch.session, "").liveness,
+        "connected"
+    );
+
+    // A p0 ACK-required message settles under the branched session's binding.
+    let msg = smoke
+        .cli(
+            &peer,
+            &[
+                "send",
+                &thread,
+                "--nudge",
+                "--body",
+                "branch-receipt",
+                "--require-ack",
+                &seat,
+            ],
+        )
+        .data()
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let shown = smoke.text(&branch, &["inbox"]);
+    assert_eq!(shown.code, 0, "{}", shown.text());
+    assert!(shown.stdout.contains("branch-receipt"), "{}", shown.text());
+    assert_eq!(
+        smoke.receipts(&msg, &seat),
+        vec![("acked".into(), Some(branch_binding.id.clone()))]
+    );
+
+    // If a second branch's plain call arrives before its `SessionStart` `source: "fork"`,
+    // the fork lifecycle hook promotes it to `cooperative_top_level` and supersedes the
+    // previous branch cleanly.
+    let branch2 = Agent::claude("branch2-session", &pane).in_process(process);
+    assert_eq!(smoke.text(&branch2, &["inbox"]).code, 0);
+    let plain = smoke.binding(&seat, "claude", &branch2.session, "");
+    let fork2 = smoke.native_hook(
+        &branch2,
+        &serde_json::json!({
+            "hook_event_name": "SessionStart",
+            "session_id": branch2.session,
+            "source": "fork",
+            "session_title": "hello (Branch 2)",
+            "transcript_path": "/tmp/branch2.jsonl",
+            "cwd": "/tmp"
+        }),
+    );
+    assert_eq!(fork2.code, 0, "{}", fork2.text());
+    assert!(fork2.stderr.is_empty(), "{}", fork2.text());
+    let promoted = smoke.binding(&seat, "claude", &branch2.session, "");
+    assert_eq!(promoted.id, plain.id);
+    assert_eq!(promoted.liveness, "connected");
+    assert_eq!(
+        smoke.binding(&seat, "claude", &branch.session, "").liveness,
+        "disconnected"
+    );
+    let promoted_prov: String = smoke
+        .db()
+        .query_row(
+            "SELECT observation_provenance FROM occupant_bindings WHERE binding_id=?1",
+            [&promoted.id],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(promoted_prov, "cooperative_top_level");
+}

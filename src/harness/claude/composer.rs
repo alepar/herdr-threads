@@ -20,17 +20,44 @@ fn is_rule(line: &str) -> bool {
     line.chars().count() >= MIN_RULE && line.chars().all(|c| c == '─')
 }
 
+/// Display columns of a border line (`None` if any character has unknown width, e.g. controls).
+/// Uses standard width so box-drawing `─` counts 1 column and CJK characters count 2, matching
+/// Claude Code's terminal border layout.
+fn border_display_width(line: &str) -> Option<usize> {
+    use unicode_width::UnicodeWidthChar;
+    line.chars().map(UnicodeWidthChar::width).sum()
+}
+
+/// Claude Code's titled top composer border (captured on 2.1.357 and 2.1.358 after `/branch` or
+/// `/rename`): full-width matching `bottom_width`, ending in `" ─"`, and starting with either one
+/// or more `─` followed by `' '` (`─+ <title> ─`) or — when a long title fills the border and is
+/// truncated — a single `' '` before non-whitespace text ending in `"… ─"`.
+fn is_titled_top_rule(line: &str, bottom_width: usize) -> bool {
+    let Some(without_suffix) = line.strip_suffix(" ─") else {
+        return false;
+    };
+    let rest = without_suffix.trim_start_matches('─');
+    let leading_dashes = without_suffix.len() - rest.len();
+    let Some(title) = rest.strip_prefix(' ') else {
+        return false;
+    };
+    if title.is_empty() || title.trim().is_empty() {
+        return false;
+    }
+    if leading_dashes == 0 && (title.starts_with(char::is_whitespace) || !title.ends_with('…')) {
+        return false;
+    }
+    border_display_width(line) == Some(bottom_width)
+}
+
 /// The composer's rows (prompt glyph and indent removed), the line range of
 /// its body, and the rule width.
 fn claude_rows(lines: &[&str]) -> Option<(Vec<String>, Range<usize>, usize)> {
-    let mut rules = lines
-        .iter()
-        .enumerate()
-        .filter(|(_, line)| is_rule(line))
-        .map(|(index, _)| index)
-        .rev();
-    let bottom = rules.next()?;
-    let top = rules.next()?;
+    let bottom = lines.iter().rposition(|line| is_rule(line))?;
+    let rule = lines[bottom].chars().count();
+    let top = (0..bottom)
+        .rev()
+        .find(|&index| is_rule(lines[index]) || is_titled_top_rule(lines[index], rule))?;
     let body = &lines[top + 1..bottom];
     let first = body.first()?;
     let first = if *first == CLAUDE_PROMPT {
@@ -46,7 +73,6 @@ fn claude_rows(lines: &[&str]) -> Option<(Vec<String>, Range<usize>, usize)> {
     while rows.len() > 1 && rows.last().is_some_and(String::is_empty) {
         rows.pop();
     }
-    let rule = lines[bottom].chars().count();
     Some((rows, top + 1..bottom, rule))
 }
 
@@ -459,5 +485,190 @@ mod tests {
  extra statusline row
 ";
         assert_eq!(NativeComposer.screen_blocked(wrapped_approval), Some(true));
+    }
+
+    fn titled_top(title: &str, width: usize) -> String {
+        let suffix = format!(" {title} ─");
+        let suffix_cols = border_display_width(&suffix).expect("finite title width");
+        assert!(suffix_cols < width, "title too wide for {width}");
+        format!("{}{suffix}", "─".repeat(width - suffix_cols))
+    }
+
+    fn titled_screen(top: &str, composer: &str, width: usize) -> String {
+        let bottom = "─".repeat(width);
+        format!("{top}\n{composer}\n{bottom}\n  footer\n")
+    }
+
+    fn styled_titled_screen(top: &str, composer: &str, width: usize) -> String {
+        let bottom = "─".repeat(width);
+        format!(
+            "\x1b[0m\x1b[38;2;136;136;136m{top}\x1b[0m\r\n{composer}\r\n\x1b[0m\x1b[38;2;136;136;136m{bottom}\x1b[0m\r\n  footer\r\n"
+        )
+    }
+
+    // Catches titled top borders (/branch, /rename) failing as Unreadable while preserving drafts.
+    #[test]
+    fn titled_top_rule_recognizes_empty_composers_and_preserves_drafts() {
+        // Exact 158-column production shape (Mac fixture mQ0VDBxL8vXD): titled top, custom status,
+        // auto mode footer, green update notice above top.
+        let w = 158;
+        let top_158 = titled_top("Branched session (Branch 2)", w);
+        let bottom_158 = "─".repeat(w);
+        let status_158 = format!("  {} 12%", "░".repeat(20));
+        let auto_158 = "  ⏵⏵ auto mode on · ? for shortcuts";
+        let notice = "                                                                                                                  Update available · run claude update";
+        let empty_158_plain =
+            format!("{notice}\n{top_158}\n❯\n{bottom_158}\n{status_158}\n{auto_158}\n");
+        assert_eq!(detection(&empty_158_plain), ComposerRead::Empty);
+        let empty_158_ansi = format!(
+            "\x1b[32m{notice}\x1b[0m\r\n\x1b[38;2;136;136;136m{top_158}\x1b[0m\r\n❯\u{a0}\x1b[0m\x1b[7m \x1b[0m\r\n\x1b[38;2;136;136;136m{bottom_158}\x1b[0m\r\n\x1b[38;5;8m{status_158}\x1b[0m\r\n\x1b[38;2;168;168;168m{auto_158}\x1b[0m\r\n"
+        );
+        assert_eq!(styled(&empty_158_ansi), Some(ComposerRead::Empty));
+
+        // Literal dot draft (❯\u{a0}., default fg) must never read Empty or Unreadable.
+        let dot_158_plain =
+            format!("{notice}\n{top_158}\n❯\u{a0}.\n{bottom_158}\n{status_158}\n{auto_158}\n");
+        assert_eq!(
+            detection(&dot_158_plain),
+            ComposerRead::Unsafe {
+                text: ".".into(),
+                reason: CLAUDE_NOT_KNOWN_EMPTY
+            }
+        );
+        assert!(NativeComposer.wants_styled(&detection(&dot_158_plain)));
+        let dot_158_ansi = format!(
+            "\x1b[32m{notice}\x1b[0m\r\n\x1b[38;2;136;136;136m{top_158}\x1b[0m\r\n❯\u{a0}.\x1b[0m\x1b[7m \x1b[0m\r\n\x1b[38;2;136;136;136m{bottom_158}\x1b[0m\r\n\x1b[38;5;8m{status_158}\x1b[0m\r\n"
+        );
+        // Trailing reverse-video block cursor space on the dot line stays non-empty (HumanInput).
+        let dot_styled = styled(&dot_158_ansi).expect("titled styled composer parses");
+        assert!(
+            matches!(
+                &dot_styled,
+                ComposerRead::Text(t) | ComposerRead::Unsafe { text: t, .. } if t == "."
+            ),
+            "dot draft must remain non-empty: {dot_styled:?}"
+        );
+        assert_eq!(
+            composer::observed_ui(Some("idle"), Some(&dot_styled)),
+            crate::ports::HostUiState::HumanInput
+        );
+        // Plain default-fg dot without trailing cursor space reads exact Text(".").
+        let dot_clean_ansi = styled_titled_screen(&top_158, "❯\u{a0}.", w);
+        assert_eq!(
+            styled(&dot_clean_ansi),
+            Some(ComposerRead::Text(".".into()))
+        );
+
+        // Dim prompt suggestion in a titled composer reads Empty via styled screen.
+        let suggestion_ansi =
+            styled_titled_screen(&top_158, "❯\u{a0}\x1b[2mrun the tests\x1b[0m", w);
+        assert_eq!(styled(&suggestion_ansi), Some(ComposerRead::Empty));
+
+        // Multiline draft in a titled composer stays HumanInput (never Empty).
+        let multi_plain = titled_screen(&top_158, "❯\u{a0}first line\n  second line", w);
+        assert_eq!(
+            detection(&multi_plain),
+            ComposerRead::Unsafe {
+                text: "first line\nsecond line".into(),
+                reason: CLAUDE_NOT_KNOWN_EMPTY
+            }
+        );
+        let multi_ansi = styled_titled_screen(&top_158, "❯\u{a0}first line\r\n  second line", w);
+        assert_eq!(
+            styled(&multi_ansi),
+            Some(ComposerRead::Text("first line\nsecond line".into()))
+        );
+    }
+
+    // Boundary shapes captured on real Claude 2.1.358: 1-char, CJK wide-char, full-width
+    // truncated long title (0 leading dashes, single leading space, ending in `… ─`), and an
+    // earlier pure-dash rule in transcript history above the titled composer.
+    #[test]
+    fn titled_top_rule_handles_short_cjk_truncated_and_prior_transcript_rules() {
+        let w = 119;
+        let short_top = titled_top("x", w);
+        let cjk_top = titled_top("日本語 (Branch 2) ─ test", w);
+        assert_eq!(cjk_top.chars().count(), 116);
+        assert_eq!(border_display_width(&cjk_top), Some(w));
+        let truncated_top = " This is an extraordinarily long session title that definitely exceeds one hundred and twenty terminal columns to se… ─";
+        assert_eq!(border_display_width(truncated_top), Some(w));
+
+        for top in [short_top.as_str(), cjk_top.as_str(), truncated_top] {
+            let plain = titled_screen(top, "❯", w);
+            assert_eq!(detection(&plain), ComposerRead::Empty, "top={top:?}");
+            let ansi = styled_titled_screen(top, "❯\u{a0}\x1b[0m\x1b[7m \x1b[0m", w);
+            assert_eq!(styled(&ansi), Some(ComposerRead::Empty), "top={top:?}");
+            let dot = styled_titled_screen(top, "❯\u{a0}.", w);
+            assert_eq!(
+                styled(&dot),
+                Some(ComposerRead::Text(".".into())),
+                "top={top:?}"
+            );
+        }
+
+        // An earlier markdown horizontal rule in the transcript must not hijack the titled top.
+        let prior_hr = "─".repeat(w);
+        let with_prior_hr = format!(
+            "{prior_hr}\nassistant markdown above\n\n{cjk_top}\n❯\n{}\n  footer\n",
+            "─".repeat(w)
+        );
+        assert_eq!(detection(&with_prior_hr), ComposerRead::Empty);
+
+        // screen_blocked and screen_turn_running recognize titled composers too.
+        let titled_idle = titled_screen(&cjk_top, "❯", w);
+        assert_eq!(NativeComposer.screen_blocked(&titled_idle), Some(false));
+        assert_eq!(
+            NativeComposer.screen_turn_running(&titled_idle),
+            Some(false)
+        );
+        let titled_running = format!(
+            "{cjk_top}\n❯\n{}\n  esc to interrupt\n  statusline\n",
+            "─".repeat(w)
+        );
+        assert_eq!(
+            NativeComposer.screen_turn_running(&titled_running),
+            Some(true)
+        );
+    }
+
+    // Negative / adversarial boundaries: malformed, wrong-width, indented, blank-title,
+    // control-containing, or non-composer lines must stay Unreadable (never Empty).
+    #[test]
+    fn non_composer_and_malformed_titled_lines_stay_unreadable() {
+        let w = 80;
+        let bottom = "─".repeat(w);
+        let negatives = [
+            // Too short / wrong width relative to bottom rule
+            format!("─── short title ─\n❯\n{bottom}\n"),
+            // Wrong width (1 column off)
+            format!("{} title ─\n❯\n{bottom}\n", "─".repeat(w - 9)),
+            // Two-space indented line ending with `… ─` (could appear in a multiline draft)
+            format!("  {}… ─\n❯\n{bottom}\n", "a".repeat(w - 5)),
+            // Prose with single leading space and ` ─` but not truncated (`…`)
+            format!(" {} ─\n❯\n{bottom}\n", "a".repeat(w - 3)),
+            // Whitespace-only title
+            format!("{}     ─\n❯\n{bottom}\n", "─".repeat(w - 6)),
+            // Missing space before trailing `─`
+            format!("{} title─\n❯\n{bottom}\n", "─".repeat(w - 7)),
+            // Missing space after leading `─`
+            format!("{}title ─\n❯\n{bottom}\n", "─".repeat(w - 7)),
+            // Control character inside title
+            format!("{} a\x07b ─\n❯\n{bottom}\n", "─".repeat(w - 6)),
+            // Single titled top rule with an approval dialog and no bottom rule
+            format!(
+                "{}\n Do you want to proceed?\n ❯ 1. Yes\n Esc to cancel\n",
+                titled_top("Branched session (Branch 2)", w)
+            ),
+        ];
+        for screen in &negatives {
+            assert_eq!(
+                detection(screen),
+                ComposerRead::Unreadable,
+                "must stay Unreadable: {screen:?}"
+            );
+        }
+        // The approval dialog under a titled top rule must still be detected as blocked.
+        let titled_approval = negatives.last().unwrap();
+        assert_eq!(NativeComposer.screen_blocked(titled_approval), Some(true));
     }
 }
