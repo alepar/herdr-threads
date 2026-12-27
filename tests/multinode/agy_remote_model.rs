@@ -212,7 +212,8 @@ fn remote_agy_model_resolves_on_target_across_catalogs_and_families() {
         );
     }
 
-    // Full ID passes through unchanged (`plan.model = None`).
+    // Full ID folds on caller (`plan.model = None`): target-valid IDs pass target validation,
+    // while sender-only / unlisted IDs refuse on target before launch effects.
     let p2 = format!("{P2}@{}", fx.tag);
     let (code, stdout, stderr) = fx.run_with_sender_path(
         &[
@@ -222,11 +223,15 @@ fn remote_agy_model_resolves_on_target_across_catalogs_and_families() {
             "--kind",
             "agy",
             "--model",
-            "gemini-4-neon-xhigh",
+            "gemini-5-neon-xhigh",
         ],
         false,
     );
     assert_eq!(code, 0, "{stdout}{stderr}");
+    assert!(
+        !stderr.contains("unverified"),
+        "target-verified full ID must not emit unverified note: {stderr}"
+    );
     let launched_calls = calls(&fx.log);
     let call_argv = launched_calls
         .last()
@@ -235,9 +240,30 @@ fn remote_agy_model_resolves_on_target_across_catalogs_and_families() {
         .unwrap()
         .0;
     assert!(
-        call_argv.contains("--model\ngemini-4-neon-xhigh"),
+        call_argv.contains("--model\ngemini-5-neon-xhigh"),
         "expected full ID pass-through, got:\n{call_argv}"
     );
+
+    let calls_before_refusal = launched_calls.len();
+    let p9 = format!("w1:p9@{}", fx.tag);
+    let (code, _, stderr) = fx.run_with_sender_path(
+        &[
+            "launch",
+            "--pane",
+            &p9,
+            "--kind",
+            "agy",
+            "--model",
+            "gemini-4-neon-xhigh",
+        ],
+        true,
+    );
+    assert_ne!(code, 0, "unlisted full ID must refuse on target: {stderr}");
+    assert!(
+        stderr.contains("gemini-4-neon-xhigh") && stderr.contains("gemini-5-neon-high"),
+        "{stderr}"
+    );
+    assert_eq!(calls(&fx.log).len(), calls_before_refusal);
 
     let _ = std::fs::remove_dir_all(&fx.root);
 }
@@ -497,6 +523,12 @@ fn remote_agy_unreadable_target_catalog_falls_back_to_passthrough() {
         call_argv.contains("--model\nneon:xhigh"),
         "expected pass-through fallback on unreadable catalog, got:\n{call_argv}"
     );
+    assert!(
+        stderr.contains(
+            "herdr-threads: note: agy model=neon:xhigh unverified (agy models unavailable)"
+        ),
+        "expected unverified note on unreadable target catalog, got:\n{stderr}"
+    );
 
     let _ = std::fs::remove_dir_all(&fx.root);
 }
@@ -584,7 +616,7 @@ fn mixed_version_peer_without_model_cap_allows_full_id_and_refuses_alias() {
             "--kind",
             "agy",
             "--model",
-            "gemini-4-neon-xhigh",
+            "gemini-5-neon-xhigh",
         ],
         false,
     );
@@ -597,7 +629,7 @@ fn mixed_version_peer_without_model_cap_allows_full_id_and_refuses_alias() {
         .unwrap()
         .0;
     assert!(
-        call_argv.contains("--model\ngemini-4-neon-xhigh"),
+        call_argv.contains("--model\ngemini-5-neon-xhigh"),
         "{call_argv}"
     );
 
@@ -937,4 +969,89 @@ fn remote_handoff_unverified_destination_model_reports_stderr_note_at_invoking_c
     );
 
     let _ = std::fs::remove_dir_all(&fx.root);
+}
+
+#[test]
+fn remote_plain_launch_validates_destination_catalog_and_reports_unverified_note() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let target_script = models_script(TARGET_CATALOG);
+    let dest_empty_codex_home = herdr_threads::test_support::scratch::temp_path(format!(
+        "ht-dest-codex-launch-home-{}",
+        uuid::Uuid::new_v4().simple()
+    ));
+    std::fs::create_dir_all(&dest_empty_codex_home).unwrap();
+    let fx = AgyCluster::start(
+        "mn-plain-launch-dest-validate",
+        "gemini-4-neon-high\n",
+        Some(&target_script),
+        vec![(
+            1,
+            "CODEX_HOME".to_owned(),
+            dest_empty_codex_home.display().to_string(),
+        )],
+    );
+    let target_codex = fx.root.join("target-bin/codex");
+    std::fs::write(&target_codex, "#!/bin/sh\nexit 0\n").unwrap();
+    std::fs::set_permissions(&target_codex, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+    // 1. Plain remote `launch` refuses unlisted authoritative models on target before effects.
+    let p4 = format!("w1:p4@{}", fx.tag);
+    let (code, stdout, stderr) = fx.run_with_sender_path(
+        &[
+            "launch",
+            "--pane",
+            &p4,
+            "--kind",
+            "agy",
+            "--model",
+            "gemini-4-unlisted",
+        ],
+        false,
+    );
+    assert_ne!(code, 0, "{stdout}{stderr}");
+    assert!(
+        stderr.contains("gemini-4-unlisted") && stderr.contains("gemini-5-neon-high"),
+        "{stderr}"
+    );
+    assert!(
+        calls(&fx.log).is_empty(),
+        "refused plain remote launch must not start child"
+    );
+
+    // 2. Plain remote `launch` with unavailable destination catalog proceeds and reports
+    //    `unverified` on the invoking CLI's stderr.
+    let p5 = format!("w1:p5@{}", fx.tag);
+    let (code, stdout, stderr) = fx.run_with_sender_path(
+        &[
+            "launch",
+            "--pane",
+            &p5,
+            "--kind",
+            "codex",
+            "--model",
+            "gpt-future-remote",
+        ],
+        false,
+    );
+    assert_eq!(code, 0, "{stdout}{stderr}");
+    assert!(
+        stderr.contains(
+            "herdr-threads: note: codex model=gpt-future-remote unverified (models_cache.json absent or unreadable)"
+        ),
+        "expected unverified note on plain remote launch: {stderr}"
+    );
+
+    // 3. Plain remote `launch` with absent selector proceeds silently (no unverified note).
+    let p6 = format!("w1:p6@{}", fx.tag);
+    let (code, stdout, stderr) =
+        fx.run_with_sender_path(&["launch", "--pane", &p6, "--kind", "codex"], false);
+    assert_eq!(code, 0, "{stdout}{stderr}");
+    assert!(
+        !stderr.contains("unverified"),
+        "absent selector on plain remote launch must emit no unverified note: {stderr}"
+    );
+
+    let _ = std::fs::remove_dir_all(&fx.root);
+    let _ = std::fs::remove_dir_all(&dest_empty_codex_home);
 }

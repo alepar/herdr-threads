@@ -281,15 +281,15 @@ impl ModelCatalogPolicy for PiModelCatalog {
         _: &dyn PaneShellProbe,
         _: &CallBudget,
     ) -> Result<ModelValidation, ApiError> {
+        let (model, thinking) = extract_effective_pi_selector(request.argv);
+        if model.is_none() && thinking.is_none() {
+            return Ok(ModelValidation::NotSelected);
+        }
         resolve_selected_binary(
             request.native_binary,
             &super::METADATA.executable,
             request.environment.path.as_deref(),
         )?;
-        let (model, thinking) = extract_effective_pi_selector(request.argv);
-        if model.is_none() && thinking.is_none() {
-            return Ok(ModelValidation::NotSelected);
-        }
         if let Some(ref eff) = thinking
             && !PI_THINKING_LEVELS.contains(&eff.as_str())
         {

@@ -180,12 +180,13 @@ mechanism, not a promise that every request will be allowed.
 `$CODEX_HOME/models_cache.json`, `auth.json` and `config.toml` read-only without starting
 `codex app-server`, mutating SQLite files or rotating OAuth tokens. When ChatGPT OAuth is active
 and `models_cache.json` is fresh (within 24 hours and not older than `auth.json`), the catalog is
-`authoritative`: launching handoffs validate the effective model and `model_reasoning_effort`
-across `HERDR_THREADS_CODEX_OPTS`, `--model`, `--agent-arg`, `-c/--config`, `-p/--profile` and
-`config.toml` before creating tabs, seats, threads or messages (and on the destination node for
-remote `@MACHINE` handoffs). Caches older than 24 hours or predating `auth.json` report `stale`,
-custom `model_provider` / `base_url` / API-key configurations report `non_exhaustive`, and missing
-caches report `unavailable`; all three degrade to `unverified` during handoff preflight.
+`authoritative`: fresh launches and launching handoffs validate the effective model and
+`model_reasoning_effort` across `HERDR_THREADS_CODEX_OPTS`, `--model`, native args, `-c/--config`,
+`-p/--profile` and `config.toml` before creating tabs, terminals, seats, threads or messages (and
+on the destination node for remote `@MACHINE` targets). Caches older than 24 hours or predating
+`auth.json` report `stale`, custom `model_provider` / `base_url` / API-key configurations report
+`non_exhaustive`, and missing caches report `unavailable`; all three degrade to `unverified` during
+launch and handoff preflight.
 
 ## Troubleshooting
 

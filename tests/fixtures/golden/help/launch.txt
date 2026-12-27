@@ -96,7 +96,7 @@ started process, or when the launched agent has already checked in.
 A harness that exits right after the start (for example a harness refusing its arguments)
 fails launch at once with invalid_request and the pane's last lines.
 
-Harness choices come from the same-binary registry. Run `herdr-threads models --kind HARNESS` to inspect selectable model IDs and efforts.
+Harness choices come from the same-binary registry. Run `herdr-threads models --kind HARNESS` to inspect selectable model IDs and efforts; fresh launches refuse definitively unsupported effective model or effort selections before creating topology or resolving seats, and report `unverified` on stderr for explicitly selected models/efforts when catalog evidence is unavailable, stale or non-exhaustive.
 
 Codex launches report
 `codex`: the effective CODEX_HOME, its config.toml and the selected profile (-p/--profile,

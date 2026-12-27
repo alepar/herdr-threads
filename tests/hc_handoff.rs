@@ -2260,4 +2260,129 @@ mod launch_new {
         assert_eq!(seats_after, seats_before);
         assert_eq!(threads_after, 0);
     }
+
+    #[test]
+    fn core_new_terminal_plain_launch_validates_model_by_default_before_terminal_creation() {
+        use sha2::{Digest, Sha256};
+
+        let rig = LaunchRig::start("launch-core-default-model-preflight");
+        let prof = temp_path(format!(
+            "ht-claude-launch-prof-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let cache_dir = prof.join("cache/model-catalog");
+        std::fs::create_dir_all(&cache_dir).unwrap();
+        let org = "0572b1a4-7a6e-4e97-9464-48215a0da040";
+        let acct = "8a52c606-aa21-4b27-b680-52345d03dc03";
+        let hash12 = &format!("{:x}", Sha256::digest(acct.as_bytes()))[..12];
+        let now_ms = i64::try_from(
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_millis(),
+        )
+        .unwrap();
+        std::fs::write(
+            prof.join("oauth-account.json"),
+            serde_json::to_vec(&serde_json::json!({
+                "organizationUuid": org,
+                "accountUuid": acct
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        std::fs::write(
+            cache_dir.join(format!("{org}-{hash12}-cc.json")),
+            serde_json::to_vec(&serde_json::json!({
+                "version": 2,
+                "fetchedAt": now_ms,
+                "catalog": {
+                    "config": {
+                        "models": [
+                            {
+                                "id": "claude-opus-5-5",
+                                "name": "Opus 5.5",
+                                "disabled": false
+                            },
+                            {
+                                "id": "claude-sonnet-4-6",
+                                "name": "Sonnet 4.6",
+                                "disabled": true
+                            }
+                        ]
+                    }
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let seats_before: i64 = rig
+            .db()
+            .query_row("SELECT count(*) FROM seats", [], |r| r.get(0))
+            .unwrap();
+        let gates_before: i64 = rig
+            .db()
+            .query_row("SELECT count(*) FROM local_launch_gates", [], |r| r.get(0))
+            .unwrap();
+
+        // 1. Plain `launch --new-terminal` refuses disabled model by default before opening a gate,
+        //    calling `terminal.run`, or allocating a seat.
+        let refused = rig.run_env(
+            &[
+                "launch",
+                "--new-terminal",
+                "--kind",
+                "claude",
+                "--model",
+                "claude-sonnet-4-6",
+            ],
+            &[("CLAUDE_CONFIG_DIR", prof.to_str().unwrap())],
+        );
+        assert_ne!(refused.code, Some(0));
+        assert!(
+            refused.stderr.contains("claude-sonnet-4-6") && refused.stderr.contains("disabled"),
+            "{}",
+            refused.stderr
+        );
+        assert!(
+            rig.fake.calls_to("terminal.run").is_empty(),
+            "must refuse before terminal.run"
+        );
+        let seats_after: i64 = rig
+            .db()
+            .query_row("SELECT count(*) FROM seats", [], |r| r.get(0))
+            .unwrap();
+        let gates_after: i64 = rig
+            .db()
+            .query_row("SELECT count(*) FROM local_launch_gates", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(seats_after, seats_before);
+        assert_eq!(gates_after, gates_before);
+
+        // 2. Unlisted custom snapshot ID proceeds (`unverified`) and reports the compact note on stderr.
+        let unverified = rig.run_env(
+            &[
+                "--json",
+                "launch",
+                "--new-terminal",
+                "--kind",
+                "claude",
+                "--model",
+                "claude-custom-snapshot-20261227",
+            ],
+            &[("CLAUDE_CONFIG_DIR", prof.to_str().unwrap())],
+        );
+        assert_eq!(
+            unverified.code,
+            Some(0),
+            "{}{}",
+            unverified.stdout,
+            unverified.stderr
+        );
+        assert_eq!(
+            unverified.stderr,
+            "herdr-threads: note: claude model=claude-custom-snapshot-20261227 unverified (non_exhaustive: unlisted custom or snapshot id)\n"
+        );
+    }
 }

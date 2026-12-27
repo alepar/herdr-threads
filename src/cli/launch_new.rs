@@ -185,6 +185,18 @@ fn on_herdr<W: Write>(
             .ok_or_else(|| invalid_request("--new-tab needs --space SPACE outside a Herdr pane"))?,
     };
     let label = request.new_tab.as_deref().unwrap_or_default();
+    let mut env =
+        super::setup::SetupEnv::from_process(&parsed.output, parsed.caller_site.as_ref())?;
+    env.state_dir = Some(context.state_dir.clone());
+    env.host_endpoint = Some(endpoint.clone());
+    let shell_probe =
+        super::models::CachingShellProbe::new(super::launch::SystemShellProbe::from_process());
+    let model_validation = super::models::preflight_handoff_model_with_parts(
+        crate::harness::registry::builtins(),
+        &request.launch,
+        &env,
+        &shell_probe,
+    )?;
     let handle = LaunchHandle::probed(&endpoint, Arc::clone(clock), &budget(clock.as_ref()))?;
     let created = create(
         handle.create_port(),
@@ -200,7 +212,9 @@ fn on_herdr<W: Write>(
         .ok_or_else(|| ApiError::unknown_outcome("the created tab reports no root pane"))?;
     let mut launch = request.launch.clone();
     launch.target = root;
-    super::run_launch(&launch, parsed, context, paths, clock, writer)
+    super::run_launch_checked(&launch, parsed, context, paths, clock, false, writer)?;
+    super::models::emit_unverified_model_note(&model_validation, launch.harness.as_str());
+    Ok(())
 }
 
 /// A terminal on a herdr-core, started under the launch-gate shim on a gate-only record.
@@ -221,6 +235,10 @@ fn on_core<W: Write>(
             "--harness-binary and --name are not supported for a launch onto a herdr-core",
         ));
     }
+    let model_validation = super::models::preflight_handoff_model_standalone(
+        crate::harness::registry::builtins(),
+        &request.launch,
+    )?;
     let harness_id = registration.metadata().id;
     let (_, _, client) = super::connect(paths, clock)?;
     let call_budget = || super::cooperative_budget(clock.as_ref());
@@ -337,6 +355,7 @@ fn on_core<W: Write>(
     };
     writer.write_all(&bytes)?;
     writer.flush()?;
+    super::models::emit_unverified_model_note(&model_validation, request.launch.harness.as_str());
     Ok(())
 }
 

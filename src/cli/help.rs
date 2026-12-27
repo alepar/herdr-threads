@@ -112,7 +112,7 @@ started process, or when the launched agent has already checked in.
 A harness that exits right after the start (for example a harness refusing its arguments)
 fails launch at once with invalid_request and the pane's last lines.
 
-Harness choices come from the same-binary registry. Run `herdr-threads models --kind HARNESS` to inspect selectable model IDs and efforts."#;
+Harness choices come from the same-binary registry. Run `herdr-threads models --kind HARNESS` to inspect selectable model IDs and efforts; fresh launches refuse definitively unsupported effective model or effort selections before creating topology or resolving seats, and report `unverified` on stderr for explicitly selected models/efforts when catalog evidence is unavailable, stale or non-exhaustive."#;
 const LAUNCH_TAIL: &str = r#"Exit status: 0 startup observed; 5 start may have happened but was not confirmed:
 inspect the pane (`herdr agent get` / `herdr agent read`) before launching again.
 --pane PANE@MACHINE launches on another machine: it runs its own launch there."#;
@@ -309,14 +309,15 @@ files, and never embeds a static model allowlist.
 
 Status classes:
   authoritative   exact, current catalog for the selected binary/account scope;
-                  launching handoffs refuse unlisted model IDs and unsupported efforts.
+                  fresh launches and launching handoffs refuse unlisted model IDs
+                  and unsupported efforts.
   non_exhaustive  helpful catalog that does not enumerate every custom, snapshot or
                   gateway model ID; known disabled entries or invalid efforts refuse,
                   while unlisted IDs proceed unverified.
   stale           cached catalog older than 24h or predating an account change;
                   shown for reference, never used to refuse a launch.
   unavailable     no trustworthy read-only catalog could be read for this binary/scope;
-                  launching handoffs proceed unverified.
+                  fresh launches and launching handoffs proceed unverified.
 
 Scope: --profile-dir selects an explicit profile directory where the adapter's
 launch policy supports one (@HINTS@ when omitted, else HOME)."#;

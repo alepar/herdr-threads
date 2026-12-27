@@ -752,21 +752,16 @@ impl PeerLaunchService {
                 return Ok(self.refuse(from, &row, &error.detail));
             }
         }
-        let mut model_note: Option<String> = None;
-        if resolved_plan.handoff().is_some() {
-            match crate::cli::models::preflight_remote_handoff_model(
-                &resolved_plan,
-                target_path.as_deref(),
-                Arc::clone(&self.clock),
-            ) {
-                Ok(validation) => {
-                    model_note = validation
-                        .unverified_note(&resolved_plan.kind)
-                        .map(|n| clamp_detail(&n));
-                }
-                Err(error) => return Ok(self.refuse(from, &row, &error.detail)),
-            }
-        }
+        let model_note = match crate::cli::models::preflight_remote_handoff_model(
+            &resolved_plan,
+            target_path.as_deref(),
+            Arc::clone(&self.clock),
+        ) {
+            Ok(validation) => validation
+                .unverified_note(&resolved_plan.kind)
+                .map(|n| clamp_detail(&n)),
+            Err(error) => return Ok(self.refuse(from, &row, &error.detail)),
+        };
         let resolved_plan_text = serde_json::to_string(&resolved_plan).unwrap_or_default();
         // A pane launch names its pane from the start, so an interruption at any
         // point reads as unconfirmed (the launch child may have started).

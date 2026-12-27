@@ -555,3 +555,67 @@ fn target_side_model_resolution_freezes_plan_refuses_invalid_and_replays_cleanly
     assert_eq!(degraded.model, None);
     assert_eq!(degraded.argv, ["--model", "neon:xhigh"]);
 }
+
+#[test]
+fn plain_remote_launch_validates_effective_model_before_slot_or_row_and_replays_cleanly() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let mut fx = Fx::new("plain-launch-decide-model");
+    let bin_dir = fx.rig.dir("agy-bin");
+    let sentinel = fx.rig.dir("sentinel").join("called");
+    let agy = bin_dir.join("agy");
+    std::fs::write(
+        &agy,
+        format!(
+            "#!/bin/sh\nif [ \"$1\" = \"models\" ]; then\ntouch '{}'\nprintf 'gemini-5-neon-high\\ngemini-5-neon-xhigh\\n'\nexit 0\nfi\nexit 1\n",
+            sentinel.display()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&agy, std::fs::Permissions::from_mode(0o700)).unwrap();
+    fx.launcher.target_path = Some(bin_dir.into_os_string());
+    fx.kind = "agy";
+
+    // Plain remote launch (no handoff prompt or message block):
+    // 1. Absent selector does not invoke `agy models`.
+    let mut plain_absent = fx.request(20);
+    plain_absent.plan.handoff_prompt = None;
+    plain_absent.plan.message = None;
+    plain_absent.plan.profile_dir = None;
+    plain_absent.plan.argv.clear();
+    plain_absent.plan.model = None;
+    let absent_state = fx.launcher.launch(fx.from(), plain_absent);
+    assert!(
+        matches!(absent_state, LaunchState::Running { note: None, .. }),
+        "{absent_state:?}"
+    );
+    assert!(
+        !sentinel.exists(),
+        "plain remote launch without selector must not run `agy models`"
+    );
+
+    // 2. Authoritative unlisted full ID refuses in `decide` before claiming a slot or spawning a worker,
+    //    and a retry of the same request ID replays the recorded refusal without re-probing `agy models`.
+    let mut plain_bad = fx.request(21);
+    plain_bad.plan.handoff_prompt = None;
+    plain_bad.plan.message = None;
+    plain_bad.plan.profile_dir = None;
+    plain_bad.plan.argv = vec!["--model".into(), "gemini-4-unlisted".into()];
+    plain_bad.plan.model = None;
+    let bad_state = fx.launcher.launch(fx.from(), plain_bad.clone());
+    assert!(
+        matches!(
+            &bad_state,
+            LaunchState::Refused { detail }
+                if detail.contains("gemini-4-unlisted") && detail.contains("gemini-5-neon-high")
+        ),
+        "{bad_state:?}"
+    );
+    assert!(sentinel.exists());
+    let _ = std::fs::remove_file(&sentinel);
+    assert_eq!(fx.launcher.launch(fx.from(), plain_bad), bad_state);
+    assert!(
+        !sentinel.exists(),
+        "repeated request ID must replay recorded refusal without re-probing"
+    );
+}

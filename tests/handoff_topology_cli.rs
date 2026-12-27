@@ -3751,3 +3751,368 @@ fn local_handoff_unverified_explicit_model_reports_stderr_note_while_unselected_
     );
     assert_eq!(successful(unverified)["handoff"]["outcome"], "started");
 }
+
+#[test]
+fn local_plain_launch_validates_effective_model_by_default_and_skips_absent_selector_reads() {
+    let f = Fixture::new();
+    f.setup("codex");
+    let fresh_ms = now_ms_for_catalog();
+    let setup_cfg =
+        fs::read_to_string(f.iso.path("codex-home").join("config.toml")).unwrap_or_default();
+    seed_codex_catalog(
+        &f.iso.path("codex-home"),
+        fresh_ms,
+        true,
+        Some(&setup_cfg),
+        json!([
+            {
+                "slug": "gpt-5.4",
+                "visibility": "list",
+                "default_reasoning_level": "high",
+                "supported_reasoning_levels": [{"effort": "low"}, {"effort": "high"}]
+            }
+        ]),
+    );
+    let bin = f.iso.path("codex");
+    let initial_seats = f.count("SELECT count(*) FROM seats");
+    let run_plain = |fx: &Fixture, args: &[&str], extra_env: &[(&str, &str)]| {
+        let mut cmd = fx.command();
+        cmd.args(args)
+            .env("HERDR_PANE_ID", "w4:p1")
+            .env("HERDR_ENV", "1");
+        for (k, v) in extra_env {
+            cmd.env(k, v);
+        }
+        fx.capture(cmd)
+    };
+
+    // 1. Authoritative unsupported model refuses by default on both `--pane` and `--new-tab`
+    //    BEFORE creating any tab, seat, journal intent, or starting any process.
+    let refused_pane = run_plain(
+        &f,
+        &[
+            "launch",
+            "--pane",
+            "w4:p2",
+            "--kind",
+            "codex",
+            "--harness-binary",
+            bin.to_str().unwrap(),
+            "--model",
+            "gpt-unlisted-custom",
+        ],
+        &[],
+    );
+    assert!(!refused_pane.status.success());
+    assert!(
+        String::from_utf8_lossy(&refused_pane.stderr).contains("gpt-unlisted-custom"),
+        "{}",
+        String::from_utf8_lossy(&refused_pane.stderr)
+    );
+    assert_eq!(f.effect_counts(), (0, 0, 0, 0));
+    assert_eq!(f.count("SELECT count(*) FROM seats"), initial_seats);
+    assert!(f.host.requests("agent.start").is_empty());
+
+    let refused_tab = run_plain(
+        &f,
+        &[
+            "launch",
+            "--new-tab",
+            "ValidatedTab",
+            "--kind",
+            "codex",
+            "--harness-binary",
+            bin.to_str().unwrap(),
+            "--model",
+            "gpt-unlisted-custom",
+        ],
+        &[],
+    );
+    assert!(!refused_tab.status.success());
+    assert!(
+        String::from_utf8_lossy(&refused_tab.stderr).contains("gpt-unlisted-custom"),
+        "{}",
+        String::from_utf8_lossy(&refused_tab.stderr)
+    );
+    assert_eq!(f.effect_counts(), (0, 0, 0, 0));
+    assert_eq!(f.count("SELECT count(*) FROM seats"), initial_seats);
+
+    // 2. Effective effort from `HERDR_THREADS_CODEX_OPTS` is also validated before effects.
+    let refused_env_effort = run_plain(
+        &f,
+        &[
+            "launch",
+            "--pane",
+            "w4:p2",
+            "--kind",
+            "codex",
+            "--harness-binary",
+            bin.to_str().unwrap(),
+            "--model",
+            "gpt-5.4",
+        ],
+        &[(
+            "HERDR_THREADS_CODEX_OPTS",
+            "-c model_reasoning_effort=\"xhigh\"",
+        )],
+    );
+    assert!(!refused_env_effort.status.success());
+    assert!(
+        String::from_utf8_lossy(&refused_env_effort.stderr).contains("xhigh"),
+        "{}",
+        String::from_utf8_lossy(&refused_env_effort.stderr)
+    );
+    assert_eq!(f.effect_counts(), (0, 0, 0, 0));
+    assert_eq!(f.count("SELECT count(*) FROM seats"), initial_seats);
+
+    // 3. Supported model succeeds with zero stderr output.
+    let verified = run_plain(
+        &f,
+        &[
+            "launch",
+            "--pane",
+            "w4:p2",
+            "--kind",
+            "codex",
+            "--harness-binary",
+            bin.to_str().unwrap(),
+            "--model",
+            "gpt-5.4",
+        ],
+        &[],
+    );
+    assert!(
+        verified.status.success(),
+        "{}",
+        String::from_utf8_lossy(&verified.stderr)
+    );
+    assert!(
+        verified.stderr.is_empty(),
+        "verified plain launch must stay silent on stderr: {}",
+        String::from_utf8_lossy(&verified.stderr)
+    );
+
+    // 4. Absent selector performs zero catalog/auth reads on Codex (`auth.json` and
+    //    `models_cache.json` are never opened) and spawns zero `agy models` probes on agy.
+    {
+        let f_absent = Fixture::new();
+        f_absent.setup("codex");
+        let absent_home = f_absent.iso.path("codex-home");
+        let absent_cfg = fs::read_to_string(absent_home.join("config.toml")).unwrap_or_default();
+        seed_codex_catalog(
+            &absent_home,
+            fresh_ms,
+            true,
+            Some(&absent_cfg),
+            json!([{"slug": "gpt-5.4", "visibility": "list"}]),
+        );
+        #[cfg(target_os = "linux")]
+        let ino_fd = {
+            use std::ffi::CString;
+            use std::os::unix::ffi::OsStrExt;
+            let fd = unsafe { libc::inotify_init1(libc::IN_NONBLOCK | libc::IN_CLOEXEC) };
+            if fd >= 0 {
+                let mut ok = true;
+                for name in ["auth.json", "models_cache.json"] {
+                    let c_path =
+                        CString::new(absent_home.join(name).as_os_str().as_bytes()).unwrap();
+                    let wd = unsafe {
+                        libc::inotify_add_watch(
+                            fd,
+                            c_path.as_ptr(),
+                            libc::IN_OPEN | libc::IN_ACCESS,
+                        )
+                    };
+                    if wd < 0 {
+                        ok = false;
+                        break;
+                    }
+                }
+                if ok {
+                    Some(fd)
+                } else {
+                    unsafe { libc::close(fd) };
+                    None
+                }
+            } else {
+                None
+            }
+        };
+        let absent_bin = f_absent.iso.path("codex");
+        let absent_out = run_plain(
+            &f_absent,
+            &[
+                "launch",
+                "--pane",
+                "w4:p2",
+                "--kind",
+                "codex",
+                "--harness-binary",
+                absent_bin.to_str().unwrap(),
+            ],
+            &[],
+        );
+        assert!(
+            absent_out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&absent_out.stderr)
+        );
+        assert!(absent_out.stderr.is_empty());
+        #[cfg(target_os = "linux")]
+        if let Some(ino_fd) = ino_fd {
+            let mut buf = [0u8; 256];
+            let n = unsafe { libc::read(ino_fd, buf.as_mut_ptr().cast(), buf.len()) };
+            unsafe { libc::close(ino_fd) };
+            assert!(
+                n < 0,
+                "absent selector must not open auth.json or models_cache.json (read {n} inotify bytes)"
+            );
+        }
+    }
+    {
+        let f_agy = Fixture::new();
+        let agy_bin = f_agy.iso.path("agy");
+        let agy_real = f_agy.iso.path("agy-real");
+        let sentinel = f_agy.iso.path("agy-models-probed");
+        fs::rename(&agy_bin, &agy_real).unwrap();
+        install_helper(
+            &agy_bin,
+            &format!(
+                "#!/bin/sh\nif [ \"$1\" = \"models\" ]; then\n  touch '{}'\n  printf 'gemini-5-neon-high\\n'\n  exit 0\nfi\nexec '{}' \"$@\"\n",
+                sentinel.display(),
+                agy_real.display()
+            ),
+        );
+        f_agy.setup("agy");
+        let absent_agy = run_plain(
+            &f_agy,
+            &[
+                "launch",
+                "--pane",
+                "w4:p2",
+                "--kind",
+                "agy",
+                "--harness-binary",
+                agy_bin.to_str().unwrap(),
+            ],
+            &[],
+        );
+        assert!(
+            absent_agy.status.success(),
+            "{}",
+            String::from_utf8_lossy(&absent_agy.stderr)
+        );
+        assert!(absent_agy.stderr.is_empty());
+        assert!(
+            !sentinel.exists(),
+            "absent selector must not invoke `agy models`"
+        );
+    }
+
+    // 4c. Profile-only `config.toml` model against an authoritative catalog is also validated by default.
+    {
+        let f_prof = Fixture::new();
+        f_prof.setup("codex");
+        let prof_cfg = format!(
+            "model = \"gpt-profile-unlisted\"\n{}",
+            fs::read_to_string(f_prof.iso.path("codex-home").join("config.toml"))
+                .unwrap_or_default()
+        );
+        seed_codex_catalog(
+            &f_prof.iso.path("codex-home"),
+            fresh_ms,
+            true,
+            Some(&prof_cfg),
+            json!([{"slug": "gpt-5.4", "visibility": "list"}]),
+        );
+        let prof_bin = f_prof.iso.path("codex");
+        let prof_seats = f_prof.count("SELECT count(*) FROM seats");
+        let refused_prof = run_plain(
+            &f_prof,
+            &[
+                "launch",
+                "--pane",
+                "w4:p2",
+                "--kind",
+                "codex",
+                "--harness-binary",
+                prof_bin.to_str().unwrap(),
+            ],
+            &[],
+        );
+        assert!(!refused_prof.status.success());
+        assert!(
+            String::from_utf8_lossy(&refused_prof.stderr).contains("gpt-profile-unlisted"),
+            "{}",
+            String::from_utf8_lossy(&refused_prof.stderr)
+        );
+        assert_eq!(f_prof.count("SELECT count(*) FROM seats"), prof_seats);
+        assert!(f_prof.host.requests("agent.start").is_empty());
+    }
+
+    // 5. On a stale catalog, explicit `--model` proceeds and emits the single-line `unverified`
+    //    note on stderr (both `--pane` and `--new-tab`), while profile-only defaults stay silent.
+    let f_stale = Fixture::new();
+    f_stale.setup("codex");
+    let stale_cfg = format!(
+        "model = \"gpt-profile-default\"\n{}",
+        fs::read_to_string(f_stale.iso.path("codex-home").join("config.toml")).unwrap_or_default()
+    );
+    seed_codex_catalog(
+        &f_stale.iso.path("codex-home"),
+        fresh_ms - 48 * 3600 * 1000,
+        true,
+        Some(&stale_cfg),
+        json!([{"slug": "gpt-5.4", "visibility": "list"}]),
+    );
+    let stale_bin = f_stale.iso.path("codex");
+
+    let profile_only = run_plain(
+        &f_stale,
+        &[
+            "launch",
+            "--pane",
+            "w4:p2",
+            "--kind",
+            "codex",
+            "--harness-binary",
+            stale_bin.to_str().unwrap(),
+        ],
+        &[],
+    );
+    assert!(
+        profile_only.status.success(),
+        "{}",
+        String::from_utf8_lossy(&profile_only.stderr)
+    );
+    assert!(
+        profile_only.stderr.is_empty(),
+        "profile-only model on stale cache must stay silent: {}",
+        String::from_utf8_lossy(&profile_only.stderr)
+    );
+
+    let stale_tab = run_plain(
+        &f_stale,
+        &[
+            "launch",
+            "--new-tab",
+            "StaleTab",
+            "--kind",
+            "codex",
+            "--harness-binary",
+            stale_bin.to_str().unwrap(),
+            "--model",
+            "gpt-future-unlisted",
+        ],
+        &[],
+    );
+    assert!(
+        stale_tab.status.success(),
+        "{}",
+        String::from_utf8_lossy(&stale_tab.stderr)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&stale_tab.stderr),
+        "herdr-threads: note: codex model=gpt-future-unlisted unverified (stale: models_cache.json >24h old)\n"
+    );
+}

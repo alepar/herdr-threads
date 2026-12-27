@@ -1,5 +1,5 @@
 //! `herdr-threads models --kind HARNESS`: read-only harness model catalog discovery and the shared
-//! launching-handoff preflight validation entrypoint.
+//! fresh launch and launching-handoff preflight validation entrypoint.
 
 use super::{RunError, setup};
 use crate::{
@@ -43,6 +43,56 @@ pub struct ModelsRequest {
 /// explicit profile directory.
 pub struct NoShellProbe;
 impl PaneShellProbe for NoShellProbe {}
+
+/// Memoizes per-variable shell environment lookups across model preflight and launch execution so
+/// an interactive shell probe runs at most once per variable in a single CLI invocation.
+pub(crate) struct CachingShellProbe<P> {
+    inner: P,
+    cache: std::sync::Mutex<BTreeMap<String, Option<String>>>,
+}
+
+impl<P> CachingShellProbe<P> {
+    pub(crate) fn new(inner: P) -> Self {
+        Self {
+            inner,
+            cache: std::sync::Mutex::new(BTreeMap::new()),
+        }
+    }
+}
+
+impl<P: PaneShellProbe> PaneShellProbe for CachingShellProbe<P> {
+    fn pane_shell_env_bounded(
+        &self,
+        var: &str,
+        clock: &dyn Clock,
+        budget: &CallBudget,
+    ) -> Option<String> {
+        if let Some(cached) = self.cache.lock().unwrap().get(var).cloned() {
+            return cached;
+        }
+        if budget.is_exhausted(clock) {
+            return None;
+        }
+        let observed = self.inner.pane_shell_env_bounded(var, clock, budget);
+        self.cache
+            .lock()
+            .unwrap()
+            .insert(var.to_owned(), observed.clone());
+        observed
+    }
+
+    fn pane_shell_env(&self, var: &str) -> Option<String> {
+        if let Some(cached) = self.cache.lock().unwrap().get(var).cloned() {
+            return cached;
+        }
+        let observed = self.inner.pane_shell_env(var);
+        self.cache
+            .lock()
+            .unwrap()
+            .insert(var.to_owned(), observed.clone());
+        observed
+    }
+}
 
 fn capture_declared_for_models(registry: &Registry) -> BTreeMap<String, OsString> {
     let mut names = BTreeSet::new();

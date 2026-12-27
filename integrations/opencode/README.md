@@ -86,9 +86,9 @@ opencode with `OPENCODE_CONFIG_DIR=DIR`; run `setup opencode` with that variable
 
 `herdr-threads models --kind opencode [--profile-dir DIR] [--harness-binary PATH] [--json]` runs
 `opencode models --pure --verbose` inside an ephemeral scratch XDG tree with read-only copies of
-`opencode.json`, `auth.json` and `models.json` (`status=non_exhaustive`). Launching handoffs refuse
-effective `-m`/`--model` values outside `<provider>/<model>` syntax before creating tabs, seats or
-messages.
+`opencode.json`, `auth.json` and `models.json` (`status=non_exhaustive`). Fresh launches and
+launching handoffs refuse effective `-m`/`--model` values outside `<provider>/<model>` syntax
+before creating tabs, terminals, seats or messages.
 
 ## Doctor
 

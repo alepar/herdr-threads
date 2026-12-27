@@ -399,9 +399,10 @@ and retry uses those saved arguments even if the environment changes. Run
 `herdr-threads models --kind HARNESS` (adding `--profile-dir DIR` or
 `--harness-binary PATH` where applicable, and `--json` for structured output)
 to inspect exact selectable model IDs, aliases and reasoning efforts without
-contacting the daemon or modifying user configuration. Fresh launching handoffs
-(`--new-tab`, `--new-terminal`, `--pane`, and remote `@MACHINE` destinations on
-the destination node) validate the effective model and effort selector after
+contacting the daemon or modifying user configuration. Fresh launches and
+launching handoffs (`--new-tab`, `--new-terminal`, `--pane`, and remote
+`@MACHINE` destinations on the destination node) validate the effective model
+and effort selector after
 argv and profile composition before creating tabs, terminals, seats, threads or
 messages: authoritative unsupported selectors refuse with selectable IDs and the
 `models` listing command, while unavailable, stale or non-exhaustive catalogs

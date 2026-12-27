@@ -4745,6 +4745,18 @@ fn run_launch<W: Write>(
     clock: &Arc<dyn Clock>,
     writer: &mut W,
 ) -> Result<(), RunError> {
+    run_launch_checked(request, parsed, context, paths, clock, true, writer)
+}
+
+pub(super) fn run_launch_checked<W: Write>(
+    request: &launch::LaunchRequest,
+    parsed: &commands::ParsedCli,
+    context: &RuntimeContext,
+    paths: &NodePaths,
+    clock: &Arc<dyn Clock>,
+    validate_model: bool,
+    writer: &mut W,
+) -> Result<(), RunError> {
     if parsed.cooperative.is_some() {
         return Err(invalid_request(
             "launch is a local operator command; --cooperative-* caller selection does not apply",
@@ -4759,6 +4771,17 @@ fn run_launch<W: Write>(
     let herdr_locator = crate::protocol::ids::HostLocator::parse(claim_host.to_string_lossy())
         .map_err(|detail| invalid_request(&detail.detail))?;
     env.host_endpoint = Some(claim_host.clone());
+    let shell_probe = models::CachingShellProbe::new(launch::SystemShellProbe::from_process());
+    let model_validation = if validate_model {
+        Some(models::preflight_handoff_model_with_parts(
+            crate::harness::registry::builtins(),
+            &request,
+            &env,
+            &shell_probe,
+        )?)
+    } else {
+        None
+    };
     let (instance, _, client) = connect(paths, clock)?;
     let journal = journal::Journal::open(paths.node_dir.join("intents"))?;
     let handle = host_client::LaunchHandle::herdr(claim_host, Arc::clone(clock));
@@ -4777,7 +4800,6 @@ fn run_launch<W: Write>(
     }
     let seats =
         launch::DaemonSeatResolver::new(&client, &journal, instance, herdr_locator, clock.as_ref());
-    let shell_probe = launch::SystemShellProbe::from_process();
     let outcome = launch::execute(
         &request,
         &launch::LaunchParts {
@@ -4803,6 +4825,9 @@ fn run_launch<W: Write>(
     writer.flush()?;
     if outcome.exit != 0 {
         return Err(RunError::Exit(outcome.exit));
+    }
+    if let Some(ref validation) = model_validation {
+        models::emit_unverified_model_note(validation, request.harness.as_str());
     }
     Ok(())
 }

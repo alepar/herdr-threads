@@ -620,17 +620,17 @@ impl ModelCatalogPolicy for ClaudeModelCatalog {
         probe: &dyn PaneShellProbe,
         budget: &CallBudget,
     ) -> Result<ModelValidation, ApiError> {
-        let binary = resolve_selected_binary(
-            request.native_binary,
-            &ExecutableLookup::Path("claude"),
-            request.environment.path.as_deref(),
-        )?;
         let claude_dir = resolve_claude_dir(request.environment, probe, budget);
         let cfg =
             parse_effective_claude_config(claude_dir.as_deref(), request.argv, request.environment);
         if cfg.model.is_none() && cfg.effort.is_none() {
             return Ok(ModelValidation::NotSelected);
         }
+        let binary = resolve_selected_binary(
+            request.native_binary,
+            &ExecutableLookup::Path("claude"),
+            request.environment.path.as_deref(),
+        )?;
         if let Some(ref eff) = cfg.effort
             && !CLAUDE_EFFORTS.iter().any(|k| eff.eq_ignore_ascii_case(k))
         {

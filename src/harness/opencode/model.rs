@@ -333,14 +333,14 @@ impl ModelCatalogPolicy for OpencodeModelCatalog {
         _: &dyn PaneShellProbe,
         _: &CallBudget,
     ) -> Result<ModelValidation, ApiError> {
+        let Some(selected) = extract_effective_opencode_model(request.argv) else {
+            return Ok(ModelValidation::NotSelected);
+        };
         resolve_selected_binary(
             request.native_binary,
             &super::METADATA.executable,
             request.environment.path.as_deref(),
         )?;
-        let Some(selected) = extract_effective_opencode_model(request.argv) else {
-            return Ok(ModelValidation::NotSelected);
-        };
         if !is_provider_model_token(&selected) {
             return Err(invalid(format!(
                 "invalid opencode model '{selected}': expected `<provider>/<model>` (run `herdr-threads models --kind opencode`)"

@@ -106,11 +106,12 @@ herdr-threads handoff --pane <pane> --new-thread --topic <topic> --goal <goal> -
 
 Run `herdr-threads models --kind agy` (or `--harness-binary PATH`, `--json`) to inspect the live
 `authoritative` catalog of exact model IDs and their `<family>` / `<family>:<effort>` aliases
-(`--profile-dir` is unsupported for agy). Fresh launching handoffs (`handoff --new-tab`,
-`handoff --new-terminal`, `handoff --pane`, and remote `@MACHINE` handoffs on the destination node)
-validate the effective `--model` selector against `agy models` before creating tabs, seats or
-messages, refusing unlisted IDs when `agy models` is readable and degrading to `unverified` when
-`agy models` is unavailable; frozen retries keep the saved argv without re-probing.
+(`--profile-dir` is unsupported for agy). Fresh launches and launching handoffs (`launch` /
+`handoff` `--new-tab`, `--new-terminal`, `--pane`, and remote `@MACHINE` targets on the destination
+node) validate the effective `--model` selector against `agy models` before creating tabs,
+terminals, seats or messages, refusing unlisted IDs when `agy models` is readable and degrading to
+`unverified` when `agy models` is unavailable; frozen retries keep the saved argv without
+re-probing.
 
 Launch requires the plugin installed, current and enabled. A missing or stale plugin is refused
 with "run herdr-threads setup agy"; a disabled one with the `agy plugin enable` hint. The accepted

@@ -126,6 +126,8 @@ struct AuthInspection {
 }
 
 fn inspect_auth(codex_home: Option<&Path>) -> AuthInspection {
+    #[cfg(test)]
+    AUTH_INSPECT_CALLS.with(|c| c.set(c.get() + 1));
     let Some(home) = codex_home else {
         return AuthInspection::default();
     };
@@ -169,7 +171,6 @@ fn parse_effective_codex_config(
     codex_home: Option<&Path>,
     argv: &[String],
     environment: &SetupEnvironment,
-    auth: &AuthInspection,
 ) -> EffectiveCodexConfig {
     let options_end = argv
         .iter()
@@ -375,8 +376,7 @@ fn parse_effective_codex_config(
             .is_some_and(|p| !p.trim().is_empty() && !p.eq_ignore_ascii_case("openai"))
         || base_url.as_deref().is_some_and(|u| !u.trim().is_empty())
         || non_empty_declared(environment, "OPENAI_BASE_URL")
-        || non_empty_declared(environment, "OPENAI_API_KEY")
-        || auth.api_key_active;
+        || non_empty_declared(environment, "OPENAI_API_KEY");
 
     EffectiveCodexConfig {
         model,
@@ -434,6 +434,8 @@ fn load_codex_catalog(
     auth: &AuthInspection,
     now_ms: i64,
 ) -> ModelCatalogOutcome {
+    #[cfg(test)]
+    CATALOG_LOAD_CALLS.with(|c| c.set(c.get() + 1));
     let Some(home) = codex_home else {
         return ModelCatalogOutcome::Unavailable {
             harness: "codex".into(),
@@ -623,13 +625,12 @@ impl ModelCatalogPolicy for CodexModelCatalog {
         )?;
         let codex_home = resolve_codex_home(&request.environment, probe, budget);
         let auth = inspect_auth(codex_home.as_deref());
-        let cfg =
-            parse_effective_codex_config(codex_home.as_deref(), &[], &request.environment, &auth);
+        let cfg = parse_effective_codex_config(codex_home.as_deref(), &[], &request.environment);
         let now_ms = request.environment.clock.utc_now().0;
         Ok(load_codex_catalog(
             codex_home,
             binary,
-            cfg.custom_provider,
+            cfg.custom_provider || auth.api_key_active,
             &auth,
             now_ms,
         ))
@@ -641,30 +642,22 @@ impl ModelCatalogPolicy for CodexModelCatalog {
         probe: &dyn PaneShellProbe,
         budget: &CallBudget,
     ) -> Result<ModelValidation, ApiError> {
+        let codex_home = resolve_codex_home(request.environment, probe, budget);
+        let cfg =
+            parse_effective_codex_config(codex_home.as_deref(), request.argv, request.environment);
+        if cfg.model.is_none() && cfg.effort.is_none() {
+            return Ok(ModelValidation::NotSelected);
+        }
         let binary = resolve_selected_binary(
             request.native_binary,
             &ExecutableLookup::Path("codex"),
             request.environment.path.as_deref(),
         )?;
-        let codex_home = resolve_codex_home(request.environment, probe, budget);
         let auth = inspect_auth(codex_home.as_deref());
-        let cfg = parse_effective_codex_config(
-            codex_home.as_deref(),
-            request.argv,
-            request.environment,
-            &auth,
-        );
-        if cfg.model.is_none() && cfg.effort.is_none() {
-            return Ok(ModelValidation::NotSelected);
-        }
+        let custom_provider = cfg.custom_provider || auth.api_key_active;
         let now_ms = request.environment.clock.utc_now().0;
-        let outcome = load_codex_catalog(
-            codex_home.clone(),
-            binary,
-            cfg.custom_provider,
-            &auth,
-            now_ms,
-        );
+        let outcome =
+            load_codex_catalog(codex_home.clone(), binary, custom_provider, &auth, now_ms);
         let catalog = match &outcome {
             ModelCatalogOutcome::Unavailable { .. } => {
                 if !cfg.argv_selected {
@@ -675,7 +668,7 @@ impl ModelCatalogPolicy for CodexModelCatalog {
                     effort: cfg.effort,
                     reason: compact_codex_unverified_reason(
                         &outcome,
-                        cfg.custom_provider,
+                        custom_provider,
                         &auth,
                         now_ms,
                     ),
@@ -690,12 +683,7 @@ impl ModelCatalogPolicy for CodexModelCatalog {
             return Ok(ModelValidation::Unverified {
                 model: cfg.model,
                 effort: cfg.effort,
-                reason: compact_codex_unverified_reason(
-                    &outcome,
-                    cfg.custom_provider,
-                    &auth,
-                    now_ms,
-                ),
+                reason: compact_codex_unverified_reason(&outcome, custom_provider, &auth, now_ms),
             });
         }
         let hint_cmd = if let Some(dir) = &request.environment.explicit_profile_directory {
@@ -754,5 +742,83 @@ impl ModelCatalogPolicy for CodexModelCatalog {
             effort: cfg.effort,
             source: catalog.source.clone(),
         })
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    static AUTH_INSPECT_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static CATALOG_LOAD_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        app::SystemClock,
+        cli::models::NoShellProbe,
+        protocol::time::{Cancellation, MonoInstant},
+    };
+    use std::{collections::BTreeMap, sync::Arc};
+
+    #[test]
+    fn absent_selector_skips_auth_and_catalog_reads() {
+        let home = crate::test_support::scratch::temp_path(format!(
+            "ht-codex-absent-selector-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        fs::create_dir_all(&home).unwrap();
+        fs::write(home.join("config.toml"), "approval_policy = \"never\"\n").unwrap();
+        fs::write(
+            home.join("auth.json"),
+            br#"{"auth_mode":"chatgpt","tokens":{"access_token":"tok"}}"#,
+        )
+        .unwrap();
+        fs::write(
+            home.join("models_cache.json"),
+            br#"{"fetched_at":"2026-12-27T00:00:00Z","models":[{"slug":"gpt-5.4","visibility":"list"}]}"#,
+        )
+        .unwrap();
+
+        let mut config_roots = BTreeMap::new();
+        config_roots.insert("codex".to_owned(), home.clone());
+        let env = SetupEnvironment {
+            clock: Arc::new(SystemClock::new()),
+            home: Some(home.clone().into_os_string()),
+            path: None,
+            cwd: home.clone(),
+            executable: PathBuf::new(),
+            state_dir: None,
+            host_endpoint: None,
+            instance_source: Value::Null,
+            config_roots,
+            explicit_profile_directory: Some(home.clone()),
+            declared: BTreeMap::new(),
+        };
+        let budget = CallBudget {
+            deadline: MonoInstant(5_000),
+            cancellation: Cancellation::default(),
+        };
+
+        AUTH_INSPECT_CALLS.with(|c| c.set(0));
+        CATALOG_LOAD_CALLS.with(|c| c.set(0));
+
+        let policy = super::CodexModelCatalog;
+        let out = policy
+            .validate_effective(
+                &ModelValidationRequest {
+                    argv: &[],
+                    environment: &env,
+                    native_binary: None,
+                },
+                &NoShellProbe,
+                &budget,
+            )
+            .unwrap();
+        assert_eq!(out, ModelValidation::NotSelected);
+        assert_eq!(AUTH_INSPECT_CALLS.with(std::cell::Cell::get), 0);
+        assert_eq!(CATALOG_LOAD_CALLS.with(std::cell::Cell::get), 0);
+
+        let _ = fs::remove_dir_all(&home);
     }
 }
