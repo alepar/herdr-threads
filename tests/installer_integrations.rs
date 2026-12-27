@@ -1441,11 +1441,10 @@ impl Site {
             rest = &rest[at + run..];
         }
         normalized.push_str(rest);
-        // Version, platform and the experimental-Linux notices vary by build host.
+        // Normalize the version and platform-specific archive name.
         let normalized = normalized
             .replace(env!("CARGO_PKG_VERSION"), "<version>")
             .lines()
-            .filter(|line| !line.contains("Linux"))
             .map(|line| {
                 let mut line = line.to_owned();
                 for platform in ["linux", "macos"] {

@@ -85,21 +85,28 @@ check 'follow-on dispatch: ubuntu-24.04 x86_64 install layout, tier 0' follow_ha
 check 'follow-on dispatch: since-verified --bisect on the real registry' follow_has 'since-verified --bisect'
 check 'follow-on dispatch: live gh issue filing step' follow_has 'file_issues\.py|issue filing'
 
+# Current support policy is separate from the evidence for any one release.
+for doc in README.md docs/install.md docs/release.md; do
+  check "$doc: supported Linux architectures" grep -qiF 'We support Linux x86_64 and arm64' "$doc"
+done
+for arch in x86_64 aarch64; do
+  check "release notes: supported Linux $arch" grep -qF "herdr-threads-linux-$arch.tar.gz | supported" .github/workflows/release.yml
+done
+
 # Distinguish Linux CI coverage from the authenticated release runs.
 readme_linux() {
-  grep -qi 'Linux is experimental' README.md &&
-    grep -qiE 'Linux x86_64.*upgrade' README.md &&
+  grep -qiE 'Linux x86_64.*upgrade' README.md &&
     grep -qi 'Codex on Linux x86_64' README.md &&
     grep -qi 'Claude Code on macOS' README.md
 }
 check 'README: Linux status, upgrade and authenticated wake platforms' readme_linux
-readme_no_stale_linux() {
-  ! grep -qiE 'x86_64.*harness sessions.*unverified' README.md
+no_stale_linux() {
+  local stale='Linux.*(experimental|unverified|aarch64 only|arm64 only)|not verified on Linux|no live Linux upgrade|declares macOS only|Unknown incarnation'
+  # Earlier release records describe the support policy at the time.
+  ! grep -qiE "$stale" README.md docs/install.md scripts/install.sh &&
+    ! section "$rel" '^## Release workflow' | grep -iE "$stale" >/dev/null
 }
-check 'README: no obsolete Linux verification disclaimer' readme_no_stale_linux
-# The installer never returns to the false macOS-only manifest/witness warning.
-install_no_stale_linux() { ! grep -qE 'declares macOS only|Unknown incarnation' scripts/install.sh; }
-check 'install.sh: no stale macOS-only Linux warning' install_no_stale_linux
+check 'no obsolete Linux disclaimer in current install guidance' no_stale_linux
 
 if [ "$fails" -ne 0 ]; then
   printf 'DOCS_TEST_FAIL %d check(s) failed\n' "$fails"

@@ -192,8 +192,8 @@ jobs:
           | --- | --- |
           | herdr-threads-macos-aarch64.tar.gz | supported (macOS arm64) |
           | herdr-threads-macos-x86_64.tar.gz | built, not exercised (Intel macOS) |
-          | herdr-threads-linux-x86_64.tar.gz | static musl |
-          | herdr-threads-linux-aarch64.tar.gz | static musl |
+          | herdr-threads-linux-x86_64.tar.gz | supported (Linux x86_64, static musl) |
+          | herdr-threads-linux-aarch64.tar.gz | supported (Linux arm64, static musl) |
 
           Verify with SHA256SUMS. See the README for the support matrix.
           EOF

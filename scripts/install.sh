@@ -589,10 +589,6 @@ case "$(uname -m)" in
     x86_64|amd64) arch=x86_64 ;;
     *) die "unsupported architecture: $(uname -m) (aarch64 and x86_64 only)" ;;
 esac
-if [ "$os" = linux ]; then
-    warn "Linux support is experimental: install, Herdr link and daemon were exercised on Linux aarch64 only"
-    warn "(Ubuntu 24.04, Herdr 0.9.3); Linux x86_64, upgrade, uninstall and agent harness sessions on Linux are unverified."
-fi
 asset="herdr-threads-$os-$arch.tar.gz"
 
 for tool in curl tar uname mktemp; do
@@ -1214,9 +1210,6 @@ next_steps() {
         *) step "Set up agent hooks: herdr-threads setup (every detected harness; check: herdr-threads setup-status)" ;;
     esac
     step "Try it: in a Herdr shell pane run herdr-threads human me init, then follow https://github.com/$REPO/blob/main/docs/try-it.md"
-    if [ "$os" = linux ]; then
-        printf '%s\n' "  - Linux is experimental (x86_64 and agent harness sessions unverified); please report problems."
-    fi
 }
 
 # The one final status line, and the exit status that goes with it.

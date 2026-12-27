@@ -69,9 +69,9 @@ The installer registers the plugin with Herdr and links `herdr-threads` in `~/.l
 
 `--setup` approves hooks, the agent skill and command permissions for Claude Code and Codex when detected. In Codex, review new or changed hooks with [`/hooks`](docs/install.md#harness-hooks).
 
-**Platforms.** macOS arm64 is supported. We cross-compile the Intel Mac archive without running it. Windows is unsupported.
+**Platforms.** We support Linux x86_64 and arm64 as well as macOS arm64. We cross-compile the Intel Mac archive without running it. Windows is unsupported.
 
-**Linux is experimental.** On Linux x86_64, we upgraded a live installation from 4.3.1 to 4.3.2 and verified that the running daemon matched the published archive. [CI](https://github.com/alepar/herdr-threads/actions/runs/51921569091) ran the test suite on Linux x86_64 and [Herdr smoke tests with stand-in agents](docs/validation/herdr-release-matrix.md) on both x86_64 and arm64. An earlier [Linux arm64 container test](docs/evidence/linux-arm64-container/README.md) covered installation and plugin registration.
+On Linux x86_64, we upgraded a live installation from 4.3.1 to 4.3.2 and verified that the running daemon matched the published archive. [CI](https://github.com/alepar/herdr-threads/actions/runs/51921569091) ran the test suite on Linux x86_64 and [Herdr smoke tests with stand-in agents](docs/validation/herdr-release-matrix.md) on both x86_64 and arm64. An earlier [Linux arm64 container test](docs/evidence/linux-arm64-container/README.md) covered installation and plugin registration.
 
 For [v4.3.2](docs/release.md#current-release-status), authenticated wake tests on Herdr 0.9.5 passed all 60 cases for Codex on Linux x86_64 and all 60 for Claude Code on macOS arm64. Other platform and harness combinations were outside that run.
 

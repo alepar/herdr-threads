@@ -4,6 +4,7 @@
 
 ### Changed
 
+- Linux x86_64 and arm64 are now supported (ht-kt34).
 - Fresh `launch` checks the effective model and effort by default, like a launching `handoff`. The destination checks remote launches. Older peers retain their existing behavior, and inconclusive catalogs still allow unverified selections (ht-ncpg).
 - Refresh the README against published behavior and add CONTRIBUTING.md for bug reports, feature suggestions, and pull request credit (ht-jpir, ht-hpof).
 

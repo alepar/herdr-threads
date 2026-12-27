@@ -835,17 +835,14 @@ linux_case() { # ARCH [HERDR] -> output in $out, status in $status
     status=$?
     set -e
 }
+no_stale_linux_warning() {
+    ! grep -qiE 'declares macOS only|Unknown incarnation|unvalidated|Linux.*(experimental|unverified|aarch64 only)' "$out"
+}
 for larch in aarch64 x86_64; do
     linux_case "$larch"
     expect "linux $larch: installs and links" [ "$status" = 0 ]
     expect "linux $larch: final status line" [ "$(last_line)" = "installed and linked: herdr-threads 0.1.0" ]
-    expect "linux $larch: no stale macOS-only manifest or witness claim" \
-        bash -c "! grep -qE 'declares macOS only|Unknown incarnation|unvalidated' '$out'"
-    expect "linux $larch: names the exercised scope" has "exercised on Linux aarch64 only"
-    expect "linux $larch: names x86_64 and harness sessions unverified" \
-        has "Linux x86_64, upgrade, uninstall and agent harness sessions on Linux are unverified"
-    expect "linux $larch: next step keeps the experimental note" \
-        has "Linux is experimental (x86_64 and agent harness sessions unverified)"
+    expect "linux $larch: no obsolete platform warning" no_stale_linux_warning
 done
 linux_case aarch64 "$root/refusing-herdr"
 expect "linux refused link: exits 3" [ "$status" = 3 ]
