@@ -78,6 +78,15 @@ pub const PEER_HANDOFF_CAP: &str = "peer.handoff.v1";
 /// Capability: this node resolves deferred `--model` aliases carried in `LaunchPlan.model` on the
 /// target node instead of the caller (TRUST-POLICY N15).
 pub const PEER_LAUNCH_MODEL_CAP: &str = "peer.launch.model.v1";
+/// Capability: this node answers [`PeerFrame::ModelsQuery`] with [`PeerFrame::ModelsReply`]
+/// (`models --kind HARNESS --space @MACHINE`).
+pub const PEER_MODELS_CAP: &str = "peer.models.v1";
+/// Longest harness id or profile/binary/scope path in a `models_query` or `models_reply`, in bytes.
+pub const MAX_MODELS_TEXT_BYTES: usize = 4096;
+/// Longest `reason`, `note`, `detail`, `source` or model attribute in a `models_reply`, in bytes.
+pub const MAX_MODELS_DETAIL_BYTES: usize = 512;
+/// Most catalog entries one `models_reply` carries.
+pub const MAX_WIRE_MODELS: usize = 256;
 /// Most `argv` entries a launch plan carries.
 pub const MAX_LAUNCH_ARGS: usize = 64;
 /// Longest single launch plan text (a label, path, harness id or argument),
@@ -840,8 +849,101 @@ pub enum PeerFrame {
     /// The answer to one `launch_request`.
     // cap: PEER_LAUNCH_CAP
     LaunchReply(LaunchReply),
+    /// Query a harness's model catalog on the receiving node (`models --space @MACHINE`).
+    // cap: PEER_MODELS_CAP
+    ModelsQuery(ModelsQuery),
+    /// The answer to one `models_query`.
+    // cap: PEER_MODELS_CAP
+    ModelsReply(Box<ModelsReply>),
     #[serde(other)]
     Unknown,
+}
+
+/// Ask a linked peer to run read-only model catalog discovery on its own node
+/// (`models --kind HARNESS --space @MACHINE`, [`PEER_MODELS_CAP`]).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ModelsQuery {
+    #[serde(default)]
+    pub id: Uuid,
+    #[serde(default)]
+    pub kind: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub profile_dir: Option<String>,
+}
+
+/// Wire form of one [`crate::harness::models::CatalogModel`] row.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WireCatalogModel {
+    #[serde(default)]
+    pub id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub display_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub aliases: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_effort: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub efforts: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thinking: Option<bool>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub hidden: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub disabled: bool,
+}
+
+/// Outcome of a peer's read-only model catalog discovery ([`PeerFrame::ModelsReply`]).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "k", rename_all = "snake_case")]
+pub enum ModelsWireOutcome {
+    Available {
+        #[serde(default)]
+        harness: String,
+        #[serde(default)]
+        authority: String,
+        #[serde(default)]
+        source: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        binary: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        scope: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        fetched_at: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        note: Option<String>,
+        #[serde(default)]
+        models: Vec<WireCatalogModel>,
+    },
+    Unavailable {
+        #[serde(default)]
+        harness: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        source: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        binary: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        scope: Option<String>,
+        #[serde(default)]
+        reason: String,
+    },
+    /// Invalid request on the target machine (e.g. unregistered harness, missing `--profile-dir`
+    /// directory there, or `--profile-dir` unsupported by the harness).
+    Refused {
+        #[serde(default)]
+        detail: String,
+    },
+    #[default]
+    #[serde(other)]
+    Unknown,
+}
+
+/// Reply to one [`ModelsQuery`].
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ModelsReply {
+    #[serde(default)]
+    pub id: Uuid,
+    #[serde(default)]
+    pub outcome: ModelsWireOutcome,
 }
 
 impl PeerFrame {

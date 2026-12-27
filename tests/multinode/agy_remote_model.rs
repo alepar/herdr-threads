@@ -1032,3 +1032,275 @@ fn remote_plain_launch_validates_destination_catalog_and_reports_unverified_note
     let _ = std::fs::remove_dir_all(&fx.root);
     let _ = std::fs::remove_dir_all(&dest_empty_codex_home);
 }
+
+#[test]
+fn remote_models_query_selectors_profile_env_routing_and_outputs_end_to_end() {
+    use herdr_threads::test_support::{CodexCatalogFreshness, seed_codex_catalog};
+    use std::os::unix::fs::PermissionsExt;
+
+    let target_script = models_script(TARGET_CATALOG);
+    let dest_empty_codex_home = herdr_threads::test_support::scratch::temp_path(format!(
+        "ht-dest-codex-home-{}",
+        uuid::Uuid::new_v4().simple()
+    ));
+    std::fs::create_dir_all(&dest_empty_codex_home).unwrap();
+    let fx = AgyCluster::start(
+        "mn-remote-models-e2e",
+        "gemini-4-neon-high\n",
+        Some(&target_script),
+        vec![(
+            1,
+            "CODEX_HOME".to_owned(),
+            dest_empty_codex_home.display().to_string(),
+        )],
+    );
+    let target_codex = fx.root.join("target-bin/codex");
+    std::fs::write(&target_codex, "#!/bin/sh\nexit 0\n").unwrap();
+    std::fs::set_permissions(&target_codex, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+    let seats_0_before = fx.cluster.scalar(0, "SELECT count(*) FROM seats", &[]);
+    let seats_1_before = fx.cluster.scalar(1, "SELECT count(*) FROM seats", &[]);
+
+    // 1. Remote selectors (`--space @TAG`, `--space w1@TAG`, `--on TAG`, `--on @TAG`) work even
+    //    when sender has NO `agy` on PATH, returning destination's `gemini-5-*` catalog and
+    //    aliases across `--json`, `--machine`, and `--human` outputs with zero side effects.
+    let at_tag = format!("@{}", fx.tag);
+    let (code, stdout, stderr) = fx.run_with_sender_path(
+        &["models", "--kind", "agy", "--space", &at_tag, "--json"],
+        false,
+    );
+    assert_eq!(code, 0, "{stdout}{stderr}");
+    let agy_doc: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+    assert_eq!(agy_doc["harness"], "agy");
+    assert_eq!(agy_doc["status"], "authoritative");
+    let ids: Vec<&str> = agy_doc["models"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|m| m["id"].as_str().unwrap())
+        .collect();
+    assert!(ids.contains(&"gemini-5-neon-xhigh"), "{ids:?}");
+    assert!(!ids.contains(&"gemini-4-neon-high"), "{ids:?}");
+
+    let space_at_tag = format!("w1@{}", fx.tag);
+    let (code, machine_stdout, stderr) = fx.run_with_sender_path(
+        &[
+            "--machine",
+            "models",
+            "--kind",
+            "agy",
+            "--space",
+            &space_at_tag,
+        ],
+        false,
+    );
+    assert_eq!(code, 0, "{machine_stdout}{stderr}");
+    assert!(
+        machine_stdout.contains("models agy status=authoritative"),
+        "{machine_stdout}"
+    );
+    assert!(
+        machine_stdout.contains("gemini-5-neon-high aliases=neon,neon:high"),
+        "{machine_stdout}"
+    );
+
+    let (code, human_stdout, stderr) = fx.run_with_sender_path(
+        &["--human", "models", "--kind", "agy", "--on", &at_tag],
+        false,
+    );
+    assert_eq!(code, 0, "{human_stdout}{stderr}");
+    assert_eq!(human_stdout, machine_stdout);
+    assert!(
+        human_stdout.contains("gemini-5-neon-ultra"),
+        "{human_stdout}"
+    );
+
+    // 2. Destination environment (omitted `--profile-dir` uses target's `CODEX_HOME`) and
+    //    explicit `--profile-dir` (resolved on destination; missing dir or unsupported adapter
+    //    refused cleanly).
+    let canonical_empty_home = dest_empty_codex_home
+        .canonicalize()
+        .unwrap_or_else(|_| dest_empty_codex_home.clone());
+    let (code, stdout, stderr) = fx.run_with_sender_path(
+        &["models", "--kind", "codex", "--on", &fx.tag, "--json"],
+        false,
+    );
+    assert_eq!(code, 0, "{stdout}{stderr}");
+    let env_doc: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+    assert_eq!(env_doc["status"], "unavailable");
+    assert_eq!(
+        env_doc["scope"].as_str(),
+        Some(canonical_empty_home.to_str().unwrap())
+    );
+
+    let dest_codex_prof = fx.root.join("target-codex-prof");
+    seed_codex_catalog(
+        &dest_codex_prof,
+        CodexCatalogFreshness::Fresh,
+        true,
+        None,
+        serde_json::json!([
+            {
+                "slug": "gpt-6.3-astra",
+                "display_name": "GPT-6.3 Astra",
+                "visibility": "list",
+                "default_reasoning_level": "high",
+                "supported_reasoning_levels": [{"effort": "medium"}, {"effort": "high"}]
+            }
+        ]),
+    );
+
+    let (code, stdout, stderr) = fx.run_with_sender_path(
+        &[
+            "models",
+            "--kind",
+            "codex",
+            "--on",
+            &fx.tag,
+            "--profile-dir",
+            dest_codex_prof.to_str().unwrap(),
+            "--json",
+        ],
+        false,
+    );
+    assert_eq!(code, 0, "{stdout}{stderr}");
+    let codex_doc: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+    assert_eq!(codex_doc["status"], "authoritative");
+    assert_eq!(codex_doc["models"][0]["id"], "gpt-6.3-astra");
+
+    let missing_on_target = fx.root.join("does-not-exist-on-target");
+    let (code, stdout, stderr) = fx.run_with_sender_path(
+        &[
+            "models",
+            "--kind",
+            "codex",
+            "--space",
+            &at_tag,
+            "--profile-dir",
+            missing_on_target.to_str().unwrap(),
+        ],
+        false,
+    );
+    assert_ne!(code, 0, "{stdout}{stderr}");
+    assert!(stderr.contains("refused models query"), "{stderr}");
+
+    let (code, stdout, stderr) = fx.run_with_sender_path(
+        &[
+            "models",
+            "--kind",
+            "agy",
+            "--space",
+            &at_tag,
+            "--profile-dir",
+            "/tmp",
+        ],
+        false,
+    );
+    assert_ne!(code, 0, "{stdout}{stderr}");
+    assert!(stderr.contains("--profile-dir is unsupported"), "{stderr}");
+
+    // 3. `SelfNode` fallback (`--space @OWN_TAG` and `--on OWN_TAG`) runs locally against sender.
+    let own_tag = tag_of(&fx.cluster, 0, 0);
+    let at_own = format!("@{own_tag}");
+    for sel in [["--space", at_own.as_str()], ["--on", own_tag.as_str()]] {
+        let (code, stdout, stderr) =
+            fx.run_with_sender_path(&["models", "--kind", "agy", sel[0], sel[1], "--json"], true);
+        assert_eq!(code, 0, "{stdout}{stderr}");
+        let self_doc: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+        assert_eq!(self_doc["models"][0]["id"], "gemini-4-neon-high");
+    }
+
+    // 4. Routing errors: unknown machine lists known machines; stopped node reports unreachable.
+    let (code, stdout, stderr) = fx.run_with_sender_path(
+        &["models", "--kind", "agy", "--on", "no-such-machine"],
+        false,
+    );
+    assert_eq!(code, 1, "{stdout}{stderr}");
+    assert!(
+        stderr.contains("no machine no-such-machine; known:")
+            && stderr.contains(&fx.tag)
+            && stderr.contains(&own_tag),
+        "{stderr}"
+    );
+
+    assert_eq!(
+        fx.cluster.scalar(0, "SELECT count(*) FROM seats", &[]),
+        seats_0_before
+    );
+    assert_eq!(
+        fx.cluster.scalar(1, "SELECT count(*) FROM seats", &[]),
+        seats_1_before
+    );
+    assert_eq!(
+        fx.cluster
+            .scalar(1, "SELECT count(*) FROM peer_requests", &[])
+            .as_deref(),
+        Some("0")
+    );
+
+    let mut fx = fx;
+    fx.cluster.stop_node(1);
+    let (code, stdout, stderr) =
+        fx.run_with_sender_path(&["models", "--kind", "agy", "--on", &fx.tag], false);
+    assert_eq!(code, 3, "{stdout}{stderr}");
+    assert!(stderr.contains("is unreachable"), "{stderr}");
+
+    let _ = std::fs::remove_dir_all(&fx.root);
+    let _ = std::fs::remove_dir_all(&dest_empty_codex_home);
+}
+
+#[test]
+fn remote_models_refuses_cleanly_without_side_effects_when_older_peer_withholds_cap() {
+    let probed_marker = herdr_threads::test_support::scratch::temp_path(format!(
+        "ht-models-nocap-marker-{}",
+        uuid::Uuid::new_v4().simple()
+    ));
+    let target_script = format!(
+        "#!/bin/sh\ntouch '{}'\nif [ \"$1\" = \"models\" ]; then\nprintf '%s' '{TARGET_CATALOG}'\nexit 0\nfi\nexit 1\n",
+        probed_marker.display()
+    );
+    let fx = AgyCluster::start(
+        "mn-withhold-models-cap",
+        "gemini-4-neon-high\n",
+        Some(&target_script),
+        vec![(
+            1,
+            "HT_TEST_WITHHOLD_CAPS".to_owned(),
+            "peer.models.v1".to_owned(),
+        )],
+    );
+
+    let seats_0_before = fx.cluster.scalar(0, "SELECT count(*) FROM seats", &[]);
+    let seats_1_before = fx.cluster.scalar(1, "SELECT count(*) FROM seats", &[]);
+
+    let at_tag = format!("@{}", fx.tag);
+    let (code, stdout, stderr) =
+        fx.run_with_sender_path(&["models", "--kind", "agy", "--space", &at_tag], false);
+    assert_eq!(code, 4, "{stdout}{stderr}");
+    assert!(
+        stderr.contains("peer.models.v1"),
+        "expected peer.models.v1 NoCap message, got: {stderr}"
+    );
+    assert!(
+        !probed_marker.exists(),
+        "older peer without peer.models.v1 must receive no frame and run no catalog probe"
+    );
+    assert_eq!(
+        fx.cluster.scalar(0, "SELECT count(*) FROM seats", &[]),
+        seats_0_before
+    );
+    assert_eq!(
+        fx.cluster.scalar(1, "SELECT count(*) FROM seats", &[]),
+        seats_1_before
+    );
+    assert_eq!(
+        fx.cluster
+            .scalar(1, "SELECT count(*) FROM peer_requests", &[])
+            .as_deref(),
+        Some("0")
+    );
+    assert!(calls(&fx.log).is_empty());
+
+    let _ = std::fs::remove_dir_all(&fx.root);
+    let _ = std::fs::remove_file(&probed_marker);
+}

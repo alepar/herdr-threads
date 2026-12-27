@@ -864,6 +864,108 @@ impl PeerLauncher for PeerLaunchService {
     }
 }
 
+impl crate::sync::coordinator::remote_models::ModelsProvider for PeerLaunchService {
+    fn query(
+        &self,
+        kind: &str,
+        profile_dir: Option<&str>,
+    ) -> crate::sync::frame::ModelsWireOutcome {
+        use crate::cli::models::{MODELS_BUDGET_MS, NoShellProbe, capture_models_environment};
+        use crate::harness::models::{ModelCatalogOutcome, ModelCatalogRequest};
+        use crate::sync::frame::{ModelsWireOutcome, WireCatalogModel};
+
+        let registry = crate::harness::registry::builtins();
+        let Ok(id) = registry.agent(kind) else {
+            return ModelsWireOutcome::Refused {
+                detail: format!("harness {} is not registered here", clamp_detail(kind)),
+            };
+        };
+        let Ok(registration) = registry.by_id(id) else {
+            return ModelsWireOutcome::Refused {
+                detail: format!("harness {} is not registered here", clamp_detail(kind)),
+            };
+        };
+        let profile_dir = match profile_dir {
+            Some(raw) => {
+                match crate::cli::commands::normalize_handoff_directory(PathBuf::from(raw)) {
+                    Ok(canonical) => Some(canonical),
+                    Err(error) => {
+                        return ModelsWireOutcome::Refused {
+                            detail: clamp_detail(&error.detail),
+                        };
+                    }
+                }
+            }
+            None => None,
+        };
+        let mut environment = capture_models_environment(registry, None);
+        environment.clock = Arc::clone(&self.clock);
+        environment.path = self
+            .target_path
+            .clone()
+            .or_else(|| std::env::var_os("PATH"));
+        environment.config_roots = crate::cli::setup::default_config_roots(registry, &environment);
+        let budget = CallBudget {
+            deadline: MonoInstant(
+                self.clock
+                    .monotonic_now()
+                    .0
+                    .saturating_add(MODELS_BUDGET_MS),
+            ),
+            cancellation: Cancellation::default(),
+        };
+        match registration.discover_models(
+            &ModelCatalogRequest {
+                environment,
+                native_binary: None,
+                profile_dir,
+            },
+            &NoShellProbe,
+            &budget,
+        ) {
+            Ok(ModelCatalogOutcome::Available(catalog)) => ModelsWireOutcome::Available {
+                harness: catalog.harness,
+                authority: catalog.authority.as_str().to_owned(),
+                source: catalog.source,
+                binary: catalog.binary.map(|p| p.display().to_string()),
+                scope: catalog.scope.map(|p| p.display().to_string()),
+                fetched_at: catalog.fetched_at,
+                note: catalog.note,
+                models: catalog
+                    .models
+                    .into_iter()
+                    .map(|m| WireCatalogModel {
+                        id: m.id,
+                        display_name: m.display_name,
+                        aliases: m.aliases,
+                        default_effort: m.default_effort,
+                        efforts: m.efforts,
+                        thinking: m.thinking,
+                        hidden: m.hidden,
+                        disabled: m.disabled,
+                    })
+                    .collect(),
+            },
+            Ok(ModelCatalogOutcome::Unavailable {
+                harness,
+                source,
+                binary,
+                scope,
+                reason,
+            }) => ModelsWireOutcome::Unavailable {
+                harness,
+                source,
+                binary: binary.map(|p| p.display().to_string()),
+                scope: scope.map(|p| p.display().to_string()),
+                reason,
+            },
+            Err(error) => ModelsWireOutcome::Refused {
+                detail: clamp_detail(&error.detail),
+            },
+        }
+    }
+}
+
 /// Why `plan` (serialized to `plan_bytes`) is refused before anything runs
 /// here, if it is: too large for the table, a harness this node does not
 /// register, or a tab label that starts like a flag.

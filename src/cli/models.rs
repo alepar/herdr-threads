@@ -9,8 +9,8 @@ use crate::{
         context::Harness,
         launch::PaneShellProbe,
         models::{
-            CatalogModel, ModelCatalog, ModelCatalogOutcome, ModelCatalogRequest, ModelValidation,
-            ModelValidationRequest, environment_with_profile_dir,
+            CatalogAuthority, CatalogModel, ModelCatalog, ModelCatalogOutcome, ModelCatalogRequest,
+            ModelValidation, ModelValidationRequest, environment_with_profile_dir,
         },
         registry::{OccupantHarness, Registration, Registry, builtins},
     },
@@ -29,14 +29,16 @@ use std::{
     sync::Arc,
 };
 
-const MODELS_BUDGET_MS: u64 = 15_000;
+pub const MODELS_BUDGET_MS: u64 = 15_000;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ModelsRequest {
     pub harness: Harness,
     pub profile_dir: Option<PathBuf>,
+    pub remote_profile_dir: Option<String>,
     pub harness_binary: Option<String>,
     pub include_hidden: bool,
+    pub machine: Option<String>,
 }
 
 /// No-op shell probe used when the invocation already runs in the target environment or has an
@@ -361,17 +363,24 @@ pub fn render_json(outcome: &ModelCatalogOutcome, include_hidden: bool) -> Value
     }
 }
 
+fn one_line(text: &str) -> String {
+    crate::view::escape::escape_for_terminal(text, crate::view::escape::Context::SingleLine)
+        .into_owned()
+}
+
 fn format_model_row(model: &CatalogModel) -> String {
-    let mut line = model.id.clone();
+    let mut line = one_line(&model.id);
     if !model.aliases.is_empty() {
         line.push_str(" aliases=");
-        line.push_str(&model.aliases.join(","));
+        let aliases: Vec<String> = model.aliases.iter().map(|a| one_line(a)).collect();
+        line.push_str(&aliases.join(","));
     }
     if !model.efforts.is_empty() {
+        let efforts: Vec<String> = model.efforts.iter().map(|e| one_line(e)).collect();
         if let Some(ref def) = model.default_effort {
-            line.push_str(&format!(" effort={def}({})", model.efforts.join(",")));
+            line.push_str(&format!(" effort={}({})", one_line(def), efforts.join(",")));
         } else {
-            line.push_str(&format!(" efforts={}", model.efforts.join(",")));
+            line.push_str(&format!(" efforts={}", efforts.join(",")));
         }
     } else if model.thinking == Some(false) {
         line.push_str(" thinking=no");
@@ -388,7 +397,7 @@ fn format_model_row(model: &CatalogModel) -> String {
         && !name.eq_ignore_ascii_case(&model.id)
     {
         line.push_str(" \u{2014} ");
-        line.push_str(name);
+        line.push_str(&one_line(name));
     }
     line
 }
@@ -396,19 +405,22 @@ fn format_model_row(model: &CatalogModel) -> String {
 fn format_available_text(catalog: &ModelCatalog, include_hidden: bool) -> String {
     let mut out = format!(
         "models {} status={} source={}",
-        catalog.harness,
+        one_line(&catalog.harness),
         catalog.authority.as_str(),
-        catalog.source
+        one_line(&catalog.source)
     );
     if let Some(ref scope) = catalog.scope {
-        out.push_str(&format!(" scope={}", scope.display()));
+        out.push_str(&format!(
+            " scope={}",
+            one_line(&scope.display().to_string())
+        ));
     }
     if let Some(ref fetched) = catalog.fetched_at {
-        out.push_str(&format!(" fetched_at={fetched}"));
+        out.push_str(&format!(" fetched_at={}", one_line(fetched)));
     }
     out.push('\n');
     if let Some(ref note) = catalog.note {
-        out.push_str(&format!("note: {note}\n"));
+        out.push_str(&format!("note: {}\n", one_line(note)));
     }
     let mut hidden_omitted = 0usize;
     for model in &catalog.models {
@@ -436,14 +448,37 @@ pub fn render_text(outcome: &ModelCatalogOutcome, include_hidden: bool) -> Strin
             reason,
             ..
         } => {
-            let mut out = format!("models {harness} status=unavailable");
+            let mut out = format!("models {} status=unavailable", one_line(harness));
             if let Some(scope) = scope {
-                out.push_str(&format!(" scope={}", scope.display()));
+                out.push_str(&format!(
+                    " scope={}",
+                    one_line(&scope.display().to_string())
+                ));
             }
-            out.push_str(&format!(": {reason}\n"));
+            out.push_str(&format!(": {}\n", one_line(reason)));
             out
         }
     }
+}
+
+fn write_outcome<W: Write>(
+    outcome: &ModelCatalogOutcome,
+    include_hidden: bool,
+    output: &OutputSpec,
+    writer: &mut W,
+) -> Result<(), RunError> {
+    let bytes = match output.format {
+        OutputFormat::Json => {
+            let mut bytes = serde_json::to_vec(&render_json(outcome, include_hidden))
+                .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+            bytes.push(b'\n');
+            bytes
+        }
+        OutputFormat::Text => render_text(outcome, include_hidden).into_bytes(),
+    };
+    writer.write_all(&bytes)?;
+    writer.flush()?;
+    Ok(())
 }
 
 pub fn run<W: Write>(
@@ -454,16 +489,410 @@ pub fn run<W: Write>(
     let registry = builtins();
     let env = capture_models_environment(registry, None);
     let outcome = execute_with_registry(registry, request, env)?;
-    let bytes = match output.format {
-        OutputFormat::Json => {
-            let mut bytes = serde_json::to_vec(&render_json(&outcome, request.include_hidden))
-                .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-            bytes.push(b'\n');
-            bytes
+    write_outcome(&outcome, request.include_hidden, output, writer)
+}
+
+fn machine_label(row: &crate::protocol::sync_admin::MachineRow) -> String {
+    match &row.host {
+        Some(host) => format!("{} {}", row.tag, one_line(host)),
+        None => row.tag.clone(),
+    }
+}
+
+fn wire_to_outcome(
+    outcome: crate::sync::frame::ModelsWireOutcome,
+    label: &str,
+) -> Result<ModelCatalogOutcome, ApiError> {
+    use crate::sync::frame::ModelsWireOutcome;
+    match outcome {
+        ModelsWireOutcome::Available {
+            harness,
+            authority,
+            source,
+            binary,
+            scope,
+            fetched_at,
+            note,
+            models,
+        } => {
+            let authority = match authority.as_str() {
+                "authoritative" => CatalogAuthority::Authoritative,
+                "stale" => CatalogAuthority::Stale,
+                _ => CatalogAuthority::NonExhaustive,
+            };
+            Ok(ModelCatalogOutcome::Available(ModelCatalog {
+                harness,
+                authority,
+                source,
+                binary: binary.map(PathBuf::from),
+                scope: scope.map(PathBuf::from),
+                fetched_at,
+                note,
+                models: models
+                    .into_iter()
+                    .map(|m| CatalogModel {
+                        id: m.id,
+                        display_name: m.display_name,
+                        aliases: m.aliases,
+                        default_effort: m.default_effort,
+                        efforts: m.efforts,
+                        thinking: m.thinking,
+                        hidden: m.hidden,
+                        disabled: m.disabled,
+                    })
+                    .collect(),
+            }))
         }
-        OutputFormat::Text => render_text(&outcome, request.include_hidden).into_bytes(),
+        ModelsWireOutcome::Unavailable {
+            harness,
+            source,
+            binary,
+            scope,
+            reason,
+        } => Ok(ModelCatalogOutcome::Unavailable {
+            harness,
+            source,
+            binary: binary.map(PathBuf::from),
+            scope: scope.map(PathBuf::from),
+            reason,
+        }),
+        ModelsWireOutcome::Refused { detail } => Err(ApiError::new(
+            ErrorCode::InvalidRequest,
+            format!("{label} refused models query: {}", one_line(&detail)),
+        )),
+        ModelsWireOutcome::Unknown => Err(ApiError::new(
+            ErrorCode::HostUnavailable,
+            format!("machine {label} returned an unknown models outcome"),
+        )),
+    }
+}
+
+pub fn run_remote<C: crate::ports::LocalClient + ?Sized, W: Write>(
+    request: &ModelsRequest,
+    client: &C,
+    clock: &dyn Clock,
+    output: &OutputSpec,
+    writer: &mut W,
+) -> Result<(), RunError> {
+    use crate::protocol::{
+        commands::Command,
+        results::CommandResult,
+        sync_admin::{RemoteModelsNodeAnswer, RemoteModelsReply, SyncCommand, SyncReply},
     };
-    writer.write_all(&bytes)?;
-    writer.flush()?;
-    Ok(())
+
+    let machine = request
+        .machine
+        .as_deref()
+        .expect("run_remote requires machine");
+    let OccupantHarness::Agent(kind) = request.harness.occupant() else {
+        return Err(ApiError::new(
+            ErrorCode::UnsupportedHarness,
+            "models inspects agent harnesses only",
+        )
+        .into());
+    };
+    let budget = || CallBudget {
+        deadline: MonoInstant(
+            clock
+                .monotonic_now()
+                .0
+                .saturating_add(super::seat_resolution::REMOTE_ADDRESS_BUDGET_MS),
+        ),
+        cancellation: Cancellation::default(),
+    };
+    if !client.supports_capability(crate::protocol::capabilities::PEER_MODELS_V1, &budget()) {
+        return Err(ApiError::unsupported(format!(
+            "daemon does not advertise {}; upgrade or restart the daemon",
+            crate::protocol::capabilities::PEER_MODELS_V1
+        ))
+        .into());
+    }
+    let reply = client.call(
+        Command::Sync(SyncCommand::RemoteModels {
+            machine: machine.to_owned(),
+            kind: kind.as_str().to_owned(),
+            profile_dir: request.remote_profile_dir.clone(),
+        }),
+        &budget(),
+    )?;
+    let CommandResult::Sync(SyncReply::Models(reply)) = reply else {
+        return Err(
+            ApiError::new(ErrorCode::InvalidRequest, "unexpected remote models result").into(),
+        );
+    };
+    match reply {
+        RemoteModelsReply::SelfNode => {
+            let local = ModelsRequest {
+                harness: request.harness,
+                profile_dir: request
+                    .remote_profile_dir
+                    .as_ref()
+                    .map(|p| super::commands::normalize_handoff_directory(PathBuf::from(p)))
+                    .transpose()?,
+                remote_profile_dir: None,
+                harness_binary: request.harness_binary.clone(),
+                include_hidden: request.include_hidden,
+                machine: None,
+            };
+            run(&local, output, writer)
+        }
+        RemoteModelsReply::UnknownMachine { known } => {
+            let names: Vec<String> = known.iter().take(8).map(machine_label).collect();
+            Err(ApiError::not_found(format!(
+                "no machine {}; known: {}",
+                one_line(machine),
+                if names.is_empty() {
+                    "none".to_owned()
+                } else {
+                    names.join(", ")
+                }
+            ))
+            .into())
+        }
+        RemoteModelsReply::AmbiguousMachine { matches } => {
+            let mut lines = vec![format!(
+                "ambiguous machine {}: {} matches",
+                one_line(machine),
+                matches.len()
+            )];
+            lines.extend(
+                matches
+                    .iter()
+                    .map(|row| format!("  {} {}", row.uuid, machine_label(row))),
+            );
+            lines.push("pass @<uuid>".to_owned());
+            Err(ApiError::new(ErrorCode::Conflict, lines.join("\n")).into())
+        }
+        RemoteModelsReply::Remote { node, answer } => {
+            let label = machine_label(&node);
+            match answer {
+                RemoteModelsNodeAnswer::Answered { outcome } => {
+                    let outcome = wire_to_outcome(*outcome, &label)?;
+                    write_outcome(&outcome, request.include_hidden, output, writer)
+                }
+                RemoteModelsNodeAnswer::Unreachable { .. } => Err(ApiError::new(
+                    ErrorCode::HostUnavailable,
+                    format!("machine {label} is unreachable"),
+                )
+                .into()),
+                RemoteModelsNodeAnswer::NoCap { version, cap } => {
+                    let cap = if cap.is_empty() {
+                        crate::sync::frame::PEER_MODELS_CAP
+                    } else {
+                        cap.as_str()
+                    };
+                    let version = version.as_deref().unwrap_or("unknown");
+                    Err(ApiError::unsupported(format!(
+                        "machine {label} cannot answer remote models queries \
+                         (needs {cap}; version {version}); upgrade it"
+                    ))
+                    .into())
+                }
+                RemoteModelsNodeAnswer::Timeout { secs } => Err(ApiError::new(
+                    ErrorCode::HostUnavailable,
+                    format!("machine {label} did not answer models query in {secs}s"),
+                )
+                .into()),
+                RemoteModelsNodeAnswer::Unknown => Err(ApiError::new(
+                    ErrorCode::HostUnavailable,
+                    format!("machine {label} returned an unknown models answer"),
+                )
+                .into()),
+            }
+        }
+        RemoteModelsReply::Unknown => Err(ApiError::new(
+            ErrorCode::InvalidRequest,
+            "the daemon answered in an unknown form",
+        )
+        .into()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        ports::LocalClient,
+        protocol::{
+            capabilities::{Capabilities, PEER_MODELS_V1},
+            commands::Command,
+            output::ContinuationContext,
+            results::CommandResult,
+            sync_admin::{MachineRow, RemoteModelsNodeAnswer, RemoteModelsReply, SyncReply},
+            time::UtcMillis,
+        },
+        sync::frame::{ModelsWireOutcome, WireCatalogModel},
+    };
+
+    struct FixedClock;
+    impl Clock for FixedClock {
+        fn utc_now(&self) -> UtcMillis {
+            UtcMillis(1)
+        }
+        fn monotonic_now(&self) -> MonoInstant {
+            MonoInstant(0)
+        }
+    }
+
+    struct StubClient {
+        caps: Capabilities,
+        reply: RemoteModelsReply,
+    }
+
+    impl LocalClient for StubClient {
+        fn supports_capability(&self, name: &str, _budget: &CallBudget) -> bool {
+            self.caps.supports(name)
+        }
+
+        fn call(&self, _command: Command, _budget: &CallBudget) -> Result<CommandResult, ApiError> {
+            Ok(CommandResult::Sync(SyncReply::Models(self.reply.clone())))
+        }
+
+        fn call_with_output(
+            &self,
+            command: Command,
+            _output: &OutputSpec,
+            budget: &CallBudget,
+        ) -> Result<CommandResult, ApiError> {
+            self.call(command, budget)
+        }
+    }
+
+    fn text_spec() -> OutputSpec {
+        OutputSpec {
+            format: OutputFormat::Text,
+            context: ContinuationContext::default(),
+        }
+    }
+
+    fn remote_req(machine: &str) -> ModelsRequest {
+        let reg = builtins();
+        let id = reg
+            .registrations()
+            .first()
+            .expect("registered harness")
+            .metadata()
+            .id;
+        let agent = reg.agent(id).expect("agent harness");
+        ModelsRequest {
+            harness: Harness::from(OccupantHarness::Agent(agent)),
+            profile_dir: None,
+            remote_profile_dir: None,
+            harness_binary: None,
+            include_hidden: false,
+            machine: Some(machine.to_owned()),
+        }
+    }
+
+    #[test]
+    fn run_remote_covers_daemon_nocap_ambiguous_timeout_and_control_escaping() {
+        let req = remote_req("box");
+        let clock = FixedClock;
+
+        // 1. Older local daemon missing `peer.models_v1`.
+        let no_daemon_cap = StubClient {
+            caps: Capabilities::none(),
+            reply: RemoteModelsReply::Unknown,
+        };
+        let mut out = Vec::new();
+        let err = run_remote(&req, &no_daemon_cap, &clock, &text_spec(), &mut out).unwrap_err();
+        let RunError::Api(api) = err else {
+            panic!("expected ApiError");
+        };
+        assert_eq!(api.code, ErrorCode::Unsupported);
+        assert!(api.detail.contains(PEER_MODELS_V1), "{}", api.detail);
+
+        // 2. Ambiguous machine lists candidate UUIDs and `pass @<uuid>`.
+        let caps = Capabilities::from_list([PEER_MODELS_V1.to_owned()]);
+        let ambig = StubClient {
+            caps: caps.clone(),
+            reply: RemoteModelsReply::AmbiguousMachine {
+                matches: vec![
+                    MachineRow {
+                        uuid: "11111111111111111111111111111111".into(),
+                        tag: "mA1".into(),
+                        host: Some("box".into()),
+                    },
+                    MachineRow {
+                        uuid: "22222222222222222222222222222222".into(),
+                        tag: "mB2".into(),
+                        host: Some("box".into()),
+                    },
+                ],
+            },
+        };
+        let RunError::Api(api) =
+            run_remote(&req, &ambig, &clock, &text_spec(), &mut out).unwrap_err()
+        else {
+            panic!("expected ApiError");
+        };
+        assert_eq!(api.code, ErrorCode::Conflict);
+        assert!(
+            api.detail.contains("ambiguous machine box: 2 matches")
+                && api
+                    .detail
+                    .contains("11111111111111111111111111111111 mA1 box")
+                && api.detail.contains("pass @<uuid>"),
+            "{}",
+            api.detail
+        );
+
+        // 3. Peer timeout surfaces `HostUnavailable` with seconds.
+        let timeout_client = StubClient {
+            caps: caps.clone(),
+            reply: RemoteModelsReply::Remote {
+                node: MachineRow {
+                    uuid: "33333333333333333333333333333333".into(),
+                    tag: "mC3".into(),
+                    host: Some("peer-host".into()),
+                },
+                answer: RemoteModelsNodeAnswer::Timeout { secs: 15 },
+            },
+        };
+        let RunError::Api(api) =
+            run_remote(&req, &timeout_client, &clock, &text_spec(), &mut out).unwrap_err()
+        else {
+            panic!("expected ApiError");
+        };
+        assert_eq!(api.code, ErrorCode::HostUnavailable);
+        assert_eq!(
+            api.detail,
+            "machine mC3 peer-host did not answer models query in 15s"
+        );
+
+        // 4. Peer-supplied control / newline sequences in text output are single-line escaped.
+        let answered = StubClient {
+            caps,
+            reply: RemoteModelsReply::Remote {
+                node: MachineRow {
+                    uuid: "44444444444444444444444444444444".into(),
+                    tag: "mD4".into(),
+                    host: None,
+                },
+                answer: RemoteModelsNodeAnswer::Answered {
+                    outcome: Box::new(ModelsWireOutcome::Available {
+                        harness: "synth".into(),
+                        authority: "authoritative".into(),
+                        source: "src\nforged".into(),
+                        binary: None,
+                        scope: None,
+                        fetched_at: None,
+                        note: Some("line1\x1b[31mred".into()),
+                        models: vec![WireCatalogModel {
+                            id: "m-1".into(),
+                            display_name: Some("Model\nInjected".into()),
+                            ..Default::default()
+                        }],
+                    }),
+                },
+            },
+        };
+        out.clear();
+        run_remote(&req, &answered, &clock, &text_spec(), &mut out).unwrap();
+        let rendered = String::from_utf8(out).unwrap();
+        assert!(!rendered.contains('\x1b'), "{rendered:?}");
+        assert_eq!(rendered.lines().count(), 3, "{rendered:?}");
+        assert!(rendered.contains("source=src\\nforged"), "{rendered}");
+        assert!(rendered.contains("Model\\nInjected"), "{rendered}");
+    }
 }

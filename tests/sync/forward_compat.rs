@@ -1050,3 +1050,95 @@ fn current_frames_and_launch_replies_with_and_without_note_decode_in_4_1_1() {
         other => panic!("expected LaunchReply, got {other:?}"),
     }
 }
+
+#[test]
+fn models_frames_are_forward_compatible_and_unknown_to_2_1_1_4_1_0_and_4_1_1() {
+    use herdr_threads::sync::frame::{
+        ModelsQuery, ModelsReply, ModelsWireOutcome, WireCatalogModel,
+    };
+
+    let frames = [
+        PeerFrame::ModelsQuery(ModelsQuery {
+            id: Uuid::from_u128(51),
+            kind: "codex".into(),
+            profile_dir: Some("/remote/codex-home".into()),
+        }),
+        PeerFrame::ModelsQuery(ModelsQuery {
+            id: Uuid::from_u128(54),
+            kind: "agy".into(),
+            profile_dir: None,
+        }),
+        PeerFrame::ModelsReply(Box::new(ModelsReply {
+            id: Uuid::from_u128(51),
+            outcome: ModelsWireOutcome::Available {
+                harness: "codex".into(),
+                authority: "authoritative".into(),
+                source: "codex_models_cache".into(),
+                binary: Some("/usr/bin/codex".into()),
+                scope: Some("/remote/codex-home".into()),
+                fetched_at: Some("2026-12-26T00:00:00Z".into()),
+                note: None,
+                models: vec![WireCatalogModel {
+                    id: "gpt-5.4".into(),
+                    display_name: Some("GPT-5.4".into()),
+                    aliases: vec![],
+                    default_effort: Some("high".into()),
+                    efforts: vec!["low".into(), "high".into()],
+                    thinking: Some(true),
+                    hidden: false,
+                    disabled: false,
+                }],
+            },
+        })),
+        PeerFrame::ModelsReply(Box::new(ModelsReply {
+            id: Uuid::from_u128(52),
+            outcome: ModelsWireOutcome::Unavailable {
+                harness: "hermes".into(),
+                source: None,
+                binary: None,
+                scope: None,
+                reason: "no catalog source".into(),
+            },
+        })),
+        PeerFrame::ModelsReply(Box::new(ModelsReply {
+            id: Uuid::from_u128(53),
+            outcome: ModelsWireOutcome::Refused {
+                detail: "--profile-dir is unsupported".into(),
+            },
+        })),
+    ];
+    for frame in &frames {
+        let bytes = frame.encode().unwrap();
+        let decoded = PeerFrame::decode(&bytes).expect("current peer decodes models frame");
+        assert_eq!(decoded.encode().unwrap(), bytes);
+        // Every nested object tolerates future fields without failing or falling to Unknown.
+        let as_value: Value = serde_json::from_slice(&bytes).unwrap();
+        for variant in with_one_extra_field(&as_value) {
+            let mutated = serde_json::to_vec(&variant).unwrap();
+            let parsed = PeerFrame::decode(&mutated).expect("extra field tolerated");
+            assert!(!matches!(parsed, PeerFrame::Unknown), "{variant}");
+        }
+        // Older peers (2.1.1, 4.1.0, 4.1.1) decode capability-gated models frames as Unknown.
+        assert!(matches!(
+            legacy::decode(&bytes).expect("2.1.1 decodes models frame as Unknown"),
+            legacy::PeerFrame::Unknown
+        ));
+        assert!(matches!(
+            legacy_v410::decode(&bytes).expect("4.1.0 decodes models frame as Unknown"),
+            legacy_v410::PeerFrame::Unknown
+        ));
+        assert!(matches!(
+            legacy_v411::decode(&bytes).expect("4.1.1 decodes models frame as Unknown"),
+            legacy_v411::PeerFrame::Unknown
+        ));
+    }
+
+    // Future `ModelsWireOutcome` tags decode to `ModelsWireOutcome::Unknown`.
+    let future_outcome = br#"{"t":"models_reply","id":"00000000-0000-0000-0000-000000000099","outcome":{"k":"future_outcome","x":1}}"#;
+    match PeerFrame::decode(future_outcome).expect("future outcome decodes") {
+        PeerFrame::ModelsReply(reply) => {
+            assert_eq!(reply.outcome, ModelsWireOutcome::Unknown);
+        }
+        other => panic!("expected ModelsReply, got {other:?}"),
+    }
+}

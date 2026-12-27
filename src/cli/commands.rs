@@ -2330,10 +2330,16 @@ struct ModelsArgs {
     /// Registered harness to query.
     #[arg(long)]
     kind: String,
-    /// Explicit profile/config directory where supported by the harness launch policy.
+    /// Query another linked machine (`@MACHINE` or `SPACE@MACHINE`).
+    #[arg(long, value_name = "@MACHINE", conflicts_with = "on")]
+    space: Option<String>,
+    /// Query another linked machine (`MACHINE` or `@MACHINE`).
+    #[arg(long = "on", value_name = "MACHINE", conflicts_with = "space")]
+    on: Option<String>,
+    /// Explicit profile/config directory where supported by the harness launch policy (absolute on target when querying another machine).
     #[arg(long, value_name = "DIR")]
     profile_dir: Option<std::path::PathBuf>,
-    /// Absolute harness executable path (default: resolved on PATH).
+    /// Absolute harness executable path (local queries only; default: resolved on PATH).
     #[arg(long, value_name = "PATH")]
     harness_binary: Option<String>,
     /// Include hidden or deprecated/disabled catalog entries.
@@ -2801,6 +2807,51 @@ fn terminal_machine(selector: &super::panes::PaneSelector) -> Result<Option<Stri
     }
 }
 
+/// `models --space @MACHINE` / `--on MACHINE`: the target machine of a remote catalog query.
+fn models_machine(space: Option<&str>, on: Option<&str>) -> Result<Option<String>, ApiError> {
+    if let Some(raw) = on {
+        let machine = raw.strip_prefix('@').unwrap_or(raw);
+        if !machine.is_empty() && !machine.contains(['/', '\\', '@']) {
+            return Ok(Some(machine.to_owned()));
+        }
+        return Err(invalid(
+            "--on takes a machine tag, hostname or node UUID prefix",
+        ));
+    }
+    let Some(space) = space else {
+        return Ok(None);
+    };
+    if let Some(machine) = space
+        .strip_prefix('@')
+        .filter(|m| !m.is_empty() && !m.contains(['/', '\\', '@']))
+    {
+        return Ok(Some(machine.to_owned()));
+    }
+    if let Some((_, machine)) = super::seat_selector::split_machine(space) {
+        return Ok(Some(machine.to_owned()));
+    }
+    Err(invalid(
+        "models takes no workspace; pass --space @MACHINE (or --on MACHINE) to query another machine",
+    ))
+}
+
+/// The `--profile-dir` of a `models` query on another machine: absolute UTF-8 without control
+/// characters, checked for existence on the target machine.
+fn remote_models_profile_dir(path: std::path::PathBuf) -> Result<String, ApiError> {
+    if !path.is_absolute() {
+        return Err(invalid(
+            "--cwd and --profile-dir must name absolute existing directories (UTF-8, no controls, at most 4096 bytes)",
+        ));
+    }
+    let text = remote_path_text(path)?;
+    if text.len() > 4096 || text.chars().any(char::is_control) {
+        return Err(invalid(
+            "--cwd and --profile-dir must name absolute existing directories (UTF-8, no controls, at most 4096 bytes)",
+        ));
+    }
+    Ok(text)
+}
+
 /// The text of a `--cwd` / `--profile-dir` that names a directory on another machine (57 bytes
 /// on refusal). A path that is not UTF-8 is refused: the plan is JSON, and a lossy conversion
 /// would send a directory the user never named.
@@ -3265,7 +3316,9 @@ fn locator_hint(value: String) -> HostTargetId {
     HostTargetId::parse(value).unwrap_or_else(|_| HostTargetId::new("pending-pane-selector"))
 }
 
-fn normalize_handoff_directory(path: std::path::PathBuf) -> Result<std::path::PathBuf, ApiError> {
+pub(crate) fn normalize_handoff_directory(
+    path: std::path::PathBuf,
+) -> Result<std::path::PathBuf, ApiError> {
     let valid_text = |path: &std::path::Path| {
         path.is_absolute()
             && path
@@ -4662,15 +4715,37 @@ fn parse_cli_in_registry(
             }
         },
         Top::Adapters => CliAction::Adapters,
-        Top::Models(args) => CliAction::Models(super::models::ModelsRequest {
-            harness: harness_arg(&args.kind, registry)?,
-            profile_dir: args
-                .profile_dir
-                .map(normalize_handoff_directory)
-                .transpose()?,
-            harness_binary: args.harness_binary,
-            include_hidden: args.include_hidden,
-        }),
+        Top::Models(args) => {
+            let machine = models_machine(args.space.as_deref(), args.on.as_deref())?;
+            if machine.is_some() && args.harness_binary.is_some() {
+                return Err(invalid(
+                    "--harness-binary is not supported for models on another machine",
+                ));
+            }
+            let (profile_dir, remote_profile_dir) = if machine.is_some() {
+                (
+                    None,
+                    args.profile_dir
+                        .map(remote_models_profile_dir)
+                        .transpose()?,
+                )
+            } else {
+                (
+                    args.profile_dir
+                        .map(normalize_handoff_directory)
+                        .transpose()?,
+                    None,
+                )
+            };
+            CliAction::Models(super::models::ModelsRequest {
+                harness: harness_arg(&args.kind, registry)?,
+                profile_dir,
+                remote_profile_dir,
+                harness_binary: args.harness_binary,
+                include_hidden: args.include_hidden,
+                machine,
+            })
+        }
         Top::ContractId { harness } => CliAction::ContractId {
             harness: harness
                 .as_deref()

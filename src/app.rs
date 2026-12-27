@@ -2556,7 +2556,8 @@ where
                 },
             });
             peer_launcher.settle_at_start();
-            sync_handle.set_peer_launcher(peer_launcher);
+            sync_handle.set_peer_launcher(peer_launcher.clone());
+            sync_handle.set_models_provider(peer_launcher);
             // Seat status (ht-xg88): publishes this node's seats while a
             // linked peer takes them; ends on the stop token like discovery.
             let (check_every, refresh_every) = factory_probe.seat_publisher_periods();

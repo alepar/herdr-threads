@@ -54,7 +54,8 @@ fn request_bound(command: &Command) -> Option<Duration> {
         Command::Sync(
             crate::protocol::sync_admin::SyncCommand::ResolveAddress { .. }
             | crate::protocol::sync_admin::SyncCommand::CheckRemoteSeat { .. }
-            | crate::protocol::sync_admin::SyncCommand::RemoteLaunch { .. },
+            | crate::protocol::sync_admin::SyncCommand::RemoteLaunch { .. }
+            | crate::protocol::sync_admin::SyncCommand::RemoteModels { .. },
         ) => Some(Duration::from_millis(
             crate::service::sync_admin::REMOTE_ADDRESS_DAEMON_BOUND_MS,
         )),

@@ -333,6 +333,8 @@ where
                                     || self.guarded.is_some())
                                 && (**name != crate::protocol::capabilities::PEER_LAUNCH_MODEL_V1
                                     || self.guarded.is_some())
+                                && (**name != crate::protocol::capabilities::PEER_MODELS_V1
+                                    || self.guarded.is_some())
                                 && (**name
                                     != crate::protocol::capabilities::OPERATOR_OPERATION_STATUS_V1
                                     || self.guarded.is_some())

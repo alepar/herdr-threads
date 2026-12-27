@@ -722,6 +722,109 @@ pub fn launch_reply_frames() -> Vec<(&'static str, Vec<u8>)> {
         .collect()
 }
 
+/// Whether this release supports `PeerFrame::{ModelsQuery, ModelsReply}` (`peer.models.v1`).
+/// Older releases (`2.0.4`..`4.4.0`) decode `models_query` as `PeerFrame::Unknown` and keep their
+/// exact existing `session.jsonl`.
+fn supports_models_frames() -> bool {
+    let probe =
+        br#"{"t":"models_query","id":"00000000-0000-0000-0000-000000000001","kind":"codex"}"#;
+    let Ok(frame) = PeerFrame::decode(probe) else {
+        return false;
+    };
+    let Ok(reencoded) = frame.encode() else {
+        return false;
+    };
+    let Ok(value) = serde_json::from_slice::<Value>(&reencoded) else {
+        return false;
+    };
+    value.get("t").and_then(Value::as_str) == Some("models_query")
+}
+
+/// Deterministic `models_query` and `models_reply` frames covering `profile_dir` (absent and
+/// present) and `ModelsWireOutcome::{Available, Unavailable, Refused}`, emitted only on releases
+/// that support `peer.models.v1`.
+pub fn models_frames() -> Vec<(&'static str, Vec<u8>)> {
+    if !supports_models_frames() {
+        return Vec::new();
+    }
+    let inputs = [
+        (
+            "a>b",
+            json!({
+                "t": "models_query",
+                "id": "00000000-0000-0000-0000-000000000201",
+                "kind": "codex",
+                "profile_dir": "/profiles/codex",
+            }),
+        ),
+        (
+            "a>b",
+            json!({
+                "t": "models_query",
+                "id": "00000000-0000-0000-0000-000000000202",
+                "kind": "agy",
+            }),
+        ),
+        (
+            "b>a",
+            json!({
+                "t": "models_reply",
+                "id": "00000000-0000-0000-0000-000000000201",
+                "outcome": {
+                    "k": "available",
+                    "harness": "codex",
+                    "authority": "authoritative",
+                    "source": "codex_models_cache",
+                    "binary": "/usr/bin/codex",
+                    "scope": "/profiles/codex",
+                    "fetched_at": "2026-12-27T00:00:00Z",
+                    "models": [
+                        {
+                            "id": "gpt-5.4",
+                            "display_name": "GPT-5.4",
+                            "default_effort": "high",
+                            "efforts": ["low", "high"],
+                            "thinking": true,
+                        }
+                    ],
+                },
+            }),
+        ),
+        (
+            "b>a",
+            json!({
+                "t": "models_reply",
+                "id": "00000000-0000-0000-0000-000000000202",
+                "outcome": {
+                    "k": "unavailable",
+                    "harness": "hermes",
+                    "reason": "no catalog source",
+                },
+            }),
+        ),
+        (
+            "b>a",
+            json!({
+                "t": "models_reply",
+                "id": "00000000-0000-0000-0000-000000000203",
+                "outcome": {
+                    "k": "refused",
+                    "detail": "--profile-dir is unsupported",
+                },
+            }),
+        ),
+    ];
+    inputs
+        .into_iter()
+        .map(|(dir, input)| {
+            let bytes = serde_json::to_vec(&input).expect("models frame json");
+            let decoded = PeerFrame::decode(&bytes).expect("models frame decodes");
+            let encoded = decoded.encode().expect("models frame encodes");
+            (dir, encoded)
+        })
+        .collect()
+}
+
 /// Write `session.jsonl`, `envelopes.jsonl` and `kinds.txt` into `out`.
 /// Lines are built by concatenation so each frame and wire envelope keeps the
 /// exact text the codec emitted.
@@ -737,6 +840,7 @@ pub fn write_fixture(out: &Path) {
         .into_iter()
         .chain(launch_request_frames())
         .chain(launch_reply_frames())
+        .chain(models_frames())
     {
         session_text.push_str(&format!(
             "{{\"dir\":\"{dir}\",\"frame\":{}}}\n",

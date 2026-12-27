@@ -2523,6 +2523,15 @@ the CLI never resolves its location locally instead (`src/cli/seat_resolution.rs
   staging, and records any target-side refusal (such as an unknown explicit effort or duplicate `--model`) so retries
   replay the recorded outcome. Full model IDs and adapters without deferred alias catalogs fold on the caller with
   `model: None` and do not require `peer.launch.model.v1`.
+- *Read-only remote model catalog queries* (`models --kind HARNESS --space @MACHINE` / `--on MACHINE`, cap
+  `peer.models.v1`): sent on `models_query` / `models_reply` only over an authenticated direct link (`N6`) that
+  negotiated `peer.models.v1` (and a local daemon advertising `peer.models_v1`); peers without the capability receive
+  no frame and the query refuses with no side effects or local fallback. The destination node runs read-only catalog
+  discovery against its own `PATH` (`--harness-binary` is refused for remote queries) and an optional validated
+  absolute existing `--profile-dir` there, under per-link concurrency (`MAX_INBOUND_IN_FLIGHT = 4`) and a 15 s probe
+  budget, writing no seat, binding, journal fact or `peer_requests` row and carrying no caller identity. Replies are
+  unsigned advisory link data bounded per field and truncated to the link's `max_frame` with an omission note; remote
+  launches and handoffs still decide preflight against the destination node's own catalog in `decide`.
 
 **N16. Forgetting a dead node is a local view repair.** `peer prune` (an operator command; a dry run unless
 `--yes`, recorded `operator:local-user:<uid>` per A3 in `sync_forgotten_nodes` and one `daemon.log` line per node)

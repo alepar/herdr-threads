@@ -112,7 +112,7 @@ started process, or when the launched agent has already checked in.
 A harness that exits right after the start (for example a harness refusing its arguments)
 fails launch at once with invalid_request and the pane's last lines.
 
-Harness choices come from the same-binary registry. Run `herdr-threads models --kind HARNESS` to inspect selectable model IDs and efforts; fresh launches refuse definitively unsupported effective model or effort selections before creating topology or resolving seats, and report `unverified` on stderr for explicitly selected models/efforts when catalog evidence is unavailable, stale or non-exhaustive."#;
+Harness choices come from the same-binary registry. Run `herdr-threads models --kind HARNESS` (or `--space @MACHINE` for another machine) to inspect selectable model IDs and efforts; fresh launches refuse definitively unsupported effective model or effort selections before creating topology or resolving seats, and report `unverified` on stderr for explicitly selected models/efforts when catalog evidence is unavailable, stale or non-exhaustive."#;
 const LAUNCH_TAIL: &str = r#"Exit status: 0 startup observed; 5 start may have happened but was not confirmed:
 inspect the pane (`herdr agent get` / `herdr agent read`) before launching again.
 --pane PANE@MACHINE launches on another machine: it runs its own launch there."#;
@@ -171,7 +171,7 @@ is unchanged. @OPTS@ prepend optional
 arguments using shell-style quotes and escapes without variable or command
 expansion. Unset or empty adds nothing. Launch handoff freezes the combined options
 before preflight; retry uses saved arguments even if the environment changes.
-Run `herdr-threads models --kind HARNESS` (with `--profile-dir` where supported) to list exact selectable model IDs and efforts; launching handoffs refuse definitively unsupported effective model or effort selections before creating topology, seats or messages, and report `unverified` on stderr for explicitly selected models/efforts when catalog evidence is unavailable, stale or non-exhaustive.
+Run `herdr-threads models --kind HARNESS` (with `--profile-dir` where supported, or `--space @MACHINE` for another machine) to list exact selectable model IDs and efforts; launching handoffs refuse definitively unsupported effective model or effort selections before creating topology, seats or messages, and report `unverified` on stderr for explicitly selected models/efforts when catalog evidence is unavailable, stale or non-exhaustive.
 Explicit ordinary channels stage an invitation when needed; automatic channels
 auto-join both seats of a new pair (no invitation). Handoff stages a message addressed to the exact
 recipient; launch modes then perform guarded launch. Startup gets fixed inbox
@@ -304,8 +304,9 @@ pub fn handoff_help() -> String {
 }
 
 const MODELS_HEAD: &str = r#"Read-only model discovery for the selected harness binary and profile directory.
-Never contacts or starts the daemon, never edits configuration or authentication
-files, and never embeds a static model allowlist.
+Local queries never contact or start the daemon; `--space @MACHINE` (or `--on MACHINE`)
+queries a linked peer daemon over sync (`peer.models.v1`). Never edits configuration
+or authentication files, and never embeds a static model allowlist.
 
 Status classes:
   authoritative   exact, current catalog for the selected binary/account scope;
@@ -320,7 +321,8 @@ Status classes:
                   fresh launches and launching handoffs proceed unverified.
 
 Scope: --profile-dir selects an explicit profile directory where the adapter's
-launch policy supports one (@HINTS@ when omitted, else HOME)."#;
+launch policy supports one (@HINTS@ when omitted, else HOME; resolved on the target
+machine when `--space @MACHINE` or `--on MACHINE` is given)."#;
 
 pub fn models_help() -> String {
     models_help_in(builtins())

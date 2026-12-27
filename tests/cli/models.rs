@@ -586,3 +586,79 @@ fn agy_opencode_pi_and_hermes_models_discovery_and_profile_refusal() {
     assert_eq!(hermes_doc["status"], "unavailable");
     assert_eq!(hermes_doc["models"], json!([]));
 }
+
+#[test]
+fn remote_models_cli_flag_validation_and_conflicts() {
+    let env = IsolatedModelsEnv::new("remote-flags");
+
+    // Bare workspace without `@MACHINE` refuses before contacting any daemon.
+    let bare_space = env.run(&["models", "--kind", "codex", "--space", "my-space"], &[]);
+    assert!(!bare_space.status.success());
+    assert!(
+        String::from_utf8_lossy(&bare_space.stderr).contains("--space @MACHINE"),
+        "{}",
+        String::from_utf8_lossy(&bare_space.stderr)
+    );
+
+    // Malformed `--on` values (empty `@`, slashes, embedded `@`) refuse before contacting any daemon.
+    for bad_on in ["", "@", "a/b", "m1@m2"] {
+        let out = env.run(&["models", "--kind", "codex", "--on", bad_on], &[]);
+        assert!(!out.status.success(), "bad --on {bad_on:?} must fail");
+        assert!(
+            String::from_utf8_lossy(&out.stderr)
+                .contains("--on takes a machine tag, hostname or node UUID prefix"),
+            "bad --on {bad_on:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    // `--space` and `--on` conflict.
+    let both = env.run(
+        &["models", "--kind", "codex", "--space", "@m1", "--on", "m2"],
+        &[],
+    );
+    assert!(!both.status.success());
+
+    // `--harness-binary` is refused on remote `models` queries (`--space` and `--on`).
+    for selector in [["--space", "@m1"], ["--on", "m1"]] {
+        let remote_bin = env.run(
+            &[
+                "models",
+                "--kind",
+                "codex",
+                selector[0],
+                selector[1],
+                "--harness-binary",
+                "/bin/sh",
+            ],
+            &[],
+        );
+        assert!(!remote_bin.status.success());
+        assert!(
+            String::from_utf8_lossy(&remote_bin.stderr)
+                .contains("--harness-binary is not supported for models on another machine"),
+            "{}",
+            String::from_utf8_lossy(&remote_bin.stderr)
+        );
+    }
+
+    // Relative `--profile-dir` is refused on remote `models` queries before contacting any daemon.
+    let rel_prof = env.run(
+        &[
+            "models",
+            "--kind",
+            "codex",
+            "--on",
+            "m1",
+            "--profile-dir",
+            "relative/profile",
+        ],
+        &[],
+    );
+    assert!(!rel_prof.status.success());
+    assert!(
+        String::from_utf8_lossy(&rel_prof.stderr).contains("must name absolute"),
+        "{}",
+        String::from_utf8_lossy(&rel_prof.stderr)
+    );
+}

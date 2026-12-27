@@ -164,6 +164,11 @@ fn check_session(dir: &Path) -> Vec<Envelope> {
     let mut reply_running_note = false;
     let mut reply_launched_plain = false;
     let mut reply_launched_note = false;
+    let mut models_query_plain = false;
+    let mut models_query_profile = false;
+    let mut models_reply_available = false;
+    let mut models_reply_unavailable = false;
+    let mut models_reply_refused = false;
     let mut from_frames = Vec::new();
     for line in lines_of(&dir.join("session.jsonl")) {
         let parsed: SessionLine =
@@ -220,6 +225,25 @@ fn check_session(dir: &Path) -> Vec<Envelope> {
                 }
                 _ => {}
             },
+            PeerFrame::ModelsQuery(q) => {
+                if q.profile_dir.is_some() {
+                    models_query_profile = true;
+                } else {
+                    models_query_plain = true;
+                }
+            }
+            PeerFrame::ModelsReply(rep) => match rep.outcome {
+                herdr_threads::sync::frame::ModelsWireOutcome::Available { .. } => {
+                    models_reply_available = true;
+                }
+                herdr_threads::sync::frame::ModelsWireOutcome::Unavailable { .. } => {
+                    models_reply_unavailable = true;
+                }
+                herdr_threads::sync::frame::ModelsWireOutcome::Refused { .. } => {
+                    models_reply_refused = true;
+                }
+                _ => {}
+            },
             _ => {}
         }
     }
@@ -249,8 +273,24 @@ fn check_session(dir: &Path) -> Vec<Envelope> {
     );
     for tag in &tags {
         assert!(
-            expected.contains(tag) || tag == "launch_request" || tag == "launch_reply",
+            expected.contains(tag)
+                || tag == "launch_request"
+                || tag == "launch_reply"
+                || tag == "models_query"
+                || tag == "models_reply",
             "{name}: unexpected frame kind {tag} in session"
+        );
+    }
+    if tags.contains("models_query") {
+        assert!(
+            models_query_plain && models_query_profile,
+            "{name}: models_query fixtures must cover both profile_dir=None and profile_dir=Some"
+        );
+    }
+    if tags.contains("models_reply") {
+        assert!(
+            models_reply_available && models_reply_unavailable && models_reply_refused,
+            "{name}: models_reply fixtures must cover Available, Unavailable and Refused"
         );
     }
     if tags.contains("launch_request") {
@@ -448,7 +488,9 @@ fn generator_writes_both_files() {
         session_text.contains("\"launch_request\"")
             && session_text.contains("\"model\":\"neon:xhigh\"")
             && session_text.contains("\"launch_reply\"")
-            && session_text.contains("\"note\":\"herdr-threads: note: codex model=gpt-future-remote unverified (models_cache.json absent or unreadable)\""),
-        "generated session must freeze LaunchPlan model and LaunchState note variants"
+            && session_text.contains("\"note\":\"herdr-threads: note: codex model=gpt-future-remote unverified (models_cache.json absent or unreadable)\"")
+            && session_text.contains("\"models_query\"")
+            && session_text.contains("\"models_reply\""),
+        "generated session must freeze LaunchPlan model, LaunchState note, and models_query/models_reply variants"
     );
 }

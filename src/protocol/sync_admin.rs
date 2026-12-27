@@ -105,6 +105,16 @@ pub enum SyncCommand {
         #[serde(default)]
         machine: String,
     },
+    /// Query `kind`'s selectable model catalog on `machine` (`models --kind HARNESS --space @MACHINE`).
+    /// Read-only: runs catalog discovery on the destination node.
+    RemoteModels {
+        #[serde(default)]
+        machine: String,
+        #[serde(default)]
+        kind: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        profile_dir: Option<String>,
+    },
     /// The link event history, newest first: at most `limit` rows before
     /// `before` (a `seq`), narrowed to `node` (uuid or tag) when given.
     PeerEvents {
@@ -187,6 +197,20 @@ impl SyncCommand {
             Self::ResolveAddress { machine, .. } => text(machine),
             Self::CheckRemoteSeat { seat } => text(seat),
             Self::RemoteLaunch { machine, .. } | Self::ResolveMachine { machine } => text(machine),
+            Self::RemoteModels {
+                machine,
+                kind,
+                profile_dir,
+            } => {
+                text(machine)?;
+                text(kind)?;
+                if let Some(dir) = profile_dir
+                    && (dir.is_empty() || dir.len() > 4096 || dir.chars().any(char::is_control))
+                {
+                    return Err("models profile_dir out of range");
+                }
+                Ok(())
+            }
             Self::PeerEvents { limit, .. } if *limit == 0 || *limit > MAX_EVENTS_PAGE => {
                 Err("events page size out of range")
             }
@@ -518,6 +542,8 @@ pub enum SyncReply {
     Address(AddressReply),
     /// The answer to [`SyncCommand::RemoteLaunch`].
     Launch(LaunchReply),
+    /// The answer to [`SyncCommand::RemoteModels`].
+    Models(RemoteModelsReply),
     /// The answer to [`SyncCommand::PeerEvents`].
     Events(EventsPage),
     /// The answer to [`SyncCommand::PeerPrune`].
@@ -839,6 +865,58 @@ pub enum RemoteAddress {
         seat: String,
         #[serde(default)]
         reason: String,
+    },
+    #[default]
+    #[serde(other)]
+    Unknown,
+}
+
+/// How the daemon answered a [`SyncCommand::RemoteModels`] query.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "k", rename_all = "snake_case")]
+pub enum RemoteModelsReply {
+    /// The machine is this node: run local `models` discovery directly.
+    SelfNode,
+    UnknownMachine {
+        #[serde(default)]
+        known: Vec<MachineRow>,
+    },
+    AmbiguousMachine {
+        #[serde(default)]
+        matches: Vec<MachineRow>,
+    },
+    Remote {
+        #[serde(default)]
+        node: MachineRow,
+        #[serde(default)]
+        answer: RemoteModelsNodeAnswer,
+    },
+    #[default]
+    #[serde(other)]
+    Unknown,
+}
+
+/// What became of one remote model catalog query to a peer node.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "k", rename_all = "snake_case")]
+pub enum RemoteModelsNodeAnswer {
+    Answered {
+        #[serde(default)]
+        outcome: Box<crate::sync::frame::ModelsWireOutcome>,
+    },
+    Unreachable {
+        #[serde(default)]
+        last_contact_at: Option<i64>,
+    },
+    NoCap {
+        #[serde(default)]
+        version: Option<String>,
+        #[serde(default)]
+        cap: String,
+    },
+    Timeout {
+        #[serde(default)]
+        secs: u64,
     },
     #[default]
     #[serde(other)]

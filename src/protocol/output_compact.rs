@@ -1357,6 +1357,13 @@ fn sync_reply(reply: &SyncReply, spec: &OutputSpec, out: &mut String) {
                 one_line(&serde_json::to_string(reply).unwrap_or_default())
             );
         }
+        SyncReply::Models(reply) => {
+            let _ = writeln!(
+                out,
+                "models {}",
+                one_line(&serde_json::to_string(reply).unwrap_or_default())
+            );
+        }
         SyncReply::Events(page) => peer_events(page, spec, out),
         SyncReply::Pruned(reply) => peer_prune(reply, spec, out),
         // `peer_unforget TAG would_restore|restored at=TIME host=HOST: UUID`,

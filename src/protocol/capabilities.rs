@@ -40,6 +40,9 @@ pub const HOST_PRUNE_V1: &str = "host.prune_v1";
 /// Local daemon supports `LaunchPlan.model` target-side alias resolution on remote launch/handoff.
 pub const PEER_LAUNCH_MODEL_V1: &str = "peer.launch_model_v1";
 
+/// Local daemon supports `SyncCommand::RemoteModels` (`models --kind HARNESS --space @MACHINE`).
+pub const PEER_MODELS_V1: &str = "peer.models_v1";
+
 /// Peer-UID-gated operator read of canonical `operations` commit status (`Command::OperatorOperationStatus`).
 pub const OPERATOR_OPERATION_STATUS_V1: &str = "operator.operation_status_v1";
 
@@ -51,6 +54,7 @@ pub const ADVERTISED: &[&str] = &[
     WAKE_QUARANTINE_CLEAR_V1,
     HOST_PRUNE_V1,
     PEER_LAUNCH_MODEL_V1,
+    PEER_MODELS_V1,
     OPERATOR_OPERATION_STATUS_V1,
 ];
 

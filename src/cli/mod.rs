@@ -711,7 +711,9 @@ fn run_parsed_in_pane<W: Write>(
         writer.flush()?;
         return Ok(());
     }
-    if let CliAction::Models(request) = &parsed.action {
+    if let CliAction::Models(request) = &parsed.action
+        && request.machine.is_none()
+    {
         return models::run(request, &parsed.output, writer);
     }
     if let CliAction::ContractId { harness } = &parsed.action {
@@ -899,6 +901,10 @@ fn run_parsed_in_pane<W: Write>(
         deadline: MonoInstant(clock.monotonic_now().0.saturating_add(5_000)),
         cancellation: Cancellation::default(),
     };
+    if let CliAction::Models(request) = &parsed.action {
+        let (_, _, client) = connect(&paths, &clock)?;
+        return models::run_remote(request, &client, clock.as_ref(), &parsed.output, writer);
+    }
     if let CliAction::InternalLaunchGate {
         bootstrap,
         config_roots,

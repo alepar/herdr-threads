@@ -98,6 +98,7 @@ mod link_events;
 mod peer_status;
 pub mod remote_addr;
 pub mod remote_launch;
+pub mod remote_models;
 mod routing;
 mod seat_status;
 mod serve;
@@ -597,6 +598,13 @@ enum Request {
         request: crate::sync::frame::LaunchRequest,
         reply: oneshot::Sender<remote_launch::LaunchAnswer>,
     },
+    /// Query a harness's model catalog on another node (`models --space @MACHINE`).
+    QueryRemoteModels {
+        node: NodeUuid,
+        kind: String,
+        profile_dir: Option<String>,
+        reply: oneshot::Sender<remote_models::RemoteModelsAnswer>,
+    },
 }
 
 /// The cloneable facade over the coordinator actor.
@@ -615,6 +623,7 @@ pub struct SyncHandle {
     signals: Arc<SyncSignals>,
     resolver: remote_addr::ResolverSlot,
     launcher: remote_launch::LauncherSlot,
+    models: remote_models::ModelsSlot,
 }
 
 impl SyncHandle {
@@ -622,6 +631,44 @@ impl SyncHandle {
     /// Until then peers get `unavailable: launcher unavailable`.
     pub fn set_peer_launcher(&self, launcher: Arc<dyn remote_launch::PeerLauncher>) {
         let _ = self.launcher.set(launcher);
+    }
+
+    /// Install the provider that answers peers' `models_query` (once).
+    /// Until then peers get `unavailable: models provider unavailable`.
+    pub fn set_models_provider(&self, provider: Arc<dyn remote_models::ModelsProvider>) {
+        let _ = self.models.set(provider);
+    }
+
+    /// Ask `node` to discover `kind`'s model catalog (optionally scoped to `profile_dir`),
+    /// waiting at most `wait` and never past a cancellation of `cancel`. `None`: no answer in time.
+    pub async fn query_remote_models(
+        &self,
+        node: NodeUuid,
+        kind: String,
+        profile_dir: Option<String>,
+        wait: Duration,
+        cancel: &Cancellation,
+    ) -> Option<remote_models::RemoteModelsAnswer> {
+        let (tx, rx) = oneshot::channel();
+        let ask = async {
+            self.requests
+                .send(Request::QueryRemoteModels {
+                    node,
+                    kind,
+                    profile_dir,
+                    reply: tx,
+                })
+                .await
+                .ok()?;
+            Some(
+                rx.await
+                    .unwrap_or(remote_models::RemoteModelsAnswer::LinkLost),
+            )
+        };
+        tokio::select! {
+            result = timeout(wait, ask) => result.ok().flatten(),
+            () = cancel.cancelled() => None,
+        }
     }
 
     /// Ask `node` to launch per `request` (or report how that id stands),
@@ -789,6 +836,9 @@ pub struct CoordinatorOptions {
     /// Advertise [`crate::sync::frame::PEER_LAUNCH_MODEL_CAP`] (default; only with
     /// `advertise_peer_launch`).
     pub advertise_peer_launch_model: bool,
+    /// Advertise [`crate::sync::frame::PEER_MODELS_CAP`] (default; only with
+    /// `advertise_addr_resolve`).
+    pub advertise_peer_models: bool,
     /// The stall thresholds of node status.
     pub timings: StallTimings,
 }
@@ -803,6 +853,7 @@ impl Default for CoordinatorOptions {
             advertise_peer_launch_terminal: true,
             advertise_peer_handoff: true,
             advertise_peer_launch_model: true,
+            advertise_peer_models: true,
             timings: StallTimings::default(),
         }
     }
@@ -840,7 +891,7 @@ impl CoordinatorOptions {
     fn caps(&self) -> Vec<String> {
         use crate::sync::frame::{
             ADDR_CHECK_CAP, ADDR_RESOLVE_CAP, PEER_HANDOFF_CAP, PEER_LAUNCH_CAP,
-            PEER_LAUNCH_MODEL_CAP, PEER_LAUNCH_TERMINAL_CAP,
+            PEER_LAUNCH_MODEL_CAP, PEER_LAUNCH_TERMINAL_CAP, PEER_MODELS_CAP,
         };
         let mut caps = vec![FORK_CAP];
         if self.advertise_opaque {
@@ -861,6 +912,9 @@ impl CoordinatorOptions {
                 if self.advertise_peer_launch_model {
                     caps.push(PEER_LAUNCH_MODEL_CAP);
                 }
+            }
+            if self.advertise_peer_models {
+                caps.push(PEER_MODELS_CAP);
             }
             if self.advertise_addr_check {
                 caps.push(ADDR_CHECK_CAP);
@@ -892,6 +946,9 @@ impl CoordinatorOptions {
         }
         if has(crate::sync::frame::PEER_LAUNCH_MODEL_CAP) {
             self.advertise_peer_launch_model = false;
+        }
+        if has(crate::sync::frame::PEER_MODELS_CAP) {
+            self.advertise_peer_models = false;
         }
     }
 }
@@ -964,9 +1021,11 @@ impl SyncCoordinator {
         let seat_status_wanted = Arc::new(AtomicBool::new(false));
         let resolver: remote_addr::ResolverSlot = Arc::default();
         let launcher: remote_launch::LauncherSlot = Arc::default();
+        let models: remote_models::ModelsSlot = Arc::default();
         let handle = SyncHandle {
             resolver: resolver.clone(),
             launcher: launcher.clone(),
+            models: models.clone(),
             links: links.clone(),
             seat_status_wanted: seat_status_wanted.clone(),
             requests: requests_tx,
@@ -1023,6 +1082,7 @@ impl SyncCoordinator {
             seats: seat_status::SeatStatusState::new(seat_status_wanted),
             addr: remote_addr::RemoteAddrState::new(resolver),
             launch: remote_launch::RemoteLaunchState::new(launcher),
+            models: remote_models::RemoteModelsState::new(models),
             link_events: link_events::LinkEventLog::default(),
         };
         let join = tokio::spawn(actor.run(Inputs {
@@ -1362,6 +1422,8 @@ struct Actor {
     addr: remote_addr::RemoteAddrState,
     /// Remote launch requests, outbound and inbound.
     launch: remote_launch::RemoteLaunchState,
+    /// Remote model catalog queries, outbound and inbound.
+    models: remote_models::RemoteModelsState,
     /// Link up and down events for the `peer events` history.
     link_events: link_events::LinkEventLog,
 }
@@ -1426,6 +1488,9 @@ impl Actor {
                 }
                 Some(joined) = self.launch.serving.join_next(), if !self.launch.serving.is_empty() => {
                     self.on_launch_served(joined);
+                }
+                Some(joined) = self.models.serving.join_next(), if !self.models.serving.is_empty() => {
+                    self.on_models_served(joined);
                 }
                 Some(done) = inputs.ingest.recv() => self.on_ingested(done),
                 Some(joined) = self.serve_jobs.join_next(), if !self.serve_jobs.is_empty() => {
@@ -1916,6 +1981,14 @@ impl Actor {
             }
             PeerFrame::LaunchReply(reply) => {
                 self.on_launch_reply(link_id, reply);
+                return;
+            }
+            PeerFrame::ModelsQuery(query) => {
+                self.on_models_query(link_id, query);
+                return;
+            }
+            PeerFrame::ModelsReply(reply) => {
+                self.on_models_reply(link_id, *reply);
                 return;
             }
             other => other,
@@ -2475,6 +2548,7 @@ impl Actor {
         self.drain_fork_outbox();
         self.addr_housekeeping();
         self.launch_housekeeping();
+        self.models_housekeeping();
         for id in std::mem::take(&mut self.serve_retry) {
             self.push_link(id);
         }
@@ -2600,6 +2674,7 @@ impl Actor {
         self.probes.remove(&link_id);
         self.addr_link_ended(link_id);
         self.launch_link_ended(link_id);
+        self.models_link_ended(link_id);
         let was_ranked = self.by_node.get_mut(&node).is_some_and(|ids| {
             let before = ids.len();
             ids.retain(|id| *id != link_id);
@@ -2869,6 +2944,12 @@ impl Actor {
                 request,
                 reply,
             } => self.on_launch_remote(node, request, reply),
+            Request::QueryRemoteModels {
+                node,
+                kind,
+                profile_dir,
+                reply,
+            } => self.on_query_remote_models(node, kind, profile_dir, reply),
             Request::Snapshot(reply) => {
                 let mono_now = self.mono();
                 let links = self
@@ -3927,6 +4008,7 @@ mod tests {
             signals: rig.handle.signals(),
             resolver: Arc::default(),
             launcher: Arc::default(),
+            models: Arc::default(),
         };
         let short = CallBudget {
             deadline: MonoInstant(rig.clock.monotonic_now().0 + 50),

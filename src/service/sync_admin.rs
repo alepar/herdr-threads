@@ -47,6 +47,8 @@ use crate::sync::resync::{self, RequestEnv};
 const PEER_LIST_SNAPSHOT_MS: u64 = 2_000;
 /// How long `resolve address` waits for the home node's answer (spec 4.3).
 pub const REMOTE_RESOLVE_WAIT_MS: u64 = 10_000;
+/// How long `remote_models` waits for the destination node's catalog probe (`MODELS_BUDGET_MS`).
+pub const REMOTE_MODELS_WAIT_MS: u64 = 15_000;
 /// How long it then waits for the named seat to replicate here.
 pub const REPLICA_WAIT_MS: u64 = 5_000;
 /// The daemon transport's bound for one `resolve address` request: both
@@ -178,6 +180,11 @@ impl SyncAdmin {
             SyncCommand::ResolveMachine { machine } => {
                 self.remote_launch(&machine, None, None, false, budget)
             }
+            SyncCommand::RemoteModels {
+                machine,
+                kind,
+                profile_dir,
+            } => self.remote_models(&machine, kind, profile_dir, budget),
             SyncCommand::PeerEvents {
                 node,
                 before,
@@ -945,6 +952,81 @@ impl SyncAdmin {
             node,
             answer,
             handoff_message: None,
+        }))
+    }
+
+    /// Forward a read-only model catalog query to `machine`.
+    fn remote_models(
+        &self,
+        machine: &str,
+        kind: String,
+        profile_dir: Option<String>,
+        budget: &CallBudget,
+    ) -> Result<SyncReply, ApiError> {
+        use crate::protocol::sync_admin::{RemoteModelsNodeAnswer, RemoteModelsReply};
+        use crate::sync::coordinator::remote_models::RemoteModelsAnswer;
+        let (rows, own) = self.store.sync_read(budget, |conn, _| {
+            let rows = sync_status::machine_rows(conn)?;
+            let own: String = conn
+                .query_row("SELECT id FROM local_node", [], |r| r.get(0))
+                .map_err(crate::store::connection::store_error)?;
+            Ok((rows, own))
+        })?;
+        let found = crate::protocol::address::match_machine(machine, &rows);
+        let node = match found.as_slice() {
+            [] => {
+                return Ok(SyncReply::Models(RemoteModelsReply::UnknownMachine {
+                    known: rows.iter().take(KNOWN_MACHINES_LISTED).cloned().collect(),
+                }));
+            }
+            [one] => (*one).clone(),
+            many => {
+                return Ok(SyncReply::Models(RemoteModelsReply::AmbiguousMachine {
+                    matches: many.iter().map(|row| (*row).clone()).collect(),
+                }));
+            }
+        };
+        if node.uuid == own {
+            return Ok(SyncReply::Models(RemoteModelsReply::SelfNode));
+        }
+        let uuid: crate::node::NodeUuid = node
+            .uuid
+            .parse()
+            .map_err(|_| ApiError::new(ErrorCode::StoreCorrupt, "malformed node directory uuid"))?;
+        let remaining = budget
+            .deadline
+            .0
+            .saturating_sub(self.clock.monotonic_now().0);
+        let wait = std::time::Duration::from_millis(remaining.min(REMOTE_MODELS_WAIT_MS));
+        let answer = self.runtime.block_on(self.sync.query_remote_models(
+            uuid,
+            kind,
+            profile_dir,
+            wait,
+            &budget.cancellation,
+        ));
+        let answer = match answer {
+            None => RemoteModelsNodeAnswer::Timeout {
+                secs: wait.as_secs(),
+            },
+            Some(RemoteModelsAnswer::NotLinked | RemoteModelsAnswer::LinkLost) => {
+                let last = self.store.sync_read(budget, |conn, _| {
+                    crate::store::sync_contacts::get(conn, &uuid)
+                })?;
+                RemoteModelsNodeAnswer::Unreachable {
+                    last_contact_at: last.and_then(|c| i64::try_from(c.last_contact_at).ok()),
+                }
+            }
+            Some(RemoteModelsAnswer::NoCap { cap, version }) => {
+                RemoteModelsNodeAnswer::NoCap { version, cap }
+            }
+            Some(RemoteModelsAnswer::Answered(outcome)) => RemoteModelsNodeAnswer::Answered {
+                outcome: Box::new(outcome),
+            },
+        };
+        Ok(SyncReply::Models(RemoteModelsReply::Remote {
+            node,
+            answer,
         }))
     }
 

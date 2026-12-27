@@ -92,7 +92,7 @@ For [v4.3.2](docs/release.md#current-release-status), authenticated wake tests o
 | `config seat list` | List settings and who can change them |
 | `config seat get KEY` | Read a seat setting |
 | `config seat set KEY VALUE` | Set an agent preference (`human config seat set KEY VALUE` for human-only keys) |
-| `models --kind HARNESS` | List model IDs and reasoning efforts when the harness exposes them |
+| `models --kind HARNESS` | List model IDs and reasoning efforts when the harness exposes them (`--on MACHINE` for a linked machine) |
 
 Prefix each command with `herdr-threads`. Append `--help` for options. See the [agent skill](integrations/skill/SKILL.md) for handoffs and summaries.
 
