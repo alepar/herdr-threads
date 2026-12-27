@@ -185,6 +185,7 @@ fn seeded_db(utc: i64) -> (StoreContext, Connection, Arc<TestClock>) {
     let db = context.open_writer().unwrap();
     db.execute("INSERT INTO seats(id, instance_id, state, role, generation, created_at,home_node,is_local,host_id) VALUES ('s', '34750f98bd59fcfc946da45aaabe933b', 'resolved', 'native', 1, 0,(SELECT id FROM local_node),1,(SELECT min(host_id) FROM herdr_hosts))", []).unwrap();
     db.execute("INSERT INTO threads(id, instance_id, topic, goal, created_at, updated_at,journaled) VALUES ('t', '34750f98bd59fcfc946da45aaabe933b', 'topic', 'purpose', 0, 0,0)", []).unwrap();
+    clock.samples.store(0, Ordering::SeqCst);
     (context, db, clock)
 }
 
@@ -205,7 +206,11 @@ impl ScratchStore {
     /// fresh-schema template (ordinary creation if no template is available).
     fn fresh(prefix: &str) -> Self {
         let store = Self::new(prefix);
-        super::fresh_schema_template::seed(store.path());
+        let _ = schema::test_artifacts::seed_file_with_node(
+            store.path(),
+            &crate::test_support::test_node_seed(),
+            || UtcMillis(0),
+        );
         store
     }
 
@@ -8175,5 +8180,93 @@ fn queue_wake_candidate_schema_with_additive_witness_passes_audit_and_rejects_ta
     assert!(
         error.detail.contains("wake_intents_unresolved_cohort"),
         "{error:?}"
+    );
+}
+
+#[test]
+fn test_schema_artifacts_match_cold_replay_for_custom_seed_and_in_memory() {
+    let custom_seed = crate::test_support::node_seed_for("11111111111111111111111111111111");
+    let created_at = UtcMillis(777);
+
+    // Cold production replay via `initialize_with_deltas` (bypasses the `:memory:` fast path).
+    let cold = Connection::open_in_memory().unwrap();
+    cold.pragma_update(None, "foreign_keys", "ON").unwrap();
+    schema::initialize_with_deltas(
+        &cold,
+        || created_at,
+        Some(&custom_seed),
+        schema::NODE_DELTAS,
+        false,
+    )
+    .unwrap();
+
+    // Fast `:memory:` hydration via `schema::initialize`.
+    let mem = Connection::open_in_memory().unwrap();
+    mem.pragma_update(None, "foreign_keys", "ON").unwrap();
+    schema::initialize(&mem, || created_at, &custom_seed).unwrap();
+    schema::verify_baseline(&mem).unwrap();
+
+    // Fast on-disk hydration via `StoreContext::with_node_seed`.
+    struct AtClock(UtcMillis);
+    impl Clock for AtClock {
+        fn utc_now(&self) -> UtcMillis {
+            self.0
+        }
+        fn monotonic_now(&self) -> MonoInstant {
+            MonoInstant(0)
+        }
+    }
+    let path = db_path();
+    let clock = Arc::new(AtClock(created_at));
+    let ctx = StoreContext::new(path.clone(), clock).with_node_seed(custom_seed);
+    let disk = ctx.open_writer().unwrap();
+    schema::verify_baseline(&disk).unwrap();
+
+    let objects = |db: &Connection| -> Vec<(String, String, String, String)> {
+        db.prepare(
+            "SELECT type, name, tbl_name, COALESCE(sql, '') FROM sqlite_master
+             WHERE name NOT LIKE 'sqlite_%' ORDER BY type, name",
+        )
+        .unwrap()
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
+        .unwrap()
+        .map(Result::unwrap)
+        .collect()
+    };
+    let node_row = |db: &Connection| -> (String, i64, String, u32) {
+        db.query_row(
+            "SELECT id, created_at, tag, tag_k FROM local_node",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+        )
+        .unwrap()
+    };
+    let dir_row = |db: &Connection| -> (String, String, u32, i64) {
+        db.query_row(
+            "SELECT node_uuid, tag, tag_k, first_seen_at FROM node_directory",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+        )
+        .unwrap()
+    };
+
+    assert_eq!(objects(&mem), objects(&cold));
+    assert_eq!(objects(&disk), objects(&cold));
+    assert_eq!(node_row(&mem), node_row(&cold));
+    assert_eq!(node_row(&disk), node_row(&cold));
+    assert_eq!(dir_row(&mem), dir_row(&cold));
+    assert_eq!(dir_row(&disk), dir_row(&cold));
+    assert!(
+        mem.pragma_query_value(None, "foreign_keys", |r| r.get::<_, bool>(0))
+            .unwrap()
+    );
+
+    // A seedless StoreContext opening a nonexistent store must still fail cleanly.
+    let no_seed_path = db_path();
+    let mut no_seed = StoreContext::new(no_seed_path, Arc::new(FixedClock));
+    no_seed.node_seed = None;
+    assert_eq!(
+        no_seed.open_writer().unwrap_err().code,
+        ErrorCode::InvalidRequest
     );
 }

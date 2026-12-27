@@ -666,8 +666,7 @@ mod tests {
         let barrier = PathBuf::from(std::env::var_os("HT_PERMISSION_GUARD_CHILD_BARRIER").unwrap());
         match OwnedConfigWriteGuard::acquire(&id, Duration::ZERO) {
             Ok(_guard) => {
-                fs::write(barrier.join("result.tmp"), b"acquired").unwrap();
-                fs::rename(barrier.join("result.tmp"), barrier.join("result")).unwrap();
+                crate::test_support::publish_marker(&barrier.join("result"), b"acquired");
                 let end = Instant::now() + Duration::from_secs(5);
                 while !barrier.join("release").exists() {
                     assert!(Instant::now() < end, "child release timed out");
@@ -675,8 +674,7 @@ mod tests {
                 }
             }
             Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
-                fs::write(barrier.join("result.tmp"), b"busy").unwrap();
-                fs::rename(barrier.join("result.tmp"), barrier.join("result")).unwrap();
+                crate::test_support::publish_marker(&barrier.join("result"), b"busy");
             }
             Err(e) => panic!("unexpected child guard error: {e}"),
         }
@@ -708,12 +706,11 @@ mod tests {
             command.spawn_owned().unwrap()
         };
         let wait_result = || {
-            let end = Instant::now() + Duration::from_secs(5);
-            while !barrier.join("result").exists() {
-                assert!(Instant::now() < end, "child result timed out");
-                std::thread::sleep(Duration::from_millis(2));
-            }
-            fs::read(barrier.join("result")).unwrap()
+            crate::test_support::wait_marker(
+                &barrier.join("result"),
+                Duration::from_secs(5),
+                "child result",
+            )
         };
         let mut blocked = child();
         assert_eq!(wait_result(), b"busy");

@@ -1798,11 +1798,10 @@ fn subprocess_reparent_fixture() {
     let reaped = proc_table("")
         .iter()
         .all(|(_, ppid, _)| *ppid != std::process::id());
-    std::fs::write(
-        root.join("reported"),
+    crate::test_support::publish_marker(
+        &root.join("reported"),
         format!("{} {} {reaped}", daemon.pid, std::process::id()),
-    )
-    .unwrap();
+    );
     let deadline = std::time::Instant::now() + LIVENESS;
     while !root.join("release").exists() {
         assert!(std::time::Instant::now() < deadline, "never released");
@@ -1833,15 +1832,12 @@ fn daemon_ppid_outside_hc_scope_parent_descendants() {
         .spawn_owned()
         .unwrap();
     let reported = root.join("reported");
-    let deadline = std::time::Instant::now() + LIVENESS;
-    while !reported.exists() {
-        assert!(
-            std::time::Instant::now() < deadline,
-            "fixture never reported"
-        );
-        std::thread::sleep(Duration::from_millis(10));
-    }
-    let text = std::fs::read_to_string(&reported).unwrap();
+    let text = String::from_utf8(crate::test_support::wait_marker(
+        &reported,
+        LIVENESS,
+        "fixture report",
+    ))
+    .unwrap();
     let mut fields = text.split(' ');
     let daemon: u32 = fields.next().unwrap().parse().unwrap();
     let launcher_pid: u32 = fields.next().unwrap().parse().unwrap();

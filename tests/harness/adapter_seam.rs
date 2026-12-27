@@ -504,6 +504,8 @@ fn adapter_seam_test_adapter_reaches_markers_and_help_without_core_edits() {
             AdapterText {
                 setup_scope: "  second  $SECOND_HOME/hooks",
                 setup_foreground: "Second: nothing to do.",
+                launch_notes: "Second launches report `second`.",
+                config_root_hint: "SECOND_HOME",
                 ..AdapterText::NONE
             },
             None,
@@ -562,14 +564,21 @@ fn adapter_seam_test_adapter_reaches_markers_and_help_without_core_edits() {
     assert!(at("Probe notes: confirm trust.") > at("Second: nothing to do."));
     assert!(at("Probe notes: confirm trust.") < at("Herdr instance:"));
     let launch = help::launch_help_in(&registry);
+    let launch_at = |needle: &str| {
+        launch
+            .find(needle)
+            .unwrap_or_else(|| panic!("{needle} missing from launch help:\n{launch}"))
+    };
+    assert!(launch.contains("PROBE_HOME / SECOND_HOME"), "{launch}");
     assert!(
-        launch.contains("settings or hook file of the PROBE_HOME the agent"),
+        !launch.contains("@HINTS@") && !launch.contains("@OPTS@") && !launch.contains("CODEX_HOME"),
         "{launch}"
     );
     assert!(
-        launch.contains("non-exhaustive.\n\nProbe launches report `probe`.\n\nExit status:"),
-        "{launch}"
+        launch_at("\n\nProbe launches report `probe`.")
+            < launch_at("\n\nSecond launches report `second`.")
     );
+    assert!(launch_at("\n\nSecond launches report `second`.") < launch_at("\n\nExit status:"));
     let models = help::models_help_in(&registry);
     assert!(
         models.contains("  probe: reads $PROBE_HOME/models.json."),

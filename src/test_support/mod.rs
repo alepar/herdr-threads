@@ -1013,3 +1013,104 @@ pub fn assert_no_local_delivery_for_remote(conn: &Connection) {
         assert!(rows.is_empty(), "{table} names remote seats: {rows:?}");
     }
 }
+
+/// Freshness policy for [`seed_codex_catalog`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CodexCatalogFreshness {
+    /// Writes `auth.json` first and derives `fetched_at` from `now_ms.max(auth_mtime_ms) + 1_000`
+    /// so whole-second RFC 3339 flooring (`format_rfc3339_utc`) plus multi-fixture setup latency
+    /// cannot drop `fetched_at` behind `auth.json` mtime.
+    Fresh,
+    /// Relative offset from current UTC time in milliseconds (e.g. `-48 * 3600 * 1000` for stale).
+    OffsetFromNowMs(i64),
+}
+
+/// Seeds an isolated Codex profile directory (`auth.json`, optional `config.toml`, and
+/// `models_cache.json`) with deterministic freshness semantics shared across CLI, handoff, and
+/// multinode tests.
+pub fn seed_codex_catalog(
+    dir: &std::path::Path,
+    freshness: CodexCatalogFreshness,
+    chatgpt_oauth: bool,
+    config_toml: Option<&str>,
+    models: serde_json::Value,
+) {
+    std::fs::create_dir_all(dir).unwrap();
+    let auth_path = dir.join("auth.json");
+    if chatgpt_oauth {
+        std::fs::write(
+            &auth_path,
+            serde_json::to_vec(&serde_json::json!({
+                "auth_mode": "chatgpt",
+                "tokens": {
+                    "account_id": "acct-isolated-test",
+                    "access_token": "tok-isolated-test"
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+    }
+    let now_ms = i64::try_from(
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis(),
+    )
+    .unwrap();
+    let fetched_at_ms = match freshness {
+        CodexCatalogFreshness::Fresh => {
+            let auth_mtime_ms = std::fs::metadata(&auth_path)
+                .ok()
+                .and_then(|m| m.modified().ok())
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                .and_then(|d| i64::try_from(d.as_millis()).ok())
+                .unwrap_or(0);
+            now_ms.max(auth_mtime_ms).saturating_add(1_000)
+        }
+        CodexCatalogFreshness::OffsetFromNowMs(offset_ms) => now_ms.saturating_add(offset_ms),
+    };
+    match config_toml {
+        Some(cfg) => std::fs::write(dir.join("config.toml"), cfg).unwrap(),
+        None => {
+            let _ = std::fs::remove_file(dir.join("config.toml"));
+        }
+    }
+    std::fs::write(
+        dir.join("models_cache.json"),
+        serde_json::to_vec(&serde_json::json!({
+            "fetched_at": crate::harness::manifest::format_rfc3339_utc(fetched_at_ms),
+            "client_version": "0.163.0",
+            "models": models,
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+}
+
+/// Atomically publish a cross-process test fixture marker at `path` by writing
+/// a unique sibling temp file and renaming it into place, so a polling reader
+/// never observes an existing empty or partially written file (ht-52ki).
+pub fn publish_marker(path: &std::path::Path, contents: impl AsRef<[u8]>) {
+    let name = path.file_name().expect("marker path must have a file name");
+    let mut tmp = name.to_os_string();
+    tmp.push(format!(".{}.tmp", uuid::Uuid::new_v4()));
+    let tmp_path = path.with_file_name(tmp);
+    std::fs::write(&tmp_path, contents.as_ref()).expect("write marker staging file");
+    std::fs::rename(&tmp_path, path).expect("publish marker atomically");
+}
+
+/// Wait up to `timeout` for an atomically published marker at `path` and return
+/// its bytes.
+pub fn wait_marker(path: &std::path::Path, timeout: std::time::Duration, label: &str) -> Vec<u8> {
+    let deadline = std::time::Instant::now() + timeout;
+    while !path.exists() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "timed out waiting for marker `{label}` at {}",
+            path.display()
+        );
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    std::fs::read(path).expect("read published marker")
+}

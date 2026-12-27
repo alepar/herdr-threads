@@ -406,6 +406,24 @@ pub(crate) fn initialize_with(
     now: impl FnOnce() -> UtcMillis,
     node: Option<&NodeSeed>,
 ) -> Result<(), ApiError> {
+    #[cfg(any(test, feature = "test-support"))]
+    {
+        let mut now = Some(now);
+        if super::connection::test_fast_paths()
+            && let Some(seed) = node
+            && test_artifacts::try_seed_in_memory(conn, seed, &mut now)?
+        {
+            return Ok(());
+        }
+        initialize_with_deltas(
+            conn,
+            || now.take().expect("now unused on fallback")(),
+            node,
+            NODE_DELTAS,
+            true,
+        )
+    }
+    #[cfg(not(any(test, feature = "test-support")))]
     initialize_with_deltas(conn, now, node, NODE_DELTAS, true)
 }
 
@@ -656,6 +674,15 @@ fn schema_objects(conn: &Connection) -> rusqlite::Result<Vec<SchemaObject>> {
         .collect()
 }
 
+fn is_production_prefix(deltas: &[NodeDelta]) -> bool {
+    deltas.len() <= NODE_DELTAS.len()
+        && deltas.iter().zip(NODE_DELTAS.iter()).all(|(a, b)| {
+            a.version == b.version
+                && a.sql == b.sql
+                && a.rebuild.map(|r| r.sql_after) == b.rebuild.map(|r| r.sql_after)
+        })
+}
+
 /// The objects `NODE_BASELINE` plus `deltas[..version - 1]` create, read from an
 /// in-memory database. During an upgrade, one replay fills the production cache
 /// for every version the store will step through. An audit of a current store
@@ -666,15 +693,30 @@ fn expected_objects(
     cache: bool,
 ) -> Result<Arc<Vec<SchemaObject>>, ApiError> {
     static CACHE: Mutex<BTreeMap<i64, Arc<Vec<SchemaObject>>>> = Mutex::new(BTreeMap::new());
-    if cache && let Some(hit) = CACHE.lock().expect("expected-object cache").get(&version) {
+    let use_cache = cache || is_production_prefix(deltas);
+    if use_cache && let Some(hit) = CACHE.lock().expect("expected-object cache").get(&version) {
         return Ok(hit.clone());
+    }
+    #[cfg(any(test, feature = "test-support"))]
+    if use_cache
+        && super::connection::test_fast_paths()
+        && let Some(mut loaded) = test_artifacts::load_expected_objects()
+    {
+        let hit = loaded.get(&version).cloned();
+        CACHE
+            .lock()
+            .expect("expected-object cache")
+            .append(&mut loaded);
+        if let Some(hit) = hit {
+            return Ok(hit);
+        }
     }
     let memory = Connection::open_in_memory().map_err(store_error)?;
     memory
         .execute_batch(NODE_BASELINE)
         .expect("NODE_BASELINE applies to an empty database");
     // Upgrades need each intermediate shape; current-store audits need only one.
-    let collect_all = cache && version < latest_version(deltas);
+    let collect_all = use_cache && version < latest_version(deltas);
     let last = if collect_all {
         latest_version(deltas)
     } else {
@@ -715,13 +757,248 @@ fn expected_objects(
             format!("unsupported schema version {version}"),
         )
     })?;
-    if cache {
+    if use_cache {
         CACHE
             .lock()
             .expect("expected-object cache")
             .append(&mut built);
     }
     Ok(wanted)
+}
+
+/// Binary-keyed schema artifacts shared across test processes (`cargo-nextest`
+/// runs one process per test). Built once per compiled binary by the production
+/// baseline + delta path, producing:
+/// 1. A seed-free latest-schema database (`*.empty.db`) with no `local_node` or
+///    `node_directory` rows, hydrated on demand for any `NodeSeed` and `now()`
+///    (both on-disk `StoreContext` stores and `:memory:` `schema::initialize`).
+/// 2. The normalized `expected_objects` map (`*.objects.json`) for every
+///    production version `1..=NODE_LATEST_SCHEMA_VERSION`, so cold test
+///    processes audit existing/upgraded stores without replaying every
+///    migration in memory.
+///
+/// Active only in test builds with [`super::connection::test_fast_paths`];
+/// ordinary production builds never compile this module and always execute the
+/// full SQL replay and integrity audit.
+#[cfg(any(test, feature = "test-support"))]
+pub(crate) mod test_artifacts {
+    use super::*;
+    use std::path::{Path, PathBuf};
+    use std::sync::OnceLock;
+
+    fn artifact_paths() -> Option<(PathBuf, PathBuf)> {
+        let exe = std::env::current_exe().ok()?;
+        let meta = std::fs::metadata(&exe).ok()?;
+        let built = meta
+            .modified()
+            .ok()?
+            .duration_since(std::time::UNIX_EPOCH)
+            .ok()?;
+        let prefix = format!(
+            "{}.schema-v{}-{}-{}",
+            exe.file_name()?.to_str()?,
+            NODE_LATEST_SCHEMA_VERSION,
+            meta.len(),
+            built.as_nanos()
+        );
+        Some((
+            exe.with_file_name(format!("{prefix}.empty.db")),
+            exe.with_file_name(format!("{prefix}.objects.json")),
+        ))
+    }
+
+    fn ensure_artifacts() -> Option<(PathBuf, PathBuf)> {
+        let (db_path, objects_path) = artifact_paths()?;
+        if db_path.is_file() && objects_path.is_file() {
+            return Some((db_path, objects_path));
+        }
+        let suffix = uuid::Uuid::new_v4();
+        let db_staging = db_path.with_extension(format!("{suffix}.tmp"));
+        let objects_staging = objects_path.with_extension(format!("{suffix}.tmp"));
+        let built = (|| -> Option<()> {
+            let conn = Connection::open(&db_staging).ok()?;
+            conn.pragma_update(None, "synchronous", "OFF").ok()?;
+            conn.pragma_update(None, "foreign_keys", "ON").ok()?;
+            conn.execute_batch("BEGIN IMMEDIATE").ok()?;
+            let created = conn
+                .execute_batch(NODE_BASELINE)
+                .and_then(|()| conn.pragma_update(None, "application_id", NODE_APPLICATION_ID))
+                .and_then(|()| conn.pragma_update(None, "user_version", NODE_SCHEMA_VERSION));
+            if created.is_err() {
+                let _ = conn.execute_batch("ROLLBACK");
+                return None;
+            }
+            conn.execute_batch("COMMIT").ok()?;
+            let mut objects: BTreeMap<i64, Vec<SchemaObject>> = BTreeMap::new();
+            objects.insert(NODE_SCHEMA_VERSION, schema_objects(&conn).ok()?);
+            for delta in NODE_DELTAS {
+                apply_delta(&conn, delta).ok()?;
+                objects.insert(delta.version, schema_objects(&conn).ok()?);
+            }
+            verify_identity_marker(&conn).ok()?;
+            if schema_version(&conn).ok()? != NODE_LATEST_SCHEMA_VERSION {
+                return None;
+            }
+            drop(conn);
+            let encoded = serde_json::to_vec(&objects).ok()?;
+            std::fs::write(&objects_staging, encoded).ok()?;
+            std::fs::rename(&objects_staging, &objects_path).ok()?;
+            std::fs::rename(&db_staging, &db_path).ok()?;
+            Some(())
+        })();
+        let _ = std::fs::remove_file(&db_staging);
+        let _ = std::fs::remove_file(&objects_staging);
+        if built.is_some() || (db_path.is_file() && objects_path.is_file()) {
+            Some((db_path, objects_path))
+        } else {
+            None
+        }
+    }
+
+    pub(super) fn load_expected_objects() -> Option<BTreeMap<i64, Arc<Vec<SchemaObject>>>> {
+        let (_, objects_path) = ensure_artifacts()?;
+        let bytes = std::fs::read(&objects_path).ok()?;
+        let raw: BTreeMap<i64, Vec<SchemaObject>> = serde_json::from_slice(&bytes).ok()?;
+        Some(raw.into_iter().map(|(v, o)| (v, Arc::new(o))).collect())
+    }
+
+    fn template_bytes() -> Option<&'static [u8]> {
+        static BYTES: OnceLock<Option<Vec<u8>>> = OnceLock::new();
+        BYTES
+            .get_or_init(|| {
+                let (db_path, _) = ensure_artifacts()?;
+                std::fs::read(&db_path).ok()
+            })
+            .as_deref()
+    }
+
+    /// Atomically materialize a new on-disk store at `path` from the seed-free
+    /// template with `node` and `now()` already committed, so no concurrent
+    /// opener can ever observe an unseeded database. Returns `true` only when
+    /// this call created `path`; existing files and `:memory:` paths return
+    /// `false` without calling `now`.
+    pub(crate) fn seed_file_with_node(
+        path: &Path,
+        node: &NodeSeed,
+        now: impl FnOnce() -> UtcMillis,
+    ) -> bool {
+        if path.as_os_str().is_empty()
+            || path == Path::new(":memory:")
+            || std::fs::symlink_metadata(path).is_ok()
+        {
+            return false;
+        }
+        let (Some((db_path, _)), Some(name)) = (ensure_artifacts(), path.file_name()) else {
+            return false;
+        };
+        let mut staging = name.to_os_string();
+        staging.push(format!(".{}.seed", uuid::Uuid::new_v4()));
+        let staging = path.with_file_name(staging);
+        let linked = (|| -> Option<()> {
+            std::fs::copy(&db_path, &staging).ok()?;
+            let conn = Connection::open(&staging).ok()?;
+            conn.pragma_update(None, "synchronous", "OFF").ok()?;
+            conn.pragma_update(None, "foreign_keys", "ON").ok()?;
+            let created_at = now().0;
+            conn.execute_batch("BEGIN IMMEDIATE").ok()?;
+            if insert_node_rows(&conn, node, created_at).is_err() {
+                let _ = conn.execute_batch("ROLLBACK");
+                return None;
+            }
+            conn.execute_batch("COMMIT").ok()?;
+            drop(conn);
+            // Atomic no-clobber: never replaces a store another opener created meanwhile.
+            std::fs::hard_link(&staging, path).ok()?;
+            Some(())
+        })()
+        .is_some();
+        let _ = std::fs::remove_file(&staging);
+        linked
+    }
+
+    fn is_in_memory_main(conn: &Connection) -> rusqlite::Result<bool> {
+        let mut stmt = conn.prepare("PRAGMA database_list")?;
+        let mut rows = stmt.query([])?;
+        while let Some(row) = rows.next()? {
+            let name: String = row.get(1)?;
+            if name == "main" {
+                let file: String = row.get(2)?;
+                return Ok(file.is_empty());
+            }
+        }
+        Ok(false)
+    }
+
+    pub(super) fn try_seed_in_memory<F: FnOnce() -> UtcMillis>(
+        conn: &Connection,
+        node: &NodeSeed,
+        now: &mut Option<F>,
+    ) -> Result<bool, ApiError> {
+        if !conn.is_autocommit() || !is_in_memory_main(conn).map_err(store_error)? {
+            return Ok(false);
+        }
+        let application_id: i64 = conn
+            .pragma_query_value(None, "application_id", |r| r.get(0))
+            .map_err(store_error)?;
+        let version = schema_version(conn)?;
+        if application_id != 0 || version != 0 {
+            return Ok(false);
+        }
+        let objects: i64 = conn
+            .query_row(
+                "SELECT count(*) FROM sqlite_master WHERE name NOT LIKE 'sqlite_%'",
+                [],
+                |r| r.get(0),
+            )
+            .map_err(store_error)?;
+        if objects != 0 {
+            return Ok(false);
+        }
+        let Some(bytes) = template_bytes() else {
+            return Ok(false);
+        };
+        let prior_fk: bool = conn
+            .pragma_query_value(None, "foreign_keys", |r| r.get(0))
+            .map_err(store_error)?;
+        // SAFETY: `conn` is an open in-memory connection owned by the caller; SQLite takes
+        // ownership of the `sqlite3_malloc64` copy (`FREEONCLOSE`) and may grow it (`RESIZEABLE`).
+        let deserialized = unsafe {
+            let buffer = rusqlite::ffi::sqlite3_malloc64(bytes.len() as u64).cast::<u8>();
+            if buffer.is_null() {
+                false
+            } else {
+                std::ptr::copy_nonoverlapping(bytes.as_ptr(), buffer, bytes.len());
+                let size = bytes.len() as rusqlite::ffi::sqlite3_int64;
+                let rc = rusqlite::ffi::sqlite3_deserialize(
+                    conn.handle(),
+                    c"main".as_ptr(),
+                    buffer,
+                    size,
+                    size,
+                    (rusqlite::ffi::SQLITE_DESERIALIZE_FREEONCLOSE
+                        | rusqlite::ffi::SQLITE_DESERIALIZE_RESIZEABLE) as _,
+                );
+                rc == rusqlite::ffi::SQLITE_OK
+            }
+        };
+        if !deserialized {
+            return Ok(false);
+        }
+        conn.pragma_update(None, "foreign_keys", prior_fk)
+            .map_err(store_error)?;
+        let created_at = now.take().expect("now unused before hydration")().0;
+        conn.execute_batch("BEGIN IMMEDIATE").map_err(store_error)?;
+        match insert_node_rows(conn, node, created_at) {
+            Ok(()) => {
+                conn.execute_batch("COMMIT").map_err(store_error)?;
+                Ok(true)
+            }
+            Err(error) => {
+                let _ = conn.execute_batch("ROLLBACK");
+                Err(store_error(error))
+            }
+        }
+    }
 }
 
 /// The one schema check. `NODE_BASELINE` (plus `NODE_DELTAS`) is the reviewed

@@ -407,9 +407,10 @@ fn child_binds_for_crash_case() {
     if mode == "published" {
         owner.publish_endpoint(&bound, "0.1.0", 1).unwrap();
     }
-    let temporary = std::path::Path::new(&root).join("socket-path.tmp");
-    fs::write(&temporary, bound.path().to_string_lossy().as_bytes()).unwrap();
-    fs::rename(&temporary, std::path::Path::new(&root).join("socket-path")).unwrap();
+    crate::test_support::publish_marker(
+        &std::path::Path::new(&root).join("socket-path"),
+        bound.path().to_string_lossy().as_bytes(),
+    );
     std::thread::sleep(Duration::from_secs(30));
 }
 
@@ -458,11 +459,8 @@ fn crashed_owner_recovers(mode: &str) {
         .spawn_owned()
         .unwrap();
     let marker = root.join("socket-path");
-    let deadline = Instant::now() + Duration::from_secs(3);
-    while !marker.exists() && Instant::now() < deadline {
-        std::thread::sleep(Duration::from_millis(10));
-    }
-    let marker_bytes = fs::read(&marker).unwrap_or_default();
+    let marker_bytes =
+        crate::test_support::wait_marker(&marker, Duration::from_secs(3), "child socket marker");
     let old_path = String::from_utf8(marker_bytes).ok().map(PathBuf::from);
     let bound_before_crash = old_path.as_ref().is_some_and(|path| path.exists());
     child.kill().unwrap();

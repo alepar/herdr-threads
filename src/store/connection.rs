@@ -921,9 +921,15 @@ impl StoreContext {
     /// start of the writer open and the host attach.
     fn open_initialized(&self) -> Result<Connection, ApiError> {
         #[cfg(any(test, feature = "test-support"))]
-        if test_fast_paths() && self.node_seed == Some(crate::test_support::test_node_seed()) {
-            fresh_schema_template::seed(&self.path);
-        }
+        let seeded = if test_fast_paths() {
+            self.node_seed.as_ref().is_some_and(|seed| {
+                schema::test_artifacts::seed_file_with_node(&self.path, seed, || {
+                    self.clock.utc_now()
+                })
+            })
+        } else {
+            false
+        };
         let conn = Connection::open(&self.path).map_err(store_error)?;
         #[cfg(any(test, feature = "test-support"))]
         if self.memory_temp_store.load(Ordering::SeqCst) {
@@ -934,7 +940,13 @@ impl StoreContext {
             .map_err(store_error)?;
         conn.pragma_update(None, "foreign_keys", "ON")
             .map_err(store_error)?;
-        schema::initialize_with(&conn, || self.clock.utc_now(), self.node_seed.as_ref())?;
+        #[cfg(any(test, feature = "test-support"))]
+        let needs_init = !seeded;
+        #[cfg(not(any(test, feature = "test-support")))]
+        let needs_init = true;
+        if needs_init {
+            schema::initialize_with(&conn, || self.clock.utc_now(), self.node_seed.as_ref())?;
+        }
         #[cfg(any(test, feature = "test-support"))]
         if self.test_host {
             crate::test_support::attach_test_host(self, &conn);
@@ -1503,80 +1515,6 @@ fn unclassified(error: &rusqlite::Error) -> ApiError {
 #[cfg(test)]
 #[path = "../../tests/store/schema.rs"]
 pub(crate) mod tests;
-
-/// Tests run one process per test and open hundreds of fresh stores;
-/// replaying every migration costs each ~60 ms of CPU (schema 27's table
-/// rebuilds alone ~17 ms). In a test process ([`test_fast_paths`]: test
-/// binaries and the tagged `herdr-threads` children they spawn), a writer
-/// whose store file does not exist yet is seeded with this executable's
-/// fresh-schema template, built once by the production fresh-creation path;
-/// `schema::initialize` then verifies it as it verifies any existing store.
-/// Existing files, in-memory databases and direct `schema::initialize` calls
-/// are untouched, and any seeding failure falls back to ordinary creation.
-/// The shipped binary (and a test-support build of it without the test
-/// environment) always creates stores by replaying the migrations.
-#[cfg(any(test, feature = "test-support"))]
-mod fresh_schema_template {
-    use super::schema;
-    use crate::protocol::time::UtcMillis;
-    use rusqlite::Connection;
-    use std::path::{Path, PathBuf};
-
-    pub(super) fn seed(path: &Path) {
-        if std::fs::symlink_metadata(path).is_ok() {
-            return;
-        }
-        let (Some(template), Some(name)) = (template(), path.file_name()) else {
-            return;
-        };
-        let mut staging = name.to_os_string();
-        staging.push(format!(".{}.seed", uuid::Uuid::new_v4()));
-        let staging = path.with_file_name(staging);
-        if std::fs::copy(&template, &staging).is_ok() {
-            // Never replaces a store another opener created meanwhile.
-            let _ = std::fs::hard_link(&staging, path);
-        }
-        let _ = std::fs::remove_file(&staging);
-    }
-
-    /// Keyed by this executable's identity (name, size, modification time)
-    /// and the schema version, so a rebuild never reuses a template produced
-    /// by different schema code.
-    fn template() -> Option<PathBuf> {
-        let exe = std::env::current_exe().ok()?;
-        let meta = std::fs::metadata(&exe).ok()?;
-        let built = meta
-            .modified()
-            .ok()?
-            .duration_since(std::time::UNIX_EPOCH)
-            .ok()?;
-        let path = exe.with_file_name(format!(
-            "{}.schema-v{}-{}-{}.db",
-            exe.file_name()?.to_str()?,
-            schema::NODE_SCHEMA_VERSION,
-            meta.len(),
-            built.as_nanos()
-        ));
-        if path.is_file() {
-            return Some(path);
-        }
-        let staging = path.with_extension(format!("{}.tmp", uuid::Uuid::new_v4()));
-        // The template holds the fixed test node and `created_at = 0`; a
-        // store created through it differs from ordinary creation only in the
-        // node row's creation time, which nothing reads.
-        let built = Connection::open(&staging).ok().and_then(|conn| {
-            schema::initialize(
-                &conn,
-                || UtcMillis(0),
-                &crate::test_support::test_node_seed(),
-            )
-            .ok()
-        });
-        let renamed = built.is_some() && std::fs::rename(&staging, &path).is_ok();
-        let _ = std::fs::remove_file(&staging);
-        renamed.then_some(path)
-    }
-}
 
 /// Per-connection commit-change state for the domain writer (spec D1). The
 /// update hook ORs the changed table's lane set into `pending`, the commit

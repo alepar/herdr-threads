@@ -675,49 +675,26 @@ fn remote_handoff_validates_destination_catalog_for_agy_full_id_and_codex_profil
     std::fs::set_permissions(&target_codex, std::fs::Permissions::from_mode(0o700)).unwrap();
 
     let dest_codex_prof = fx.root.join("dest-codex-profile");
-    std::fs::create_dir_all(&dest_codex_prof).unwrap();
-    let now_ms = i64::try_from(
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_millis(),
-    )
-    .unwrap();
-    std::fs::write(
-        dest_codex_prof.join("auth.json"),
-        serde_json::to_vec(&serde_json::json!({
-            "auth_mode": "chatgpt",
-            "tokens": {
-                "account_id": "acct-remote-dest",
-                "access_token": "tok-remote-dest"
+    herdr_threads::test_support::seed_codex_catalog(
+        &dest_codex_prof,
+        herdr_threads::test_support::CodexCatalogFreshness::Fresh,
+        true,
+        None,
+        serde_json::json!([
+            {
+                "slug": "gpt-6.3-astra",
+                "display_name": "GPT 6.3 Astra",
+                "default_reasoning_level": "xhigh",
+                "supported_reasoning_levels": [
+                    {"effort": "low"},
+                    {"effort": "medium"},
+                    {"effort": "high"},
+                    {"effort": "xhigh"}
+                ],
+                "visibility": "list"
             }
-        }))
-        .unwrap(),
-    )
-    .unwrap();
-    std::fs::write(
-        dest_codex_prof.join("models_cache.json"),
-        serde_json::to_vec(&serde_json::json!({
-            "fetched_at": herdr_threads::harness::manifest::format_rfc3339_utc(now_ms),
-            "client_version": "0.163.0",
-            "models": [
-                {
-                    "slug": "gpt-6.3-astra",
-                    "display_name": "GPT 6.3 Astra",
-                    "default_reasoning_level": "xhigh",
-                    "supported_reasoning_levels": [
-                        {"effort": "low"},
-                        {"effort": "medium"},
-                        {"effort": "high"},
-                        {"effort": "xhigh"}
-                    ],
-                    "visibility": "list"
-                }
-            ]
-        }))
-        .unwrap(),
-    )
-    .unwrap();
+        ]),
+    );
 
     let before = (fx.cluster.kinds(0), fx.cluster.kinds(1));
     let space = format!("w1@{}", fx.tag);

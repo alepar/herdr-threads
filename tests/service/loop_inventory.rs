@@ -457,6 +457,11 @@ const ALLOWLIST: &[(&str, &str, &str)] = &[
         "test-support only: PrivateTmux::wait_gone's bounded wait (its `within` argument) for a private test tmux server to exit; never in a release daemon",
     ),
     (
+        "src/test_support/mod.rs",
+        "std::thread::sleep(std::time::Duration::from_millis(5))",
+        "test-support only: wait_marker's bounded poll (its `timeout` argument) for an atomically published cross-process test fixture marker; never in a release daemon",
+    ),
+    (
         "src/harness/models.rs",
         "line_rx.recv_timeout(remaining)",
         "bounded per-line stdout wait in bounded_probe_output's stop_on_line branch (ends on matching line, EOF, Cancellation::on_cancel wakeup, or PROBE_TIMEOUT <= 8 s); one-shot probe, not a periodic daemon loop. Caller check: reached from CLI `models` / local `launch` and `handoff` preflight (CLI process, never daemon) and from inbound remote launch/handoff preflight in PeerLaunchService::decide (src/service/peer_launcher.rs), which runs once per request on remote_launch's tokio spawn_blocking worker (capped at MAX_INBOUND_IN_FLIGHT = 8 per link) before any slot claim, store transaction, or FairWriter turn",

@@ -3,9 +3,8 @@
 //! isolation, `--harness-binary`, `--include-hidden`, `--json`, and zero writes to user config
 //! directories.
 
-use herdr_threads::{
-    harness::manifest::format_rfc3339_utc,
-    test_support::{scratch::temp_path, spawn},
+use herdr_threads::test_support::{
+    CodexCatalogFreshness, scratch::temp_path, seed_codex_catalog, spawn,
 };
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -101,43 +100,6 @@ fn snapshot_tree(dir: &Path) -> BTreeMap<PathBuf, (u64, i64, Vec<u8>)> {
     map
 }
 
-pub(crate) fn write_codex_profile(
-    dir: &Path,
-    fetched_at_ms: i64,
-    chatgpt_oauth: bool,
-    config_toml: Option<&str>,
-    models: Value,
-) {
-    fs::create_dir_all(dir).unwrap();
-    if chatgpt_oauth {
-        fs::write(
-            dir.join("auth.json"),
-            serde_json::to_vec(&json!({
-                "auth_mode": "chatgpt",
-                "tokens": {
-                    "account_id": "acct-isolated-test",
-                    "access_token": "tok-isolated-test"
-                }
-            }))
-            .unwrap(),
-        )
-        .unwrap();
-    }
-    if let Some(cfg) = config_toml {
-        fs::write(dir.join("config.toml"), cfg).unwrap();
-    }
-    fs::write(
-        dir.join("models_cache.json"),
-        serde_json::to_vec(&json!({
-            "fetched_at": format_rfc3339_utc(fetched_at_ms),
-            "client_version": "0.163.0",
-            "models": models,
-        }))
-        .unwrap(),
-    )
-    .unwrap();
-}
-
 #[test]
 fn codex_models_authoritative_profile_isolation_hidden_filtering_and_zero_writes() {
     let env = IsolatedModelsEnv::new("codex");
@@ -145,11 +107,10 @@ fn codex_models_authoritative_profile_isolation_hidden_filtering_and_zero_writes
 
     let prof_a = env.root.join("codex-prof-a");
     let prof_b = env.root.join("codex-prof-b");
-    let fresh_ms = now_utc_ms();
 
-    write_codex_profile(
+    seed_codex_catalog(
         &prof_a,
-        fresh_ms,
+        CodexCatalogFreshness::Fresh,
         true,
         None,
         json!([
@@ -191,9 +152,9 @@ fn codex_models_authoritative_profile_isolation_hidden_filtering_and_zero_writes
         ]),
     );
 
-    write_codex_profile(
+    seed_codex_catalog(
         &prof_b,
-        fresh_ms,
+        CodexCatalogFreshness::Fresh,
         true,
         None,
         json!([
@@ -293,9 +254,9 @@ fn codex_models_authoritative_profile_isolation_hidden_filtering_and_zero_writes
 
     // 5. Stale (>24h old) and custom model_provider degrade authority honestly.
     let stale_prof = env.root.join("codex-stale");
-    write_codex_profile(
+    seed_codex_catalog(
         &stale_prof,
-        fresh_ms - 48 * 3600 * 1000,
+        CodexCatalogFreshness::OffsetFromNowMs(-48 * 3600 * 1000),
         true,
         None,
         json!([{"slug": "gpt-5.4", "visibility": "list"}]),
@@ -315,9 +276,9 @@ fn codex_models_authoritative_profile_isolation_hidden_filtering_and_zero_writes
     assert_eq!(stale_doc["status"], "stale");
 
     let custom_prof = env.root.join("codex-custom");
-    write_codex_profile(
+    seed_codex_catalog(
         &custom_prof,
-        fresh_ms,
+        CodexCatalogFreshness::Fresh,
         true,
         Some("model_provider = \"ollama\"\n"),
         json!([{"slug": "gpt-5.4", "visibility": "list"}]),

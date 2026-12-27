@@ -100,8 +100,8 @@ impl TestIsolation {
     }
 
     /// `program` with every inherited `SCRUBBED_PREFIXES` variable removed and
-    /// HOME / XDG_CONFIG_HOME / XDG_STATE_HOME / XDG_RUNTIME_DIR pointing under
-    /// the root.
+    /// HOME / XDG_CONFIG_HOME / XDG_DATA_HOME / XDG_CACHE_HOME /
+    /// XDG_STATE_HOME / XDG_RUNTIME_DIR pointing under the root.
     pub fn command(&self, program: impl AsRef<OsStr>) -> Command {
         let mut command = Command::new(program);
         scrub_env(&mut command);
@@ -114,6 +114,8 @@ impl TestIsolation {
         command
             .env("HOME", &home)
             .env("XDG_CONFIG_HOME", xdg("config"))
+            .env("XDG_DATA_HOME", xdg("data"))
+            .env("XDG_CACHE_HOME", xdg("cache"))
             .env("XDG_STATE_HOME", xdg("state"))
             .env("XDG_RUNTIME_DIR", xdg("runtime"));
         command
@@ -210,9 +212,10 @@ fn stand_in_process(harness: &str, session: &str) -> u32 {
 }
 
 /// The ambient agent-harness environment a test child must not inherit (ht-54r.95), derived
-/// from the registry: the exact names (every adapter's `agent_env_markers`, plus each caller
-/// shape's `session_var` and `pid_var`) and the prefixes (each `session_var` up to and including
-/// its first `_`), which cover role-witness inputs no declaration lists.
+/// from the registry: the exact names (every adapter's `agent_env_markers`, each caller shape's
+/// `session_var` and `pid_var`, and every non-config-dir `ModelCatalogPolicy::environment_inputs`
+/// variable such as provider API keys/base URLs) and the prefixes (each `session_var` up to and
+/// including its first `_`), which cover role-witness inputs no declaration lists.
 pub fn ambient_harness_vars() -> (Vec<&'static str>, Vec<String>) {
     let registry = crate::harness::registry::builtins();
     let mut names: Vec<&'static str> = registry.env_markers().map(|marker| marker.name).collect();
@@ -222,6 +225,15 @@ pub fn ambient_harness_vars() -> (Vec<&'static str>, Vec<String>) {
         names.extend(shape.pid_var);
         if let Some(end) = shape.session_var.find('_') {
             prefixes.push(shape.session_var[..=end].to_owned());
+        }
+    }
+    for registration in registry.registrations() {
+        if let Some(policy) = registration.model_catalog() {
+            for &var in policy.environment_inputs() {
+                if !is_config_dir_var(var) {
+                    names.push(var);
+                }
+            }
         }
     }
     names.sort_unstable();
@@ -526,6 +538,23 @@ mod tests {
             assert!(prefixes.iter().any(|p| p == first), "{id} prefix {first}");
         }
         assert!(shapes >= 3);
+        let mut catalog_inputs = 0;
+        for registration in registry.registrations() {
+            if let Some(policy) = registration.model_catalog() {
+                for &var in policy.environment_inputs() {
+                    if is_config_dir_var(var) {
+                        assert!(
+                            !names.contains(&var),
+                            "config-dir var {var} must not be in names"
+                        );
+                    } else {
+                        catalog_inputs += 1;
+                        assert!(names.contains(&var), "model catalog input {var}");
+                    }
+                }
+            }
+        }
+        assert!(catalog_inputs >= 2);
         let mut sorted = names.clone();
         sorted.sort();
         sorted.dedup();
@@ -546,6 +575,10 @@ mod tests {
                 "HERMES_X",
                 "ANTIGRAVITY_AGENT",
                 "CLAUDECODE",
+                "OPENAI_API_KEY",
+                "OPENAI_BASE_URL",
+                "XDG_DATA_HOME",
+                "XDG_CACHE_HOME",
                 "PATH",
                 "HOME",
             ]
@@ -564,6 +597,8 @@ mod tests {
             "CODEX_SESSION_ID",
             "HERMES_SESSION_ID",
             "ANTIGRAVITY_CONVERSATION_ID",
+            "OPENAI_API_KEY",
+            "OPENAI_BASE_URL",
         ] {
             assert_eq!(envs.get(removed), Some(&None), "{removed} removed");
         }
@@ -574,7 +609,13 @@ mod tests {
         assert!(!envs.contains_key("PATH") && !envs.contains_key("HOME"));
         // Config-dir variables are isolation, not attribution: an inherited isolated config dir
         // must reach the child, never be dropped so it falls back to the real user config.
-        for kept in ["CODEX_HOME", "CLAUDE_CONFIG_DIR", "HERMES_HOME"] {
+        for kept in [
+            "CODEX_HOME",
+            "CLAUDE_CONFIG_DIR",
+            "HERMES_HOME",
+            "XDG_DATA_HOME",
+            "XDG_CACHE_HOME",
+        ] {
             assert!(!envs.contains_key(kept), "{kept} kept");
         }
     }

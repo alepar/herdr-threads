@@ -1409,6 +1409,7 @@ impl Site {
             .args(["--version", env!("CARGO_PKG_VERSION"), "--setup"])
             .current_dir(root)
             .env("HOME", root.join("home"))
+            .env("SHELL", "/bin/bash")
             .env("CODEX_HOME", root.join("codex"))
             .env("CLAUDE_CONFIG_DIR", root.join("claude"))
             .env("TMPDIR", root)
