@@ -1,8 +1,8 @@
 {
   "schema_version": 2,
-  "generated_from": "harness-canary 7f09e149d106b0e3ccfa324d5dce0c41fdc50bef",
-  "generated_at": "2026-12-26T13:09:26Z",
-  "latest_release": "4.3.2",
+  "generated_from": "harness-canary 0fb179b0ca9129fd071346c662ed7e1c9e90481b",
+  "generated_at": "2026-12-27T13:22:58Z",
+  "latest_release": "4.4.0",
   "contracts": {
     "claude": "59c0d06240ed2ce9",
     "codex": "80e2f1c9b6b255fa"
