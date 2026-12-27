@@ -567,7 +567,7 @@ fn adapter_seam_test_adapter_reaches_markers_and_help_without_core_edits() {
         "{launch}"
     );
     assert!(
-        launch.contains("efforts.\n\nProbe launches report `probe`.\n\nExit status:"),
+        launch.contains("non-exhaustive.\n\nProbe launches report `probe`.\n\nExit status:"),
         "{launch}"
     );
     let models = help::models_help_in(&registry);

@@ -626,6 +626,8 @@ impl Fixture {
             .env("HT_SMOKE_SHELL_LOG", self.iso.path("shell.log"))
             .env("HERDR_PLUGIN_STATE_DIR", self.iso.path("wrong-state"))
             .env("HERDR_SOCKET_PATH", self.iso.socket_path("wrong.sock"))
+            .env_remove("OPENAI_API_KEY")
+            .env_remove("OPENAI_BASE_URL")
             .current_dir(self.iso.path("cwd"))
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
@@ -2981,6 +2983,56 @@ fn now_ms_for_catalog() -> i64 {
     .unwrap()
 }
 
+fn seed_fresh_codex_catalog(
+    dir: &Path,
+    chatgpt_oauth: bool,
+    config_toml: Option<&str>,
+    models: Value,
+) {
+    fs::create_dir_all(dir).unwrap();
+    let auth_path = dir.join("auth.json");
+    if chatgpt_oauth {
+        fs::write(
+            &auth_path,
+            serde_json::to_vec(&json!({
+                "auth_mode": "chatgpt",
+                "tokens": {
+                    "account_id": "acct-handoff-preflight",
+                    "access_token": "tok-handoff-preflight"
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+    }
+    let auth_mtime_ms = fs::metadata(&auth_path)
+        .ok()
+        .and_then(|m| m.modified().ok())
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .and_then(|d| i64::try_from(d.as_millis()).ok())
+        .unwrap_or(0);
+    // `format_rfc3339_utc` floors to whole seconds (`div_euclid(1000)`), so add 1s after writing
+    // `auth.json` to keep `fetched_at >= auth.json` mtime regardless of sub-second rounding or
+    // elapsed suite time before this call.
+    let fetched_at_ms = now_ms_for_catalog().max(auth_mtime_ms) + 1_000;
+    match config_toml {
+        Some(cfg) => fs::write(dir.join("config.toml"), cfg).unwrap(),
+        None => {
+            let _ = fs::remove_file(dir.join("config.toml"));
+        }
+    }
+    fs::write(
+        dir.join("models_cache.json"),
+        serde_json::to_vec(&json!({
+            "fetched_at": herdr_threads::harness::manifest::format_rfc3339_utc(fetched_at_ms),
+            "client_version": "0.163.0",
+            "models": models,
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+}
+
 fn seed_codex_catalog(
     dir: &Path,
     fetched_at_ms: i64,
@@ -3052,18 +3104,16 @@ fn handoff_model_preflight_refuses_authoritative_unsupported_before_effects_and_
             "visibility": "list"
         }
     ]);
-    seed_codex_catalog(
+    seed_fresh_codex_catalog(
         &f.iso.path("codex-home"),
-        fresh_ms,
         true,
         None,
         default_models.clone(),
     );
 
     let prof_b = f.iso.path("codex-prof-b");
-    seed_codex_catalog(
+    seed_fresh_codex_catalog(
         &prof_b,
-        fresh_ms,
         true,
         None,
         json!([
@@ -3354,9 +3404,8 @@ fn handoff_model_preflight_refuses_authoritative_unsupported_before_effects_and_
     let custom_setup_cfg =
         fs::read_to_string(f_custom.iso.path("codex-home").join("config.toml")).unwrap_or_default();
     let custom_cfg = format!("model_provider = \"ollama\"\n{custom_setup_cfg}");
-    seed_codex_catalog(
+    seed_fresh_codex_catalog(
         &f_custom.iso.path("codex-home"),
-        fresh_ms,
         true,
         Some(&custom_cfg),
         default_models.clone(),
@@ -3392,9 +3441,8 @@ fn handoff_model_preflight_refuses_authoritative_unsupported_before_effects_and_
     f_retry.setup("codex");
     let retry_setup_cfg =
         fs::read_to_string(f_retry.iso.path("codex-home").join("config.toml")).unwrap_or_default();
-    seed_codex_catalog(
+    seed_fresh_codex_catalog(
         &f_retry.iso.path("codex-home"),
-        fresh_ms,
         true,
         Some(&retry_setup_cfg),
         default_models,
@@ -3759,9 +3807,8 @@ fn local_plain_launch_validates_effective_model_by_default_and_skips_absent_sele
     let fresh_ms = now_ms_for_catalog();
     let setup_cfg =
         fs::read_to_string(f.iso.path("codex-home").join("config.toml")).unwrap_or_default();
-    seed_codex_catalog(
+    seed_fresh_codex_catalog(
         &f.iso.path("codex-home"),
-        fresh_ms,
         true,
         Some(&setup_cfg),
         json!([
@@ -3899,9 +3946,8 @@ fn local_plain_launch_validates_effective_model_by_default_and_skips_absent_sele
         f_absent.setup("codex");
         let absent_home = f_absent.iso.path("codex-home");
         let absent_cfg = fs::read_to_string(absent_home.join("config.toml")).unwrap_or_default();
-        seed_codex_catalog(
+        seed_fresh_codex_catalog(
             &absent_home,
-            fresh_ms,
             true,
             Some(&absent_cfg),
             json!([{"slug": "gpt-5.4", "visibility": "list"}]),
@@ -4018,9 +4064,8 @@ fn local_plain_launch_validates_effective_model_by_default_and_skips_absent_sele
             fs::read_to_string(f_prof.iso.path("codex-home").join("config.toml"))
                 .unwrap_or_default()
         );
-        seed_codex_catalog(
+        seed_fresh_codex_catalog(
             &f_prof.iso.path("codex-home"),
-            fresh_ms,
             true,
             Some(&prof_cfg),
             json!([{"slug": "gpt-5.4", "visibility": "list"}]),
