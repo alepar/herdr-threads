@@ -1,5 +1,11 @@
 # Changelog
 
+## v4.5.0
+
+### Added
+
+- List a linked machine's harness models and reasoning efforts with `herdr-threads models --kind HARNESS --on MACHINE` or `--space @MACHINE`. Discovery uses the destination machine's harness and profile. Both nodes must support the remote catalog capability (ht-77tq).
+
 ## v4.4.0
 
 ### Changed
