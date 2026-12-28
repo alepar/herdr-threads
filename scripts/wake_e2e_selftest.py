@@ -1230,6 +1230,35 @@ class MixedOrder(unittest.TestCase):
                    "  plain body line\n")
         self.assertEqual(W.header_priorities(wrapped), {"mG1": 0, "mH1": 1})  # markers wrapped onto the next line
 
+    def test_header_priorities_compact_hook_inbox_format(self):
+        # Exact Codex hook-inbox echo observed in v4.3.0 / v5.0.0 live-codex captures:
+        # compact `message <id> <thread>#<seq> from <sender>[ markers] bytes S..E/L: <topic>`.
+        codex_capture = (
+            "• RECEIVED [herdr-threads] message mr1TcFOookWD tr1TCIriltaT#7 from sr1ThWK2mdzf [p0] [human] "
+            "bytes 0..21/21: wake-e2e\n"
+            "  test thread for co-t0 mixed-ack 063426-78c8\n"
+            "  RECEIVED [herdr-threads] message mr1TaKH56gun tr1TCIriltaT#6 from sr1ThWK2mdzf [p0] [human] "
+            "bytes 0..20/20: wake-e2e\n"
+            "  test thread for co-t0 mixed-p0 063426-78c8\n"
+            "  RECEIVED [herdr-threads] message mr1TDczgU8RW tr1TCIriltaT#5 from sr1ThWK2mdzf [human] "
+            "bytes 0..20/20: wake-e2e test\n"
+            "  thread for co-t0 mixed-p1 063426-78c8\n"
+            "  RECEIVED [herdr-threads] message mr1TJdsMFGYz tr1TCIriltaT#4 from sr1ThWK2mdzf [p5] [human] "
+            "bytes 0..20/20: wake-e2e\n"
+            "  test thread for co-t0 mixed-p5 063426-78c8\n"
+        )
+        self.assertEqual(
+            W.header_priorities(codex_capture),
+            {"mr1TcFOookWD": 0, "mr1TaKH56gun": 0, "mr1TDczgU8RW": 1, "mr1TJdsMFGYz": 5},
+        )
+        verbatim = (
+            "• RECEIVED message mV1 tT#4 from sX [p3] [human] bytes 0..10/10: topic [p9] body\n"
+            "  RECEIVED [herdr-threads] message mW1 tT#5 from sX\n"
+            "  [p0] [human] bytes 0..10/10: topic\n"
+            "  RECEIVED mNOHEADER: body [p0]\n"
+        )
+        self.assertEqual(W.header_priorities(verbatim), {"mV1": 3, "mW1": 0})
+
     def test_markers_check(self):
         self.assertTrue(W.markers_ok({"mA1": 0, "mB1": 1}, {"mA1": 0, "mB1": 1, "mC1": 5}))
         self.assertFalse(W.markers_ok({}, {"mA1": 0}))  # no header on screen: no marker was seen
@@ -1250,13 +1279,19 @@ class MixedOrderCase(unittest.TestCase):
     """The real mixed-order/group path with fake sends and a fake screen."""
 
     def setUp(self):
-        saved = W.SPACING_S
-        self.addCleanup(setattr, W, "SPACING_S", saved)
+        saved_spacing = W.SPACING_S
+        self.addCleanup(setattr, W, "SPACING_S", saved_spacing)
         W.SPACING_S = 0.0
+        if hasattr(W, "MIXED_SCREEN_POLL_S"):
+            saved_poll = W.MIXED_SCREEN_POLL_S
+            self.addCleanup(setattr, W, "MIXED_SCREEN_POLL_S", saved_poll)
+            W.MIXED_SCREEN_POLL_S = 0.0
 
-    def run_case(self, screen_order_ids, threshold=0, headers=None, framed=True, harness="codex"):
+    def run_case(self, screen_order_ids, threshold=0, headers=None, framed=True, harness="codex",
+                 screen_seq=None, visible_seq=None, compact=False):
         rows, sends = [], []
         ids = {"p5": "m5555", "p1": "m1111", "p0": "m0000", "ack": "mACK0"}
+        seqs = {"p5": 4, "p1": 5, "p0": 6, "ack": 7}
         r = object.__new__(W.Recipient)
         run = SimpleNamespace(run_id="000000-test", record=rows.append, stopping=threading.Event())
         r.run, r.name, r.harness, r.threshold, r.pane, r.seat = run, f"{harness[:2]}-t{threshold}", harness, threshold, \
@@ -1275,12 +1310,35 @@ class MixedOrderCase(unittest.TestCase):
         marks = {"p0": " [p0]", "ack": " [p0]", "p1": "", "p5": " [p5]"}
 
         def frame(k):
-            return f"[herdr-threads] message {ids[k]} in tGROUP from sX{marks[k]}:\n  x\n" if framed else ""
+            if not framed:
+                return ""
+            if compact:
+                return (f"RECEIVED [herdr-threads] message {ids[k]} tGROUP#{seqs[k]} from sX{marks[k]} "
+                        f"[human] bytes 0..10/10: wake-e2e topic\n")
+            return f"[herdr-threads] message {ids[k]} in tGROUP from sX{marks[k]}:\n  x\n"
         text = (headers or "") + "".join(W.WAKE_MARKERS[0] + "\n" if k == "|" else frame(k) + f"RECEIVED {ids[k]}: x\n"
                                          for k in screen_order_ids)
-        r.screen = lambda lines=400: text
+        calls = {"screen": 0, "visible": 0}
+
+        def read_screen(lines=400):
+            idx = calls["screen"]
+            calls["screen"] += 1
+            if screen_seq is not None:
+                return screen_seq[min(idx, len(screen_seq) - 1)]
+            return text
+
+        def read_visible():
+            idx = calls["visible"]
+            calls["visible"] += 1
+            if visible_seq is not None:
+                return visible_seq[min(idx, len(visible_seq) - 1)]
+            return text
+
+        r.screen = read_screen
+        r.visible = read_visible
         r.case("mixed-order/group")
         self.assertEqual(len(rows), 1)
+        self._last_calls = calls
         return rows[0], sends
 
     def test_presentation_order_passes(self):
@@ -1339,6 +1397,84 @@ class MixedOrderCase(unittest.TestCase):
         for threshold in W.THRESHOLDS:
             row_, _ = self.run_case(["ack", "p0", "p1", "p5"], threshold=threshold)
             self.assertEqual((row_["result"], row_["threshold"]), ("PASS", threshold))
+
+    def test_compact_hook_inbox_headers_pass(self):
+        row_, _ = self.run_case(["ack", "p0", "p1", "p5"], compact=True)
+        self.assertIs(row_["checks"]["markers"], True, row_)
+        self.assertIs(row_["checks"]["order"], True, row_)
+        self.assertEqual(row_["result"], "PASS", row_)
+
+    def test_compact_hook_inbox_wrong_marker_fails(self):
+        bad = "RECEIVED [herdr-threads] message m0000 tGROUP#6 from sX [human] bytes 0..10/10: topic\n"
+        row_, _ = self.run_case(["ack", "p0", "p1", "p5"], headers=bad, framed=False)
+        self.assertIs(row_["checks"]["markers"], False)
+        self.assertEqual(row_["result"], "FAIL")
+        for part in ("mixed-order/group", "m0000", "p1", "p0"):
+            self.assertIn(part, row_["checks"]["markers_reason"])
+
+    def test_delayed_headers_pass_within_bounded_observation(self):
+        no_headers = "RECEIVED mACK0: x\nRECEIVED m0000: x\nRECEIVED m1111: x\nRECEIVED m5555: x\n"
+        with_headers = (
+            "[herdr-threads] message mACK0 in tGROUP from sX [p0]:\n  x\n"
+            "[herdr-threads] message m0000 in tGROUP from sX [p0]:\n  x\n"
+            "[herdr-threads] message m1111 in tGROUP from sX:\n  x\n"
+            "[herdr-threads] message m5555 in tGROUP from sX [p5]:\n  x\n"
+        )
+        row_, _ = self.run_case(
+            ["ack", "p0", "p1", "p5"],
+            screen_seq=[no_headers, no_headers, with_headers],
+            visible_seq=[no_headers, no_headers, with_headers],
+        )
+        self.assertEqual(row_["result"], "PASS", row_)
+        self.assertIs(row_["checks"]["markers"], True)
+        self.assertEqual(self._last_calls["screen"], 3)
+
+    def test_live_viewport_headers_used_when_recent_unwrapped_is_stale(self):
+        stale = "older turn only\n"
+        live = (
+            "RECEIVED [herdr-threads] message mACK0 tGROUP#7 from sX [p0] [human] bytes 0..10/10: topic\n"
+            "RECEIVED [herdr-threads] message m0000 tGROUP#6 from sX [p0] [human] bytes 0..10/10: topic\n"
+            "RECEIVED [herdr-threads] message m1111 tGROUP#5 from sX [human] bytes 0..10/10: topic\n"
+            "RECEIVED [herdr-threads] message m5555 tGROUP#4 from sX [p5] [human] bytes 0..10/10: topic\n"
+        )
+        row_, _ = self.run_case(
+            ["ack", "p0", "p1", "p5"],
+            screen_seq=[stale],
+            visible_seq=[live],
+        )
+        self.assertEqual(row_["result"], "PASS", row_)
+        self.assertIs(row_["checks"]["markers"], True)
+        self.assertIs(row_["checks"]["order"], True)
+        self.assertEqual(self._last_calls["screen"], 1)
+
+    def test_absent_headers_fail_after_strict_bound(self):
+        no_headers = "RECEIVED mACK0: x\nRECEIVED m0000: x\nRECEIVED m1111: x\nRECEIVED m5555: x\n"
+        row_, _ = self.run_case(
+            ["ack", "p0", "p1", "p5"],
+            screen_seq=[no_headers],
+            visible_seq=[no_headers],
+        )
+        self.assertIs(row_["checks"]["markers"], False)
+        self.assertEqual(row_["result"], "FAIL")
+        self.assertIn("no expected [herdr-threads] header", row_["checks"]["markers_reason"])
+        self.assertEqual(self._last_calls["screen"], W.MIXED_SCREEN_TRIES)
+
+    def test_wrong_header_fails_immediately_without_retrying_away(self):
+        bad = (
+            "[herdr-threads] message mACK0 in tGROUP from sX [p0]:\n  x\n"
+            "[herdr-threads] message m0000 in tGROUP from sX:\n  x\n"
+            "[herdr-threads] message m1111 in tGROUP from sX:\n  x\n"
+            "[herdr-threads] message m5555 in tGROUP from sX [p5]:\n  x\n"
+        )
+        good = bad.replace("m0000 in tGROUP from sX:", "m0000 in tGROUP from sX [p0]:")
+        row_, _ = self.run_case(
+            ["ack", "p0", "p1", "p5"],
+            screen_seq=[bad, good],
+            visible_seq=[bad, good],
+        )
+        self.assertIs(row_["checks"]["markers"], False)
+        self.assertEqual(row_["result"], "FAIL")
+        self.assertEqual(self._last_calls["screen"], 1)
 
     @mock.patch.object(W, "BusyBarrier", autospec=True)
     def test_busy_case_kinds_map_to_send_flags(self, barrier):

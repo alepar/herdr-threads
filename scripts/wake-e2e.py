@@ -150,6 +150,8 @@ THRESHOLDS = (0, -1, 3)
 # 1:1 pair at the default p1 (the pair auto-joins both seats, so there is no invitation).
 ITEM_PRIORITY = {"send-p1": 1, "send-p0": 0, "send-p3": 3, "send-ack": 0, "invite": 0, "pair-open": 1}
 MIXED_DEADLINE_S = 90
+MIXED_SCREEN_TRIES = 6
+MIXED_SCREEN_POLL_S = 0.5
 # Opt-in Codex cases (ht-327), never in the default matrix: before the send the recipient's one Codex process holds
 # extra session bindings from two `/side` conversations (ephemeral in-process forks) that each made one
 # herdr-threads `inbox` call. side-nudge: a p0 send (`--nudge`, no ACK) still wakes an idle recipient at T=0; then, in
@@ -1039,25 +1041,30 @@ def screen_order(screen, ids):
     return [i for _, i in seen]
 
 
-# A frame header anywhere on a line (recipients echo it after `RECEIVED `): kind, id, then `in <thread label> from
-# <sender label>[ markers]:`; labels may hold spaces, so the markers are read after ` from ` up to the first `: `.
-HEADER = re.compile(r"\[herdr-threads\] \S+ (\S+) in .*? from ([^\n]*)")
+# A delivery header anywhere on a line (recipients echo it after `RECEIVED `): either the frame form
+# `[herdr-threads] <kind> <id> in <thread label> from <sender label>[ markers]:` or the compact hook-inbox form
+# (`[herdr-threads] <kind>` or `RECEIVED message`) `<id> <thread>#<seq> from <sender>[ markers] bytes ...:`.
+# Labels may hold spaces, so the markers are read after ` from ` up to the first `: `.
+HEADER = re.compile(
+    r"(?:\[herdr-threads\] \S+ (\S+) (?:in .*?|\S+#\d+)|RECEIVED message (\S+) \S+#\d+) from ([^\n]*)"
+)
 
 
 def header_priorities(screen):
-    """{message id: priority} from the frame headers on the screen: a `[pN]` marker, else the silent default p1."""
+    """{message id: priority} from the delivery headers on the screen: a `[pN]` marker, else the silent default p1."""
     out = {}
     for m in HEADER.finditer(screen):
-        rest = m.group(2)
+        mid = m.group(1) or m.group(2)
+        rest = m.group(3)
         if ":" not in rest:
-            # Claude's TUI breaks a long header with a real newline (soft wraps are already undone),
+            # A TUI can break a long header with a real newline (soft wraps are already undone),
             # so the markers and the closing colon can start the next line.
             following = screen[m.end():].lstrip("\n").split("\n", 1)[0].strip()
             if following.startswith("["):
                 rest += " " + following
         sender_and_markers = rest.split(": ", 1)[0].rstrip(":")
         marker = re.search(r"\[p(\d)\]", sender_and_markers)
-        out.setdefault(m.group(1), int(marker.group(1)) if marker else 1)
+        out.setdefault(mid, int(marker.group(1)) if marker else 1)
     return out
 
 
@@ -4507,6 +4514,36 @@ class Recipient:
                          "expect_wake": True, "woke": woke, "t_wake_s": t_wake, "checks": checks,
                          "ref": {"message": mid}, "result": "PASS" if passed else "FAIL", "utc": utc()})
 
+    def observe_mixed_screen(self, every, want_markers, require_all_ids=True, tries=None, poll_s=None):
+        """Sample the pane for mixed-order's order and marker checks under a strict bound.
+        Stops immediately once an expected header is observed with a wrong priority (never retries away a wrong
+        marker) or once expected headers and (when delivered) every id are present. Falls back to the live viewport
+        (`visible()`) only when `screen(1000)` has not yet yielded an expected header (e.g. stale alternate-screen
+        scrollback)."""
+        tries = MIXED_SCREEN_TRIES if tries is None else max(1, tries)
+        poll_s = MIXED_SCREEN_POLL_S if poll_s is None else poll_s
+        screen, shown_headers = "", {}
+        for attempt in range(tries):
+            screen = self.screen(1000)
+            shown_headers = header_priorities(screen)
+            if (self.harness != "opencode"
+                    and not any(mid in want_markers for mid in shown_headers)
+                    and (hasattr(self.run, "herdr") or "visible" in getattr(self, "__dict__", {}))):
+                vis = self.visible()
+                vis_headers = header_priorities(vis)
+                if any(mid in want_markers for mid in vis_headers):
+                    shown_headers = vis_headers
+                    if not all(mid in screen for mid in every) and all(mid in vis for mid in every):
+                        screen = vis
+            has_header = any(mid in want_markers for mid in shown_headers)
+            ids_ready = (not require_all_ids) or all(mid in screen for mid in every)
+            if has_header and (not markers_ok(shown_headers, want_markers) or ids_ready):
+                break
+            if attempt + 1 < tries and poll_s > 0:
+                if self.run.stopping.wait(poll_s):
+                    break
+        return screen, shown_headers
+
     def mixed_order_case(self, case):
         """p5, p1, p0 and an ACK request with a deadline go to an idle recipient; each page it is woken for must list
         its items in presentation order (expected_order: the ACK request first, then p0, p1, p5). The last two are
@@ -4557,7 +4594,8 @@ class Recipient:
         self.settled()
         every = [i["id"] for i in items]
         checks["delivered"] = all(self.on_screen(mid) for mid in every)
-        screen = self.screen(1000)
+        want_markers = {i["id"]: i["priority"] for i in items}
+        screen, shown_headers = self.observe_mixed_screen(every, want_markers, require_all_ids=checks["delivered"])
         want = expected_order(items)
         shown = screen_order(screen, every)
         pages = paged_order(screen, every)
@@ -4567,7 +4605,6 @@ class Recipient:
         checks["order_shown"] = shown
         checks["order_pages"] = pages
         checks["order_expected"] = want
-        shown_headers, want_markers = header_priorities(screen), {i["id"]: i["priority"] for i in items}
         checks["markers"] = markers_ok(shown_headers, want_markers)
         if not checks["markers"]:
             checks["markers_reason"] = markers_reason(case, shown_headers, want_markers)
