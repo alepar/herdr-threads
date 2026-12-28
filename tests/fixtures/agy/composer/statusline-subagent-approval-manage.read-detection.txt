@@ -1,0 +1,40 @@
+  main › self: Probe Child
+  ● running · Gemini 4 Neon (High) · 7s · 3 steps
+  ID: 2216c37a-940b-43bd-8fb0-bd13f47aee38
+  ────────────────────────────────────────────────────────────
+
+  Prompt
+  CHILD-MARKER run echo
+  ────────────────────────────────────────────────────────────
+
+  Tools
+    Bash
+  ────────────────────────────────────────────────────────────
+
+  ⚠ Approval Required
+    > Bash
+      echo subagent-needs-approval
+      > 1. Yes, approve
+        2. No, deny
+
+  ────────────────────────────────────────────────────────────
+
+  Trajectory — self: Probe Child (3 steps)
+
+  ● Bash(echo subagent-needs-approval) (ctrl+o to expand)
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+  ↑/↓ navigate · / select · enter confirm · esc cancel
+████░░░░░░░░░░░░░░░░ 18%/1m | Fake Model (Medium) | wk:100%/100% | aisw:default | !sbx | art:2 | sub:1

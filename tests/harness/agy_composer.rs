@@ -49,15 +49,25 @@ fn width_unknown_falls_back_to_the_rule() {
 }
 
 #[test]
-fn busy_prompt_overlay_and_subagent_screens_are_unreadable() {
+fn busy_prompt_and_overlay_screens_are_unreadable_while_idle_subagent_screens_read_empty() {
     for (name, screen) in [
         ("busy", capture!("busy")),
         ("permission-prompt", capture!("permission-prompt")),
         ("help-overlay", capture!("help-overlay")),
+    ] {
+        assert_eq!(read(screen), ComposerRead::Unreadable, "{name}");
+    }
+    for (name, screen) in [
         ("subagent-generating", capture!("subagent-generating")),
         ("subagent-tool-running", capture!("subagent-tool-running")),
     ] {
-        assert_eq!(read(screen), ComposerRead::Unreadable, "{name}");
+        assert_eq!(read(screen), ComposerRead::Empty, "{name}");
+        assert_eq!(AgyComposer.screen_blocked(screen), Some(false), "{name}");
+        assert_eq!(
+            AgyComposer.screen_turn_running(screen),
+            Some(false),
+            "{name}"
+        );
     }
 }
 
@@ -67,10 +77,15 @@ fn an_agent_row_outside_the_live_region_does_not_count() {
 }
 
 #[test]
-fn an_agent_row_without_its_bullet_still_counts() {
+fn an_agent_row_without_its_bullet_is_recognized_as_status_region_and_unknown_rows_fail_closed() {
     let screen = capture!("subagent-generating").replace("● Agent(", "Agent(");
     assert!(screen.contains("  Agent(self: Probe Child)"));
-    assert_eq!(read(&screen), ComposerRead::Unreadable);
+    assert_eq!(read(&screen), ComposerRead::Empty);
+    let unknown_region = capture!("subagent-generating").replace(
+        "● Agent(self: Probe Child)  Working · 1s",
+        "Unknown modal row inside box",
+    );
+    assert_eq!(read(&unknown_region), ComposerRead::Unreadable);
 }
 
 #[test]
@@ -152,19 +167,22 @@ fn a_spinner_above_the_box_is_a_running_turn_whatever_the_footer() {
 }
 
 #[test]
-fn overlay_prompt_and_subagent_screens_stay_unreadable_with_a_statusline() {
+fn overlay_and_prompt_stay_unreadable_while_idle_subagent_reads_empty_with_a_statusline() {
     assert_eq!(
         read(capture!("statusline-help-overlay")),
         ComposerRead::Unreadable
     );
+    assert_eq!(
+        read(&with_statusline(capture!("permission-prompt"))),
+        ComposerRead::Unreadable
+    );
     for (name, screen) in [
-        ("permission-prompt", capture!("permission-prompt")),
         ("subagent-generating", capture!("subagent-generating")),
         ("subagent-tool-running", capture!("subagent-tool-running")),
     ] {
         assert_eq!(
             read(&with_statusline(screen)),
-            ComposerRead::Unreadable,
+            ComposerRead::Empty,
             "{name}"
         );
     }
@@ -308,7 +326,7 @@ fn mode_placeholders_read_as_empty_alone_and_with_artifact_hint() {
 }
 
 #[test]
-fn background_timer_status_box_below_composer_reads_composer_and_keeps_busy_and_subagent_guards() {
+fn background_timer_and_subagent_status_box_below_composer_reads_composer_and_keeps_busy_guards() {
     let rule = "─".repeat(119);
     let timer_box =
         format!("{rule}\n> \n{rule}\n  ● [18:21:05] 20m timer running\n{rule}\n{STATUSLINE}\n");
@@ -350,11 +368,12 @@ fn background_timer_status_box_below_composer_reads_composer_and_keeps_busy_and_
         Some(true)
     );
 
-    // Mixed status box (background command + working subagent) stays Unreadable (issue #2354).
+    // Mixed status box (background command + working subagent) peels cleanly so the idle parent
+    // mode placeholder reads Empty (user decision A2, ht-ka7p).
     let mixed_subagent = format!(
         "{rule}\n> Auto mode: edits & safe commands auto-approved (shift+tab to cycle)\n{rule}\n  ● [18:38:30] /usr/bin/cmd running\n  ● Agent(self: wf-unit) · Claude Sonnet 5.5  Reading file · 6s\n{rule}\n{STATUSLINE}\n"
     );
-    assert_eq!(read(&mixed_subagent), ComposerRead::Unreadable);
+    assert_eq!(read(&mixed_subagent), ComposerRead::Empty);
 
     // A multiline user draft whose continuation line mentions Agent(...) stays a draft.
     let multiline_agent = format!("{rule}\n> first\n  Agent(x) helper\n{rule}\n{STATUSLINE}\n");
@@ -419,6 +438,44 @@ fn styled_autosuggest_placeholders_and_right_hints_distinguish_drafts() {
         ),
         ComposerRead::Unsafe { .. }
     ));
+
+    // Styled read with a 3-rule subagent status box below the composer (user decision A2,
+    // ht-ka7p): muted autosuggest -> Empty, plain draft -> Text, busy spinner -> Unreadable.
+    let subagent_plain_row = "  ● Agent(self: Probe Child) · Gemini 4 Neon  Generating · 5s";
+    let subagent_ansi_row = format!("\x1b[38;5;8m{subagent_plain_row}\x1b[0m");
+    let read_subagent_ansi = |prefix: &str, plain_body: &str, ansi_body: &str| {
+        let plain = format!(
+            "{prefix}{plain_rule}\n{plain_body}\n{plain_rule}\n{subagent_plain_row}\n{plain_rule}\n? for shortcuts\n"
+        );
+        let ansi = format!(
+            "{prefix}{rule}\r\n{ansi_body}\r\n{rule}\r\n{subagent_ansi_row}\r\n{rule}\r\n{footer}\r\n"
+        );
+        let parsed = sgr::parse(&ansi).expect("valid ansi");
+        read_composer_with(registry, agy_harness, &plain, None, || {
+            Ok::<_, ()>(Some(parsed))
+        })
+        .unwrap()
+    };
+    assert_eq!(
+        read_subagent_ansi(
+            "",
+            "> Try asking about recent changes",
+            &format!("{prompt}\x1b[38;5;8mTry asking about recent changes\x1b[0m")
+        ),
+        ComposerRead::Empty
+    );
+    assert_eq!(
+        read_subagent_ansi("", "> hello draft", &format!("{prompt}hello draft")),
+        ComposerRead::Text("hello draft".into())
+    );
+    assert_eq!(
+        read_subagent_ansi(
+            "⣷  Generating...\n",
+            "> hello draft",
+            &format!("{prompt}hello draft")
+        ),
+        ComposerRead::Unreadable
+    );
 }
 
 #[test]
@@ -438,4 +495,92 @@ Run this command?
 esc to cancel                                              Gemini 3.1 Pro · low
 ";
     assert_eq!(AgyComposer.screen_blocked(wrapped_approval), Some(true));
+}
+
+#[test]
+fn captured_statusline_subagent_and_approval_screens_wake_idle_parent_and_refuse_negatives() {
+    // Positive idle parent captures (ht-ka7p, user decision A2): empty composer above active
+    // subagent status row + custom statusline, including beside an inline subagent approval card.
+    for (name, screen) in [
+        (
+            "statusline-subagent-idle",
+            capture!("statusline-subagent-idle"),
+        ),
+        (
+            "statusline-subagent-approval",
+            capture!("statusline-subagent-approval"),
+        ),
+    ] {
+        assert_eq!(read(screen), ComposerRead::Empty, "{name}");
+        assert_eq!(AgyComposer.screen_blocked(screen), Some(false), "{name}");
+        assert_eq!(
+            AgyComposer.screen_turn_running(screen),
+            Some(false),
+            "{name}"
+        );
+    }
+
+    // Negative draft capture beside active subagent stays Text (never Empty).
+    assert_eq!(
+        read(capture!("statusline-subagent-draft")),
+        ComposerRead::Text("hello draft".into())
+    );
+    assert_eq!(
+        AgyComposer.screen_blocked(capture!("statusline-subagent-draft")),
+        Some(false)
+    );
+    assert_eq!(
+        AgyComposer.screen_turn_running(capture!("statusline-subagent-draft")),
+        Some(false)
+    );
+
+    // Negative busy parent, help overlay, parent permission prompt, and alt+j subagent approval
+    // picker all stay Unreadable.
+    for (name, screen) in [
+        (
+            "statusline-subagent-parent-busy",
+            capture!("statusline-subagent-parent-busy"),
+        ),
+        (
+            "statusline-subagent-help-overlay",
+            capture!("statusline-subagent-help-overlay"),
+        ),
+        (
+            "statusline-subagent-approval-manage",
+            capture!("statusline-subagent-approval-manage"),
+        ),
+        (
+            "statusline-permission-prompt",
+            capture!("statusline-permission-prompt"),
+        ),
+    ] {
+        assert_eq!(read(screen), ComposerRead::Unreadable, "{name}");
+    }
+
+    // Busy and blocked recognizers on the captured statusline screens.
+    assert_eq!(
+        AgyComposer.screen_turn_running(capture!("statusline-subagent-parent-busy")),
+        Some(true)
+    );
+    assert_eq!(
+        AgyComposer.screen_blocked(capture!("statusline-subagent-parent-busy")),
+        None
+    );
+    assert_eq!(
+        AgyComposer.screen_blocked(capture!("statusline-permission-prompt")),
+        Some(true)
+    );
+    assert_eq!(
+        AgyComposer.screen_blocked(capture!("statusline-subagent-approval-manage")),
+        Some(true)
+    );
+    assert_eq!(
+        AgyComposer.screen_turn_running(capture!("statusline-subagent-approval-manage")),
+        None
+    );
+
+    // Custom statusline footer text mentioning Agent(...) below the bottom rule reads Empty.
+    let rule = "─".repeat(119);
+    let footer_agent = format!("{rule}\n>\n{rule}\nAgent(monitor) | fake-model | !sbx\n");
+    assert_eq!(read(&footer_agent), ComposerRead::Empty);
 }

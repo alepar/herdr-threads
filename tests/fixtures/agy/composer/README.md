@@ -49,6 +49,22 @@ there is no `sandbox-exec`, with only the isolated HOME and the loopback base UR
 | `statusline-draft` | `pane send-text "hello draft"`, no Enter |
 | `statusline-busy` | the queue holds the reply for 40 s (the footer stays the statusline) |
 
+`statusline-subagent-*` and `statusline-permission-prompt` (ht-ka7p) come from
+`capture-subagent-statusline.sh` (same isolated Herdr + loopback fake server recipe, with a
+role-aware parent/child queue and a decorated statusline including `aisw`, `!sbx`, `art`, `sub`):
+
+- agy: Antigravity CLI 1.6.4 (linux-x64), Herdr: 0.9.5, captured 2026-12-27, 119 by 40
+
+| Capture | How |
+|---|---|
+| `statusline-subagent-idle` | parent finishes (`parent standing by`) while child holds; Herdr reports `idle` |
+| `statusline-subagent-draft` | `hello draft` typed in composer while child holds; Herdr reports `idle` |
+| `statusline-subagent-parent-busy` | parent turn generating (`⡿ Generating...` on `frame.top - 1`) while child holds; Herdr reports `working` |
+| `statusline-subagent-help-overlay` | `?` shortcuts overlay while child holds; Herdr reports `idle` |
+| `statusline-subagent-approval` | child requests unapproved `echo`; inline `┃ … ctrl+k approve · alt+j manage` card above composer and `Blocked · Bash` in status box; Herdr reports `idle` |
+| `statusline-subagent-approval-manage` | `alt+j` pressed while child awaits approval; full-screen `⚠ Approval Required` picker (`> 1. Yes, approve`, lowercase `↑/↓ navigate`) replaces composer; Herdr reports `idle` |
+| `statusline-permission-prompt` | parent requests unapproved `echo` with statusline; Herdr reports `blocked` |
+
 The parent and the child race for the next queue entry, so `capture.sh` retries a subagent state in a
 fresh pane until the screen shows the `● Agent(` row.
 
@@ -70,13 +86,16 @@ fresh pane until the screen shows the `● Agent(` row.
 
 ## Correction to the provisional design rule
 
-Design D8 said "the rows between the last two `─` rules". The captures need more: with a subagent the last
-two rules enclose the agent row, and a permission prompt's last two rules (the 60-wide transcript separator
-and the pane-wide one) enclose transcript text starting `>`. `AgyComposer` therefore uses only
-pane-width rules, requires one to three footer lines after the bottom rule (any text: the default
-footer or a statusline; the shortcuts overlay has many more), reads a spinner row above the box or an
-`esc to cancel` footer as a running turn, and treats any
-`Agent(<name>)` row from the third-from-last pane-width rule down as `Unreadable`.
+Design D8 said "the rows between the last two `─` rules". The captures need more: with a subagent or
+background timer/command the last two rules enclose the status box, and a permission prompt's last two
+rules (the 60-wide transcript separator and the pane-wide one) enclose transcript text starting `>`.
+`AgyComposer` therefore uses only pane-width rules, requires one to three footer lines after the bottom
+rule (any text: the default footer or a statusline; the shortcuts overlay has many more), peels a
+recognized status box (`Agent(...)` and/or `● [HH:MM:SS] ...` rows) between the composer's bottom rule
+and the last rule so an idle parent composer can wake while background work runs (user decision A2,
+ht-ka7p), and keeps a spinner row above the box, an `esc to cancel` footer, drafts, overlays, permission
+prompts, the `alt+j` subagent approval picker (`↑/↓ navigate` + `> N.`), and unrecognized status-box
+rows refused.
 
 The old-row capture stands in for a stale row in scrollback with a model reply that quotes a row; agy
 itself printed no such row after the child finished.

@@ -27,12 +27,48 @@ const CODEX_SUBAGENT_DISABLED: &str = "Viewing sub-agent — direct input is dis
 /// Why styled Codex composer text is neither empty nor a pure draft.
 const CODEX_MIXED_STYLE: &str = "Codex composer text mixes dim and other styles";
 
+fn is_side_placeholder_text(text: &str) -> bool {
+    text.split_whitespace()
+        .eq(CODEX_SIDE_PLACEHOLDER.split_whitespace())
+}
+
+fn is_fixed_non_empty_placeholder_text(text: &str) -> bool {
+    is_side_placeholder_text(text)
+        || text
+            .split_whitespace()
+            .eq(CODEX_SUBAGENT_DISABLED.split_whitespace())
+}
+
 fn is_fixed_non_empty_placeholder(rows: &[String]) -> bool {
-    rows.len() == 1 && (rows[0] == CODEX_SIDE_PLACEHOLDER || rows[0] == CODEX_SUBAGENT_DISABLED)
+    is_fixed_non_empty_placeholder_text(&rows.join(" "))
+}
+
+/// Whether an empty line at `lines[blank_idx]` separates an earlier composer row from another
+/// `"  "`-indented draft paragraph before a later blank line + `"  "`-indented status footer.
+fn has_indented_paragraph_before_footer(lines: &[&str], blank_idx: usize) -> bool {
+    let mut i = blank_idx;
+    while i < lines.len() && lines[i].is_empty() {
+        i += 1;
+    }
+    if i >= lines.len() || lines[i].strip_prefix("  ").is_none() {
+        return false;
+    }
+    while i < lines.len() && lines[i].strip_prefix("  ").is_some() {
+        i += 1;
+    }
+    if i >= lines.len() || !lines[i].is_empty() {
+        return false;
+    }
+    while i < lines.len() && lines[i].is_empty() {
+        i += 1;
+    }
+    lines
+        .get(i)
+        .is_some_and(|line| line.strip_prefix("  ").is_some())
 }
 
 /// The rows of the last `› ` composer: its first row and two-space rows until
-/// a blank row.
+/// the blank row preceding the footer.
 fn codex_rows(lines: &[&str]) -> Option<(Vec<String>, Range<usize>)> {
     let start = lines
         .iter()
@@ -43,8 +79,14 @@ fn codex_rows(lines: &[&str]) -> Option<(Vec<String>, Range<usize>)> {
         .to_owned();
     let mut rows = vec![first];
     let mut end = start + 1;
-    for line in &lines[start + 1..] {
+    while end < lines.len() {
+        let line = lines[end];
         if line.is_empty() {
+            if has_indented_paragraph_before_footer(lines, end) {
+                rows.push(String::new());
+                end += 1;
+                continue;
+            }
             break;
         }
         match line.strip_prefix("  ") {
@@ -71,8 +113,8 @@ fn split_at_display_column(line: &str, target_col: usize) -> Option<(usize, usiz
     None
 }
 
-/// The display column of the side-by-side `│` divider, or `None` for a single-pane screen.
-fn find_divider_column(lines: &[&str]) -> Option<usize> {
+/// Whole-buffer `│` divider column search.
+fn find_divider_in(lines: &[&str]) -> Option<usize> {
     let mut dividers = std::collections::BTreeMap::<usize, usize>::new();
     for line in lines {
         let mut col = 0;
@@ -98,6 +140,48 @@ fn find_divider_column(lines: &[&str]) -> Option<usize> {
         })
     });
     side_composer.then_some(column)
+}
+
+/// Fallback for `recent` ANSI captures whose single-pane scrollback above the live `/side`
+/// viewport dilutes whole-buffer divider density: locate any `│›` column and check divider density
+/// from the start of its contiguous split block down to the end of the buffer.
+fn find_tail_divider_column(lines: &[&str]) -> Option<usize> {
+    let mut best: Option<(usize, usize)> = None;
+    for (row_idx, line) in lines.iter().enumerate() {
+        let mut col = 0;
+        for (byte_idx, ch) in line.char_indices() {
+            if ch == '│' && line[byte_idx + '│'.len_utf8()..].starts_with(CODEX_PROMPT) {
+                let mut tail_start = row_idx;
+                while tail_start > 0
+                    && split_at_display_column(lines[tail_start - 1], col).is_some()
+                {
+                    tail_start -= 1;
+                }
+                let tail = &lines[tail_start..];
+                let rows = tail
+                    .iter()
+                    .filter(|l| split_at_display_column(l, col).is_some())
+                    .count();
+                let non_blank = tail.iter().filter(|l| !l.trim().is_empty()).count();
+                if rows >= 3 && rows * 2 >= non_blank {
+                    let candidate = (rows, col);
+                    if best.is_none_or(|(best_rows, best_col)| {
+                        candidate.0 > best_rows
+                            || (candidate.0 == best_rows && candidate.1 < best_col)
+                    }) {
+                        best = Some(candidate);
+                    }
+                }
+            }
+            col += ch.width().unwrap_or(0);
+        }
+    }
+    best.map(|(_, col)| col)
+}
+
+/// The display column of the side-by-side `│` divider, or `None` for a single-pane screen.
+fn find_divider_column(lines: &[&str]) -> Option<usize> {
+    find_divider_in(lines).or_else(|| find_tail_divider_column(lines))
 }
 
 /// Codex's side-by-side layout: a wide terminal shows the root conversation and the `/side` chat
@@ -183,8 +267,9 @@ fn has_working_line(lines: &[&str], composer_start: Option<usize>) -> bool {
         .any(is_working_line)
 }
 
-/// Whether the last composer on a single-pane screen is followed by a blank row and the status
-/// footer, whose first row reads `  <model ...> · <path>` (a path starts with `~` or `/`).
+/// Whether the last composer on a single-pane screen is followed by a blank row and Codex's
+/// status footer (`  <model ...> · ... · <path>`, or wrapped with `  <path>` on the next row,
+/// where `<path>` starts with `~` or `/`).
 fn composer_over_footer(detection: &str) -> bool {
     let detection = detection.replace('\u{a0}', " ");
     let lines: Vec<&str> = detection.lines().map(str::trim_end).collect();
@@ -197,9 +282,25 @@ fn composer_over_footer(detection: &str) -> bool {
     let Some(footer) = footer.strip_prefix("  ") else {
         return false;
     };
-    footer.split_once(" · ").is_some_and(|(model, path)| {
-        !model.trim().is_empty() && (path.starts_with('~') || path.starts_with('/'))
-    })
+    let mut segments = footer.split(" · ");
+    let Some(first) = segments.next() else {
+        return false;
+    };
+    if first.trim().is_empty() {
+        return false;
+    }
+    let rest: Vec<&str> = segments.collect();
+    if rest
+        .iter()
+        .any(|seg| seg.starts_with('~') || seg.starts_with('/'))
+    {
+        return true;
+    }
+    !rest.is_empty()
+        && lines
+            .get(body.end + 2)
+            .and_then(|next| next.strip_prefix("  "))
+            .is_some_and(|next| next.starts_with('~') || next.starts_with('/'))
 }
 
 /// How the composer's non-blank characters are drawn.
@@ -327,12 +428,9 @@ impl NativeComposer {
 impl ComposerPolicy for NativeComposer {
     fn wants_styled(&self, detection: &ComposerRead) -> bool {
         match detection {
-            ComposerRead::Text(text) => {
-                text != CODEX_SIDE_PLACEHOLDER && text != CODEX_SUBAGENT_DISABLED
-            }
+            ComposerRead::Text(text) => !is_fixed_non_empty_placeholder_text(text),
             ComposerRead::Unsafe { text, reason } => {
-                text != CODEX_SIDE_PLACEHOLDER
-                    && text != CODEX_SUBAGENT_DISABLED
+                !is_fixed_non_empty_placeholder_text(text)
                     && *reason != "image placeholder in the composer"
                     && *reason != "pasted-text placeholder in the composer"
             }
@@ -375,7 +473,7 @@ impl ComposerPolicy for NativeComposer {
     /// root session's turn and leaves the side view untouched (spike S2/S4). The exact text is
     /// matched whatever `Unsafe` reason the read carries (the native host reads with no pane width).
     fn is_idle_placeholder(&self, text: &str) -> bool {
-        text == CODEX_SIDE_PLACEHOLDER
+        is_side_placeholder_text(text)
     }
     /// A draft in Codex's composer is followed by one blank row and the status footer
     /// `  <model> <effort> · <cwd>` (`docs/evidence/codex-queue-draft/`, Codex 0.172.0). The
@@ -863,5 +961,155 @@ mod tests {
         );
         // Right pane showing `• Working (...)` must report a running turn.
         assert_eq!(NativeComposer.screen_turn_running(&screen), Some(true));
+    }
+
+    // Catches multi-segment and wrapped Codex footers rejected by queue_keeps_draft,
+    // wrapped non-empty placeholders misread as Empty on styled screens, leading-blank-line
+    // drafts misread as Empty, and split_styled_panes diluted by recent scrollback.
+    #[test]
+    fn multi_segment_footers_wrapped_placeholders_blank_line_drafts_and_scrollback_splits() {
+        use crate::harness::{composer::read_composer_with, registry::builtins, sgr};
+        let registry = builtins();
+
+        // 1. Committed multi-segment Codex footers and wrapped path footers must pass queue_keeps_draft.
+        for (name, screen) in [
+            (
+                "q1-q2-single",
+                include_str!(
+                    "../../../docs/evidence/poke-spike/captures/codex-q1-q2-single.read-detection.txt"
+                ),
+            ),
+            (
+                "q2-wrap",
+                include_str!(
+                    "../../../docs/evidence/poke-spike/captures/codex-q2-wrap.read-detection.txt"
+                ),
+            ),
+            (
+                "q-cycle-1-draft",
+                include_str!(
+                    "../../../docs/evidence/poke-spike/captures/codex-q-cycle-1-draft.read-detection.txt"
+                ),
+            ),
+            (
+                "wrapped path footer",
+                "› hello draft\n\n  GPT-6.2-Sol medium · Context 12% used\n  ~/work/project\n",
+            ),
+        ] {
+            assert!(
+                NativeComposer.queue_keeps_draft(screen),
+                "multi-segment/wrapped footer must pass queue_keeps_draft: {name}"
+            );
+        }
+
+        // 2. Wrapped sub-agent disabled and /side placeholders must never read Empty when styled dim.
+        let wrapped_subagent_plain =
+            "› Viewing sub-agent — direct input is\n  disabled\n\n  GPT-6.2-Sol low · ~/work\n";
+        let wrapped_subagent_ansi = concat!(
+            "\x1b[1m›\x1b[0m \x1b[2mViewing sub-agent — direct input is\x1b[0m\r\n",
+            "  \x1b[2mdisabled\x1b[0m\r\n\r\n",
+            "  GPT-6.2-Sol low · ~/work\r\n",
+        );
+        let subagent_read = read_composer_with(
+            registry,
+            Harness::Codex,
+            wrapped_subagent_plain,
+            Some(40),
+            || Ok::<_, ()>(sgr::parse(wrapped_subagent_ansi)),
+        )
+        .unwrap();
+        assert_ne!(
+            subagent_read,
+            ComposerRead::Empty,
+            "wrapped disabled sub-agent placeholder must never read Empty"
+        );
+
+        let wrapped_side_plain = "› Ask a follow-up\n  question\n\n  GPT-6.2-Sol low · ~/work\n";
+        let wrapped_side_ansi = concat!(
+            "\x1b[1m›\x1b[0m \x1b[2mAsk a follow-up\x1b[0m\r\n",
+            "  \x1b[2mquestion\x1b[0m\r\n\r\n",
+            "  GPT-6.2-Sol low · ~/work\r\n",
+        );
+        let side_read = read_composer_with(
+            registry,
+            Harness::Codex,
+            wrapped_side_plain,
+            Some(22),
+            || Ok::<_, ()>(sgr::parse(wrapped_side_ansi)),
+        )
+        .unwrap();
+        assert_ne!(
+            side_read,
+            ComposerRead::Empty,
+            "wrapped /side placeholder must never read Empty"
+        );
+        if let ComposerRead::Text(ref t) | ComposerRead::Unsafe { text: ref t, .. } = side_read {
+            assert!(NativeComposer.is_idle_placeholder(t), "{t:?}");
+        } else {
+            panic!("expected non-empty side read, got {side_read:?}");
+        }
+
+        // 3. Leading-blank-line draft and blank-paragraph multiline draft must never read Empty,
+        // while genuine bare empty `›` over a footer stays Empty.
+        let leading_blank_draft = "›\n\n  actual draft\n\n  GPT-6.2-Sol low · ~/work\n";
+        assert_eq!(
+            read_composer(Harness::Codex, leading_blank_draft, Some(80)),
+            ComposerRead::Text("\n\nactual draft".into())
+        );
+        assert!(NativeComposer.queue_keeps_draft(leading_blank_draft));
+
+        let blank_para_draft = "› first para\n\n  second para\n\n  GPT-6.2-Sol low · ~/work\n";
+        assert_eq!(
+            read_composer(Harness::Codex, blank_para_draft, Some(80)),
+            ComposerRead::Text("first para\n\nsecond para".into())
+        );
+        assert!(NativeComposer.queue_keeps_draft(blank_para_draft));
+
+        let bare_empty = "›\n\n  GPT-6.2-Sol low · ~/work\n  ← for agents · ? for shortcuts\n";
+        assert_eq!(
+            read_composer(Harness::Codex, bare_empty, Some(80)),
+            ComposerRead::Empty
+        );
+
+        // 4. Split /side ANSI screen preceded by single-pane scrollback still splits cleanly.
+        let mut plain_split = String::new();
+        let mut ansi_split = String::new();
+        for i in 0..50 {
+            ansi_split.push_str(&format!("scrollback line {i} from before side chat\r\n"));
+        }
+        let pad = |s: &str| format!("{s:<60}");
+        for (l, r) in [
+            ("• Accepted.", "• Side ready"),
+            ("", ""),
+            ("› run cargo test", "› Ask a follow-up question"),
+            ("", ""),
+            ("  GPT-6.2-Sol low · ~/work", "  GPT-6.2-Sol low · ~/work"),
+        ] {
+            plain_split.push_str(&format!("{}│{r}\n", pad(l)));
+        }
+        ansi_split.push_str(&format!("{}│• Side ready\r\n", pad("• Accepted.")));
+        ansi_split.push_str(&format!("{}│\r\n", pad("")));
+        ansi_split.push_str(&format!(
+            "\x1b[1m›\x1b[0m \x1b[2mrun cargo test\x1b[0m{}│\x1b[1m›\x1b[0m \x1b[2mAsk a follow-up question\x1b[0m\r\n",
+            " ".repeat(60 - 16)
+        ));
+        ansi_split.push_str(&format!("{}│\r\n", pad("")));
+        ansi_split.push_str(&format!(
+            "{}│  GPT-6.2-Sol low · ~/work\r\n",
+            pad("  GPT-6.2-Sol low · ~/work")
+        ));
+        let split_read =
+            read_composer_with(registry, Harness::Codex, &plain_split, Some(120), || {
+                Ok::<_, ()>(sgr::parse(&ansi_split))
+            })
+            .unwrap();
+        assert!(
+            matches!(
+                &split_read,
+                ComposerRead::Text(t) | ComposerRead::Unsafe { text: t, .. }
+                    if t == super::CODEX_SIDE_PLACEHOLDER
+            ),
+            "scrollback-prefixed split screen must resolve dim root autosuggest to side placeholder, got {split_read:?}"
+        );
     }
 }

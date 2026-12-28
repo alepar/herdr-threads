@@ -6,8 +6,8 @@
 //! default (`? for shortcuts …` when idle, blank-led `… Gemini 3.1 Pro · low` with a
 //! draft, `esc to cancel …` while a turn runs) or a user-configured statusline, whose text
 //! is the user's; so the reader anchors on the rule-bounded box and takes one to
-//! [`MAX_FOOTER_ROWS`] footer rows of any text. While a subagent works, agy adds a status
-//! region between two more rules:
+//! [`MAX_FOOTER_ROWS`] footer rows of any text. While background timers, commands or
+//! subagents run, agy adds a status region between two more rules:
 //!
 //! ```text
 //! ───────…      composer top
@@ -18,12 +18,15 @@
 //! ? for shortcuts …
 //! ```
 //!
-//! Herdr reports such a pane idle (issue #2354), so any `Agent(<name>)` row in the live
-//! region makes the screen `Unreadable`. A running turn shows a spinner row
-//! (`⣷  Generating...`, a Braille pattern first) right above the composer's top rule,
-//! whatever the footer; it, the `esc to cancel` footer, a permission prompt, the shortcuts
-//! overlay (many rows below the box) and any other screen are `Unreadable` too. Rows above
-//! the live region do not count.
+//! `frame()` peels a recognized status region (subagent `Agent(...)` rows and/or
+//! background timer/command `● [HH:MM:SS] ...` rows) so an idle parent composer can be
+//! read while background work runs (including beside an inline subagent approval card,
+//! which leaves the parent `>` composer independent; user decision A2, ht-ka7p). A running
+//! parent turn shows a spinner row (`⣷  Generating...`, a Braille pattern first) right
+//! above the composer's top rule, whatever the footer; it, the `esc to cancel` footer, a
+//! permission prompt, the full-screen `alt+j` subagent approval picker, the shortcuts
+//! overlay (many rows below the box), an unrecognized status region, and any other screen
+//! stay `Unreadable`. Rows above the live region do not count.
 use crate::harness::{
     adapter::ComposerPolicy,
     composer::{self, ComposerRead},
@@ -363,11 +366,7 @@ impl ComposerPolicy for AgyComposer {
         let raw: Vec<&str> = screen.iter().map(|line| line.text.as_str()).collect();
         let lines: Vec<&str> = raw.iter().map(|line| line.trim_end()).collect();
         let frame = frame(&lines)?;
-        if turn_running(&lines, &frame)
-            || lines[frame.bottom + 1..]
-                .iter()
-                .any(|line| is_agent_row(line))
-        {
+        if turn_running(&lines, &frame) {
             return Some(ComposerRead::Unreadable);
         }
         let Frame {
@@ -405,11 +404,7 @@ impl ComposerPolicy for AgyComposer {
         let Some(frame) = frame(&lines) else {
             return ComposerRead::Unreadable;
         };
-        if turn_running(&lines, &frame)
-            || lines[frame.bottom + 1..]
-                .iter()
-                .any(|line| is_agent_row(line))
-        {
+        if turn_running(&lines, &frame) {
             return ComposerRead::Unreadable;
         }
         let Frame {
@@ -461,7 +456,9 @@ impl ComposerPolicy for AgyComposer {
             .rev()
             .take(DIALOG_TAIL_ROWS)
             .collect();
-        let hint = tail.iter().any(|line| line.starts_with("↑/↓ Navigate"));
+        let hint = tail
+            .iter()
+            .any(|line| line.starts_with("↑/↓ Navigate") || line.starts_with("↑/↓ navigate"));
         let option = tail.iter().any(|line| {
             line.strip_prefix("> ").is_some_and(|rest| {
                 rest.starts_with(|c: char| c.is_ascii_digit()) && rest.contains(". ")

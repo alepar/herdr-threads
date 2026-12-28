@@ -592,6 +592,12 @@ const SUGGESTION_PLAIN: &str = include_str!(
 );
 const DRAFT_ANSI: &str =
     include_str!("../../docs/evidence/ansi-composer/captures/claude-2.1.309-draft.recent-ansi.txt");
+const PLACEHOLDER_UNCAPTURED_ANSI: &str = include_str!(
+    "../../docs/evidence/ansi-composer/captures/claude-2.1.309-placeholder-uncaptured.visible-ansi.txt"
+);
+const PLACEHOLDER_UNCAPTURED_PLAIN: &str = include_str!(
+    "../../docs/evidence/ansi-composer/captures/claude-2.1.309-placeholder-uncaptured.read-detection.txt"
+);
 
 /// A clock the test moves (milliseconds).
 #[derive(Default)]
@@ -1754,6 +1760,31 @@ fn wake_types_over_a_dim_prompt_suggestion() {
     };
     assert_eq!(rig.attempt().unwrap(), Some(PromptOutcome::Submitted));
     wait_for(|| (rig.typed() == format!("{WAKE}\n")).then_some(()));
+}
+
+// Kills: `screen_blocked` short-circuiting on plain `Unreadable` before styled refinement runs
+// for an uncaptured dim `Try "..."` placeholder on tmux, while an unstyled plain copy still fails
+// closed as `WakeBlock::Unreadable`.
+#[test]
+fn wake_types_over_an_uncaptured_dim_try_placeholder() {
+    let Some(rig) = captured_rig("placeholder_uncaptured", PLACEHOLDER_UNCAPTURED_ANSI) else {
+        return;
+    };
+    assert_eq!(rig.attempt().unwrap(), Some(PromptOutcome::Submitted));
+    wait_for(|| (rig.typed() == format!("{WAKE}\n")).then_some(()));
+
+    let Some(plain_rig) =
+        captured_rig("placeholder_uncaptured_plain", PLACEHOLDER_UNCAPTURED_PLAIN)
+    else {
+        return;
+    };
+    let detail = refused(plain_rig.attempt());
+    assert!(detail.contains("composer is unreadable"), "{detail}");
+    assert_eq!(
+        plain_rig.host.wake_block(&plain_rig.seat),
+        Some(WakeBlock::Unreadable)
+    );
+    assert_eq!(plain_rig.typed_after_marker(), "Z\n");
 }
 
 // Kills: a styled read that vouches for any composer (dim and unstyled text told apart wrongly).

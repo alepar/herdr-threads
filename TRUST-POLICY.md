@@ -189,6 +189,17 @@ memory, lifting immediately on any newer attention frontier, target change, `pro
 fallback, or clearing of actionable work (no new provenance, wire value, or schema migration; stale ACK refusal and
 genuine lifecycle recovery remain unchanged).
 
+Amended 2026-12-27 for idle `agy` parent wakes over background subagent status rows (ht-ka7p, user decision A2):
+an idle `agy` parent whose own turn has ended (no Braille spinner above the composer and no `esc to cancel` footer)
+wakes over a recognized status region below the composer holding active background subagent (`● Agent(...)`) and/or
+timer/command rows, including when an inline `┃ ... ctrl+k approve · alt+j manage` subagent approval card is displayed
+above the composer (isolated `agy 1.6.4` + `herdr 0.9.5` captures verified that submitting into `>` wakes only the
+parent without approving or dismissing the subagent prompt). Drafts, parent running turns, help overlays, parent
+permission prompts, unrecognized status-box rows, and the full-screen `alt+j` subagent approval picker (`↑/↓ navigate`
++ `> N.`, recognized by `screen_blocked`) remain refused. Accepted limit: an `agy` release in which an inline subagent
+approval card intercepts Enter from the parent `>` composer would require re-gating on that banner (no new provenance,
+wire value, or schema migration).
+
 ## Abstract
 
 herdr-threads gives coding agents in Herdr panes a durable mailbox: threads, invitations, messages that an
@@ -1526,8 +1537,14 @@ model open work, and summary closure never changes receipt state or installs glo
     indexed/RGB) composer characters without default-fg draft characters read as empty (placeholders and
     autosuggest), default-fg text with an optional whitespace-separated right-aligned muted hint on the
     first row reads as `Text`, and inline mixed styles read as `Unsafe`; wrapped 80-column approval dialogs
-    remain blocked over the tail 16 rows. Accepted limit: an `agy` release drawing typed user text in muted
-    gray or dim would read as empty. The Hermes reader (`docs/evidence/hermes-composer/`): Hermes 0.22 runs its
+    and the full-screen `alt+j` subagent approval picker (`↑/↓ navigate` + `> N.`) remain blocked over the
+    tail 16 rows. A recognized status box below the composer holding background subagent (`Agent(...)`) and/or
+    timer/command rows is peeled so an idle parent composer can be woken while background children run
+    (including beside an inline `┃ ... ctrl+k approve · alt+j manage` subagent approval card, user decision
+    A2, ht-ka7p; a parent spinner above the box, `esc to cancel`, a draft, an overlay, or an unrecognized row
+    in the status box still refuses). Accepted limits: an `agy` release drawing typed user text in muted gray
+    or dim would read as empty, and one where an inline subagent approval card intercepts Enter from the
+    parent `>` composer would require gating on that card. The Hermes reader (`docs/evidence/hermes-composer/`): Hermes 0.22 runs its
     agent loop and hooks in an auto-spawned gateway (a child of the first pane's TUI), so a Hermes
     binding's process is never the pane's foreground process; Hermes declares `process_spans_seats`, so
     the composer choice matches the binding's own pane instead (the second exception above, ht-f0xn).

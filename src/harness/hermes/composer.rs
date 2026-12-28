@@ -44,6 +44,8 @@ const MIN_RULE: usize = 10;
 const HERMES_NOT_KNOWN_EMPTY: &str = "Hermes composer text may be a placeholder";
 /// Why styled Hermes composer text is neither a placeholder nor a draft.
 const HERMES_MIXED_STYLE: &str = "Hermes composer text mixes placeholder and typed styles";
+/// Why a blank-multiline or whitespace-only Hermes composer cannot be treated as empty.
+const HERMES_BLANK_DRAFT: &str = "Hermes composer holds whitespace or blank lines";
 
 pub(super) struct HermesComposer;
 
@@ -87,7 +89,11 @@ fn hermes_rows(lines: &[&str]) -> Option<(Vec<String>, Range<usize>, usize)> {
     if !is_top_rule(lines[top], width) || top + 1 == bottom {
         return None;
     }
-    if top > 0 && is_panel_row(lines[top - 1]) {
+    if lines[..top]
+        .iter()
+        .rfind(|line| !line.is_empty())
+        .is_some_and(|line| is_panel_row(line.trim_start()))
+    {
         return None;
     }
     let body = top + 1..bottom;
@@ -147,16 +153,32 @@ fn hermes_row_style(
     Some(style)
 }
 
+/// Whether a trimmed-empty body still holds typed spaces past `"❯ "` or extra blank rows.
+fn is_blank_or_whitespace_draft(raw: &[&str], rows: &[String], body: &Range<usize>) -> bool {
+    rows.iter().all(String::is_empty)
+        && (rows.len() > 1
+            || raw[body.start]
+                .strip_prefix("❯ ")
+                .is_some_and(|rest| !rest.is_empty()))
+}
+
 impl ComposerPolicy for HermesComposer {
     fn capabilities(&self, _: Option<&str>) -> PokeCapabilities {
         PokeCapabilities::NONE
     }
     fn read(&self, detection: &str, _pane_width: Option<u16>) -> ComposerRead {
         let detection = detection.replace('\u{a0}', " ");
-        let lines: Vec<&str> = detection.lines().map(str::trim_end).collect();
-        let Some((rows, _, _)) = hermes_rows(&lines) else {
+        let raw: Vec<&str> = detection.lines().collect();
+        let lines: Vec<&str> = raw.iter().map(|line| line.trim_end()).collect();
+        let Some((rows, body, _)) = hermes_rows(&lines) else {
             return ComposerRead::Unreadable;
         };
+        if is_blank_or_whitespace_draft(&raw, &rows, &body) {
+            return ComposerRead::Unsafe {
+                text: rows.join("\n"),
+                reason: HERMES_BLANK_DRAFT,
+            };
+        }
         if rows.iter().all(String::is_empty) {
             return ComposerRead::Empty;
         }
@@ -191,6 +213,12 @@ impl ComposerPolicy for HermesComposer {
         let raw: Vec<&str> = screen.iter().map(|line| line.text.as_str()).collect();
         let lines: Vec<&str> = raw.iter().map(|line| line.trim_end()).collect();
         let (rows, body, width) = hermes_rows(&lines)?;
+        if is_blank_or_whitespace_draft(&raw, &rows, &body) {
+            return Some(ComposerRead::Unsafe {
+                text: rows.join("\n"),
+                reason: HERMES_BLANK_DRAFT,
+            });
+        }
         let empty = match hermes_row_style(&screen, &rows, &body)? {
             RowStyle::Blank | RowStyle::Placeholder => true,
             RowStyle::Plain => false,

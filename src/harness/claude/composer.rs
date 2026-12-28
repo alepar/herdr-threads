@@ -67,7 +67,11 @@ fn claude_rows(lines: &[&str]) -> Option<(Vec<String>, Range<usize>, usize)> {
     };
     let mut rows = vec![first];
     for line in &body[1..] {
-        rows.push(line.strip_prefix("  ")?.to_owned());
+        match line.strip_prefix("  ") {
+            Some(row) => rows.push(row.to_owned()),
+            None if line.is_empty() => rows.push(String::new()),
+            None => return None,
+        }
     }
     // Trailing empty continuation rows are padding, not typed text.
     while rows.len() > 1 && rows.last().is_some_and(String::is_empty) {
@@ -128,19 +132,32 @@ fn claude_row_style(
     Some(style)
 }
 
+/// Whether a running turn's `esc to interrupt` marker appears among the first
+/// [`FOOTER_TAIL_ROWS`] non-empty footer rows below the composer's bottom rule.
+fn has_interrupt_footer(lines: &[&str], body_end: usize) -> bool {
+    lines
+        .get(body_end + 1..)
+        .into_iter()
+        .flatten()
+        .map(|line| line.trim())
+        .filter(|line| !line.is_empty())
+        .take(FOOTER_TAIL_ROWS)
+        .any(|line| line.contains("esc to interrupt"))
+}
+
 pub(super) struct NativeComposer;
 impl ComposerPolicy for NativeComposer {
     /// Detection text cannot tell a suggestion or an uncaptured placeholder
     /// from a draft; the styled screen can.
     fn wants_styled(&self, detection: &ComposerRead) -> bool {
-        matches!(
-            detection,
-            ComposerRead::Unreadable
-                | ComposerRead::Unsafe {
-                    reason: CLAUDE_NOT_KNOWN_EMPTY,
-                    ..
-                }
-        )
+        match detection {
+            ComposerRead::Unreadable => true,
+            ComposerRead::Unsafe { reason, .. } => {
+                *reason != "image placeholder in the composer"
+                    && *reason != "pasted-text placeholder in the composer"
+            }
+            ComposerRead::Empty | ComposerRead::Text(_) => false,
+        }
     }
     /// Dim-only text is a placeholder or prompt suggestion (empty), unstyled
     /// text a draft, anything else unsafe.
@@ -159,6 +176,9 @@ impl ComposerPolicy for NativeComposer {
         let raw: Vec<&str> = screen.iter().map(|line| line.text.as_str()).collect();
         let lines: Vec<&str> = raw.iter().map(|line| line.trim_end()).collect();
         let (rows, body, rule) = claude_rows(&lines)?;
+        if has_interrupt_footer(&lines, body.end) {
+            return Some(ComposerRead::Unreadable);
+        }
         let empty = match claude_row_style(&screen, &rows, &body)? {
             RowStyle::Blank | RowStyle::Dim => true,
             RowStyle::Plain => false,
@@ -186,6 +206,9 @@ impl ComposerPolicy for NativeComposer {
         let Some((rows, body, rule)) = claude_rows(&lines) else {
             return ComposerRead::Unreadable;
         };
+        if has_interrupt_footer(&lines, body.end) {
+            return ComposerRead::Unreadable;
+        }
         let Some(empty) = claude_empty(&rows) else {
             return ComposerRead::Unreadable;
         };
@@ -249,7 +272,10 @@ impl ComposerPolicy for NativeComposer {
         if footer && option {
             return Some(true);
         }
-        (self.read(&screen, None) != ComposerRead::Unreadable).then_some(false)
+        let lines: Vec<&str> = screen.lines().map(str::trim_end).collect();
+        claude_rows(&lines)
+            .is_some_and(|(_, body, _)| !has_interrupt_footer(&lines, body.end))
+            .then_some(false)
     }
     /// A running turn adds `esc to interrupt` among the footer rows below the composer
     /// (`tests/fixtures/screen_turn_running/claude/`). A readable composer without it is idle;
@@ -258,16 +284,7 @@ impl ComposerPolicy for NativeComposer {
         let screen = screen.replace('\u{a0}', " ");
         let lines: Vec<&str> = screen.lines().map(str::trim_end).collect();
         if let Some((_, body, _)) = claude_rows(&lines) {
-            if lines[body.end + 1..]
-                .iter()
-                .map(|line| line.trim())
-                .filter(|line| !line.is_empty())
-                .take(FOOTER_TAIL_ROWS)
-                .any(|line| line.contains("esc to interrupt"))
-            {
-                return Some(true);
-            }
-            return (self.read(&screen, None) != ComposerRead::Unreadable).then_some(false);
+            return Some(has_interrupt_footer(&lines, body.end));
         }
         lines
             .iter()
@@ -670,5 +687,113 @@ mod tests {
         // The approval dialog under a titled top rule must still be detected as blocked.
         let titled_approval = negatives.last().unwrap();
         assert_eq!(NativeComposer.screen_blocked(titled_approval), Some(true));
+    }
+
+    // Catches uncaptured `Try "..."` placeholders returning None from screen_blocked/screen_turn_running
+    // (blocking tmux before read_styled runs), wrapped/trailing-space dim suggestions bypassing
+    // wants_styled, blank continuation rows returning Unreadable, and running turns reading Empty.
+    #[test]
+    fn uncaptured_try_placeholder_wrapped_suggestions_blank_continuations_and_running_footer() {
+        use crate::harness::{composer::read_composer_with, registry::builtins};
+        let registry = builtins();
+
+        // 1. Uncaptured `Try "..."` is a recognized idle composer box (not blocked, not running),
+        // so tmux reaches styled refinement instead of short-circuiting to WakeBlock::Unreadable.
+        let uncaptured_plain = capture!("placeholder-uncaptured.read-detection.txt");
+        assert_eq!(NativeComposer.screen_blocked(uncaptured_plain), Some(false));
+        assert_eq!(
+            NativeComposer.screen_turn_running(uncaptured_plain),
+            Some(false)
+        );
+        // Without styles it still fails closed as Unreadable.
+        assert_eq!(detection(uncaptured_plain), ComposerRead::Unreadable);
+
+        // 2. Long/wrapped and trailing-space dim suggestions must ask for styles and read Empty,
+        // while identical plain-styled drafts must remain Unsafe (never Empty).
+        let w = 80;
+        let rule = "─".repeat(w);
+        let long_text = "x".repeat(w - 8); // within WRAP_MARGIN=12 => soft-wrap Unsafe in detection
+        let long_plain = format!("{rule}\n❯\u{a0}{long_text}\n{rule}\n  footer\n");
+        let long_dim_ansi = screen(&format!("❯\u{a0}\x1b[2m{long_text}\x1b[0m"));
+        let long_typed_ansi = screen(&format!("❯\u{a0}{long_text}"));
+        let long_read = detection(&long_plain);
+        assert!(NativeComposer.wants_styled(&long_read), "{long_read:?}");
+        assert_eq!(
+            read_composer_with(registry, Harness::Claude, &long_plain, Some(80), || {
+                Ok::<_, ()>(sgr::parse(&long_dim_ansi))
+            })
+            .unwrap(),
+            ComposerRead::Empty
+        );
+        assert!(matches!(
+            read_composer_with(registry, Harness::Claude, &long_plain, Some(80), || {
+                Ok::<_, ()>(sgr::parse(&long_typed_ansi))
+            })
+            .unwrap(),
+            ComposerRead::Unsafe { .. }
+        ));
+
+        let wrapped_try_plain = format!(
+            "{rule}\n❯\u{a0}Try \"first wrapped line that hits wrap margin near width\"\n  second line\"\n{rule}\n  footer\n"
+        );
+        let wrapped_try_ansi = screen(
+            "❯\u{a0}\x1b[2mTry \"first wrapped line that hits wrap margin near width\"\r\n  second line\"\x1b[0m",
+        );
+        assert_eq!(
+            read_composer_with(
+                registry,
+                Harness::Claude,
+                &wrapped_try_plain,
+                Some(80),
+                || { Ok::<_, ()>(sgr::parse(&wrapped_try_ansi)) }
+            )
+            .unwrap(),
+            ComposerRead::Empty
+        );
+
+        let trailing_plain = format!("{rule}\n❯\u{a0}run the tests  \n{rule}\n  footer\n");
+        let trailing_dim_ansi = screen("❯\u{a0}\x1b[2mrun the tests  \x1b[0m");
+        let trailing_typed_ansi = screen("❯\u{a0}run the tests  ");
+        assert_eq!(
+            read_composer_with(registry, Harness::Claude, &trailing_plain, Some(80), || {
+                Ok::<_, ()>(sgr::parse(&trailing_dim_ansi))
+            })
+            .unwrap(),
+            ComposerRead::Empty
+        );
+        assert!(matches!(
+            read_composer_with(registry, Harness::Claude, &trailing_plain, Some(80), || {
+                Ok::<_, ()>(sgr::parse(&trailing_typed_ansi))
+            })
+            .unwrap(),
+            ComposerRead::Unsafe { .. }
+        ));
+
+        // 3. Blank continuation rows inside composer rules (padding or blank paragraph line).
+        let padded_empty = format!("{rule}\n❯\n\n{rule}\n  footer\n");
+        assert_eq!(detection(&padded_empty), ComposerRead::Empty);
+        let blank_para_plain = format!("{rule}\n❯\u{a0}first\n\n  second\n{rule}\n  footer\n");
+        assert_eq!(
+            detection(&blank_para_plain),
+            ComposerRead::Unsafe {
+                text: "first\n\nsecond".into(),
+                reason: CLAUDE_NOT_KNOWN_EMPTY
+            }
+        );
+        let blank_para_ansi = screen("❯\u{a0}first\r\n\r\n  second");
+        assert_eq!(
+            styled(&blank_para_ansi),
+            Some(ComposerRead::Text("first\n\nsecond".into()))
+        );
+
+        // 4. Running turn footer (`esc to interrupt`) must not read Empty in read() or read_styled().
+        let running = running_fixture!("running");
+        assert_eq!(detection(running), ComposerRead::Unreadable);
+        assert_eq!(NativeComposer.screen_turn_running(running), Some(true));
+        assert_eq!(NativeComposer.screen_blocked(running), None);
+        let running_ansi = format!(
+            "\x1b[38;2;136;136;136m{rule}\x1b[0m\r\n❯\u{a0}\r\n\x1b[38;2;136;136;136m{rule}\x1b[0m\r\n  esc to interrupt\r\n"
+        );
+        assert_eq!(styled(&running_ansi), Some(ComposerRead::Unreadable));
     }
 }

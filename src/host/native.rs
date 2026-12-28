@@ -5956,6 +5956,126 @@ pub(crate) mod tests {
         );
     }
 
+    // ht-ka7p (user decision A2): an idle agy parent wakes over active background subagent status
+    // rows + custom statusline (including beside an inline subagent approval card), while drafts,
+    // busy parent spinners, help overlays, and the alt+j subagent approval picker stay refused.
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[test]
+    fn agy_nudge_safety_wakes_idle_parent_over_subagent_status_and_refuses_draft_busy_and_picker() {
+        for (name, screen) in [
+            (
+                "statusline-subagent-idle",
+                include_str!(
+                    "../../tests/fixtures/agy/composer/statusline-subagent-idle.read-detection.txt"
+                ),
+            ),
+            (
+                "statusline-subagent-approval",
+                include_str!(
+                    "../../tests/fixtures/agy/composer/statusline-subagent-approval.read-detection.txt"
+                ),
+            ),
+        ] {
+            let prompt: Exchange = Box::new(|stream: &mut UnixStream, request: Value| {
+                assert_eq!(request["method"], "agent.prompt");
+                answer(
+                    stream,
+                    &request,
+                    json!({"type":"agent_prompted","agent":wake_agent("idle", Some("agy"), "term_1")}),
+                );
+            });
+            let (result, methods) = cooperative_wake_submit(
+                registry::builtins(),
+                vec![
+                    recheck_exchange(wake_agent("idle", Some("agy"), "term_1")),
+                    detection_exchange(screen),
+                    prompt,
+                ],
+                None,
+                |target, _| target.bound_harness = Some("agy".into()),
+                |cli, target, context, _| {
+                    let result = cli.submit_prompt(target, "wake", context);
+                    assert_eq!(cli.wake_block(&target.seat), None);
+                    result
+                },
+            );
+            assert_eq!(result.unwrap(), ports::PromptOutcome::Submitted, "{name}");
+            assert_eq!(
+                *methods.lock().unwrap(),
+                ["pane.get", "agent.get", "agent.read", "agent.prompt"],
+                "{name}"
+            );
+        }
+
+        // Draft beside active subagent refuses as nonempty (no agent.prompt).
+        let (draft_result, draft_methods) = cooperative_wake_submit(
+            registry::builtins(),
+            vec![
+                recheck_exchange(wake_agent("idle", Some("agy"), "term_1")),
+                detection_exchange(include_str!(
+                    "../../tests/fixtures/agy/composer/statusline-subagent-draft.read-detection.txt"
+                )),
+                styled_exchange(None),
+            ],
+            None,
+            |target, _| target.bound_harness = Some("agy".into()),
+            |cli, target, context, _| cli.submit_prompt(target, "wake", context),
+        );
+        let draft_err = draft_result.unwrap_err();
+        assert_eq!(draft_err.code, ErrorCode::TargetUnsafe);
+        assert!(draft_err.detail.contains("nonempty"), "{draft_err:?}");
+        assert_eq!(
+            *draft_methods.lock().unwrap(),
+            ["pane.get", "agent.get", "agent.read", "agent.read"]
+        );
+
+        // Busy parent spinner, help overlay, and alt+j subagent approval picker all refuse
+        // unreadable even if Herdr reports `idle` (no agent.prompt).
+        for (name, screen) in [
+            (
+                "statusline-subagent-parent-busy",
+                include_str!(
+                    "../../tests/fixtures/agy/composer/statusline-subagent-parent-busy.read-detection.txt"
+                ),
+            ),
+            (
+                "statusline-subagent-help-overlay",
+                include_str!(
+                    "../../tests/fixtures/agy/composer/statusline-subagent-help-overlay.read-detection.txt"
+                ),
+            ),
+            (
+                "statusline-subagent-approval-manage",
+                include_str!(
+                    "../../tests/fixtures/agy/composer/statusline-subagent-approval-manage.read-detection.txt"
+                ),
+            ),
+        ] {
+            let (result, methods) = cooperative_wake_submit(
+                registry::builtins(),
+                vec![
+                    recheck_exchange(wake_agent("idle", Some("agy"), "term_1")),
+                    detection_exchange(screen),
+                ],
+                None,
+                |target, _| target.bound_harness = Some("agy".into()),
+                |cli, target, context, _| {
+                    let result = cli.submit_prompt(target, "wake", context);
+                    assert_eq!(cli.wake_block(&target.seat), Some(WakeBlock::Unreadable));
+                    result
+                },
+            );
+            let err = result.unwrap_err();
+            assert_eq!(err.code, ErrorCode::TargetUnsafe, "{name}");
+            assert!(err.detail.contains("unreadable"), "{name}: {err:?}");
+            assert_eq!(
+                *methods.lock().unwrap(),
+                ["pane.get", "agent.get", "agent.read"],
+                "{name}"
+            );
+        }
+    }
+
     /// Fail safe: a styled read that is refused, answers in plain text (a
     /// Herdr that ignores `format`), shows typed text or answers another
     /// source keeps the detection read's refusal.

@@ -197,3 +197,42 @@ fn narrow_wrapped_italic_placeholder_reads_empty_and_multiline_footer_stays_read
         ComposerRead::Empty
     );
 }
+
+#[test]
+fn whitespace_drafts_blank_multiline_drafts_and_blank_separated_panels_are_never_empty() {
+    let rule = "─".repeat(80);
+    // Typed spaces past `❯ ` and blank multiline drafts must never read Empty (plain or styled).
+    let spaces_draft = format!("output\n{rule}\n❯   \n{rule}\n{IDLE_FOOTER}\n");
+    assert!(matches!(
+        HermesComposer.read(&spaces_draft, None),
+        ComposerRead::Unsafe { .. }
+    ));
+    let spaces_draft_ansi =
+        format!("output\n{rule}\n\x1b[38;5;230m❯\x1b[0m   \n{rule}\n{IDLE_FOOTER}\n");
+    assert!(matches!(
+        HermesComposer.read_styled(&sgr::parse(&spaces_draft_ansi).unwrap(), None),
+        Some(ComposerRead::Unsafe { .. })
+    ));
+
+    let blank_multiline = format!("output\n{rule}\n❯ \n  \n{rule}\n{IDLE_FOOTER}\n");
+    assert!(matches!(
+        HermesComposer.read(&blank_multiline, None),
+        ComposerRead::Unsafe { .. }
+    ));
+    let blank_multiline_ansi =
+        format!("output\n{rule}\n\x1b[38;5;230m❯\x1b[0m \n  \n{rule}\n{IDLE_FOOTER}\n");
+    assert!(matches!(
+        HermesComposer.read_styled(&sgr::parse(&blank_multiline_ansi).unwrap(), None),
+        Some(ComposerRead::Unsafe { .. })
+    ));
+
+    // A modal panel separated from the top rule by blank lines or indentation must stay Unreadable
+    // even when a footer line remains visible.
+    let spaced_panel = format!(
+        "  ╭─ Confirm ─╮\n  │ 1) yes    │\n  ╰───────────╯\n\n\n{rule}\n❯\n{rule}\n{IDLE_FOOTER}\n"
+    );
+    assert_eq!(
+        HermesComposer.read(&spaced_panel, None),
+        ComposerRead::Unreadable
+    );
+}
