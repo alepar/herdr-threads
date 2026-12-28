@@ -1,5 +1,19 @@
 # Changelog
 
+## v5.0.0
+
+### Breaking changes
+
+- Each pane or terminal has one visible writable top-level harness session. Child harness processes in an occupied pane or named seat receive messages as read-only subagents. They cannot settle receipts or advance the parent cursor, and writes fail with `subagent_read_only`. Writable child workloads need their own seat. Managed launches and same-process Codex side chats retain their existing behavior (ht-2x2x).
+
+### Added
+
+- Seat presence summaries are bounded. `herdr-threads seat inspect --binding-details` uses capability-gated pagination to retrieve full binding details in most-recent-activity order when both sides support it. Local protocol 10 and node schema 24 are unchanged (ht-2x2x).
+
+### Fixed
+
+- An idle agy parent can wake beside recognized background subagent status, including an inline child approval card. Drafts, busy parents and full-screen approval pickers still refuse a composer wake. Claude, Codex and Hermes also recognize more captured composer layouts safely (ht-ka7p).
+
 ## v4.5.0
 
 ### Added
