@@ -45,7 +45,7 @@ impl LocalClient for ReadOnly {
                 )))
             }
             Command::ResolveThread(_) => Err(ApiError::invalid_request("ambiguous thread")),
-            Command::SeatInspect(_) => Err(ApiError::invalid_request("no seat")),
+            Command::HostList => Err(ApiError::invalid_request("no host")),
             _ => panic!("preparation must never mutate: {command:?}"),
         }
     }
@@ -7795,7 +7795,7 @@ mod live {
                         }
                         Ok(result)
                     }
-                    Command::SeatInspect(_) => Err(ApiError::new(ErrorCode::NotFound, "no seat")),
+                    Command::HostList => Err(ApiError::new(ErrorCode::NotFound, "no host")),
                     _ => panic!(
                         "new-tab automatic route must not use legacy or unrelated command: {command:?}"
                     ),

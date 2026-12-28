@@ -304,7 +304,7 @@ pub struct BootstrapLaunch {
 }
 
 /// A frozen prompt-v2 launch: the sender-written summary (or none: `Handoff`) and the rendered
-/// from part (`<name> (<id>)` or `<id>`), fixed at plan time so a relaunch never re-reads the seat.
+/// sender display, fixed at plan time so a relaunch never re-reads the seat.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SenderPrompt {

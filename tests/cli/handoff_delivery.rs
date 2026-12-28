@@ -3089,6 +3089,7 @@ fn handoff_policy_missing_readiness_guarded_launch_stages_unregistered_body_and_
                 | Command::CreateThread(_)
                 | Command::Invite(_)
                 | Command::SendMessage(_) => self.0.canonical(c, b),
+                Command::HostList => Err(ApiError::host_unavailable("no host inventory")),
                 _ => self.0.fake.call(c, b),
             }
         }

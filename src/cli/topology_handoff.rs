@@ -374,9 +374,9 @@ pub fn prepare_automatic<C: crate::ports::LocalClient + ?Sized>(
                     .into_owned()
             }
         };
-        let prompt = super::handoff::summary_prompt::render_v2(
+        let prompt = super::handoff::summary_prompt::render_v2_from(
             request.summary.as_deref(),
-            &super::handoff::sender_line(inputs.client, inputs.clock, &inputs.claim.seat),
+            &super::handoff::sender_line(inputs.client, inputs.clock, inputs.claim),
         );
         let (applied, _) = startup_input.apply(&launch.argv, &prompt)?;
         let mut argv = registration.host_launch_argv(target.kind);
@@ -403,7 +403,7 @@ pub fn prepare_automatic<C: crate::ports::LocalClient + ?Sized>(
                 inputs.client,
                 inputs.clock,
                 request.summary.as_deref(),
-                &inputs.claim.seat,
+                inputs.claim,
             ),
             Some(startup_input),
         )
@@ -659,7 +659,7 @@ pub fn prepare<C: crate::ports::LocalClient + ?Sized>(
                 inputs.client,
                 inputs.clock,
                 request.summary.as_deref(),
-                &inputs.claim.seat,
+                inputs.claim,
             )
             .map(Box::new),
             argv: launch.argv,

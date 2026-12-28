@@ -136,6 +136,8 @@ pub(super) struct HostState {
     agent: Option<Value>,
     lose: Option<&'static str>,
     busy_starts: usize,
+    sender_label: Option<&'static str>,
+    recipient_label: Option<&'static str>,
     // Lose one reply only after the original journal publication is visible,
     // so the injected failure is a witnessed post-publication read.
     lose_after_publication: Option<(&'static str, PathBuf)>,
@@ -205,6 +207,14 @@ impl Host {
                             ),
                             pane("w5:p1", None),
                         ];
+                        for (pane, label) in panes
+                            .iter_mut()
+                            .zip([state.sender_label, state.recipient_label])
+                        {
+                            if let Some(label) = label {
+                                pane["label"] = json!(label);
+                            }
+                        }
                         if state.created {
                             tabs.push(json!({"tab_id":"w4:t2","workspace_id":"w4","label":"Peer"}));
                             panes.push(pane(
@@ -1037,11 +1047,48 @@ fn explicit_pane_preserves_both_harness_configs() {
     }
 }
 
+#[test]
+fn explicit_pane_handoff_disambiguates_the_sender_path() {
+    let f = Fixture::new();
+    f.setup("codex");
+    {
+        let mut host = f.host.state.lock().unwrap();
+        host.sender_label = Some("Same");
+        host.recipient_label = Some("Same");
+    }
+    successful(f.run(
+        &[
+            "handoff",
+            "--pane",
+            "w4:p2",
+            "--kind",
+            "codex",
+            "--summary",
+            "Check the sender",
+            "--harness-binary",
+            f.iso.path("codex").to_str().unwrap(),
+            "--",
+            BODY,
+        ],
+        "",
+    ));
+    let starts = f.host.requests("agent.start");
+    assert_eq!(
+        starts[0]["params"]["args"]
+            .as_array()
+            .unwrap()
+            .last()
+            .unwrap(),
+        "Check the sender — from: Caller/Original/Same (sender)"
+    );
+}
+
 // An automatic new-tab handoff with --summary freezes it, launches the summary prompt, and
 // the daemon's byte-for-byte retained-report check accepts that launch.
 #[test]
 fn automatic_new_tab_summary_reaches_the_prompt_and_passes_retained_validation() {
     let f = Fixture::new();
+    f.host.state.lock().unwrap().sender_label = Some("Lead / team");
     f.setup("codex");
     let binary = f.iso.path("codex");
     let out = successful(f.run(
@@ -1069,9 +1116,9 @@ fn automatic_new_tab_summary_reaches_the_prompt_and_passes_retained_validation()
         serde_json::from_value(f.host.requests("agent.start")[0]["params"]["args"].clone())
             .unwrap();
     let prompt = argv.last().unwrap();
-    assert!(
-        prompt.starts_with("Fix the wake test \u{2014} from: s"),
-        "{prompt}"
+    assert_eq!(
+        prompt,
+        r"Fix the wake test — from: Caller/Original/Lead \/ team"
     );
     assert!(!prompt.contains(BODY));
 }
@@ -1123,7 +1170,11 @@ fn new_pane_readiness_automatic_handoff_completes_once() {
 fn new_pane_readiness_handoff_exhaustion_preserves_safe_retry() {
     let f = Fixture::new();
     f.setup("codex");
-    f.host.state.lock().unwrap().busy_starts = usize::MAX;
+    {
+        let mut host = f.host.state.lock().unwrap();
+        host.busy_starts = usize::MAX;
+        host.sender_label = Some("Original sender");
+    }
     let binary = f.iso.path("codex");
     let out = f.run(
         &[
@@ -1147,7 +1198,11 @@ fn new_pane_readiness_handoff_exhaustion_preserves_safe_retry() {
     assert!(refused_starts > 1);
     assert_eq!(f.host.state.lock().unwrap().helpers.len(), 0);
     assert_eq!(f.effect_counts(), (1, refused_starts, 0, 1));
-    f.host.state.lock().unwrap().busy_starts = 0;
+    {
+        let mut host = f.host.state.lock().unwrap();
+        host.busy_starts = 0;
+        host.sender_label = Some("Renamed sender");
+    }
     let done = successful(f.run(
         &[
             "retry",
@@ -1157,6 +1212,13 @@ fn new_pane_readiness_handoff_exhaustion_preserves_safe_retry() {
     ));
     assert_eq!(done["bootstrap"]["outcome"], "started");
     assert_eq!(f.effect_counts(), (1, refused_starts + 1, 0, 1));
+    let starts = f.host.requests("agent.start");
+    let prompt = "Handoff — from: Caller/Original/Original sender";
+    assert!(
+        starts
+            .iter()
+            .all(|start| start["params"]["args"].as_array().unwrap().last().unwrap() == prompt)
+    );
     assert_eq!(f.host.state.lock().unwrap().helpers.len(), 1);
     assert_eq!(
         f.count("SELECT count(*) FROM automatic_bootstrap_parents WHERE state='completed'"),

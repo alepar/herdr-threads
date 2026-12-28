@@ -834,8 +834,7 @@ fn start_automatic<C: LocalClient + ?Sized, W: Write>(
     };
     namespace.validate().map_err(super::invalid_request)?;
     let template = launcher.select_startup_input(&request.launch)?;
-    let sender_prompt =
-        frozen_sender_prompt(client, clock, request.summary.as_deref(), &claim.seat);
+    let sender_prompt = frozen_sender_prompt(client, clock, request.summary.as_deref(), &claim);
     let envelope = startup_envelope(
         &request.launch,
         &output.context,
@@ -943,8 +942,7 @@ pub fn start<C: LocalClient + ?Sized, W: Write>(
         request.goal.get_or_insert_with(|| topic.clone());
     }
     let template = launcher.select_startup_input(&request.launch)?;
-    let sender_prompt =
-        frozen_sender_prompt(client, clock, request.summary.as_deref(), &claim.seat);
+    let sender_prompt = frozen_sender_prompt(client, clock, request.summary.as_deref(), &claim);
     let envelope = startup_envelope(
         &request.launch,
         &output.context,
@@ -1943,8 +1941,7 @@ pub(crate) mod summary_prompt {
     /// The first part of a local v2 prompt with no summary (7 bytes).
     const NO_SUMMARY_V2: &str = "Handoff";
 
-    /// Who sent a handoff, from the store only: the replicated `seats.name` (no `@tag`) and
-    /// the seat id.
+    /// A sender display that keeps the canonical seat id and may prepend a usable name.
     #[derive(Debug, Clone, PartialEq, Eq)]
     pub(crate) struct SenderLine {
         pub(crate) name: Option<String>,
@@ -2002,34 +1999,159 @@ pub(crate) fn frozen_prompt(
     })
 }
 
-/// The sender's from line, display data from the store only: one `SeatInspect` read; the name
-/// of a local named seat. Any error or missing entry gives the id alone (a handoff never fails
-/// for a name).
+/// The local sender's display text, captured before building the launch plan.
 pub(crate) fn sender_line<C: LocalClient + ?Sized>(
     client: &C,
     clock: &dyn Clock,
-    seat: &SeatId,
-) -> summary_prompt::SenderLine {
-    let name = match client.call(
-        Command::SeatInspect(crate::protocol::commands::SeatInspectQuery {
-            seat: seat.clone(),
-            page: crate::protocol::pagination::PageRequest {
-                cursor: None,
-                limit: 1,
-                max_bytes: crate::protocol::pagination::MAX_PAGE_BYTES,
-            },
-        }),
-        &super::cooperative_budget(clock),
-    ) {
-        Ok(CommandResult::SeatInspect(inspection)) => {
-            inspection.directory.and_then(|entry| entry.name)
-        }
-        _ => None,
+    claim: &CallerClaim,
+) -> String {
+    use crate::protocol::commands::{SeatInspectQuery, SeatInspectV2Query};
+    use crate::protocol::pagination::{MAX_PAGE_BYTES, PageRequest};
+
+    let id = claim.seat.as_str();
+    let budget = super::cooperative_budget(clock);
+    let page = PageRequest {
+        cursor: None,
+        limit: 1,
+        max_bytes: MAX_PAGE_BYTES,
     };
-    summary_prompt::SenderLine {
-        name,
-        id: seat.as_str().to_owned(),
+    if claim.host.is_named_host() {
+        let name = match client.call(
+            Command::SeatInspect(SeatInspectQuery {
+                seat: claim.seat.clone(),
+                page,
+            }),
+            &budget,
+        ) {
+            Ok(CommandResult::SeatInspect(inspection)) if inspection.summary.seat == claim.seat => {
+                inspection.directory.and_then(|entry| entry.name)
+            }
+            _ => None,
+        };
+        return summary_prompt::SenderLine {
+            name,
+            id: id.into(),
+        }
+        .render();
     }
+
+    let Ok(CommandResult::HostList(inventory)) = client.call(Command::HostList, &budget) else {
+        return id.into();
+    };
+    let Some(host) = inventory.hosts.iter().find(|row| {
+        crate::protocol::ids::HostLocator::parse(row.endpoint.as_str()).as_ref() == Ok(&claim.host)
+    }) else {
+        return id.into();
+    };
+    let Ok(CommandResult::HostTopologies(labels)) = client.call(Command::HostTopologies, &budget)
+    else {
+        return id.into();
+    };
+    let host_id = host.host_id.to_string();
+    let mut matching = labels
+        .iter()
+        .filter(|row| row.host == host_id && row.target == claim.target);
+    let Some(label) = matching.next() else {
+        return id.into();
+    };
+    if matching.next().is_some() {
+        return id.into();
+    }
+
+    // Check the exact mapping after sampling topology. A reused pane ID, an old binding
+    // or a continuity hold cannot lend its labels to the sender.
+    let inspection = client.call(
+        Command::SeatInspectV2(SeatInspectV2Query {
+            seat: claim.seat.clone(),
+            page: PageRequest { limit: 20, ..page },
+            binding_details: true,
+        }),
+        &budget,
+    );
+    if !matches!(inspection, Ok(CommandResult::SeatInspect(ref seat))
+        if sender_mapping_matches(seat, claim, label))
+    {
+        return id.into();
+    }
+
+    let path = sender_label_path(label);
+    if let Some(path) = path {
+        let all_hosts_read = inventory
+            .hosts
+            .iter()
+            .filter(|row| {
+                row.attached
+                    && !row.unattachable
+                    && row.endpoint != crate::protocol::ids::NAMED_HOST_LOCATOR
+            })
+            .all(|row| {
+                let host_id = row.host_id.to_string();
+                labels.iter().any(|label| label.host == host_id)
+            });
+        let duplicate = labels.iter().any(|other| {
+            !std::ptr::eq(label, other) && sender_label_path(other).as_ref() == Some(&path)
+        });
+        if all_hosts_read && !duplicate {
+            return path;
+        }
+        return format!("{path} ({id})");
+    }
+    summary_prompt::SenderLine {
+        name: label.pane_label.as_deref().and_then(sender_label_part),
+        id: id.into(),
+    }
+    .render()
+}
+
+fn sender_mapping_matches(
+    inspection: &crate::protocol::results::SeatInspection,
+    claim: &CallerClaim,
+    label: &crate::protocol::results::HostPaneLabels,
+) -> bool {
+    use crate::protocol::results::{ContinuityStatus, SeatHistoryItem};
+
+    inspection.summary.seat == claim.seat
+        && inspection.summary.generation == claim.binding_generation
+        && inspection.summary.retired_at.is_none()
+        && inspection.mapping.state == ContinuityStatus::Resolved
+        && inspection.mapping.target.as_ref() == Some(&claim.target)
+        && inspection.hold.is_none()
+        && inspection.retirement.is_none()
+        && inspection.history.items.iter().any(|item| {
+            let SeatHistoryItem::Binding(binding) = item else {
+                return false;
+            };
+            binding.ended_at.is_none()
+                && binding.role.as_deref() == Some("top_level")
+                && binding.generation == claim.binding_generation
+                && binding.target == claim.target
+                && binding.native_session == claim.native_session
+                && binding.execution == claim.execution
+                && binding
+                    .terminal
+                    .as_ref()
+                    .is_some_and(|t| t.as_str() == label.terminal)
+                && (label.incarnation.is_none() || label.incarnation == binding.incarnation)
+        })
+}
+
+fn sender_label_part(label: &str) -> Option<String> {
+    use crate::view::escape::{Context, escape_for_terminal};
+
+    let max = crate::protocol::address::SAFE_LABEL_MAX_BYTES;
+    if label.trim().is_empty() || label.len() > max {
+        return None;
+    }
+    let path_part = label.replace('\\', "\\\\").replace('/', "\\/");
+    let escaped = escape_for_terminal(&path_part, Context::SingleLine);
+    (escaped.len() <= max).then(|| escaped.into_owned())
+}
+
+fn sender_label_path(label: &crate::protocol::results::HostPaneLabels) -> Option<String> {
+    let space = sender_label_part(label.workspace_label.as_deref()?)?;
+    let tab = sender_label_part(label.tab_label.as_deref()?)?;
+    let pane = sender_label_part(label.pane_label.as_deref()?)?;
+    Some(format!("{space}/{tab}/{pane}"))
 }
 
 /// The frozen v2 sender prompt a new local handoff records.
@@ -2037,11 +2159,11 @@ pub(crate) fn frozen_sender_prompt<C: LocalClient + ?Sized>(
     client: &C,
     clock: &dyn Clock,
     summary: Option<&str>,
-    seat: &SeatId,
+    claim: &CallerClaim,
 ) -> Option<crate::protocol::handoff::SenderPrompt> {
     Some(crate::protocol::handoff::SenderPrompt {
         summary: summary.map(str::to_owned),
-        from: sender_line(client, clock, seat).render(),
+        from: sender_line(client, clock, claim),
     })
 }
 
