@@ -24,7 +24,7 @@ use crate::ports::LocalService;
 use crate::protocol::time::{Cancellation, Clock};
 use std::{
     future::Future,
-    io::{self, Read},
+    io::{self, Read, Write},
     os::fd::{AsRawFd, RawFd},
     os::unix::net::UnixStream,
     sync::{Arc, Mutex, OnceLock},
@@ -62,6 +62,97 @@ fn replace_fd(from: RawFd, to: RawFd) -> io::Result<()> {
 
 fn close_fd(fd: RawFd) {
     let _ = unsafe { close(fd) };
+}
+
+/// Returns true when the kernel already reports that no writer holds the peer
+/// end of `fd` open, even while already-written bytes remain buffered in the
+/// socket. Any probe error returns false so the bounded drain cutoffs stay in
+/// force (fail safe).
+#[cfg(target_os = "linux")]
+fn peer_closed(fd: RawFd) -> bool {
+    let mut pfd = libc::pollfd {
+        fd,
+        events: libc::POLLIN | libc::POLLRDHUP,
+        revents: 0,
+    };
+    loop {
+        // SAFETY: `pfd` points to one valid `pollfd`; timeout 0 is non-blocking.
+        let ready = unsafe { libc::poll(&mut pfd, 1, 0) };
+        if ready < 0 {
+            if io::Error::last_os_error().kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            return false;
+        }
+        return ready > 0 && (pfd.revents & (libc::POLLHUP | libc::POLLRDHUP)) != 0;
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn peer_closed(fd: RawFd) -> bool {
+    // SAFETY: `kqueue()` takes no pointers and returns a new fd or -1.
+    let kq = unsafe { libc::kqueue() };
+    if kq < 0 {
+        return false;
+    }
+    struct CloseGuard(RawFd);
+    impl Drop for CloseGuard {
+        fn drop(&mut self) {
+            close_fd(self.0);
+        }
+    }
+    let _guard = CloseGuard(kq);
+    let change = libc::kevent {
+        ident: fd as libc::uintptr_t,
+        filter: libc::EVFILT_READ,
+        flags: libc::EV_ADD | libc::EV_ONESHOT,
+        fflags: 0,
+        data: 0,
+        udata: std::ptr::null_mut(),
+    };
+    let mut event = libc::kevent {
+        ident: 0,
+        filter: 0,
+        flags: 0,
+        fflags: 0,
+        data: 0,
+        udata: std::ptr::null_mut(),
+    };
+    let timeout = libc::timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    loop {
+        // SAFETY: `change`, `event`, and `timeout` each point to one valid struct.
+        let ready = unsafe { libc::kevent(kq, &change, 1, &mut event, 1, &timeout) };
+        if ready < 0 {
+            if io::Error::last_os_error().kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            return false;
+        }
+        return ready > 0 && (event.flags & libc::EV_EOF) != 0;
+    }
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+fn peer_closed(fd: RawFd) -> bool {
+    let mut pfd = libc::pollfd {
+        fd,
+        events: libc::POLLIN,
+        revents: 0,
+    };
+    loop {
+        // SAFETY: `pfd` points to one valid `pollfd`; timeout 0 is non-blocking.
+        let ready = unsafe { libc::poll(&mut pfd, 1, 0) };
+        if ready < 0 {
+            if io::Error::last_os_error().kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            return false;
+        }
+        return ready > 0 && (pfd.revents & libc::POLLHUP) != 0;
+    }
 }
 
 /// The daemon child's `daemon.log`: every write, from the output reader or
@@ -102,6 +193,27 @@ fn lock_log(log: &Mutex<StampedLog>) -> io::Result<std::sync::MutexGuard<'_, Sta
 }
 
 #[cfg(test)]
+fn hold_reader_past_close_deadline_for_test(close_deadline: &OnceLock<Instant>) {
+    if std::env::var_os("HERDR_TASK23_HOLD_READER_PAST_DEADLINE").is_none() {
+        return;
+    }
+    let guard_end = Instant::now() + Duration::from_secs(5);
+    let deadline = loop {
+        if let Some(deadline) = close_deadline.get() {
+            break *deadline;
+        }
+        if Instant::now() >= guard_end {
+            return;
+        }
+        thread::sleep(Duration::from_millis(5));
+    };
+    let target = deadline + Duration::from_millis(20);
+    if let Some(remaining) = target.checked_duration_since(Instant::now()) {
+        thread::sleep(remaining);
+    }
+}
+
+#[cfg(test)]
 fn observe_reader_drain_for_test(deadline: Instant) -> io::Result<()> {
     let Some(root) = std::env::var_os("HERDR_TASK23_DRAIN_PROBE_DIR") else {
         return Ok(());
@@ -138,8 +250,11 @@ struct ChildOwnedLogSink {
     saved_stderr: Option<RawFd>,
 }
 
-// These bound final application reads even when a descendant keeps the writer
-// open. A blocked filesystem write/sync still depends on normal I/O progress.
+// These bound final application reads while a writer (for example a descendant
+// that inherited stdout/stderr) still holds the peer open. Once all writer
+// descriptors are closed, the remaining kernel socket buffer is finite and
+// drains to EOF without cutoff. A blocked filesystem write/sync still depends
+// on normal I/O progress.
 const FINAL_DRAIN_TIME: Duration = Duration::from_millis(250);
 const FINAL_DRAIN_BYTES: usize = 256 * 1024;
 const FINAL_DRAIN_READS: usize = 32;
@@ -210,8 +325,11 @@ impl DiagnosticSink for ChildOwnedLogSink {
                 let mut bytes_after_close = 0usize;
                 let mut reads_after_close = 0usize;
                 let mut cutoff_reason = None;
+                let mut peer_eof = false;
                 #[cfg(test)]
                 let mut drain_observed = false;
+                #[cfg(test)]
+                hold_reader_past_close_deadline_for_test(&close_deadline);
                 loop {
                     if let Some(deadline) = close_deadline.get() {
                         #[cfg(test)]
@@ -221,19 +339,24 @@ impl DiagnosticSink for ChildOwnedLogSink {
                                 first_error.get_or_insert(error);
                             }
                         }
-                        cutoff_reason = if Instant::now() >= *deadline {
-                            Some("deadline")
-                        } else if bytes_after_close >= FINAL_DRAIN_BYTES {
-                            Some("byte budget")
-                        } else if reads_after_close >= FINAL_DRAIN_READS {
-                            Some("read budget")
-                        } else {
-                            None
-                        };
-                        if cutoff_reason.is_some() {
-                            break;
+                        if !peer_eof {
+                            peer_eof = peer_closed(reader.as_raw_fd());
                         }
-                        reads_after_close += 1;
+                        if !peer_eof {
+                            cutoff_reason = if Instant::now() >= *deadline {
+                                Some("deadline")
+                            } else if bytes_after_close >= FINAL_DRAIN_BYTES {
+                                Some("byte budget")
+                            } else if reads_after_close >= FINAL_DRAIN_READS {
+                                Some("read budget")
+                            } else {
+                                None
+                            };
+                            if cutoff_reason.is_some() {
+                                break;
+                            }
+                            reads_after_close += 1;
+                        }
                     }
                     match reader.read(&mut chunk) {
                         Ok(0) => break,
@@ -312,9 +435,13 @@ impl DiagnosticSink for ChildOwnedLogSink {
     }
 
     fn close(&mut self) -> io::Result<()> {
+        if self.saved_stdout.is_some() || self.saved_stderr.is_some() {
+            let _ = io::stdout().flush();
+            let _ = io::stderr().flush();
+        }
+        let mut first_error = self.restore_output().err();
         self.close_deadline
             .get_or_init(|| Instant::now() + FINAL_DRAIN_TIME);
-        let mut first_error = self.restore_output().err();
         if let Some(reader) = self.reader.take() {
             match reader.join() {
                 Ok(completion) => {

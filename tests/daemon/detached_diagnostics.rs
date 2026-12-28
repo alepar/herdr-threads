@@ -229,6 +229,110 @@ fn elected_child_output_rotates_without_retaining_a_terminal() {
 }
 
 #[test]
+#[ignore]
+fn closed_writer_past_deadline_fixture() {
+    let root = PathBuf::from(std::env::var_os("HERDR_TASK23_ROOT").unwrap());
+    let paths = fixture_paths(root);
+    let shutdown = Cancellation::default();
+    let ready_shutdown = shutdown.clone();
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    runtime
+        .block_on(run_elected_with_diagnostics(
+            &paths,
+            Arc::new(TestClock),
+            shutdown,
+            |_, _, _| Ok(Arc::new(InertService)),
+            move |_| {
+                // Keep total buffered bytes under 8 KiB so writing never blocks
+                // on macOS's default AF_UNIX sendspace while the reader is held.
+                std::io::stdout().write_all(&[b'o'; 2048]).unwrap();
+                std::io::stdout()
+                    .write_all(b"stdout-past-deadline-survived\n")
+                    .unwrap();
+                std::io::stderr().write_all(&[b'e'; 2048]).unwrap();
+                std::io::stderr()
+                    .write_all(b"stderr-past-deadline-survived\n")
+                    .unwrap();
+                ready_shutdown.cancel();
+                Ok(())
+            },
+            || async { Ok(()) },
+        ))
+        .unwrap();
+}
+
+// Kills: applying descendant-only FINAL_DRAIN_* cutoffs when every writer fd
+// is already closed (slow fdatasync/rotation past 250 ms drops buffered tail).
+#[test]
+fn closed_writer_drains_buffered_output_past_final_drain_deadline() {
+    let root =
+        crate::test_support::scratch::temp_path(format!("herdr-task23-{}", uuid::Uuid::new_v4()));
+    fs::create_dir(&root).unwrap();
+    fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).unwrap();
+    let status = scrubbed_process(std::env::current_exe().unwrap())
+        .arg("--ignored")
+        .arg("--exact")
+        .arg("daemon::tests::closed_writer_past_deadline_fixture")
+        .env("HERDR_TASK23_ROOT", &root)
+        .env("HERDR_TASK23_HOLD_READER_PAST_DEADLINE", "1")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .unwrap();
+    assert!(status.success(), "closed writer fixture exited {status}");
+    let content = fs::read(fixture_paths(root.clone()).node_dir.join("daemon.log")).unwrap();
+    assert!(
+        content
+            .windows(b"stdout-past-deadline-survived".len())
+            .any(|w| w == b"stdout-past-deadline-survived"),
+        "missing stdout marker; daemon.log = {:?}",
+        String::from_utf8_lossy(&content)
+    );
+    assert!(
+        content
+            .windows(b"stderr-past-deadline-survived".len())
+            .any(|w| w == b"stderr-past-deadline-survived"),
+        "missing stderr marker; daemon.log = {:?}",
+        String::from_utf8_lossy(&content)
+    );
+    assert!(
+        !content
+            .windows(b"diagnostic raw-output drain cutoff".len())
+            .any(|w| w == b"diagnostic raw-output drain cutoff"),
+        "unexpected cutoff when writer was already closed; daemon.log = {:?}",
+        String::from_utf8_lossy(&content)
+    );
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn peer_closed_distinguishes_open_and_closed_writer_with_buffered_data() {
+    use std::os::fd::AsRawFd;
+    use std::os::unix::net::UnixStream;
+
+    let (mut reader, mut writer) = UnixStream::pair().unwrap();
+    let payload = vec![b'x'; 4096];
+    writer.write_all(&payload).unwrap();
+    assert!(
+        !super::peer_closed(reader.as_raw_fd()),
+        "open writer must not be reported closed"
+    );
+    drop(writer);
+    assert!(
+        super::peer_closed(reader.as_raw_fd()),
+        "closed writer with buffered unread bytes must be reported closed"
+    );
+    let mut received = Vec::new();
+    reader.read_to_end(&mut received).unwrap();
+    assert_eq!(received, payload);
+    assert!(super::peer_closed(reader.as_raw_fd()));
+}
+
+#[test]
 fn startup_error_is_retained_in_elected_child_log() {
     let root =
         crate::test_support::scratch::temp_path(format!("herdr-task23-{}", uuid::Uuid::new_v4()));

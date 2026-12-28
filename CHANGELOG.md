@@ -13,6 +13,7 @@
 ### Fixed
 
 - An idle agy parent can wake beside recognized background subagent status, including an inline child approval card. Drafts, busy parents and full-screen approval pickers still refuse a composer wake. Claude, Codex and Hermes also recognize more captured composer layouts safely (ht-ka7p).
+- Preserve already-buffered daemon diagnostics when the final writer closes during log rotation (ht-ixy1).
 
 ## v4.5.0
 
