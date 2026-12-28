@@ -193,27 +193,6 @@ fn lock_log(log: &Mutex<StampedLog>) -> io::Result<std::sync::MutexGuard<'_, Sta
 }
 
 #[cfg(test)]
-fn hold_reader_past_close_deadline_for_test(close_deadline: &OnceLock<Instant>) {
-    if std::env::var_os("HERDR_TASK23_HOLD_READER_PAST_DEADLINE").is_none() {
-        return;
-    }
-    let guard_end = Instant::now() + Duration::from_secs(5);
-    let deadline = loop {
-        if let Some(deadline) = close_deadline.get() {
-            break *deadline;
-        }
-        if Instant::now() >= guard_end {
-            return;
-        }
-        thread::sleep(Duration::from_millis(5));
-    };
-    let target = deadline + Duration::from_millis(20);
-    if let Some(remaining) = target.checked_duration_since(Instant::now()) {
-        thread::sleep(remaining);
-    }
-}
-
-#[cfg(test)]
 fn observe_reader_drain_for_test(deadline: Instant) -> io::Result<()> {
     let Some(root) = std::env::var_os("HERDR_TASK23_DRAIN_PROBE_DIR") else {
         return Ok(());
@@ -329,7 +308,7 @@ impl DiagnosticSink for ChildOwnedLogSink {
                 #[cfg(test)]
                 let mut drain_observed = false;
                 #[cfg(test)]
-                hold_reader_past_close_deadline_for_test(&close_deadline);
+                tests::hold_reader_past_close_deadline_for_test(&close_deadline);
                 loop {
                     if let Some(deadline) = close_deadline.get() {
                         #[cfg(test)]

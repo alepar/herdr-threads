@@ -228,6 +228,26 @@ fn elected_child_output_rotates_without_retaining_a_terminal() {
     fs::remove_dir_all(root).unwrap();
 }
 
+pub(super) fn hold_reader_past_close_deadline_for_test(close_deadline: &OnceLock<Instant>) {
+    if std::env::var_os("HERDR_TASK23_HOLD_READER_PAST_DEADLINE").is_none() {
+        return;
+    }
+    let guard_end = Instant::now() + Duration::from_secs(5);
+    let deadline = loop {
+        if let Some(deadline) = close_deadline.get() {
+            break *deadline;
+        }
+        if Instant::now() >= guard_end {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    };
+    let target = deadline + Duration::from_millis(20);
+    if let Some(remaining) = target.checked_duration_since(Instant::now()) {
+        std::thread::sleep(remaining);
+    }
+}
+
 #[test]
 #[ignore]
 fn closed_writer_past_deadline_fixture() {
