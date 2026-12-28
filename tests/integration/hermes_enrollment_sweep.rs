@@ -234,7 +234,8 @@ impl Sweep {
         self.db()
             .query_row(
                 "SELECT native_session FROM occupant_bindings WHERE seat_id=?1 \
-                 AND harness='hermes' AND ended_at IS NULL ORDER BY ordinal DESC LIMIT 1",
+                 AND harness='hermes' AND role='top_level' AND ended_at IS NULL \
+                 ORDER BY ordinal DESC LIMIT 1",
                 [seat],
                 |row| row.get(0),
             )
@@ -372,20 +373,30 @@ fn hermes_bare_cli_main_flow_enrolls_checks_in_keeps_seat_on_new_and_excludes_ch
     assert_eq!(sweep.open_bindings("hermes", &seat), 2);
     assert_eq!(sweep.open_session(&seat), "sweep-s2");
 
-    // 4. Children never enroll and never change accountable state.
-    let protected = sweep.accountable_snapshot();
+    // 4. Children never allocate a seat, never check in as top-level, and on a seated pane enroll
+    //    only their own read-only `subagent` binding (`AdvanceCursors`) for real-time no-ACK
+    //    delivery while leaving the parent's top-level binding untouched.
     let seats_before = sweep.total_seats();
     let mut child = sweep.envelope("top_turn_cli", "sweep-child", "turn-child");
+    child["platform"] = "subagent".into();
     child["parent_session_id"] = "sweep-s2".into();
     child["shape"]["parent_session_id"] = json!({"presence":"present","type":"string"});
     child["role_association"]["role"] = "child".into();
     child["role_association"]["enrollment_witness"] = Value::Null;
     let out = sweep.hook(pane, "hermes", &child);
     assert!(out["lifecycle_ack"].is_null(), "child checked in: {out}");
+    assert!(
+        out["context"]
+            .as_str()
+            .is_some_and(|c| c.contains("Subagents may discover")),
+        "first child pre_llm_call must render subagent guidance: {out}"
+    );
     let mut subagent_start = sweep.envelope("empty_platform_start", "sweep-child", "start-child");
     subagent_start["platform"] = "subagent".into();
     assert!(sweep.hook(pane, "hermes", &subagent_start).is_null());
-    // A child in a pane that has no seat at all enrolls nothing either.
+    // A child in a pane that has no seat at all enrolls nothing, allocates no seat,
+    // and leaves every accountable table unchanged.
+    let unseated_before = sweep.accountable_snapshot();
     let out = sweep.hook("w1:p3", "hermes", &child);
     assert!(out["lifecycle_ack"].is_null(), "child checked in: {out}");
     assert!(
@@ -393,15 +404,37 @@ fn hermes_bare_cli_main_flow_enrolls_checks_in_keeps_seat_on_new_and_excludes_ch
         "subagent start printed"
     );
     assert_eq!(
+        sweep.accountable_snapshot(),
+        unseated_before,
+        "a child in an unseated pane mutated accountable tables"
+    );
+    assert_eq!(
         sweep.total_seats(),
         seats_before,
         "a child allocated a seat"
     );
     assert_eq!(
-        sweep.accountable_snapshot(),
-        protected,
-        "a child changed accountable rows"
+        sweep.open_session(&seat),
+        "sweep-s2",
+        "child must not alter top-level session"
     );
+    let db = sweep.db();
+    let top_count: i64 = db
+        .query_row(
+            "SELECT COUNT(*) FROM occupant_bindings WHERE seat_id=?1 AND role='top_level' AND ended_at IS NULL",
+            [&seat],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(top_count, 2, "child must not add a top_level binding");
+    let child_role: String = db
+        .query_row(
+            "SELECT role FROM occupant_bindings WHERE seat_id=?1 AND native_session='sweep-child' AND ended_at IS NULL",
+            [&seat],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(child_role, "subagent");
 
     // 5. Claude and Codex are unchanged: their start event enrolls and checks in.
     let claude = json!({"hook_event_name": "SessionStart", "source": "startup", "session_id": "sweep-claude"});
@@ -422,7 +455,9 @@ fn hermes_bare_cli_main_flow_enrolls_checks_in_keeps_seat_on_new_and_excludes_ch
     // Hermes' seat is untouched by the other adapters. `/new` added a binding and
     // ended nothing (decision 3, spec section 1); every hook here runs under one
     // stand-in process, so sweep-s2's check-in disconnected sweep-s1 (spec
-    // section 3, same-PID supersede). Children registered no `subagent` row.
+    // section 3, same-PID supersede). The delegate child enrolled only a read-only
+    // `subagent` binding (`AdvanceCursors`) on the seated pane for real-time no-ACK
+    // delivery, never touching `top_level` bindings.
     assert_eq!(sweep.open_bindings("hermes", &seat), 2);
     assert_eq!(
         sweep.hermes_rows(&seat),
@@ -438,6 +473,12 @@ fn hermes_bare_cli_main_flow_enrolls_checks_in_keeps_seat_on_new_and_excludes_ch
                 "connected".to_string(),
                 None,
                 "top_level".to_string()
+            ),
+            (
+                "sweep-child".to_string(),
+                "connected".to_string(),
+                None,
+                "subagent".to_string()
             ),
         ]
     );

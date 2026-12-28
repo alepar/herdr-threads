@@ -694,11 +694,12 @@ class Bridge:
         deadline = entered + span
         if time.monotonic() >= deadline:
             return None
-        if name == "pre_llm_call" and platform == "subagent":
-            return {"context": CHILD_RESTRICTION}
+        is_subagent_turn = name == "pre_llm_call" and platform == "subagent"
         env = pane_env()
         if env is False:
-            # Delegated children returned above: a top-level turn of an unseated gateway session.
+            if is_subagent_turn:
+                return {"context": CHILD_RESTRICTION}
+            # An unseated gateway top-level turn gets the local no-pane notice once.
             if name == "pre_llm_call" and self.sessions.notice(session):
                 startup = observation.get("startup_capture")
                 profile = startup.get("profile") if isinstance(startup, dict) else None
@@ -713,12 +714,13 @@ class Bridge:
         else:
             event = "hermes:" + self.nonce + ":" + str(sequence)
         budget_ms = int(span * 1000)
-        # The platform CLI is the only witness of an interactive top-level session.
-        # Parented pre_llm_call returned above, so a turn association is always top.
+        # The platform CLI is the only witness of an interactive top-level session;
+        # delegated subagents forward with role "child" for read-only real-time delivery.
         witness = "cli_platform" if platform == "cli" else None
         if name == "pre_llm_call":
-            association = {"role": "top", "provenance": "explicit_parent", "session_id": session,
-                           "turn_id": turn, "enrollment_witness": witness}
+            association = {"role": "child" if is_subagent_turn else "top",
+                           "provenance": "explicit_parent", "session_id": session,
+                           "turn_id": turn, "enrollment_witness": None if is_subagent_turn else witness}
         elif name == "post_tool_call":
             association = {"role": "top", "provenance": "qualified_pre_llm_cache", "session_id": session,
                            "turn_id": turn, "enrollment_witness": None}
@@ -742,21 +744,31 @@ class Bridge:
                     "shape": shape(kwargs), "bridge_schema_contract_id": BRIDGE_CONTRACT}
         encoded = json.dumps(envelope, ensure_ascii=False, separators=(",", ":"), allow_nan=False).encode()
         if len(encoded) > 65536 or not self.child_lock.acquire(blocking=False):
-            return None
+            return {"context": CHILD_RESTRICTION} if is_subagent_turn else None
         try:
             fresh = self.reader.snapshot()
             if (self.closing or self.closed or fresh is None
                     or fresh["generation"] != observation["generation"]):
                 return None
-            output = self.child(encoded, deadline, observation["generation"], sequence, env)
+            try:
+                output = self.child(encoded, deadline, observation["generation"], sequence, env)
+            except Exception:
+                if is_subagent_turn and self.sessions.notice(session):
+                    return {"context": CHILD_RESTRICTION}
+                raise
             # Every callback entry invalidates older work, including contenders
             # skipped while the child lock is held. No late output is published.
             if self.closing or self.closed or self.sequence != sequence or time.monotonic() >= deadline:
                 return None
             if self.reader.snapshot() is None:
                 return None
-            result = strict_json(output)
+            try:
+                result = strict_json(output) if output and output.strip() else None
+            except ValueError:
+                result = None
             if not isinstance(result, dict) or set(result) != {"context", "lifecycle_ack"}:
+                if is_subagent_turn and self.sessions.notice(session):
+                    return {"context": CHILD_RESTRICTION}
                 return None
             context, ack = result["context"], result["lifecycle_ack"]
             if context is not None and (not isinstance(context, str) or len(context.encode()) > 4096):
@@ -766,7 +778,7 @@ class Bridge:
                         or ack["event_id"] != event or ack["session_id"] != session
                         or ack["mode"] not in ("startup", "current", "clear")):
                     return None
-            if name == "pre_llm_call" and context and ack is not None:
+            if name == "pre_llm_call" and context:
                 if not self.entry_lock.acquire(blocking=False):
                     return None
                 try:
@@ -774,9 +786,13 @@ class Bridge:
                     if (self.closing or self.closed or self.sequence != sequence or time.monotonic() >= deadline
                             or fresh is None or fresh["generation"] != observation["generation"]):
                         return None
+                    if is_subagent_turn:
+                        self.sessions.notice(session)
                     return {"context": context}
                 finally:
                     self.entry_lock.release()
+            if is_subagent_turn and self.sessions.notice(session):
+                return {"context": CHILD_RESTRICTION}
             return None
         finally:
             self.child_lock.release()

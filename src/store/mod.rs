@@ -2218,12 +2218,29 @@ impl StorePort for SqliteStore {
         claim: &crate::protocol::authority::CallerClaim,
         budget: &CallBudget,
     ) -> Result<bool, ApiError> {
-        if claim.instance != self.instance {
+        if claim.instance != self.instance || claim.is_subagent() {
             return Ok(false);
         }
         let db = self.context.open_query(budget.clone())?;
         db.execute_batch("BEGIN DEFERRED")
             .map_err(|e| db.map_error(e))?;
+        // Trap #4: a subagent or daemon-classified child harness must never receive a turn-end
+        // wake continuation (hijacking or delaying exit on the parent's pending work), and an
+        // already-disconnected top-level binding that would not reconnect stays quiet too.
+        // An unenrolled same-process top-level session (such as a Codex `/side` session whose
+        // first hook event is `Stop`) is not a child caller and remains eligible to enroll.
+        if seats::is_child_caller(&db, self.context.processes(), claim)? {
+            return Ok(false);
+        }
+        if let Some(existing) = bindings::match_claim_or_registered_child(
+            &db,
+            &bindings::BindingKey::from_claim(claim),
+        )? && (existing.role != bindings::BindingRole::TopLevel
+            || (existing.liveness != bindings::Liveness::Connected
+                && !bindings::claim_reconnects_on_plain_call(&db, claim)?))
+        {
+            return Ok(false);
+        }
         let seat = claim.seat.as_str();
         if !attention::seat_has_pending_rows(&db, seat)? {
             return Ok(false);
@@ -2238,6 +2255,24 @@ impl StorePort for SqliteStore {
             self.context.clock().utc_now(),
         )?
         .owes_turn_end())
+    }
+    fn binding_is_subagent(
+        &self,
+        claim: &crate::protocol::authority::CallerClaim,
+        budget: &CallBudget,
+    ) -> Result<bool, ApiError> {
+        if claim.instance != self.instance {
+            return Ok(false);
+        }
+        if claim.is_subagent() {
+            return Ok(true);
+        }
+        let db = self.context.open_query(budget.clone())?;
+        Ok(bindings::match_claim_or_registered_child(
+            &db,
+            &bindings::BindingKey::from_claim(claim),
+        )?
+        .is_some_and(|b| b.role == bindings::BindingRole::Subagent))
     }
     fn hook_plain_reconnect(
         &self,

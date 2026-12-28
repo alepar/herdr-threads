@@ -11,14 +11,24 @@ pub fn valid_session(id: &str) -> bool {
     crate::protocol::ids::NativeSessionId::parse(id).is_ok()
 }
 
+pub(super) fn valid_mode(mode: &str) -> bool {
+    matches!(mode, "tui" | "print" | "json" | "rpc")
+}
+
 pub(super) fn caller_session(session: &str, env: &dyn Fn(&str) -> Option<String>) -> CallerSession {
-    if valid_session(session)
-        && env(ROLE).as_deref() == Some("top_level")
-        && env(MODE).as_deref() == Some("tui")
-    {
-        CallerSession::TopLevel
-    } else {
-        CallerSession::Unattributable("pi requires a current explicit top_level TUI owner".into())
+    if !valid_session(session) {
+        return CallerSession::Unattributable(
+            "pi requires a current explicit top_level TUI or child owner".into(),
+        );
+    }
+    match (env(ROLE).as_deref(), env(MODE).as_deref()) {
+        (Some("top_level"), Some("tui")) => CallerSession::TopLevel,
+        (Some("child"), Some(mode)) if valid_mode(mode) => CallerSession::Marked {
+            agent: session.to_owned(),
+        },
+        _ => CallerSession::Unattributable(
+            "pi requires a current explicit top_level TUI or child owner".into(),
+        ),
     }
 }
 
@@ -53,6 +63,66 @@ pub(super) fn process_matches(record: &ProcessRecord) -> bool {
             })
 }
 
+/// Non-interactive pi invocations (`-p`/`--print`, `--mode json|rpc`) before `--`.
+pub(super) fn is_non_interactive(record: &ProcessRecord) -> bool {
+    let Some(program) = record.argv.first().map(|p| basename(p)) else {
+        return false;
+    };
+    let args: &[String] = if program == "pi" {
+        &record.argv[1..]
+    } else {
+        match (program, record.argv.get(1..).unwrap_or(&[])) {
+            ("bun", [run, _script, rest @ ..]) if run == "run" => rest,
+            ("node" | "nodejs" | "bun", [script, rest @ ..]) if !script.starts_with('-') => rest,
+            _ => return false,
+        }
+    };
+    let mut i = 0;
+    while i < args.len() {
+        let arg = args[i].as_str();
+        if arg == "--" {
+            break;
+        }
+        if matches!(arg, "-p" | "--print" | "--mode=json" | "--mode=rpc") {
+            return true;
+        }
+        if arg == "--mode" {
+            if args
+                .get(i + 1)
+                .is_some_and(|v| matches!(v.as_str(), "json" | "rpc"))
+            {
+                return true;
+            }
+            i += 2;
+            continue;
+        }
+        if matches!(
+            arg,
+            "--model"
+                | "--provider"
+                | "--thinking"
+                | "--session"
+                | "--fork"
+                | "--session-dir"
+                | "-e"
+                | "--extension"
+                | "--skill"
+                | "--system-prompt"
+                | "--append-system-prompt"
+                | "--tools"
+                | "--prompt-template"
+                | "--theme"
+                | "--api-key"
+                | "--export"
+        ) {
+            i += 2;
+        } else {
+            i += 1;
+        }
+    }
+    false
+}
+
 pub(super) fn validate_process(
     record: &ProcessRecord,
     env: &dyn Fn(&str) -> Option<String>,
@@ -64,13 +134,16 @@ pub(super) fn validate_process(
         .filter(|pid| *pid > 0);
     if process_matches(record)
         && pid == Some(record.pid)
-        && session
-            .as_deref()
-            .is_some_and(|sid| matches!(caller_session(sid, env), CallerSession::TopLevel))
+        && session.as_deref().is_some_and(|sid| {
+            matches!(
+                caller_session(sid, env),
+                CallerSession::TopLevel | CallerSession::Marked { .. }
+            )
+        })
     {
         Ok(())
     } else {
-        Err("pi owner markers do not name the innermost current TUI process".into())
+        Err("pi owner markers do not name the innermost current pi process".into())
     }
 }
 

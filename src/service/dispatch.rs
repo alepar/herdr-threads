@@ -2057,6 +2057,16 @@ impl LocalService for DomainService {
             return Err(Refusal::NO_PUSH_CHANNEL);
         }
         // Role + liveness + harness, never the observation provenance (ht-54r.79).
+        // A connected read-only subagent / child binding cannot hold a push channel; signal
+        // terminal `Disabled` (exit 3) so channel plugins stop retrying watch and use hook
+        // boundary delivery instead of looping forever on `NoBinding`.
+        if binding.ended_at.is_none()
+            && binding.connected
+            && !binding.top_level
+            && binding.harness == claim.harness.as_str()
+        {
+            return Err(Refusal::Disabled);
+        }
         if !binding.holds_channel() || binding.harness != claim.harness.as_str() {
             return Err(Refusal::NoBinding);
         }
@@ -2154,16 +2164,30 @@ impl LocalService for DomainService {
         budget: &CallBudget,
         output: &OutputSpec,
     ) -> Result<CommandResult, ApiError> {
-        let read = ReadContext {
-            instance: self.instance.clone(),
-            output: output.clone(),
-            operation_scope: None,
-        };
-        // Any top-level call claiming a seat shows its session ran after a wake (ht-wake-loop);
-        // a hint for the wake lane's receipt check, never authority. Subagent calls share the
-        // parent's native session id and must not clear top-level wake contact.
-        if let Some(claim) = contact_claim(&command)
-            && !claim.is_subagent()
+        // Record top-level wake receipt contact only after dispatch succeeds (Trap #3), never on
+        // a refused call or a daemon-classified subagent binding read/cursor advance.
+        let contact = contact_claim(&command)
+            .filter(|claim| !claim.is_subagent())
+            .map(|claim| {
+                let may_be_subagent = matches!(
+                    &command,
+                    Command::Inbox(_)
+                        | Command::InboxBatchV2(_)
+                        | Command::AttentionDigest(_)
+                        | Command::AttentionDigestDelivery(_)
+                        | Command::AdvanceCursors(_)
+                        | Command::BindingEvent(_)
+                );
+                (claim.clone(), may_be_subagent)
+            });
+        let result = self.dispatch_with_output(command, peer, budget, output);
+        if result.is_ok()
+            && let Some((claim, may_be_subagent)) = contact
+            && (!may_be_subagent
+                || !self
+                    .store
+                    .binding_is_subagent(&claim, budget)
+                    .unwrap_or(false))
         {
             self.delivery_pull.record_contact(
                 &claim.seat,
@@ -2171,6 +2195,23 @@ impl LocalService for DomainService {
                 self.clock.utc_now(),
             );
         }
+        result
+    }
+}
+
+impl DomainService {
+    fn dispatch_with_output(
+        &self,
+        command: Command,
+        peer: PeerIdentity,
+        budget: &CallBudget,
+        output: &OutputSpec,
+    ) -> Result<CommandResult, ApiError> {
+        let read = ReadContext {
+            instance: self.instance.clone(),
+            output: output.clone(),
+            operation_scope: None,
+        };
         // Subagent bindings are read-only (ht-54r.20). This claim-shape check is only the cheap
         // early refusal (stable code before `validate()`); the authority is the role on the
         // binding row the store resolves (`control::require_top_level_binding`, TRUST-POLICY A2).
@@ -2250,6 +2291,7 @@ impl LocalService for DomainService {
             | Command::Seats(_)
             | Command::SeatInspect(_)
             | Command::SeatInspectBindings(_)
+            | Command::SeatInspectV2(_)
             | Command::Inbox(_)
             | Command::InboxBatchV2(_)
             | Command::MessageDeliveryModes(_)

@@ -304,6 +304,7 @@ fn invitation_policy_lazy_hook_display_remains_recoverable_without_acceptance() 
     };
     let offer = crate::cli::hook_inbox::InboxOffer {
         receipt_completion: true,
+        no_ack: false,
         in_turn_offer: false,
         claim: CallerClaim {
             auxiliary_session: false,

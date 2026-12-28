@@ -1201,6 +1201,7 @@ fn lazy_inbox_v2_ack_candidates_follow_registered_agent_harnesses() {
     // The renderer reads only the page; the claim matters for completion.
     let offer = InboxOffer {
         receipt_completion: true,
+        no_ack: false,
         in_turn_offer: false,
         page,
         claim: claim(),

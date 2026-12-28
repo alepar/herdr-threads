@@ -991,12 +991,8 @@ fn opencode_native_gate() {
         .expect("the child's bash tool result");
     println!("evidence: child bash result:\n{child_tool}");
     assert!(child_tool.contains(&format!("HERDR_THREADS_OPENCODE_PARENT={session}")));
-    // The CLI refuses a subagent's write before it reaches the daemon (or the daemon does,
-    // `subagent_read_only`); either way nothing is sent.
-    assert!(
-        child_tool.contains("only top-level agents") || child_tool.contains("subagent_read_only"),
-        "{child_tool}"
-    );
+    // Both the CLI early refusal and daemon refusal report `subagent_read_only`; nothing is sent.
+    assert!(child_tool.contains("subagent_read_only"), "{child_tool}");
     assert!(
         last_text(child_first).contains("Subagents may discover"),
         "the child's first message carries the child restriction"

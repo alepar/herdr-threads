@@ -145,7 +145,7 @@ pub(crate) fn run<C: LocalClient + ?Sized, W: Write>(
                     super::caller_not_located("seat config writes need the caller's own seat")
                 })?;
                 if selection.role != Role::TopLevel {
-                    return Err(super::unsupported(SUBAGENT_REFUSAL));
+                    return Err(super::subagent_read_only(SUBAGENT_REFUSAL));
                 }
                 let claim = super::wake_on::current_claim(
                     selection, paths, instance, host, client, parsed, clock,

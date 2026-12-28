@@ -125,7 +125,7 @@ pub(crate) fn run_with_input<C: LocalClient + ?Sized, W: Write>(
         _ => None,
     };
     if selection.role != Role::TopLevel {
-        return Err(super::unsupported(
+        return Err(super::subagent_read_only(
             "subagents may read and summarize; only top-level agents run summary commands",
         ));
     }

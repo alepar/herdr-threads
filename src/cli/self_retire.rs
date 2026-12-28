@@ -65,7 +65,7 @@ pub(crate) fn run<C: LocalClient + ?Sized, W: Write>(
 ) -> Result<(), RunError> {
     let budget = super::cooperative_budget(clock);
     if selection.role != Role::TopLevel {
-        return Err(super::unsupported(
+        return Err(super::subagent_read_only(
             "subagents cannot retire a seat; only the top-level agent does",
         ));
     }

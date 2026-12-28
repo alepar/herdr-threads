@@ -56,10 +56,33 @@ pub fn ack_displayed_payload(request: &Ack) -> Value {
     json!({"kind":"ack_displayed", "messages":request.messages,"claim":request.claim})
 }
 
+/// Whether `claim` belongs to a canonical `subagent` binding or is classified as a child caller
+/// under Option C occupancy rules (so receipt settlement returns `SubagentReadOnly`, not
+/// `CallerUnverified`).
+fn is_subagent_or_child(
+    tx: &Transaction<'_>,
+    processes: &dyn crate::ports::ProcessInfo,
+    claim: &CallerClaim,
+) -> Result<bool, ApiError> {
+    if claim.is_subagent() {
+        return Ok(true);
+    }
+    if super::bindings::match_claim_or_registered_child(
+        tx,
+        &super::bindings::BindingKey::from_claim(claim),
+    )?
+    .is_some_and(|b| b.role == super::bindings::BindingRole::Subagent)
+    {
+        return Ok(true);
+    }
+    super::seats::is_child_caller(tx, processes, claim)
+}
+
 /// Validate complete native-context claims against canonical state before the resolver can
 /// reconnect a binding. This source never enrolls, reconnects or invents an obligation.
 pub(super) fn validate_hook_context(
     tx: &Transaction<'_>,
+    processes: &dyn crate::ports::ProcessInfo,
     claim: &CallerClaim,
     messages: &[MessageId],
 ) -> Result<(), ApiError> {
@@ -79,6 +102,12 @@ pub(super) fn validate_hook_context(
         params![claim.seat.as_str(),claim.instance,i64::try_from(claim.binding_generation).map_err(|_| api_error(ErrorCode::CallerUnverified,"binding generation exceeds storage range"))?,claim.harness.as_str(),claim.native_session.as_str(),claim.execution.as_str(),claim.target.as_str()], |r| r.get(0),
     ).map_err(store_error)?;
     if !exact {
+        if is_subagent_or_child(tx, processes, claim)? {
+            return Err(api_error(
+                ErrorCode::SubagentReadOnly,
+                crate::protocol::authority::SUBAGENT_READ_ONLY_DETAIL,
+            ));
+        }
         return Err(api_error(
             ErrorCode::CallerUnverified,
             "native context completion requires the exact connected top-level binding",
@@ -119,7 +148,7 @@ pub(super) fn complete_hook_context(
     operation: &OperationId,
     messages: &[MessageId],
 ) -> Result<(), ApiError> {
-    validate_hook_context(tx, claim, messages)?;
+    validate_hook_context(tx, context.processes(), claim, messages)?;
     let mut newly = Vec::new();
     for id in messages {
         if effective::effective_receipt(tx, id.as_str(), claim.seat.as_str())?
@@ -568,6 +597,12 @@ fn ack_impl(
                     params![seat.as_str(),i64::try_from(request.claim.binding_generation).map_err(|_| api_error(ErrorCode::CallerUnverified,"binding generation exceeds storage range"))?,request.claim.harness.as_str(),request.claim.native_session.as_str(),request.claim.execution.as_str(),request.claim.target.as_str()],|r|r.get(0)
                 ).map_err(store_error)?;
                 if !exact {
+                    if is_subagent_or_child(tx, context.processes(), &request.claim)? {
+                        return Err(api_error(
+                            ErrorCode::SubagentReadOnly,
+                            crate::protocol::authority::SUBAGENT_READ_ONLY_DETAIL,
+                        ));
+                    }
                     return Err(api_error(
                         ErrorCode::CallerUnverified,
                         "display ACK requires a connected top-level agent binding of the seat for this exact session",

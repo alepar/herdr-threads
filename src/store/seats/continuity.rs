@@ -292,6 +292,7 @@ fn pane_has_saved_seat(
 /// the pane's seat.
 fn pane_continuity_seat(
     tx: &Transaction<'_>,
+    processes: &dyn crate::ports::ProcessInfo,
     instance: &str,
     host: crate::ports::HostId,
     command: &crate::protocol::commands::ContinuityCheckIn,
@@ -300,6 +301,19 @@ fn pane_continuity_seat(
 ) -> Result<Option<SeatId>, ApiError> {
     // A keyed claim is its key service's role (ht-iygh review 1): never a keyless seat's history.
     if command.continuity_key.is_some() || reconciliation_lags(tx, host)? {
+        return Ok(None);
+    }
+    // Trap #2 (TRUST-POLICY A4): a child harness nested under an outer harness or invoked in a
+    // non-interactive mode must never take over an unresolved pane via pane continuity.
+    if let Some(fp) = command.liveness
+        && (crate::harness::caller_env::has_outer_harness_ancestor(
+            processes,
+            fp.pid,
+            command.harness.as_str(),
+        ) || processes.process(fp.pid).is_some_and(|record| {
+            crate::harness::caller_env::is_non_interactive(command.harness.as_str(), &record)
+        }))
+    {
         return Ok(None);
     }
     let named_session: bool = tx
@@ -692,6 +706,7 @@ impl ContinuitySelection {
     fn select(
         &self,
         tx: &Transaction<'_>,
+        processes: &dyn crate::ports::ProcessInfo,
         instance: &str,
         host: crate::ports::HostId,
         command: &crate::protocol::commands::ContinuityCheckIn,
@@ -715,6 +730,7 @@ impl ContinuitySelection {
             // Pane continuity rests on the claim's own target, never on a pinned judgement.
             0 if self.pinned.is_none() => Ok(pane_continuity_seat(
                 tx,
+                processes,
                 instance,
                 host,
                 command,
@@ -1169,7 +1185,14 @@ pub fn decide_continuity(
                     "continuity structural proof differs from current evidence",
                 ));
             }
-            let seat = match selection.select(tx, &instance, host, &command, keyed.as_ref())? {
+            let seat = match selection.select(
+                tx,
+                context.processes(),
+                &instance,
+                host,
+                &command,
+                keyed.as_ref(),
+            )? {
                 SelectedSeat::One(seat) | SelectedSeat::Keyed(seat) | SelectedSeat::Pane(seat) => {
                     seat
                 }
@@ -1310,7 +1333,14 @@ pub fn decide_continuity(
                 );
             }
             let keyed = selection.keyed_seat(tx, &instance, host, &command, &conflict)?;
-            let selected = selection.select(tx, &instance, host, &command, keyed.as_ref())?;
+            let selected = selection.select(
+                tx,
+                context.processes(),
+                &instance,
+                host,
+                &command,
+                keyed.as_ref(),
+            )?;
             // ht-ma6i.47: a session reattach binds a free presented key now, not at a later
             // check-in, when the seat holds no key; a seat holding another is judged at its next
             // check-in through the ordinary path.

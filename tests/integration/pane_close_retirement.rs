@@ -7,8 +7,8 @@ use crate::lane_wiring::{Caller, Session, wait_until};
 use rusqlite::Connection;
 use std::time::Duration;
 
-/// A seat on `pane` with two connected session bindings (two native sessions), a thread it has
-/// joined, and the bindings' ids.
+/// A seat on `pane` with two connected session bindings (one `top_level` and one child
+/// `subagent` on a distinct live process), a thread it has joined, and the bindings' ids.
 fn seat_with_two_bindings(
     s: &Session,
     pane: &str,
@@ -19,21 +19,17 @@ fn seat_with_two_bindings(
         seat: seat.as_str().unwrap().to_owned(),
         pane: pane.to_owned(),
     };
-    let check_in = |n: u32| {
-        s.ok_in_session(
-            Some(&caller),
-            Some(&format!("session-{n}")),
-            &[
-                "check-in",
-                "--lifecycle-event",
-                &format!("start-{n}"),
-                "--native-session",
-                &format!("session-{n}"),
-            ],
-        );
-    };
-    // The second session enrolls after the join, so it is seeded with a cursor on the thread.
-    check_in(1);
+    s.ok_in_session(
+        Some(&caller),
+        Some("session-1"),
+        &[
+            "check-in",
+            "--lifecycle-event",
+            "start-1",
+            "--native-session",
+            "session-1",
+        ],
+    );
     let thread = s
         .ok(Some(other), &["thread", "create", "--topic", "retirement"])
         .as_str()
@@ -41,12 +37,49 @@ fn seat_with_two_bindings(
         .to_owned();
     s.ok(Some(other), &["invite", &thread, "--seat", &caller.seat]);
     s.ok_in_session(Some(&caller), Some("session-1"), &["accept", &thread]);
-    check_in(2);
+    s.ok(
+        Some(other),
+        &["send", &thread, "--body", "seed child cursor"],
+    );
+    // Under Option C a second live process on an occupied pane is a read-only child (`subagent`),
+    // so it enrolls via its own text `inbox` (`AdvanceCursors`) after the join and carries its own
+    // cursor on `thread`.
+    let mut child_inbox = s.herdr.command(env!("CARGO_BIN_EXE_herdr-threads"));
+    child_inbox
+        .arg("--state-dir")
+        .arg(&s.state)
+        .arg("--host-endpoint")
+        .arg(s.herdr.socket_path());
+    herdr_threads::test_support::isolation::as_agent(&mut child_inbox, "claude", "session-2");
+    child_inbox.args([
+        "--cooperative-seat",
+        &caller.seat,
+        "--cooperative-target",
+        &caller.pane,
+        "--cooperative-harness",
+        "claude",
+        "--cooperative-role",
+        "top-level",
+        "inbox",
+    ]);
+    let output = child_inbox
+        .env_remove("HERDR_PLUGIN_STATE_DIR")
+        .env_remove("HERDR_PANE_ID")
+        .env_remove("HERDR_BIN_PATH")
+        .env_remove("HERDR_ENV")
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "child session-2 text inbox failed: {}{}",
+        String::from_utf8_lossy(&output.stderr),
+        String::from_utf8_lossy(&output.stdout),
+    );
     let bindings = open_bindings(&s.db(), &caller.seat);
     assert_eq!(
         bindings.len(),
         2,
-        "two sessions, two bindings: {}",
+        "two sessions (top_level + child subagent), two bindings: {}",
         s.dump_table("occupant_bindings")
     );
     (caller, thread, bindings)

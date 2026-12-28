@@ -284,7 +284,11 @@ fn inspect<C: LocalClient + ?Sized>(
     let CommandResult::SeatInspect(found) = client.call(
         Command::SeatInspect(SeatInspectQuery {
             seat: seat.clone(),
-            page: PageRequest::default(),
+            page: PageRequest {
+                cursor: None,
+                limit: 1,
+                max_bytes: crate::protocol::pagination::MAX_PAGE_BYTES,
+            },
         }),
         &super::cooperative_budget(clock),
     )?

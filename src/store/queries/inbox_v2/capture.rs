@@ -29,12 +29,13 @@ pub(in crate::store::queries) fn fence_holds(
         }
 }
 /// Who is reading (ht-54r.7). `Bound` serves that binding's own stream (spec §2 Inbox, per
-/// binding); `Unknown` is a claim whose session has no binding yet: the page a fresh binding
-/// would get (no backlog past the seat maximum); `Seat` is today's per-seat page.
+/// binding) along with its canonical role; `Unknown` is a claim whose session has no binding yet:
+/// the page a fresh binding would get (no backlog past the seat maximum); `Seat` is today's
+/// per-seat page.
 pub(super) enum Reader {
     Seat,
     Unknown,
-    Bound(BindingId),
+    Bound(BindingId, crate::store::bindings::BindingRole),
 }
 pub(super) fn reader(
     db: &Connection,
@@ -52,20 +53,26 @@ pub(super) fn reader(
         ));
     }
     Ok(
-        match crate::store::bindings::match_claim(
+        match crate::store::bindings::match_claim_or_registered_child(
             db,
             &crate::store::bindings::BindingKey::from_claim(claim),
         )? {
-            Some(binding) => Reader::Bound(binding.binding_id),
+            Some(binding) => Reader::Bound(binding.binding_id, binding.role),
             None => Reader::Unknown,
         },
     )
 }
 pub(super) fn bound(reader: &Reader) -> Option<&BindingId> {
     match reader {
-        Reader::Bound(b) => Some(b),
+        Reader::Bound(b, _) => Some(b),
         _ => None,
     }
+}
+pub(super) fn bound_is_subagent(reader: &Reader, claim: Option<&CallerClaim>) -> bool {
+    matches!(
+        reader,
+        Reader::Bound(_, crate::store::bindings::BindingRole::Subagent)
+    ) || claim.is_some_and(CallerClaim::is_subagent)
 }
 /// The identity a cursor pins: the reading binding's own generation and execution when bound,
 /// else the seat's current binding.
@@ -75,7 +82,7 @@ pub(super) fn identity(
     reader: &Reader,
 ) -> Result<Option<(u64, ExecutionId)>, ApiError> {
     match reader {
-            Reader::Bound(b) => db
+            Reader::Bound(b, _) => db
                 .query_row(
                     "SELECT generation,execution_id FROM occupant_bindings WHERE binding_id=?1 AND ended_at IS NULL",
                     [b.as_str()],
@@ -138,7 +145,7 @@ pub(super) fn capture(
         db.query_row(sql, [seat.as_str()], |r| r.get(0))
             .map_err(store_error)
     };
-    let unread = matches!(reader, Reader::Bound(_));
+    let unread = matches!(reader, Reader::Bound(_, _));
     let manifest = max("prepared_recipients")?;
     // The private presentation never walks invitations: it neither bounds nor reads them.
     let invitations = if subset.private() {

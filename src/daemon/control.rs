@@ -338,6 +338,8 @@ where
                                 && (**name
                                     != crate::protocol::capabilities::OPERATOR_OPERATION_STATUS_V1
                                     || self.guarded.is_some())
+                                && (**name != crate::protocol::capabilities::SEAT_INSPECT_V2
+                                    || self.guarded.is_some())
                         })
                         .copied()
                         .chain(bootstrap.then_some(

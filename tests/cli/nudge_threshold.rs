@@ -75,6 +75,7 @@ impl LocalClient for Client {
                 directory: None,
                 continuity_key: None,
                 retirement_state: None,
+                omitted_bindings: None,
             })),
             Command::CheckIn(c) => {
                 let mut context = c.claim;
@@ -337,7 +338,14 @@ fn a_subagent_cannot_set_and_sends_nothing() {
     let mut fixture = Fixture::new(0);
     fixture.selection.role = Role::Subagent;
     let (result, out) = fixture.run(&["herdr-threads", "nudge-threshold", "2"]);
-    assert!(result.is_err());
+    assert!(
+        matches!(
+            &result,
+            Err(crate::cli::RunError::Api(error))
+                if error.code == crate::protocol::results::ErrorCode::SubagentReadOnly
+        ),
+        "{result:?}"
+    );
     assert!(out.is_empty());
     assert!(fixture.commands().is_empty());
 }

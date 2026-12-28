@@ -1451,6 +1451,65 @@ fn is_codex_shape(record: &crate::ports::ProcessRecord) -> bool {
             .any(|a| a.ends_with("/codex.js") || a.contains("@openai/codex"))
 }
 
+/// Non-interactive Codex subcommands (`exec`/`e`, `review`, `app-server`, `exec-server`) before
+/// `--`, after skipping any JS launcher prefix and value-taking global options (`-p`, `-C`, `-m`,
+/// `-c`, ...).
+fn is_non_interactive(record: &crate::ports::ProcessRecord) -> bool {
+    let args: &[String] = match argv0_basename(record) {
+        "node" | "nodejs" | "bun" => {
+            let Some(pos) = record
+                .argv
+                .iter()
+                .enumerate()
+                .skip(1)
+                .find_map(|(idx, arg)| {
+                    (arg.ends_with("/codex.js") || arg.contains("@openai/codex")).then_some(idx)
+                })
+            else {
+                return false;
+            };
+            &record.argv[pos + 1..]
+        }
+        _ => record.argv.get(1..).unwrap_or(&[]),
+    };
+    let mut i = 0;
+    while i < args.len() {
+        let arg = args[i].as_str();
+        if arg == "--" {
+            return false;
+        }
+        if arg.starts_with('-') {
+            if matches!(
+                arg,
+                "-c" | "--config"
+                    | "--enable"
+                    | "--disable"
+                    | "-i"
+                    | "--image"
+                    | "-m"
+                    | "--model"
+                    | "--local-provider"
+                    | "-p"
+                    | "--profile"
+                    | "-s"
+                    | "--sandbox"
+                    | "-a"
+                    | "--ask-for-approval"
+                    | "-C"
+                    | "--cd"
+                    | "--add-dir"
+            ) {
+                i += 2;
+            } else {
+                i += 1;
+            }
+            continue;
+        }
+        return matches!(arg, "exec" | "e" | "review" | "app-server" | "exec-server");
+    }
+    false
+}
+
 /// A `codex app-server --managed-daemon` process: no pane, so no pane-bound caller can sit under it.
 fn is_managed_daemon(record: &crate::ports::ProcessRecord) -> bool {
     (argv0_basename(record) == "codex" || is_codex_shape(record))
@@ -1518,6 +1577,7 @@ impl HarnessAdapter for CodexAdapter {
                 refusal: managed_daemon_refusal,
             }),
             session_marker_vars: &["CODEX_THREAD_ID"],
+            non_interactive: Some(is_non_interactive),
         })
     }
     /// Under herdr-core a Codex daemon would reparent its hooks out of the terminal's process

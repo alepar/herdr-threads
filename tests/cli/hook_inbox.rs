@@ -65,6 +65,7 @@ fn ordinary(id: &str, body: &str, ack: bool) -> InboxBatchV2Item {
 fn page_offer(items: Vec<InboxBatchV2Item>, has_more: bool) -> InboxOffer {
     InboxOffer {
         receipt_completion: true,
+        no_ack: false,
         in_turn_offer: false,
         page: Page {
             items,

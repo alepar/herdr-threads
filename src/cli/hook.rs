@@ -383,8 +383,12 @@ enum Failure {
 
 fn api_failure(stage: &str, error: &ApiError) -> Failure {
     // A continuity key refusal is the service's alert, not the model's: the hook succeeds with no
-    // enrollment and presents the key again on the next event (TRUST-POLICY C1).
-    if error.code == ErrorCode::ContinuityKeyPending || error.detail.starts_with(KEY_CONFLICT_CAUSE)
+    // enrollment and presents the key again on the next event (TRUST-POLICY C1). Child read-only
+    // and named-seat live-holder refusals stay silent on stdout as well (Trap #5).
+    if matches!(
+        error.code,
+        ErrorCode::ContinuityKeyPending | ErrorCode::SubagentReadOnly | ErrorCode::SeatNameInUse
+    ) || error.detail.starts_with(KEY_CONFLICT_CAUSE)
     {
         return Failure::Quiet(format!("{stage}: {}", error.detail));
     }
@@ -1744,6 +1748,12 @@ struct CheckedIn {
     page_failure: Option<String>,
     /// Daemon route for the lazy completion (stamped by `check_in`).
     link: Option<super::hook_inbox::CompletionLink>,
+    /// True when this hook ran as a subagent or daemon-classified child harness, so the runner
+    /// must not emit a top-level `TurnState` edge for the seat (Trap #3).
+    suppress_turn_edge: bool,
+    /// Overrides `event.role` during context composition when daemon A2 demoted a top-level-shaped
+    /// hook to a read-only child (`Role::Subagent`).
+    effective_role: Option<Role>,
 }
 
 /// The attention token delivered to one binding (`key`, see
@@ -2621,6 +2631,8 @@ impl PaneCall<'_> {
                 lazy: None,
                 page_failure: None,
                 link: None,
+                suppress_turn_edge: false,
+                effective_role: None,
             });
         // The daemon moved this binding's cursors past a backlog beyond one page: the gap is
         // reported the way a check-in's fast-forward is.
@@ -2838,8 +2850,9 @@ impl PaneCall<'_> {
         ]);
         if event.role != Role::TopLevel {
             // Children read and summarize only; they never check in for the seat.
-            // Routine child tool calls stay quiet; child startup gets the fixed rule.
-            if lifecycle || event.source == "SubagentStart" {
+            // Routine child tool/turn calls deliver incoming mail in real time without ACKing;
+            // explicit lifecycle starts without a turn payload render the fixed child rule.
+            if (lifecycle && turn.is_none()) || event.source == "SubagentStart" {
                 let text = render_context(event.role, &[], true)
                     .map_err(|e| Failure::Unavailable(format!("render: {e:?}")))?;
                 return Ok(CheckedIn {
@@ -2856,9 +2869,13 @@ impl PaneCall<'_> {
                     lazy: None,
                     page_failure: None,
                     link: None,
+                    suppress_turn_edge: true,
+                    effective_role: None,
                 });
             }
-            if let Some(done) = self.subagent_notice(event, seat, generation, &fallback) {
+            if let Some(done) =
+                self.subagent_notice(event, seat, generation, &fallback, turn.is_some())
+            {
                 return Ok(done);
             }
             return Ok(CheckedIn {
@@ -2875,6 +2892,8 @@ impl PaneCall<'_> {
                 lazy: None,
                 page_failure: None,
                 link: None,
+                suppress_turn_edge: true,
+                effective_role: None,
             });
         }
         let contexts = self.session_journal(event, seat, generation)?;
@@ -2898,6 +2917,8 @@ impl PaneCall<'_> {
                 lazy: None,
                 page_failure: None,
                 link: None,
+                suppress_turn_edge: false,
+                effective_role: None,
             });
         }
         if !lifecycle {
@@ -2905,7 +2926,7 @@ impl PaneCall<'_> {
             // execution's mark, and a non-durable Current CheckIn only when the
             // digest token advanced. It writes nothing to the context or intent
             // journal and never replays.
-            let boundary = bridge::tool_boundary_check_in(
+            let boundary = match bridge::tool_boundary_check_in(
                 &contexts,
                 event,
                 client,
@@ -2913,8 +2934,16 @@ impl PaneCall<'_> {
                 &output,
                 &budget(deadline, clock.as_ref()),
                 !self.turn_end && event.kind == EventKind::Tool,
-            )
-            .map_err(bridge_failure)?;
+            ) {
+                Ok(boundary) => boundary,
+                Err(bridge::BridgeError::Api(ApiError {
+                    code: ErrorCode::SubagentReadOnly,
+                    ..
+                })) => {
+                    return self.child_subagent_delivery(contexts, &fallback, false, false);
+                }
+                Err(error) => return Err(bridge_failure(error)),
+            };
             // The inbox page rides only with a presented offer; a live mod
             // channel delivers itself.
             // One rule for both boundaries (TRUST-POLICY A8): a hook-pull seat's lazy
@@ -2966,6 +2995,8 @@ impl PaneCall<'_> {
                 lazy,
                 page_failure,
                 link: None,
+                suppress_turn_edge: false,
+                effective_role: None,
             });
         }
         let mut done = self.lifecycle_check_in(
@@ -2980,6 +3011,9 @@ impl PaneCall<'_> {
                 routing: &routing,
             },
         )?;
+        if done.suppress_turn_edge {
+            return Ok(done);
+        }
         let recovery_event = LifecycleEvent {
             kind: done.prepared_kind.unwrap_or(event.kind),
             ..event.clone()
@@ -3021,21 +3055,28 @@ impl PaneCall<'_> {
         Ok(done)
     }
 
-    /// A subagent's routine tool call: its own read-only notice (ht-54r.9). The subagent never
-    /// checks in, so this reads the digest of its own binding and compares it with its own mark;
-    /// the parent's marks and frontiers are never touched. Any failure is silence.
+    /// A subagent's routine tool call: its own read-only realtime delivery (ht-54r.9, ht-2x2x).
+    /// The subagent never checks in for the seat, so this reads the digest of its own binding and
+    /// compares it with its own mark; when new mail or notices arrive, it pulls its own bounded
+    /// subagent inbox page (`no_ack = true`) so incoming bodies are injected in real time and
+    /// committed via `AdvanceCursors` ONLY (zero ACK, zero receipt settlement, zero parent cursor
+    /// or mark mutation). Any failure is silence.
     fn subagent_notice(
         &self,
         event: &LifecycleEvent,
         seat: &SeatId,
         generation: u64,
         fallback: &[String],
+        qualified_turn: bool,
     ) -> Option<CheckedIn> {
-        if event.kind != EventKind::Tool || event.source == "SubagentStart" {
+        if (!qualified_turn && event.kind != EventKind::Tool) || event.source == "SubagentStart" {
             return None;
         }
         let native = event.native_session.as_deref()?;
-        let agent = event.agent_id.as_deref()?;
+        let agent = event.agent_id.as_deref();
+        if qualified_turn && agent.is_none() {
+            return None;
+        }
         let host = self.context.claim_host().ok()?;
         let contexts = super::seat_contexts(self.paths, self.instance, &host, seat).ok()?;
         let current = OccupantContext {
@@ -3049,14 +3090,23 @@ impl PaneCall<'_> {
                 self.instance,
                 event.harness,
                 native,
-                Some(agent),
+                agent,
             ),
             session: SessionReference::Native(native.to_owned()),
             role: Role::TopLevel,
         };
         let mut claim = bridge::caller_claim(&current, contexts.claim_host().ok()?.clone()).ok()?;
-        claim.role = crate::protocol::authority::CallerRole::Subagent;
-        claim.agent_id = Some(crate::protocol::ids::AgentId::parse(agent).ok()?);
+        claim.liveness = hook_fingerprint(event.harness).ok();
+        if let Some(agent) = agent {
+            claim.role = crate::protocol::authority::CallerRole::Subagent;
+            claim.agent_id = Some(crate::protocol::ids::AgentId::parse(agent).ok()?);
+        }
+        let mark_key = crate::harness::context::attention_mark_key(
+            claim.harness.as_str(),
+            claim.native_session.as_str(),
+            claim.agent_id.as_ref().map(|a| a.as_str()),
+        );
+        let first_qualified = qualified_turn && contexts.attention_mark(&mark_key).is_none();
         let seen = bridge::subagent_boundary(
             &contexts,
             &claim,
@@ -3065,10 +3115,45 @@ impl PaneCall<'_> {
             true,
         )
         .ok()?;
-        let text = if seen.summary.is_some() {
-            render_context(Role::Subagent, &[], true).ok()?.into_bytes()
+        let (text, summary, lazy, attention) = if seen.summary.is_some() || first_qualified {
+            if claim.liveness.is_some() {
+                let _ = self.client.call(
+                    Command::AdvanceCursors(crate::protocol::commands::AdvanceCursors {
+                        claim: claim.clone(),
+                        operation: OperationId::new(uuid::Uuid::new_v4().to_string()),
+                        displayed: Vec::new(),
+                        in_turn: false,
+                        invitations: Vec::new(),
+                        alerts: Vec::new(),
+                    }),
+                    &budget(self.deadline, self.clock.as_ref()),
+                );
+            }
+            let capped = self.deadline.min(
+                self.clock.instant_now() + crate::protocol::time::external_bound(INBOX_READ_BUDGET),
+            );
+            let offer = super::hook_inbox::read_subagent_page(
+                self.client,
+                claim,
+                &budget(capped, self.clock.as_ref()),
+            )
+            .ok()
+            .flatten()
+            .filter(|o| !o.page.items.is_empty() || o.page.has_more);
+            let text = if !qualified_turn || first_qualified {
+                render_context(Role::Subagent, &[], true).ok()?.into_bytes()
+            } else {
+                Vec::new()
+            };
+            let mark = seen.mark.or_else(|| {
+                first_qualified.then_some((
+                    mark_key,
+                    crate::protocol::attention::AttentionToken::default(),
+                ))
+            });
+            (text, seen.summary, offer, mark)
         } else {
-            Vec::new()
+            (Vec::new(), None, None, seen.mark)
         };
         Some(CheckedIn {
             coverage: super::hook_inbox::DeliveryCoverage::Delegated,
@@ -3076,18 +3161,141 @@ impl PaneCall<'_> {
             command_routing: None,
             text,
             fallback: fallback.to_vec(),
-            summary: seen.summary,
+            summary,
             actions: None,
             overview: None,
             recovery: None,
-            attention: seen.mark.map(|(key, token)| AttentionCommit {
+            attention: attention.map(|(key, token)| AttentionCommit {
                 contexts,
                 key,
                 token,
             }),
-            lazy: None,
+            lazy,
             page_failure: None,
             link: None,
+            suppress_turn_edge: true,
+            effective_role: None,
+        })
+    }
+
+    /// Daemon A2 classified this top-level-shaped hook (for example `codex exec`, `claude -p`,
+    /// or a child harness inside an occupied pane) as `role = 'subagent'` (`SubagentReadOnly` on
+    /// `CheckIn`). Enrolls/touches its read-only subagent binding via 0-item `AdvanceCursors` and
+    /// delivers incoming messages in real time on its own cursor (`no_ack = true`: advances ONLY
+    /// its own cursor, never ACKs or settles receipts, never moves the parent's cursor or emits a
+    /// `TurnState` edge).
+    fn child_subagent_delivery(
+        &self,
+        contexts: crate::harness::context::ContextJournal,
+        fallback: &[String],
+        lifecycle: bool,
+        qualified_turn: bool,
+    ) -> Result<CheckedIn, Failure> {
+        let saved = contexts
+            .current()
+            .ok()
+            .flatten()
+            .ok_or_else(|| Failure::Quiet("child subagent context unavailable".into()))?;
+        let claim = contexts
+            .claim(&saved)
+            .map_err(|e| Failure::Quiet(format!("child subagent claim: {e:?}")))?;
+        let _ = self.client.call(
+            Command::AdvanceCursors(crate::protocol::commands::AdvanceCursors {
+                claim: claim.clone(),
+                operation: OperationId::new(uuid::Uuid::new_v4().to_string()),
+                displayed: Vec::new(),
+                in_turn: false,
+                invitations: Vec::new(),
+                alerts: Vec::new(),
+            }),
+            &budget(self.deadline, self.clock.as_ref()),
+        );
+        let capped = self.deadline.min(
+            self.clock.instant_now() + crate::protocol::time::external_bound(INBOX_READ_BUDGET),
+        );
+        let offer = super::hook_inbox::read_subagent_page(
+            self.client,
+            claim.clone(),
+            &budget(capped, self.clock.as_ref()),
+        )
+        .ok()
+        .flatten()
+        .filter(|o| !o.page.items.is_empty() || o.page.has_more);
+        if lifecycle && !qualified_turn {
+            let text = render_context(Role::Subagent, &[], true)
+                .map_err(|e| Failure::Quiet(format!("render: {e:?}")))?
+                .into_bytes();
+            return Ok(CheckedIn {
+                coverage: super::hook_inbox::DeliveryCoverage::Delegated,
+                prepared_kind: None,
+                command_routing: None,
+                text,
+                fallback: fallback.to_vec(),
+                summary: None,
+                actions: None,
+                overview: None,
+                recovery: None,
+                attention: None,
+                lazy: offer,
+                page_failure: None,
+                link: None,
+                suppress_turn_edge: true,
+                effective_role: Some(Role::Subagent),
+            });
+        }
+        let mark_key = crate::harness::context::attention_mark_key(
+            claim.harness.as_str(),
+            claim.native_session.as_str(),
+            claim.agent_id.as_ref().map(|a| a.as_str()),
+        );
+        let first_qualified = qualified_turn && contexts.attention_mark(&mark_key).is_none();
+        let mark = bridge::subagent_boundary(
+            &contexts,
+            &claim,
+            self.client,
+            &budget(self.deadline, self.clock.as_ref()),
+            true,
+        )
+        .ok()
+        .and_then(|seen| seen.mark)
+        .or_else(|| {
+            first_qualified.then_some((
+                mark_key,
+                crate::protocol::attention::AttentionToken::default(),
+            ))
+        });
+        let text = if first_qualified {
+            render_context(Role::Subagent, &[], true)
+                .map_err(|e| Failure::Quiet(format!("render: {e:?}")))?
+                .into_bytes()
+        } else {
+            Vec::new()
+        };
+        let prepared_kind = qualified_turn.then_some(if first_qualified {
+            EventKind::Startup
+        } else {
+            EventKind::Tool
+        });
+        Ok(CheckedIn {
+            coverage: super::hook_inbox::DeliveryCoverage::Delegated,
+            prepared_kind,
+            command_routing: None,
+            text,
+            fallback: fallback.to_vec(),
+            summary: None,
+            actions: None,
+            overview: None,
+            recovery: None,
+            attention: mark.map(|(key, token)| AttentionCommit {
+                contexts,
+                key,
+                token,
+            }),
+            lazy: offer,
+            page_failure: None,
+            link: None,
+            suppress_turn_edge: true,
+            effective_role: Some(Role::Subagent),
         })
     }
 
@@ -3268,7 +3476,9 @@ fn definitive(error: &bridge::BridgeError) -> bool {
         bridge::BridgeError::Api(ApiError {
             code: ErrorCode::Conflict
                 | ErrorCode::CallerUnverified
-                | ErrorCode::OperationPayloadMismatch,
+                | ErrorCode::OperationPayloadMismatch
+                | ErrorCode::SubagentReadOnly
+                | ErrorCode::SeatNameInUse,
             ..
         })
     )
@@ -3503,6 +3713,15 @@ impl PaneCall<'_> {
                 if definitive(&error) {
                     abandon(&journal, contexts, &event.event_id)?;
                 }
+                if matches!(
+                    error,
+                    bridge::BridgeError::Api(ApiError {
+                        code: ErrorCode::SubagentReadOnly,
+                        ..
+                    })
+                ) {
+                    return self.child_subagent_delivery(owned, &fallback, true, turn.is_some());
+                }
                 return Err(bridge_failure(error));
             }
         };
@@ -3596,6 +3815,8 @@ impl PaneCall<'_> {
             lazy: None,
             page_failure: None,
             link: None,
+            suppress_turn_edge: false,
+            effective_role: None,
         })
     }
 }
@@ -4309,8 +4530,9 @@ fn run_admitted_hook_since(
         clock,
         ensure_executable,
     };
-    let outcome = admitted_hook_outcome(event, call, timing);
-    if matches!(event.decoded.role, EventRole::TopLevel)
+    let (outcome, suppress_turn_edge) = admitted_hook_outcome(event, call, timing);
+    if !suppress_turn_edge
+        && matches!(event.decoded.role, EventRole::TopLevel)
         && let Some(edge) = event.registration.turn_state_edge(event.decoded)
         && !(edge == crate::harness::adapter::TurnEdge::Idle && !outcome.stdout.is_empty())
         && env.located()
@@ -4472,13 +4694,206 @@ fn admitted_deadline(
     Ok(deadline)
 }
 
+/// Neutral subagent/child realtime no-ACK delivery for `HookStep` adapters (such as agy's
+/// `PreInvocation`) when invoked for a native subagent or a daemon-classified child harness.
+fn run_subagent_observer_delivery(
+    registration: &'static Registration,
+    admitted: &AdmittedHandle,
+    decoded: &DecodedEvent,
+    call: HookCall<'_>,
+) -> HookOutcome {
+    let HookCall {
+        args,
+        env,
+        deadline,
+        clock,
+        ..
+    } = call;
+    let Some(native) = decoded.native_session.as_deref() else {
+        return HookOutcome::default();
+    };
+    let Ok(Connected {
+        context: runtime,
+        instance,
+        mut target,
+        client,
+        link,
+        ..
+    }) = connect_pane(args, env, deadline, clock, None)
+    else {
+        return HookOutcome::default();
+    };
+    let Ok(PaneSeat::Resolved(seat, generation)) = locate_seat_for(
+        args.harness,
+        &client,
+        env,
+        &runtime,
+        &mut target,
+        deadline,
+        clock,
+    ) else {
+        return HookOutcome::default();
+    };
+    let Ok(host) = runtime.claim_host() else {
+        return HookOutcome::default();
+    };
+    let harness: Harness = crate::harness::registry::OccupantHarness::Agent(decoded.harness).into();
+    let (session_id, agent_id, role) = if matches!(decoded.role, EventRole::Subagent) {
+        let lookup = |name: &str| std::env::var(name).ok();
+        match registration
+            .caller_env()
+            .and_then(|shape| shape.role)
+            .map(|witness| witness(native, &lookup))
+        {
+            Some(crate::harness::adapter::CallerSession::Subagent { parent }) => (
+                parent,
+                Some(native.to_owned()),
+                crate::protocol::authority::CallerRole::Subagent,
+            ),
+            Some(crate::harness::adapter::CallerSession::Marked { agent }) => (
+                native.to_owned(),
+                Some(agent),
+                crate::protocol::authority::CallerRole::Subagent,
+            ),
+            _ => (
+                native.to_owned(),
+                decoded.metadata.agent_id.clone(),
+                if decoded.metadata.agent_id.is_some() {
+                    crate::protocol::authority::CallerRole::Subagent
+                } else {
+                    crate::protocol::authority::CallerRole::TopLevel
+                },
+            ),
+        }
+    } else {
+        // Top-level-shaped observer whose session does not match the pane's saved top-level
+        // context: only proceed if daemon A2 already holds an open subagent binding for it.
+        let inspect_budget = budget(deadline, clock.as_ref());
+        let page = PageRequest {
+            cursor: None,
+            limit: 1,
+            max_bytes: crate::protocol::pagination::MAX_PAGE_BYTES,
+        };
+        let inspect_cmd = if client.supports_capability(
+            crate::protocol::capabilities::SEAT_INSPECT_V2,
+            &inspect_budget,
+        ) {
+            Command::SeatInspectV2(crate::protocol::commands::SeatInspectV2Query {
+                seat: seat.clone(),
+                page,
+                binding_details: true,
+            })
+        } else {
+            Command::SeatInspectBindings(crate::protocol::commands::SeatInspectQuery {
+                seat: seat.clone(),
+                page,
+            })
+        };
+        let inspect = client.call(inspect_cmd, &inspect_budget);
+        let is_subagent = matches!(
+            inspect,
+            Ok(CommandResult::SeatInspect(insp))
+                if insp.summary.bindings.iter().any(|b| {
+                    b.role == "subagent"
+                        && b.harness == harness.as_str()
+                        && b.native_session.as_ref().map(|s| s.as_str()) == Some(native)
+                })
+        );
+        if !is_subagent {
+            return HookOutcome::default();
+        }
+        (
+            native.to_owned(),
+            None,
+            crate::protocol::authority::CallerRole::TopLevel,
+        )
+    };
+    let context = OccupantContext {
+        format_version: 1,
+        instance,
+        seat: seat.as_str().into(),
+        target: target.as_str().into(),
+        harness,
+        binding_generation: generation,
+        execution: crate::harness::context::session_execution(
+            instance,
+            harness,
+            &session_id,
+            agent_id.as_deref(),
+        ),
+        session: SessionReference::Native(session_id),
+        role: Role::TopLevel,
+    };
+    let Ok(mut claim) = bridge::caller_claim(&context, host) else {
+        return HookOutcome::default();
+    };
+    claim.role = role;
+    claim.agent_id = agent_id.and_then(|id| crate::protocol::ids::AgentId::parse(id).ok());
+    claim.liveness = hook_fingerprint(harness).ok();
+    if claim.liveness.is_some() {
+        let _ = client.call(
+            Command::AdvanceCursors(crate::protocol::commands::AdvanceCursors {
+                claim: claim.clone(),
+                operation: OperationId::new(uuid::Uuid::new_v4().to_string()),
+                displayed: Vec::new(),
+                in_turn: false,
+                invitations: Vec::new(),
+                alerts: Vec::new(),
+            }),
+            &budget(deadline, clock.as_ref()),
+        );
+    }
+    let capped = deadline
+        .min(clock.instant_now() + crate::protocol::time::external_bound(INBOX_READ_BUDGET));
+    let Ok(Some(offer)) =
+        super::hook_inbox::read_subagent_page(&client, claim, &budget(capped, clock.as_ref()))
+    else {
+        return HookOutcome::default();
+    };
+    if offer.page.items.is_empty() && !offer.page.has_more {
+        return HookOutcome::default();
+    }
+    let pane = pane_inputs(&env.caller);
+    let prefix = cli_prefix(&pane_selectors(
+        Some(&runtime.state_dir),
+        runtime.host_endpoint.as_deref(),
+        &pane,
+    ));
+    let rendered = super::hook_inbox::render(String::new(), &offer, &prefix, MAX_CONTEXT);
+    if rendered.context.is_empty() {
+        return HookOutcome::default();
+    }
+    let (stdout, _, diagnostic) =
+        output_bytes(registration.encode(admitted, decoded, &neutral_offer(rendered.context)));
+    let lazy = (!stdout.is_empty() && offer.cursors && !rendered.displayed.is_empty()).then_some(
+        super::hook_inbox::LazyCommit {
+            link,
+            claim: offer.claim,
+            messages: Vec::new(),
+            receipts: Vec::new(),
+            displayed: rendered.displayed,
+            cursors: true,
+            in_turn: false,
+            invitations: Vec::new(),
+            deadline,
+        },
+    );
+    HookOutcome {
+        stdout,
+        diagnostic,
+        attention: None,
+        lazy,
+        step_completion: None,
+    }
+}
+
 /// The hook after the caller is decided: `env` is the swapped env of a verified terminal, and
-/// `deadline` the bounded one of [`admitted_deadline`].
+/// `deadline` the bounded one of [`admitted_deadline`]. Returns `(outcome, suppress_turn_edge)`.
 fn admitted_hook_outcome(
     event: AdmittedEvent<'_>,
     call: HookCall<'_>,
     timing: HookTiming,
-) -> HookOutcome {
+) -> (HookOutcome, bool) {
     let AdmittedEvent {
         registration,
         admitted,
@@ -4495,7 +4910,7 @@ fn admitted_hook_outcome(
     let HookTiming { started, watchdog } = timing;
     if matches!(decoded.intent, EventIntent::DeclaredReset(_)) {
         record_observer_reset(args, decoded, env, deadline, clock.as_ref());
-        return HookOutcome::default();
+        return (HookOutcome::default(), false);
     }
     // A start/stop/end event enrolls or disconnects its binding before anything else. The report
     // is best effort (an unreachable daemon never blocks the harness); a subagent start still
@@ -4520,10 +4935,13 @@ fn admitted_hook_outcome(
     if matches!(decoded.role, EventRole::Unknown)
         || matches!(decoded.delivery, DeliveryEligibility::Ineligible)
     {
-        return HookOutcome {
-            diagnostic: binding_diagnostic,
-            ..HookOutcome::default()
-        };
+        return (
+            HookOutcome {
+                diagnostic: binding_diagnostic,
+                ..HookOutcome::default()
+            },
+            false,
+        );
     }
     // Whether this event may enroll is the adapter's declared policy, not a
     // hard-coded intent. A qualified turn's normalized Startup/Clear is context
@@ -4540,26 +4958,61 @@ fn admitted_hook_outcome(
                     format!("{reason}: {}", detail.escape_debug())
                 }
             });
-        return HookOutcome {
-            stdout: Vec::new(),
-            diagnostic,
-            attention: None,
-            lazy: None,
-            step_completion: None,
-        };
+        return (
+            HookOutcome {
+                stdout: Vec::new(),
+                diagnostic,
+                attention: None,
+                lazy: None,
+                step_completion: None,
+            },
+            false,
+        );
     }
-    if let (EventRole::TopLevel, EventIntent::Observer, Some(step), Some(input)) = (
-        decoded.role,
-        &decoded.intent,
-        registration.hook_step(),
-        input,
-    ) {
-        return run_hook_step(step, registration, decoded, input, call);
+    if let (EventIntent::Observer, Some(step), Some(input)) =
+        (&decoded.intent, registration.hook_step(), input)
+    {
+        if matches!(decoded.role, EventRole::TopLevel) {
+            let outcome = run_hook_step(step, registration, decoded, input, call);
+            if step.supports_subagent_observer_delivery(decoded)
+                && outcome.stdout.is_empty()
+                && outcome.step_completion.is_none()
+            {
+                let harness: Harness =
+                    crate::harness::registry::OccupantHarness::Agent(decoded.harness).into();
+                let matches_pane =
+                    pane_context_snapshot(args, env, harness, deadline, clock.as_ref())
+                        .is_some_and(|ctx| {
+                            matches!(
+                                (&ctx.session, &decoded.native_session),
+                                (SessionReference::Native(s), Some(n)) if s == n
+                            )
+                        });
+                if !matches_pane {
+                    return (
+                        run_subagent_observer_delivery(registration, admitted, decoded, call),
+                        true,
+                    );
+                }
+            }
+            return (outcome, false);
+        }
+        if matches!(decoded.role, EventRole::Subagent)
+            && step.supports_subagent_observer_delivery(decoded)
+        {
+            return (
+                run_subagent_observer_delivery(registration, admitted, decoded, call),
+                true,
+            );
+        }
     }
-    // A subagent's routine tool call reads its own binding's notices (ht-54r.9); nothing else
-    // of a subagent event checks in.
+    // A subagent's routine tool/turn call reads its own binding's stream in real time without
+    // ACKing or settling receipts (ht-54r.9, ht-2x2x); nothing else of a subagent event checks in.
     let subagent_notice = matches!(decoded.role, EventRole::Subagent)
-        && matches!(decoded.intent, EventIntent::Current)
+        && matches!(
+            decoded.intent,
+            EventIntent::Current | EventIntent::QualifiedTurn(_)
+        )
         && decoded.metadata.agent_id.is_some();
     if (!decoded.can_check_in() && !subagent_notice)
         || !matches!(decoded.delivery, DeliveryEligibility::Context)
@@ -4568,7 +5021,7 @@ fn admitted_hook_outcome(
             && registration.output_policy().child_requires_endpoint
             && !child_endpoint_available(args)
         {
-            return HookOutcome::default();
+            return (HookOutcome::default(), true);
         }
         let guidance = if matches!(decoded.role, EventRole::Subagent)
             && matches!(decoded.intent, EventIntent::Lifecycle(_))
@@ -4587,17 +5040,20 @@ fn admitted_hook_outcome(
         };
         let (stdout, _, diagnostic) =
             output_bytes(registration.encode(admitted, decoded, &neutral_offer(guidance)));
-        return HookOutcome {
-            stdout,
-            diagnostic: diagnostic.or(binding_diagnostic),
-            attention: None,
-            lazy: None,
-            step_completion: None,
-        };
+        return (
+            HookOutcome {
+                stdout,
+                diagnostic: diagnostic.or(binding_diagnostic),
+                attention: None,
+                lazy: None,
+                step_completion: None,
+            },
+            matches!(decoded.role, EventRole::Subagent),
+        );
     }
     // Verify registration/handle/event before any canonical operation.
     let Some(event) = decoded.context_event() else {
-        return HookOutcome::default();
+        return (HookOutcome::default(), false);
     };
     let turn = match &decoded.intent {
         EventIntent::QualifiedTurn(turn) => Some(turn),
@@ -4641,9 +5097,12 @@ fn admitted_hook_outcome(
             lazy,
             page_failure,
             link,
+            suppress_turn_edge,
+            effective_role,
         }) => {
             let composition_event = LifecycleEvent {
                 kind: prepared_kind.unwrap_or(event.kind),
+                role: effective_role.unwrap_or(event.role),
                 ..event.clone()
             };
             let trimmed_actions = actions
@@ -4700,8 +5159,18 @@ fn admitted_hook_outcome(
                     (context, vec![], vec![], vec![], vec![])
                 }
             };
-            let (stdout, consumes, diagnostic) =
-                encode_prepared_result(registration, admitted, decoded, prepared_kind, context);
+            let context_non_empty = !context.is_empty();
+            let mut encode_decoded = decoded.clone();
+            if effective_role == Some(Role::Subagent) {
+                encode_decoded.role = crate::harness::adapter::EventRole::Subagent;
+            }
+            let (stdout, consumes, diagnostic) = encode_prepared_result(
+                registration,
+                admitted,
+                &encode_decoded,
+                prepared_kind,
+                context,
+            );
             // A page that was due but could not be read names its reason on stderr (never
             // to the model), so a missing row can be attributed instead of guessed at.
             let diagnostic = diagnostic.or(page_failure);
@@ -4710,7 +5179,15 @@ fn admitted_hook_outcome(
             let in_turn = |offer: &super::hook_inbox::InboxOffer| {
                 offer.in_turn_offer && composition_event.kind == EventKind::Tool
             };
-            let lazy = match (consumes, lazy, link) {
+            // Subagent / child `no_ack` deliveries advance only their own cursor (`AdvanceCursors`)
+            // and never ACK or complete seat-level lazy rows; `encode` marks `EventRole::Subagent`
+            // output `ObserverOnly` (`consumes = false`), so non-empty context/stdout commits the
+            // subagent attention mark and cursor.
+            let is_subagent_delivery = composition_event.role == Role::Subagent
+                || lazy.as_ref().is_some_and(|offer| offer.no_ack);
+            let delivered =
+                consumes || (is_subagent_delivery && context_non_empty && !stdout.is_empty());
+            let lazy = match (delivered, lazy, link) {
                 (true, Some(offer), Some(link))
                     if !shown.is_empty()
                         || !receipts.is_empty()
@@ -4732,28 +5209,34 @@ fn admitted_hook_outcome(
                 }
                 _ => None,
             };
-            HookOutcome {
-                stdout,
-                diagnostic,
-                attention: if consumes
-                    && coverage != super::hook_inbox::DeliveryCoverage::Unavailable
-                {
-                    attention
-                } else {
-                    None
+            (
+                HookOutcome {
+                    stdout,
+                    diagnostic,
+                    attention: if delivered
+                        && coverage != super::hook_inbox::DeliveryCoverage::Unavailable
+                    {
+                        attention
+                    } else {
+                        None
+                    },
+                    lazy,
+                    step_completion: None,
                 },
-                lazy,
-                step_completion: None,
-            }
+                suppress_turn_edge,
+            )
         }
         // A subagent's routine call is never worth a diagnostic of its own.
-        Err(Failure::Quiet(detail)) => HookOutcome {
-            stdout: Vec::new(),
-            diagnostic: (event.role == Role::TopLevel).then_some(detail),
-            attention: None,
-            lazy: None,
-            step_completion: None,
-        },
+        Err(Failure::Quiet(detail)) => (
+            HookOutcome {
+                stdout: Vec::new(),
+                diagnostic: (event.role == Role::TopLevel).then_some(detail),
+                attention: None,
+                lazy: None,
+                step_completion: None,
+            },
+            true,
+        ),
         Err(failure @ (Failure::Unavailable(_) | Failure::UnavailableDetail(..))) => {
             let (reason, detail) = match failure {
                 Failure::UnavailableDetail(reason, detail) => {
@@ -4767,37 +5250,40 @@ fn admitted_hook_outcome(
             let report = event.role == Role::TopLevel
                 && (compact
                     || event.kind.mode() == crate::harness::context::CheckInMode::Lifecycle);
-            HookOutcome {
-                stdout: if report {
-                    let policy = registration.output_policy();
-                    let unavailable = unavailable_text(
-                        &policy,
-                        &reason,
-                        &diagnose_argv(args, &pane_inputs(&env.caller)),
-                    );
-                    // A compact re-entry is the only restatement of the fixed
-                    // section until the next lifecycle event: keep it on failure.
-                    let text = if compact {
-                        let fixed = render_context(event.role, &[], true).unwrap_or_default();
-                        let fixed = compose_context(
-                            &event,
+            (
+                HookOutcome {
+                    stdout: if report {
+                        let policy = registration.output_policy();
+                        let unavailable = unavailable_text(
                             &policy,
-                            false,
-                            &ContextPayload::text_only(fixed.as_bytes()),
+                            &reason,
+                            &diagnose_argv(args, &pane_inputs(&env.caller)),
                         );
-                        format!("{fixed}\n{unavailable}")
+                        // A compact re-entry is the only restatement of the fixed
+                        // section until the next lifecycle event: keep it on failure.
+                        let text = if compact {
+                            let fixed = render_context(event.role, &[], true).unwrap_or_default();
+                            let fixed = compose_context(
+                                &event,
+                                &policy,
+                                false,
+                                &ContextPayload::text_only(fixed.as_bytes()),
+                            );
+                            format!("{fixed}\n{unavailable}")
+                        } else {
+                            unavailable
+                        };
+                        output_bytes(registration.encode(admitted, decoded, &neutral_offer(text))).0
                     } else {
-                        unavailable
-                    };
-                    output_bytes(registration.encode(admitted, decoded, &neutral_offer(text))).0
-                } else {
-                    Vec::new()
+                        Vec::new()
+                    },
+                    diagnostic: (event.role == Role::TopLevel).then_some(detail),
+                    attention: None,
+                    lazy: None,
+                    step_completion: None,
                 },
-                diagnostic: (event.role == Role::TopLevel).then_some(detail),
-                attention: None,
-                lazy: None,
-                step_completion: None,
-            }
+                false,
+            )
         }
     }
 }

@@ -104,9 +104,23 @@ test('reload requires canonical replay and fresh context but reuses an exact slo
   await next.emit('session_shutdown', { reason: 'quit' })
 })
 
-test('admission uses native identity and refuses inherited child/nonterminal claims', async () => {
-  for (const options of [{ env: { HERDR_THREADS_PI_PID: '419' } }, { env: { HERDR_THREADS_PI_ROLE: 'child' } }, { env: { HERDR_THREADS_PI_ROLE: 'mystery' } }, { mode: 'rpc' }, { mode: undefined, env: { HERDR_THREADS_PI_PID: 'bad' } }]) {
+test('admission uses native identity, rejects malformed claims, and runs child/non-tui modes without watch', async () => {
+  for (const options of [{ env: { HERDR_THREADS_PI_ROLE: 'mystery' } }, { env: { HERDR_THREADS_PI_PID: 'bad' } }, { mode: 'future-mode' }, { mode: undefined, env: { HERDR_THREADS_PI_PID: 'bad' } }]) {
     const h = harness(options); await h.start(); assert.equal(h.watches.length, 0); assert.equal(h.calls.length, 0)
+  }
+  for (const options of [{ env: { HERDR_THREADS_PI_PID: '419' } }, { env: { HERDR_THREADS_PI_ROLE: 'child' } }, { mode: 'rpc' }, { mode: 'json' }, { mode: 'print' }]) {
+    const h = harness(options); await h.start()
+    assert.equal(h.watches.length, 0, 'child/non-tui pi never starts a watch channel')
+    assert.equal(h.calls.length, 1, 'child/non-tui pi enrolls via SessionStart only (no TurnEnd)')
+    const payload = JSON.parse(h.calls[0].stdin)
+    assert.equal(payload.event, 'SessionStart')
+    assert.equal(payload.role, 'child')
+    assert.equal(payload.mode, options.mode ?? 'tui')
+    assert.equal(h.env.HERDR_THREADS_PI_ROLE, 'child')
+    const start = await h.emit('before_agent_start')
+    assert.ok(start?.message?.content, 'child delivers startup guidance/mail on before_agent_start')
+    assert.equal(h.ackCalls().length, 0, 'child never calls watch ack')
+    await h.emit('session_shutdown', { reason: 'quit' })
   }
   const h = harness(); await h.start()
   assert.equal(h.watches.length, 1)
@@ -592,8 +606,14 @@ test('missing native branch shape degrades delivery without inventing receipt ev
   assert.equal(await h.emit('before_agent_start'), undefined)
   assert.equal(h.ackCalls().length, 0)
   assert.match(h.diagnostics.join('\n'), /branch API unavailable/)
-  for (const mode of [undefined, 'rpc', 'json', 'print']) {
+  for (const mode of [undefined, 'future-mode']) {
     const other = harness(); other.ctx.mode = mode; await other.start(); assert.equal(other.calls.length, 0)
+  }
+  for (const mode of ['rpc', 'json', 'print']) {
+    const other = harness(); other.ctx.mode = mode; await other.start()
+    assert.equal(other.watches.length, 0)
+    assert.equal(JSON.parse(other.calls[0].stdin).role, 'child')
+    assert.equal(other.ackCalls().length, 0)
   }
 })
 
@@ -609,13 +629,19 @@ test('missing mode uses native capability warning without enrollment or stderr',
   })
 })
 
-test('explicit non-tui modes and forbidden or duplicate missing-mode instances stay quiet', async () => {
-  for (const mode of ['rpc', 'json', 'print', 'future-mode']) {
+test('unknown modes and forbidden or duplicate missing-mode instances stay quiet; non-tui child modes skip watch and notifications', async () => {
+  for (const mode of ['future-mode']) {
     const h = harness(); h.ctx.mode = mode; await h.start()
     assert.equal(h.diagnostics.length, 0); assert.equal(h.calls.length, 0); assert.equal(h.watches.length, 0)
     assert.deepEqual(h.env, {}); assert.deepEqual(Reflect.ownKeys(h.registry), [])
   }
-  for (const env of [{ HERDR_THREADS_PI_ROLE: 'child' }, { HERDR_THREADS_PI_PID: '419' }]) {
+  for (const mode of ['rpc', 'json', 'print']) {
+    const h = harness(); h.ctx.mode = mode; await h.start()
+    assert.equal(h.diagnostics.length, 0); assert.equal(h.watches.length, 0)
+    assert.equal(h.env.HERDR_THREADS_PI_ROLE, 'child'); assert.equal(h.env.HERDR_THREADS_PI_MODE, mode)
+    await h.emit('session_shutdown', { reason: 'quit' })
+  }
+  for (const env of [{ HERDR_THREADS_PI_ROLE: 'mystery' }, { HERDR_THREADS_PI_PID: 'bad' }]) {
     const h = harness({ env }); h.ctx.mode = undefined; await h.start()
     assert.equal(h.diagnostics.length, 0); assert.equal(h.calls.length, 0); assert.equal(h.watches.length, 0)
     assert.deepEqual(h.env, env); assert.deepEqual(Reflect.ownKeys(h.registry), [])

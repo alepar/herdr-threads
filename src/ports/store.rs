@@ -553,6 +553,15 @@ pub trait StorePort: ModStoreReads + Send + Sync {
     fn turn_end_due(&self, _claim: &CallerClaim, _budget: &CallBudget) -> Result<bool, ApiError> {
         Ok(false)
     }
+    /// Whether `claim` currently maps to an open `role = 'subagent'` binding in the store
+    /// (read-only; used to keep child-harness reads from recording top-level wake contact).
+    fn binding_is_subagent(
+        &self,
+        _claim: &CallerClaim,
+        _budget: &CallBudget,
+    ) -> Result<bool, ApiError> {
+        Ok(false)
+    }
     /// Whether a plain call by `claim` would reconnect (or re-adopt) the open binding its key
     /// names (read-only; `store::bindings::claim_reconnects_on_plain_call`). The default never
     /// reconnects.

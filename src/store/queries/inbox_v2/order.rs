@@ -78,6 +78,11 @@ pub(super) enum PageSubset<'a> {
     /// A hook's inbox check-in page: every class, with the catch-up hold applied to the deadline
     /// class' ordinary messages as in the attention digest.
     Pushed,
+    /// A subagent or child-harness hook's realtime delivery page: unread ordinary messages
+    /// (`Source::Unread`) and unread delivery rows (`Source::Lazy`) on this binding's own cursor,
+    /// omitting seat-level invitations, unsettled seat warnings, and already-read pending receipts
+    /// so a subagent never re-receives seat-level obligations it cannot settle.
+    SubagentPushed,
 }
 
 impl PageSubset<'_> {
@@ -85,6 +90,18 @@ impl PageSubset<'_> {
     pub(super) fn apply(&self, state: &mut State, reader: &Reader) {
         match self {
             Self::All | Self::Pushed => {}
+            Self::SubagentPushed => {
+                state.warnings.done = true;
+                let invitations = state.deadline.high.invitation;
+                state.deadline.window_start.invitation_after = invitations;
+                state.deadline.window_start.physical_after = state.deadline.high.physical;
+                state.deadline.window_start.manifest_after = state.deadline.high.manifest;
+                if let Some(end) = &mut state.deadline.window_end {
+                    end.invitation_after = invitations;
+                    end.physical_after = state.deadline.high.physical;
+                    end.manifest_after = state.deadline.high.manifest;
+                }
+            }
             Self::Presentation => {
                 state.warnings.done = true;
                 let invitations = state.deadline.high.invitation;
@@ -110,7 +127,7 @@ impl PageSubset<'_> {
     }
 
     fn pushed(&self) -> bool {
-        matches!(self, Self::Pushed)
+        matches!(self, Self::Pushed | Self::SubagentPushed)
     }
 }
 
@@ -148,10 +165,10 @@ pub(super) fn row_filter<'a>(
     seat: &SeatId,
 ) -> Result<RowFilter<'a>, ApiError> {
     Ok(match (subset, reader) {
-        (PageSubset::Presentation, Reader::Bound(binding)) => {
+        (PageSubset::Presentation, Reader::Bound(binding, _)) => {
             RowFilter::PrivatePresentation(binding)
         }
-        (PageSubset::ThreadScoped(thread), Reader::Bound(binding)) => {
+        (PageSubset::ThreadScoped(thread), Reader::Bound(binding, _)) => {
             let stop =
                 crate::store::read_cursors::first_ordinary_walk_stop(db, binding, seat, thread)?
                     .map_or(Ok(i64::MAX), i64::try_from)
@@ -165,7 +182,7 @@ pub(super) fn row_filter<'a>(
             }
         }
         (PageSubset::ThreadScoped(thread), _) => RowFilter::Thread(thread),
-        (_, Reader::Bound(binding)) => RowFilter::Binding(binding),
+        (_, Reader::Bound(binding, _)) => RowFilter::Binding(binding),
         _ => RowFilter::Seat,
     })
 }

@@ -123,6 +123,7 @@ impl LocalClient for Client {
                 directory: None,
                 continuity_key: None,
                 retirement_state: None,
+                omitted_bindings: None,
             })),
             Command::CheckIn(c) => {
                 let mut context = c.claim;
@@ -626,7 +627,15 @@ fn a_subagent_cannot_write_and_sends_nothing() {
         .as_slice(),
     ] {
         let (result, out) = fixture.run(argv);
-        assert_eq!(detail(result), SUBAGENT_REFUSAL);
+        assert!(
+            matches!(
+                &result,
+                Err(crate::cli::RunError::Api(error))
+                    if error.code == crate::protocol::results::ErrorCode::SubagentReadOnly
+                        && error.detail == SUBAGENT_REFUSAL
+            ),
+            "{result:?}"
+        );
         assert!(out.is_empty());
     }
     assert!(fixture.client.calls.lock().unwrap().is_empty());

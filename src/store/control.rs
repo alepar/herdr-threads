@@ -298,6 +298,7 @@ pub fn complete_inbox_delivery(
             if !request.receipt_candidates.is_empty() {
                 super::receipts::validate_hook_context(
                     tx,
+                    context.processes(),
                     &request.claim,
                     &request.receipt_candidates,
                 )?;

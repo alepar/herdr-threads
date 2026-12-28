@@ -602,6 +602,12 @@ impl HookStep for AgyHookStep {
     fn run_with_completion(&self, context: &HookStepContext<'_>) -> HookStepOutput {
         run_step_with_completion(context, &Runtime::live())
     }
+    fn supports_subagent_observer_delivery(
+        &self,
+        decoded: &crate::harness::adapter::DecodedEvent,
+    ) -> bool {
+        decoded.metadata.native_event == "PreInvocation"
+    }
     fn complete(
         &self,
         payload: &[u8],

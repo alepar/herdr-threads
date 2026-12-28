@@ -150,6 +150,118 @@ fn exported_pid(shape: &CallerEnvShape, env: &dyn Fn(&str) -> Option<String>) ->
     env(shape.pid_var?)?.trim().parse().ok()
 }
 
+/// Whether `record` was invoked in a non-interactive / headless mode declared by `harness`.
+pub fn is_non_interactive(harness: &str, record: &ProcessRecord) -> bool {
+    shape_of(harness)
+        .and_then(|shape| shape.non_interactive)
+        .is_some_and(|pred| pred(record))
+}
+
+/// Terminal-root process basenames that bound the daemon's env-free outer-harness ancestry walk:
+/// a harness process inside a nested terminal emulator (`herdr`, `herdr-core`, `hc`, `tmux`) is a
+/// top-level occupant of that inner terminal, not a child of an outer harness above the server.
+fn is_terminal_wall(record: &ProcessRecord) -> bool {
+    let argv0 = record.argv.first().map_or("", |a| basename(a));
+    matches!(
+        argv0,
+        "herdr" | "herdr-server" | "herdr-core" | "hc" | "tmux"
+    ) || argv0.starts_with("tmux:")
+}
+
+/// Daemon A2 env-free `/proc` outer-harness check (TRUST-POLICY A4): walks ancestors strictly
+/// above `caller_pid` in `processes` using [`classify`] with `env = None` (zero reliance on
+/// environment variables). Returns `true` if any registered harness process sits above
+/// `caller_pid` before PID 1, a terminal-root wall (`herdr`, `herdr-core`, `hc`, `tmux`), or the
+/// test ancestry floor.
+///
+/// A contiguous prefix of immediate parents classified as the same `caller_harness` whose
+/// `argv[0]` basename differs from the child's (e.g. npm `node .../codex.js -> codex` or
+/// `codex -> codex-x86_64` launcher wrappers, or `python3 ... hermes_cli -> hermes`) is skipped
+/// as one harness invocation, whereas a direct same-binary self-spawn (`codex -> codex`) or any
+/// harness above an intermediate shell/runner (`codex -> bash -> codex`) counts as outer nesting.
+pub fn has_outer_harness_ancestor(
+    processes: &dyn ProcessInfo,
+    caller_pid: u32,
+    caller_harness: &str,
+) -> bool {
+    #[cfg(any(test, feature = "test-support"))]
+    let floor = std::env::var("HT_TEST_ANCESTRY_FLOOR_PID")
+        .ok()
+        .and_then(|pid| pid.trim().parse::<u32>().ok());
+    #[cfg(not(any(test, feature = "test-support")))]
+    let floor = None;
+    has_outer_harness_ancestor_with_floor(processes, caller_pid, caller_harness, floor)
+}
+
+/// Testable core of [`has_outer_harness_ancestor`] with an explicit ancestry stop PID.
+pub fn has_outer_harness_ancestor_with_floor(
+    processes: &dyn ProcessInfo,
+    caller_pid: u32,
+    caller_harness: &str,
+    floor: Option<u32>,
+) -> bool {
+    #[cfg(any(test, feature = "test-support"))]
+    if caller_pid == std::process::id() || floor == Some(caller_pid) {
+        return false;
+    }
+    #[cfg(not(any(test, feature = "test-support")))]
+    if floor == Some(caller_pid) {
+        return false;
+    }
+    let Some(caller_record) = processes.process(caller_pid) else {
+        return false;
+    };
+    let mut prev_basename = caller_record
+        .argv
+        .first()
+        .map_or("", |a| basename(a))
+        .to_owned();
+    let mut in_wrapper_prefix = true;
+    let mut seen = vec![caller_pid];
+    let mut next = caller_record.parent;
+    for _ in 0..MAX_HOPS {
+        let Some(pid) = next.filter(|p| *p > 1) else {
+            break;
+        };
+        if seen.contains(&pid) {
+            break;
+        }
+        #[cfg(any(test, feature = "test-support"))]
+        if pid == std::process::id() || floor == Some(pid) {
+            break;
+        }
+        #[cfg(not(any(test, feature = "test-support")))]
+        if floor == Some(pid) {
+            break;
+        }
+        seen.push(pid);
+        let Some(record) = processes.process(pid) else {
+            break;
+        };
+        if is_terminal_wall(&record) {
+            break;
+        }
+        let cur_basename = record.argv.first().map_or("", |a| basename(a));
+        if let Some(kind) = classify(&record, None) {
+            if in_wrapper_prefix
+                && kind == caller_harness
+                && !prev_basename.is_empty()
+                && !cur_basename.is_empty()
+                && cur_basename != prev_basename
+            {
+                prev_basename = cur_basename.to_owned();
+                next = record.parent;
+                continue;
+            }
+            return true;
+        }
+        in_wrapper_prefix = false;
+        prev_basename = cur_basename.to_owned();
+        next = record.parent;
+    }
+    false
+}
+
 /// Which registered harness a process looks like: the first declared shape whose exported pid is
 /// this process (looked up in `env`), whose process names include its argv[0] basename, or whose
 /// process match accepts it.

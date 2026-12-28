@@ -189,7 +189,11 @@ fn pi_process_claim_must_name_the_actual_innermost_entrypoint_for_cli_and_hook()
             ("81", "top_level", "tui", "s1", false),
             ("0", "top_level", "tui", "s1", false),
             ("x", "top_level", "tui", "s1", false),
-            ("80", "child", "tui", "s1", false),
+            ("80", "child", "tui", "s1", true),
+            ("80", "child", "rpc", "s1", true),
+            ("80", "child", "json", "s1", true),
+            ("80", "child", "print", "s1", true),
+            ("80", "child", "mystery", "s1", false),
             ("80", "", "tui", "s1", false),
             ("80", "top_level", "rpc", "s1", false),
             ("80", "top_level", "tui", "", false),
@@ -217,6 +221,12 @@ fn pi_process_claim_must_name_the_actual_innermost_entrypoint_for_cli_and_hook()
             if let Ok(claim) = claim {
                 assert_eq!(claim.harness.as_str(), "pi");
                 assert_eq!(claim.fingerprint.pid, 80);
+                if role == "child" {
+                    assert_eq!(claim.role, crate::protocol::authority::CallerRole::Subagent);
+                    assert_eq!(claim.agent_id.as_ref().map(|a| a.as_str()), Some(sid));
+                } else {
+                    assert_eq!(claim.role, crate::protocol::authority::CallerRole::TopLevel);
+                }
             }
         }
     }
@@ -336,10 +346,10 @@ fn pi_decode_refuses_foreign_modes_roles_and_malformed_claims() {
         )
         .unwrap();
     for (key, value) in [
-        ("role", json!("child")),
         ("role", json!("unknown")),
         ("role", json!(null)),
         ("mode", json!("rpc")),
+        ("mode", json!("mystery")),
         ("pid", json!(0)),
         ("pid", json!("80")),
         ("pid", json!(-1)),
@@ -353,6 +363,18 @@ fn pi_decode_refuses_foreign_modes_roles_and_malformed_claims() {
         v[key] = value;
         i.bytes = serde_json::to_vec(&v).unwrap();
         assert!(row.decode(&admitted, &i).is_err(), "{key}");
+    }
+    // Explicit child claims across known pi modes decode as read-only Subagent events.
+    for mode in ["tui", "print", "json", "rpc"] {
+        let mut i = input("SessionStart", "startup");
+        let mut v: serde_json::Value = serde_json::from_slice(&i.bytes).unwrap();
+        v["role"] = json!("child");
+        v["mode"] = json!(mode);
+        i.bytes = serde_json::to_vec(&v).unwrap();
+        let decoded = row.decode(&admitted, &i).unwrap();
+        assert_eq!(decoded.role, EventRole::Subagent, "mode={mode}");
+        assert_eq!(decoded.metadata.agent_id.as_deref(), Some("pi-session-1"));
+        assert!(decoded.binding_event.is_some());
     }
 }
 

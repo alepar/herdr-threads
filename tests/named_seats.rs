@@ -91,11 +91,13 @@ fn first_inbox_prints_m8_once_then_same_seat() {
     assert_eq!(rig.seat_of("reviewer"), seat);
 
     // A descendant of a live holder: a second claude-shaped process under the live claude process
-    // of session s-three. The holder stays alive across both enrollments.
+    // of session s-three. The holder stays alive across both enrollments; under single-writable
+    // occupancy (ht-2x2x), the descendant is neither refused with M7 nor minted a second seat,
+    // enrolling instead as a read-only `subagent` binding on the same seat.
     let script = r#"
 /bin/bash "$HT_ENROLL" >"$HT_OUT/holder.out" 2>&1; echo $? >"$HT_OUT/holder.code"
 ( export CLAUDE_CODE_SESSION_ID=s-child
-  exec -a claude "$BASH" -c 'export CLAUDE_PID=$$; /bin/bash "$HT_ENROLL" >"$HT_OUT/child.out" 2>&1; echo $? >"$HT_OUT/child.code"' ht-shim )
+  exec -a claude "$BASH" -c 'export CLAUDE_PID=$$; payload=${HT_START//SESSION/$CLAUDE_CODE_SESSION_ID}; printf "%s" "$payload" | "$HT_BIN" --state-dir "$HT_STATE" hook claude >"$HT_OUT/child.out" 2>&1; echo $? >"$HT_OUT/child.code"' ht-shim )
 "#;
     let out = rig.isolation.path("desc");
     std::fs::create_dir_all(&out).unwrap();
@@ -122,22 +124,32 @@ fn first_inbox_prints_m8_once_then_same_seat() {
             read(&format!("{who}.out"))
         );
     }
+    let child_out = read("child.out");
+    assert!(
+        child_out.contains("Subagents may discover, read and summarize")
+            && !child_out.contains("seat_name_in_use"),
+        "descendant receives read-only child context without M7 refusal: {child_out}"
+    );
     assert_eq!(rig.seat_count(), 1, "one seat for all four processes");
-    let rows: Vec<(String, bool)> = {
+    let rows: Vec<(String, String, bool)> = {
         let db = rig.db();
         let mut statement = db
-            .prepare("SELECT native_session,liveness='connected' FROM occupant_bindings WHERE seat_id=?1 ORDER BY ordinal")
+            .prepare("SELECT native_session,role,liveness='connected' FROM occupant_bindings WHERE seat_id=?1 ORDER BY ordinal")
             .unwrap();
         statement
-            .query_map([&seat], |r| Ok((r.get(0)?, r.get(1)?)))
+            .query_map([&seat], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
             .unwrap()
             .map(Result::unwrap)
             .collect()
     };
-    for session in ["s-two", "s-three", "s-child"] {
+    for (session, role) in [
+        ("s-two", "top_level"),
+        ("s-three", "top_level"),
+        ("s-child", "subagent"),
+    ] {
         assert!(
-            rows.iter().any(|(s, _)| s == session),
-            "{session} bound the seat: {rows:?}"
+            rows.iter().any(|(s, r, _)| s == session && r == role),
+            "{session} bound the seat as {role}: {rows:?}"
         );
     }
 }

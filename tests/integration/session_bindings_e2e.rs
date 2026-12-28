@@ -2,7 +2,7 @@
 //! configuration of `session_bindings_smoke` asserts. They reuse the smoke fixture (an isolated
 //! named Herdr session, a real detached daemon, the real executable under isolated HOMEs).
 use super::session_bindings_smoke::{
-    Agent, REFUSED, Smoke, claude_start, claude_subagent, joined_thread, wait_until,
+    Agent, Smoke, claude_start, codex_start, codex_subagent_start, joined_thread, wait_until,
 };
 use std::time::Duration;
 
@@ -27,6 +27,9 @@ impl Smoke {
 // `ack_binding_id`), a later ACK of a settled obligation that errors, a subagent ACK that is not
 // refused or that settles, a display by one top-level binding that moves another's cursor, and a
 // subagent that cannot read the stream its parent's seat receives.
+// Under Option C (TRUST-POLICY A4), two concurrent writable top-level bindings in one pane share
+// the same harness process (interactive `/side` fork); distinct processes on an occupied pane are
+// read-only children.
 #[test]
 fn two_agents_in_one_pane_settle_one_obligation_once_and_a_subagent_reads_only() {
     let Some(mut smoke) = Smoke::new("e2e_two_agents_settle_once") else {
@@ -34,22 +37,22 @@ fn two_agents_in_one_pane_settle_one_obligation_once_and_a_subagent_reads_only()
     };
     let (pane, peer_pane) = (smoke.pane(), smoke.pane());
     let (seat, _) = (smoke.seat(&pane), smoke.seat(&peer_pane));
-    let first = Agent::claude("sess-a", &pane).in_process(smoke.stand_in());
-    let second = Agent::claude("sess-b", &pane).in_process(smoke.stand_in());
+    let shared_pid = smoke.stand_in();
+    let first = Agent::codex("sess-a", &pane).in_process(shared_pid);
+    let second = Agent::codex("sess-b", &pane).in_process(shared_pid);
     let peer = Agent::claude("sess-peer", &peer_pane);
-    for who in [&first, &second, &peer] {
-        let out = smoke.hook(who, &claude_start(&who.session, "startup"));
-        assert_eq!(out.code, 0, "{}", out.text());
-    }
-    let out = smoke.hook(
-        &first,
-        &claude_subagent("SubagentStart", "sess-a", "agent-1"),
-    );
+    let out = smoke.hook(&first, &codex_start("sess-a", "startup"));
+    assert_eq!(out.code, 0, "{}", out.text());
+    let out = smoke.hook(&second, &codex_start("sess-b", "fork"));
+    assert_eq!(out.code, 0, "{}", out.text());
+    let out = smoke.hook(&peer, &claude_start("sess-peer", "startup"));
+    assert_eq!(out.code, 0, "{}", out.text());
+    let out = smoke.hook(&first, &codex_subagent_start("sess-a", "agent-1"));
     assert_eq!(out.code, 0, "{}", out.text());
     let (b_first, b_second, b_sub) = (
-        smoke.binding(&seat, "claude", "sess-a", ""),
-        smoke.binding(&seat, "claude", "sess-b", ""),
-        smoke.binding(&seat, "claude", "sess-a", "agent-1"),
+        smoke.binding(&seat, "codex", "sess-a", ""),
+        smoke.binding(&seat, "codex", "sess-b", ""),
+        smoke.binding(&seat, "codex", "sess-a", "agent-1"),
     );
     assert_eq!(b_first.liveness, "connected", "{b_first:?}");
     assert_eq!(b_second.liveness, "connected", "{b_second:?}");
@@ -67,7 +70,10 @@ fn two_agents_in_one_pane_settle_one_obligation_once_and_a_subagent_reads_only()
         .to_owned();
 
     // The subagent reads the seat's stream (read-only) and cannot settle or send.
-    let items = smoke.cli(&first, &["--agent-id=agent-1", "inbox"]).data()["items"].clone();
+    let sub_agent = Agent::codex("sess-a", &pane)
+        .in_process(shared_pid)
+        .thread("agent-1");
+    let items = smoke.cli(&sub_agent, &["inbox"]).data()["items"].clone();
     assert!(
         items
             .as_array()
@@ -76,9 +82,13 @@ fn two_agents_in_one_pane_settle_one_obligation_once_and_a_subagent_reads_only()
             .any(|item| item["message"] == message.as_str()),
         "the subagent sees the obligation: {items}"
     );
-    let refused = smoke.cli(&first, &["--agent-id=agent-1", "ack", &message]);
-    assert_eq!(refused.code, REFUSED, "{}", refused.text());
-    assert!(refused.text().contains("subagent"), "{}", refused.text());
+    let refused = smoke.cli(&sub_agent, &["ack", &message]);
+    assert_eq!(refused.code, 1, "{}", refused.text());
+    assert!(
+        refused.text().contains("subagent_read_only"),
+        "{}",
+        refused.text()
+    );
     assert_eq!(
         smoke.receipts(&message, &seat),
         vec![("pending".to_owned(), None)],
@@ -126,39 +136,72 @@ fn two_agents_in_one_pane_settle_one_obligation_once_and_a_subagent_reads_only()
     assert_eq!(smoke.receipts(&message, &seat).len(), 1, "one obligation");
 }
 
-// Kills: a one-shot that is disconnected with another reason or provenance, a disconnect that ends
-// the binding, a later call of the finished one-shot's session that does not reconnect it (or one
-// that leaves it connected after its own process is gone), a send whose binding is lost with the
-// process, and a one-shot exit that disturbs the pane's live session.
+// Option C (TRUST-POLICY A4): a one-shot (`claude -p`) inside an occupied pane is classified as a
+// read-only `subagent` binding — its writes fail `subagent_read_only`, its text `inbox` enrolls
+// it as `role='subagent'` and advances only its own cursor without settling receipts, its exit
+// disconnects it with `liveness_process_exit` without disturbing the pane's live top-level
+// binding, and a later read reconnects the same subagent binding until that process exits again.
 #[test]
 fn a_one_shot_adds_sends_exits_and_a_later_call_reconnects_until_its_process_exits() {
     let Some(mut smoke) = Smoke::new("e2e_one_shot_exits") else {
         return;
     };
-    let pane = smoke.pane();
-    let seat = smoke.seat(&pane);
+    let (pane, peer_pane) = (smoke.pane(), smoke.pane());
+    let (seat, _) = (smoke.seat(&pane), smoke.seat(&peer_pane));
     let live = Agent::claude("sess-live", &pane).in_process(smoke.stand_in());
-    assert_eq!(
-        smoke
-            .hook(&live, &claude_start("sess-live", "startup"))
-            .code,
-        0
-    );
+    let peer = Agent::claude("sess-peer", &peer_pane);
+    for who in [&live, &peer] {
+        assert_eq!(
+            smoke.hook(who, &claude_start(&who.session, "startup")).code,
+            0
+        );
+    }
+    let thread = joined_thread(&smoke, &peer, &live, &seat);
+    let msg1 = smoke
+        .cli(
+            &peer,
+            &[
+                "send",
+                &thread,
+                "--body",
+                "for child read",
+                "--require-ack",
+                &seat,
+            ],
+        )
+        .data()
+        .as_str()
+        .unwrap()
+        .to_owned();
     let one_shot = Agent::claude("sess-p", &pane).shimmed();
-    let thread = smoke
-        .cli(&one_shot, &["thread", "create", "--topic", "one-shot"])
-        .data()
-        .as_str()
-        .unwrap()
-        .to_owned();
-    let sent = smoke
-        .cli(&one_shot, &["send", &thread, "--body", "from the one-shot"])
-        .data()
-        .as_str()
-        .unwrap()
-        .to_owned();
+    // Writes by a one-shot on an occupied pane are refused as subagent_read_only.
+    let refused_create = smoke.cli(&one_shot, &["thread", "create", "--topic", "one-shot"]);
+    assert_ne!(refused_create.code, 0, "{}", refused_create.text());
+    assert!(
+        refused_create.text().contains("subagent_read_only"),
+        "{}",
+        refused_create.text()
+    );
+    let refused_send = smoke.cli(&one_shot, &["send", &thread, "--body", "from the one-shot"]);
+    assert_ne!(refused_send.code, 0, "{}", refused_send.text());
+    assert!(
+        refused_send.text().contains("subagent_read_only"),
+        "{}",
+        refused_send.text()
+    );
+
+    // Default text `inbox` enrolls the one-shot as `role='subagent'` and displays mail without
+    // settling the seat's pending receipt.
+    let read = smoke.text(&one_shot, &["inbox"]);
+    assert_eq!(read.code, 0, "{}", read.text());
+    assert!(read.stdout.contains("for child read"), "{}", read.text());
+    assert_eq!(
+        smoke.receipts(&msg1, &seat),
+        vec![("pending".to_owned(), None)],
+        "one-shot child inbox settles nothing"
+    );
     let binding = smoke.binding(&seat, "claude", "sess-p", "");
-    assert_eq!(binding.role, "top_level");
+    assert_eq!(binding.role, "subagent");
 
     // The one-shot's process is gone; the liveness worker disconnects it within a cadence.
     wait_until(
@@ -184,22 +227,20 @@ fn a_one_shot_adds_sends_exits_and_a_later_call_reconnects_until_its_process_exi
         smoke.binding(&seat, "claude", "sess-live", "").liveness,
         "connected"
     );
-    let sender: Option<String> = smoke
-        .db()
-        .query_row(
-            "SELECT sender_binding_id FROM messages WHERE id=?1",
-            [&sent],
-            |r| r.get(0),
-        )
-        .unwrap();
-    assert_eq!(sender.as_deref(), Some(binding.id.as_str()));
 
-    // A call (a write, which resolves the caller's claim) from the same session id in a new
-    // process carries a fingerprint and reconnects the binding (spec 3: any call the binding
-    // makes). That process exits too, so the worker disconnects it again; a later
-    // `disconnected_at` proves it reconnected between.
-    let touch = smoke.cli(&one_shot, &["send", &thread, "--body", "a later call"]);
+    // A second message arrives and a later read (`body <id>`) from the same session id in a new
+    // process carries a fingerprint and reconnects the same subagent binding via `AdvanceCursors`.
+    // That process exits too, so the worker disconnects it again; a later `disconnected_at` proves
+    // it reconnected.
+    let msg2 = smoke
+        .cli(&peer, &["send", &thread, "--body", "second message"])
+        .data()
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let touch = smoke.text(&one_shot, &["body", &msg2]);
     assert_eq!(touch.code, 0, "{}", touch.text());
+    assert!(touch.stdout.contains("second message"), "{}", touch.text());
     wait_until(
         "the reconnected one-shot to disconnect again",
         Duration::from_secs(30),
@@ -211,6 +252,7 @@ fn a_one_shot_adds_sends_exits_and_a_later_call_reconnects_until_its_process_exi
     let again = smoke.binding(&seat, "claude", "sess-p", "");
     assert_eq!(again.reason.as_deref(), Some("liveness_process_exit"));
     assert_eq!(again.id, binding.id, "the same binding, not a new one");
+    assert_eq!(again.role, "subagent");
 }
 
 // Literal slash labels through the real CLI and a private, test-owned Herdr server.
@@ -435,8 +477,12 @@ fn codex_side_fork_reads_sends_and_settles_with_its_own_binding() {
     // cannot borrow the other conversation's top-level write authority.
     let wrong = side.clone().thread(&main.session);
     let refused = smoke.cli(&wrong, &["send", &thread, "--body", "wrong-session"]);
-    assert_eq!(refused.code, REFUSED, "{}", refused.text());
-    assert!(refused.text().contains("subagent"), "{}", refused.text());
+    assert_eq!(refused.code, 1, "{}", refused.text());
+    assert!(
+        refused.text().contains("subagent_read_only"),
+        "{}",
+        refused.text()
+    );
     // A second interactive fork may have made a plain call before its lifecycle
     // callback arrived. Promotion preserves that binding and its cursor, and
     // neither independent session competes with main or the other fork.

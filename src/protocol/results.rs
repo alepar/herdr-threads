@@ -1403,11 +1403,16 @@ pub struct SeatInspection {
     /// an older client decodes a finally retired seat unchanged.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub retirement_state: Option<SeatRetirementState>,
+    /// Number of open bindings omitted from `summary.bindings` by the presence bound.
+    /// Populated only by `Command::SeatInspectV2` (`seat.inspect_v2`), so legacy clients stay
+    /// wire-compatible on `PROTOCOL_VERSION = 10`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub omitted_bindings: Option<u64>,
 }
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", content = "data", rename_all = "snake_case")]
 pub enum SeatHistoryItem {
-    Binding(BindingHistory),
+    Binding(Box<BindingHistory>),
     Repair(RepairHistory),
 }
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1429,6 +1434,24 @@ pub struct BindingHistory {
     /// N4-hint: the pane or terminal a named binding was addressed from; a hint, never authority.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub locator_hint: Option<String>,
+    /// Enriched per-binding presence fields populated only by `Command::SeatInspectV2`
+    /// (`seat.inspect_v2`), omitted on v1 responses for wire compatibility.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub binding_id: Option<BindingId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub harness: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub role: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub connected: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub liveness: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub disconnect_reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub disconnected_at: Option<UtcMillis>,
 }
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]

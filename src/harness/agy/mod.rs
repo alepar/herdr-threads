@@ -61,6 +61,64 @@ static TEXT: AdapterText = AdapterText {
     ..AdapterText::NONE
 };
 
+/// Non-interactive agy invocations (`-p`/`--print`/`--prompt` or subcommand `acp`) before `--`.
+/// `--no-server` starts an interactive session with an embedded language server and is not
+/// non-interactive.
+fn is_non_interactive(record: &crate::ports::ProcessRecord) -> bool {
+    let args = record.argv.get(1..).unwrap_or(&[]);
+    let mut i = 0;
+    let mut seen_positional = false;
+    while i < args.len() {
+        let arg = args[i].as_str();
+        if arg == "--" {
+            break;
+        }
+        if matches!(arg, "-p" | "--print" | "--prompt")
+            || arg.starts_with("-p=")
+            || arg.starts_with("--print=")
+            || arg.starts_with("--prompt=")
+        {
+            return true;
+        }
+        if matches!(
+            arg,
+            "--add-dir"
+                | "--agent"
+                | "--conversation"
+                | "-r"
+                | "--resume"
+                | "--effort"
+                | "--hub-port"
+                | "-i"
+                | "--prompt-interactive"
+                | "--input-format"
+                | "--json-schema"
+                | "--log-file"
+                | "--mode"
+                | "--model"
+                | "--output-format"
+                | "--print-timeout"
+                | "--project"
+                | "--settings"
+        ) {
+            i += 2;
+            continue;
+        }
+        if arg.starts_with('-') {
+            i += 1;
+            continue;
+        }
+        if !seen_positional {
+            seen_positional = true;
+            if arg == "acp" {
+                return true;
+            }
+        }
+        i += 1;
+    }
+    false
+}
+
 impl HarnessAdapter for AgyAdapter {
     fn presentation_codec(&self, selector: u8) -> Option<PresentationCodec> {
         InjectionStep::from_presentation_selector(selector).map(InjectionStep::presentation_codec)
@@ -84,6 +142,7 @@ impl HarnessAdapter for AgyAdapter {
             pid_var: None,
             paneless: None,
             session_marker_vars: &[],
+            non_interactive: Some(is_non_interactive),
         })
     }
     fn output_policy(&self) -> OutputPolicy {

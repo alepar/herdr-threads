@@ -56,6 +56,7 @@ impl HarnessAdapter for PiAdapter {
             pid_var: None,
             paneless: None,
             session_marker_vars: &[witness::ROLE, witness::MODE, witness::PID],
+            non_interactive: Some(witness::is_non_interactive),
         })
     }
     fn child_scrub_vars(&self) -> &'static [&'static str] {

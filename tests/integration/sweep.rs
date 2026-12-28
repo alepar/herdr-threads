@@ -502,8 +502,11 @@ fn installed_flow_prelaunch_handoff_to_explicit_receipt_survives_daemon_restart(
         &["accept", thread.as_str()][..],
     ] {
         let (code, _, stderr) = plugin.command(Some(child), args);
-        assert_eq!(code, 4, "child {args:?} must be refused: {stderr}");
-        assert!(stderr.contains("only top-level agents"), "{stderr}");
+        assert_eq!(code, 1, "child {args:?} must be refused: {stderr}");
+        assert!(
+            stderr.contains("subagent_read_only") && stderr.contains("only top-level agents"),
+            "{stderr}"
+        );
     }
     assert_eq!(plugin.pending_for(&b, &handoff), Some(started.clone()));
     assert_eq!(membership(&plugin, top, &thread, &b), "invited");

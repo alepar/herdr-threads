@@ -44,6 +44,7 @@ impl LocalClient for Seats {
                     directory: None,
                     continuity_key: None,
                     retirement_state: None,
+                    omitted_bindings: None,
                 }))
             }
             other => panic!("unexpected {other:?}"),

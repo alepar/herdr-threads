@@ -144,9 +144,15 @@ pub(super) fn query_mode(
     if ordinary_only && q.thread.is_some() {
         return Err(invalid("presentation page has no thread scope"));
     }
+    let is_subagent = bound_is_subagent(&reader, q.claim.as_ref())
+        || (matches!(reader, Reader::Unknown)
+            && q.claim.as_ref().is_some_and(|claim| {
+                crate::store::seats::is_child_caller(db, store.processes(), claim).unwrap_or(false)
+            }));
     let subset = match (ordinary_only, q.thread.as_ref()) {
         (true, _) => PageSubset::Presentation,
         (false, Some(thread)) => PageSubset::ThreadScoped(thread),
+        (false, None) if q.pushed && is_subagent => PageSubset::SubagentPushed,
         (false, None) if q.pushed => PageSubset::Pushed,
         (false, None) => PageSubset::All,
     };
@@ -177,8 +183,9 @@ pub(super) fn query_mode(
     // Receipt eligibility is canonical registered-agent eligibility (as
     // in inbox v1, with its exact current-binding predicate, and display-ACK
     // settlement), never a fixed harness list:
-    // a Hermes binding's pending receipts are ACK candidates too.
-    let current_agent = current_agent(db, seat, reading)?;
+    // a Hermes binding's pending receipts are ACK candidates too. Subagents and
+    // daemon-classified children are read-only and never carry ACK candidates.
+    let current_agent = !is_subagent && current_agent(db, seat, reading)?;
     // Progress is compared to the original capture, before retirement.
     let initial = state.clone();
     let dh = state.publication_decision_high_water;
@@ -301,7 +308,10 @@ pub(super) fn query_mode(
     );
     let stop;
     loop {
-        if budget.is_exhausted(store.clock()) {
+        if budget.cancellation.is_cancelled() {
+            return Err(api_error(ErrorCode::Cancelled, "inbox v2 cancelled"));
+        }
+        if budget.deadline_passed(store.clock()) {
             return Err(api_error(
                 ErrorCode::ReadBudgetExhausted,
                 "inbox v2 budget exhausted",

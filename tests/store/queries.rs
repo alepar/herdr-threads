@@ -6432,7 +6432,7 @@ fn presence_bounds_disconnected_subagent_bindings() {
     };
     let mut want = expected_presence().remove(0).2;
     want.extend(
-        ["dead-396", "dead-397", "dead-398", "dead-399"]
+        ["dead-399", "dead-398", "dead-397", "dead-396"]
             .map(|agent| ("claude", "subagent", false, Some(agent))),
     );
     let CommandResult::SeatInspect(inspection) = query(
@@ -6486,6 +6486,870 @@ fn presence_bounds_disconnected_subagent_bindings() {
         .find(|p| p.seat.as_str() == "s")
         .unwrap();
     assert_eq!(shape(&item.bindings), want);
+}
+
+/// Recursive frozen v4.5.0 (`e9543f689`) `#[serde(deny_unknown_fields)]` wire decoders for
+/// protocol-10 backwards-compatibility tests (Old CLI -> New Daemon). Any unannounced field added
+/// to any nested struct in a legacy v1 reply immediately fails deserialization here.
+mod frozen_v450_wire {
+    use serde::Deserialize;
+
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    #[allow(dead_code)]
+    pub struct BindingPresence {
+        #[serde(default)]
+        pub binding_id: Option<String>,
+        #[serde(default)]
+        pub native_session: Option<String>,
+        #[serde(default)]
+        pub provenance: Option<String>,
+        pub harness: String,
+        pub role: String,
+        pub connected: bool,
+        #[serde(default)]
+        pub agent_id: Option<String>,
+    }
+
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    #[allow(dead_code)]
+    pub struct SeatDirectory {
+        #[serde(default)]
+        pub node: String,
+        #[serde(default)]
+        pub machine: Option<String>,
+        #[serde(default)]
+        pub state: String,
+        #[serde(default)]
+        pub since: Option<i64>,
+        #[serde(default)]
+        pub harness: Option<String>,
+        #[serde(default)]
+        pub activity_at: Option<i64>,
+        #[serde(default)]
+        pub seen_at: Option<i64>,
+        #[serde(default)]
+        pub workspace: Option<String>,
+        #[serde(default)]
+        pub tab: Option<String>,
+        #[serde(default)]
+        pub pane: Option<String>,
+        #[serde(default)]
+        pub name: Option<String>,
+    }
+
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    #[allow(dead_code)]
+    pub struct SeatSummary {
+        pub seat: String,
+        pub continuity: String,
+        pub target: Option<String>,
+        pub generation: u64,
+        pub created_at: i64,
+        pub retired_at: Option<i64>,
+        #[serde(default)]
+        pub active: bool,
+        #[serde(default)]
+        pub bindings: Vec<BindingPresence>,
+        #[serde(default)]
+        pub availability: Option<String>,
+        #[serde(default)]
+        pub directory: Option<Box<SeatDirectory>>,
+    }
+
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    #[allow(dead_code)]
+    pub struct MappingStatus {
+        pub state: String,
+        pub target: Option<String>,
+        pub detail_argv: Option<Vec<String>>,
+    }
+
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    #[allow(dead_code)]
+    pub struct HoldSummary {
+        pub target: String,
+        pub reason_data: String,
+        pub detail_argv: Vec<String>,
+    }
+
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    #[allow(dead_code)]
+    pub struct BoundedError {
+        pub code: String,
+        pub detail: String,
+        pub observed_at: i64,
+    }
+
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    #[allow(dead_code)]
+    pub struct RetirementStatus {
+        pub job: String,
+        pub seat: String,
+        pub effective_retired: bool,
+        pub retired_at: i64,
+        pub cleanup_state: String,
+        pub warning_history_complete: bool,
+        pub phase: String,
+        pub processed_units: u64,
+        pub remaining_estimate: Option<u64>,
+        pub last_error: Option<BoundedError>,
+    }
+
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    #[allow(dead_code)]
+    pub struct OpenBindingSummary {
+        pub provenance: String,
+        pub harness: String,
+        pub target: String,
+    }
+
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    #[allow(dead_code)]
+    pub struct ContinuityKeyConflict {
+        pub host: String,
+        pub pane: String,
+        pub kind: String,
+        pub first_seen_at: i64,
+    }
+
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    #[allow(dead_code)]
+    pub struct SeatContinuityKey {
+        pub key: String,
+        pub owner: String,
+        pub bound_by: String,
+        #[serde(default)]
+        pub conflict: Option<ContinuityKeyConflict>,
+    }
+
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    #[allow(dead_code)]
+    pub struct BindingHistory {
+        pub ordinal: u64,
+        pub generation: u64,
+        pub target: String,
+        pub terminal: Option<String>,
+        pub incarnation: Option<String>,
+        pub host_boot: String,
+        pub host_epoch: u64,
+        pub native_session: String,
+        pub execution: String,
+        pub observed_at: i64,
+        pub registered_at: Option<i64>,
+        pub ended_at: Option<i64>,
+        pub provenance: String,
+        #[serde(default)]
+        pub locator_hint: Option<String>,
+    }
+
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    #[allow(dead_code)]
+    pub struct RepairHistory {
+        pub ordinal: u64,
+        pub target: String,
+        pub decision_kind: String,
+        pub decided_at: i64,
+        pub host_boot: String,
+        pub host_epoch: u64,
+        pub generation: u64,
+        pub operator_label: Option<String>,
+        #[serde(default)]
+        pub continuity_diagnostic: Option<String>,
+    }
+
+    #[derive(Deserialize)]
+    #[serde(tag = "kind", content = "data", rename_all = "snake_case")]
+    #[allow(dead_code)]
+    pub enum HistoryItem {
+        Binding(Box<BindingHistory>),
+        Repair(RepairHistory),
+    }
+
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    #[allow(dead_code)]
+    pub struct Page<T> {
+        pub items: Vec<T>,
+        pub next_cursor: Option<String>,
+        pub next_argv: Option<Vec<String>>,
+        pub high_water_ordinal: u64,
+        #[serde(default)]
+        pub scope_revision: Option<u64>,
+        pub has_more: bool,
+        pub stop_reason: String,
+        pub consistency: String,
+    }
+
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    #[allow(dead_code)]
+    pub struct SeatInspection {
+        pub summary: SeatSummary,
+        pub mapping: MappingStatus,
+        pub hold: Option<HoldSummary>,
+        pub retirement: Option<RetirementStatus>,
+        #[serde(default)]
+        pub open_binding: Option<OpenBindingSummary>,
+        pub history: Page<HistoryItem>,
+        #[serde(default)]
+        pub directory: Option<Box<SeatDirectory>>,
+        #[serde(default)]
+        pub continuity_key: Option<Box<SeatContinuityKey>>,
+        #[serde(default)]
+        pub retirement_state: Option<String>,
+    }
+
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    #[allow(dead_code)]
+    pub struct UnreachableHome {
+        pub tag: String,
+        pub since: Option<i64>,
+    }
+
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    #[allow(dead_code)]
+    pub struct InvitationAcceptance {
+        pub invitation: String,
+        pub actor: String,
+        pub generation: u64,
+        pub native_observation: String,
+        pub accepted_at: i64,
+    }
+
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    #[allow(dead_code)]
+    pub struct RequiredMembership {
+        pub invitation: String,
+        pub requirement: String,
+        pub revision: u64,
+    }
+
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    #[allow(dead_code)]
+    pub struct Participant {
+        pub seat: String,
+        #[serde(rename = "self", default)]
+        pub is_self: bool,
+        #[serde(default)]
+        pub requirement: Option<RequiredMembership>,
+        pub episode: u64,
+        pub joined: bool,
+        pub retired: bool,
+        pub physical_state: String,
+        pub effective_state: String,
+        pub joined_at: Option<i64>,
+        pub left_at: Option<i64>,
+        pub retirement_cutover: Option<i64>,
+        pub cleanup_state: Option<String>,
+        pub accepted_invitation: Option<InvitationAcceptance>,
+        #[serde(default)]
+        pub active: bool,
+        #[serde(default)]
+        pub bindings: Vec<BindingPresence>,
+        #[serde(default)]
+        pub availability: Option<String>,
+        #[serde(default)]
+        pub home_unreachable: Option<UnreachableHome>,
+        #[serde(default)]
+        pub directory: Option<Box<SeatDirectory>>,
+    }
+
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    #[allow(dead_code)]
+    pub struct ThreadSummary {
+        #[serde(default)]
+        pub last_activity: Option<i64>,
+        #[serde(default)]
+        pub name: Option<String>,
+        pub thread: String,
+        #[serde(default)]
+        pub managed_owner: Option<String>,
+        pub topic_data: String,
+        pub topic_omitted: bool,
+        pub topic_detail_argv: Option<Vec<String>>,
+        pub archived: bool,
+        pub orphaned: bool,
+        pub message_count: u64,
+        pub created_at: i64,
+        pub ordinary_count: u64,
+        pub system_count: u64,
+        pub joined_count: u64,
+    }
+
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    #[allow(dead_code)]
+    pub struct ThreadDetails {
+        pub summary: ThreadSummary,
+        pub goal_data: String,
+        pub created_at: i64,
+        pub participant_count: u64,
+        pub participants: Page<Participant>,
+        pub pending_receipt_count: u64,
+        pub pending_receipts_argv: Vec<String>,
+    }
+
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    #[allow(dead_code)]
+    pub struct ApiError {
+        pub code: String,
+        pub detail: String,
+        pub restart_argv: Option<Vec<String>>,
+        #[serde(default)]
+        pub required_minimum_bytes: Option<u32>,
+    }
+}
+
+/// P1-B: old CLI / new daemon compatibility on protocol 10, worst-case long-field JSON byte bound
+/// (`PRESENCE_MAX_JSON_BYTES = 3,584`), connected top-level priority over subagents, and exact
+/// `omitted_bindings` accounting in both JSON and Text formats at default 16 KiB page budget.
+#[test]
+fn presence_v2_caps_worst_case_long_fields_and_preserves_old_cli_wire_compat() {
+    let (store, db) = presence_fixture();
+    // Add a max-length 512 B recovery hold on `s` to stress envelope bytes.
+    let long_reason = "h".repeat(512);
+    db.execute(
+        "INSERT INTO recovery_holds(host_id,target_id,baseline_boot,baseline_epoch,reason) \
+         VALUES ((SELECT min(host_id) FROM herdr_hosts),'w:p1','host',1,?1)",
+        [&long_reason],
+    )
+    .unwrap();
+    db.execute("UPDATE seats SET target_id='w:p1' WHERE id='s'", [])
+        .unwrap();
+    // 64-byte harness and 128-byte raw/JSON-escaped ids (containing backslashes).
+    let long_harness = format!("a{}", "b".repeat(63));
+    let long_bid = |tag: &str| {
+        let mut s = format!("{tag}-");
+        while s.len() < 128 {
+            s.push('\\');
+        }
+        s.truncate(128);
+        s
+    };
+    // 2 connected top-level + 1 daemon-classified child (role='subagent', agent_id='') +
+    // 20 connected subagents + 10 disconnected top-level + 10 disconnected subagents.
+    // Total open on `s` = 2 existing (`sess-1`, `agent-7`) + 43 inserted = 45.
+    for n in 0..2 {
+        db.execute(
+            "INSERT INTO occupant_bindings(seat_id,generation,target_generation,target_id,host_boot,host_epoch,harness,native_session,agent_id,role,liveness,execution_id,observation_provenance,observed_at,registered_at,terminal_id,incarnation,binding_id) \
+             VALUES ('s',1,1,'w:p1','host',1,?1,?2,'','top_level','connected','exec','cooperative_top_level',?3,?3,'term','inc',?4)",
+            params![long_harness, long_bid(&format!("ctl{n}")), 100 + n as i64, long_bid(&format!("bidctl{n}"))],
+        )
+        .unwrap();
+    }
+    db.execute(
+        "INSERT INTO occupant_bindings(seat_id,generation,target_generation,target_id,host_boot,host_epoch,harness,native_session,agent_id,role,liveness,execution_id,observation_provenance,observed_at,registered_at,terminal_id,incarnation,binding_id) \
+         VALUES ('s',1,1,'w:p1','host',1,'codex','daemon-child-empty-agent','','subagent','connected','exec','cooperative_subagent',250,250,'term','inc','bid-daemon-child')",
+        [],
+    )
+    .unwrap();
+    for n in 0..20 {
+        db.execute(
+            "INSERT INTO occupant_bindings(seat_id,generation,target_generation,target_id,host_boot,host_epoch,harness,native_session,agent_id,role,liveness,execution_id,observation_provenance,observed_at,registered_at,terminal_id,incarnation,binding_id) \
+             VALUES ('s',1,1,'w:p1','host',1,?1,?2,?3,'subagent','connected','exec','cooperative_env_session',?4,?4,'term','inc',?5)",
+            params![long_harness, long_bid(&format!("csb{n:02}")), long_bid(&format!("ags{n:02}")), 200 + n as i64, long_bid(&format!("bidcsb{n:02}"))],
+        )
+        .unwrap();
+    }
+    for n in 0..10 {
+        db.execute(
+            "INSERT INTO occupant_bindings(seat_id,generation,target_generation,target_id,host_boot,host_epoch,harness,native_session,agent_id,role,liveness,disconnected_at,disconnect_reason,execution_id,observation_provenance,observed_at,registered_at,terminal_id,incarnation,binding_id) \
+             VALUES ('s',1,1,'w:p1','host',1,?1,?2,'','top_level','disconnected',?3,'liveness_end_event','exec','cooperative_top_level',?3,?3,'term','inc',?4)",
+            params![long_harness, long_bid(&format!("dtl{n:02}")), 300 + n as i64, long_bid(&format!("biddtl{n:02}"))],
+        )
+        .unwrap();
+    }
+    for n in 0..10 {
+        db.execute(
+            "INSERT INTO occupant_bindings(seat_id,generation,target_generation,target_id,host_boot,host_epoch,harness,native_session,agent_id,role,liveness,disconnected_at,disconnect_reason,execution_id,observation_provenance,observed_at,registered_at,terminal_id,incarnation,binding_id) \
+             VALUES ('s',1,1,'w:p1','host',1,?1,?2,?3,'subagent','disconnected',?4,'liveness_end_event','exec','cooperative_env_session',?4,?4,'term','inc',?5)",
+            params![long_harness, long_bid(&format!("dsb{n:02}")), long_bid(&format!("agd{n:02}")), 400 + n as i64, long_bid(&format!("biddsb{n:02}"))],
+        )
+        .unwrap();
+    }
+
+    let default_page = PageRequest {
+        cursor: None,
+        limit: 20,
+        max_bytes: 16_384,
+    };
+    for format in [OutputFormat::Json, OutputFormat::Text] {
+        let out = OutputSpec {
+            format,
+            context: Default::default(),
+        };
+        // 1. Old CLI v1 SeatInspect & SeatInspectBindings decode strictly under recursive frozen
+        //    v4.5.0 `deny_unknown_fields` structs, omitting empty `agent_id` on daemon children.
+        for cmd in [
+            Command::SeatInspect(SeatInspectQuery {
+                seat: SeatId::new("s"),
+                page: default_page.clone(),
+            }),
+            Command::SeatInspectBindings(SeatInspectQuery {
+                seat: SeatId::new("s"),
+                page: default_page.clone(),
+            }),
+        ] {
+            let res = query_with_output(
+                &store,
+                "34750f98bd59fcfc946da45aaabe933b",
+                &cmd,
+                &out,
+                &budget(),
+            )
+            .unwrap();
+            let CommandResult::SeatInspect(ref insp) = res else {
+                panic!("expected SeatInspect");
+            };
+            assert!(insp.omitted_bindings.is_none());
+            let json = serde_json::to_value(insp).unwrap();
+            let decoded: frozen_v450_wire::SeatInspection = serde_json::from_value(json)
+                .expect("v1 SeatInspect must remain strictly compatible with recursive frozen v4.5.0 deny_unknown_fields CLI");
+            // Daemon-classified child rows with empty `agent_id` must omit `agent_id` rather than
+            // emitting `Some("")`.
+            assert!(
+                decoded
+                    .summary
+                    .bindings
+                    .iter()
+                    .all(|b| b.agent_id.as_deref() != Some("")),
+                "empty agent_id must never appear on wire"
+            );
+            // Connected top-level bindings must come first and never be evicted by live subagents.
+            let first_three: Vec<_> = insp
+                .summary
+                .bindings
+                .iter()
+                .take(3)
+                .map(|b| (b.role.as_str(), b.connected))
+                .collect();
+            assert_eq!(
+                first_three,
+                vec![
+                    ("top_level", true),
+                    ("top_level", true),
+                    ("top_level", true)
+                ],
+                "all 3 connected top-level bindings must precede subagents"
+            );
+        }
+
+        // 2. SeatInspectV2 (with --binding-details!) fits 16 KiB even with 128 B escaped IDs.
+        let CommandResult::SeatInspect(v2) = query_with_output(
+            &store,
+            "34750f98bd59fcfc946da45aaabe933b",
+            &Command::SeatInspectV2(SeatInspectV2Query {
+                seat: SeatId::new("s"),
+                page: default_page.clone(),
+                binding_details: true,
+            }),
+            &out,
+            &budget(),
+        )
+        .unwrap() else {
+            panic!("expected SeatInspect");
+        };
+        let shown = v2.summary.bindings.len() as u64;
+        assert!(shown >= 3, "must keep all 3 connected top-level bindings");
+        assert_eq!(v2.omitted_bindings, Some(45 - shown));
+        let bindings_bytes = serde_json::to_vec(&v2.summary.bindings).unwrap().len();
+        assert!(
+            bindings_bytes <= 3_584 + 2, // +2 for surrounding `[]`
+            "summary.bindings JSON bytes must stay bounded: {bindings_bytes}"
+        );
+
+        // 3. Seats, Participants, and Thread all fit default 16 KiB AND decode strictly under
+        //    recursive frozen v4.5.0 `deny_unknown_fields` structs.
+        let CommandResult::Seats(seats_page) = query_with_output(
+            &store,
+            "34750f98bd59fcfc946da45aaabe933b",
+            &Command::Seats(SeatsQuery {
+                page: default_page.clone(),
+                target: None,
+                include_retired: false,
+                filter: Default::default(),
+                host: None,
+            }),
+            &out,
+            &budget(),
+        )
+        .expect("Seats must fit default 16 KiB") else {
+            panic!("expected Seats");
+        };
+        let _: frozen_v450_wire::Page<frozen_v450_wire::SeatSummary> =
+            serde_json::from_value(serde_json::to_value(&seats_page).unwrap())
+                .expect("Seats must decode under recursive frozen v4.5.0 decoder");
+
+        let CommandResult::Participants(part_page) = query_with_output(
+            &store,
+            "34750f98bd59fcfc946da45aaabe933b",
+            &Command::Participants(ParticipantsQuery {
+                thread: ThreadId::new("t"),
+                page: default_page.clone(),
+                caller: None,
+            }),
+            &out,
+            &budget(),
+        )
+        .expect("Participants must fit default 16 KiB") else {
+            panic!("expected Participants");
+        };
+        let _: frozen_v450_wire::Page<frozen_v450_wire::Participant> =
+            serde_json::from_value(serde_json::to_value(&part_page).unwrap())
+                .expect("Participants must decode under recursive frozen v4.5.0 decoder");
+
+        let CommandResult::Thread(thread_details) = query_with_output(
+            &store,
+            "34750f98bd59fcfc946da45aaabe933b",
+            &Command::Thread(ThreadQuery {
+                thread: ThreadId::new("t"),
+                page: default_page.clone(),
+                caller: None,
+            }),
+            &out,
+            &budget(),
+        )
+        .expect("Thread must fit default 16 KiB") else {
+            panic!("expected Thread");
+        };
+        let _: frozen_v450_wire::ThreadDetails =
+            serde_json::from_value(serde_json::to_value(&thread_details).unwrap())
+                .expect("ThreadDetails must decode under recursive frozen v4.5.0 decoder");
+    }
+
+    // 4. Error codes used by Option C (`SubagentReadOnly`, `SeatNameInUse`) decode under frozen
+    //    v4.5.0 `ApiError`.
+    for (code, detail) in [
+        (ErrorCode::SubagentReadOnly, "subagent read only"),
+        (ErrorCode::SeatNameInUse, "seat held"),
+    ] {
+        let err = crate::protocol::results::ApiError::new(code, detail);
+        let _: frozen_v450_wire::ApiError =
+            serde_json::from_value(serde_json::to_value(&err).unwrap())
+                .expect("ApiError must decode under frozen v4.5.0 decoder");
+    }
+}
+
+/// Old CLI -> New Daemon Protocol 10 multi-page pagination compatibility on a 314-binding seat
+/// with same-ordinal binding/repair ties: every page of BOTH `Command::SeatInspect` and
+/// `Command::SeatInspectBindings` at default 16 KiB (JSON and Text) decodes strictly under the
+/// recursive frozen v4.5.0 `deny_unknown_fields` decoder, emits ascending v1 cursors, omits all
+/// v2 fields, and reaches all 314 bindings + 5 repairs in strict ascending order with zero gaps.
+#[test]
+fn v1_seat_inspect_paginates_314_bindings_and_ties_under_frozen_v450_decoder() {
+    let (store, db) = fixture();
+    // 1 connected top-level binding (ordinal 1).
+    db.execute(
+        "INSERT INTO occupant_bindings(ordinal,seat_id,generation,target_generation,target_id,host_boot,host_epoch,harness,native_session,agent_id,role,liveness,execution_id,observation_provenance,observed_at,registered_at,terminal_id,incarnation,binding_id) \
+         VALUES (1,'s',1,1,'w:p1','host',1,'claude','sess-live','','top_level','connected','exec-live','cooperative_top_level',10,10,'term','inc','bid-live')",
+        [],
+    )
+    .unwrap();
+    // 313 disconnected bindings (ordinals 2..=314), mixing top_level, native subagent, and
+    // daemon-classified child (role='subagent', agent_id='').
+    for n in 2..=314_i64 {
+        let (role, agent_id) = match n % 3 {
+            0 => ("subagent", format!("agent-{n}")),
+            1 => ("subagent", String::new()),
+            _ => ("top_level", String::new()),
+        };
+        db.execute(
+            "INSERT INTO occupant_bindings(ordinal,seat_id,generation,target_generation,target_id,host_boot,host_epoch,harness,native_session,agent_id,role,liveness,disconnected_at,disconnect_reason,execution_id,observation_provenance,observed_at,registered_at,terminal_id,incarnation,binding_id) \
+             VALUES (?1,'s',1,1,'w:p1','host',1,'codex',?2,?3,?4,'disconnected',?5,'liveness_end_event',?6,'cooperative_top_level',?5,?5,'term','inc',?7)",
+            params![
+                n,
+                format!("legacy-sess-{n:03}"),
+                agent_id,
+                role,
+                100 + n,
+                format!("exec-{n:03}"),
+                format!("bid-{n:03}"),
+            ],
+        )
+        .unwrap();
+    }
+    // 5 allocation_decisions repairs, including same-ordinal ties at ordinals 1, 20, 100, 200, 314.
+    for ord in [1_i64, 20, 100, 200, 314] {
+        db.execute(
+            "INSERT INTO allocation_decisions(ordinal,host_id,seat_id,target_id,kind,decided_at,host_boot,epoch,generation) \
+             VALUES (?1,(SELECT min(host_id) FROM herdr_hosts),'s','w:p1','operator_rebind',?2,'host',1,1)",
+            params![ord, 500 + ord],
+        )
+        .unwrap();
+    }
+
+    for format in [OutputFormat::Json, OutputFormat::Text] {
+        let out = OutputSpec {
+            format,
+            context: Default::default(),
+        };
+        for details in [false, true] {
+            let mut cursor: Option<String> = None;
+            let mut pages = 0usize;
+            let mut seen_keys = Vec::<(u64, u8)>::new();
+            for _ in 0..60 {
+                let page_req = PageRequest {
+                    cursor: cursor.clone(),
+                    limit: 20,
+                    max_bytes: 16_384,
+                };
+                let cmd = if details {
+                    Command::SeatInspectBindings(SeatInspectQuery {
+                        seat: SeatId::new("s"),
+                        page: page_req,
+                    })
+                } else {
+                    Command::SeatInspect(SeatInspectQuery {
+                        seat: SeatId::new("s"),
+                        page: page_req,
+                    })
+                };
+                let CommandResult::SeatInspect(insp) = query_with_output(
+                    &store,
+                    "34750f98bd59fcfc946da45aaabe933b",
+                    &cmd,
+                    &out,
+                    &budget(),
+                )
+                .unwrap() else {
+                    panic!("expected SeatInspect");
+                };
+                pages += 1;
+                let wire = serde_json::to_value(&insp).unwrap();
+                assert!(wire.get("omitted_bindings").is_none());
+                let decoded: frozen_v450_wire::SeatInspection = serde_json::from_value(wire)
+                    .expect("every v1 page must decode under recursive frozen v4.5.0 decoder");
+                for b in &decoded.summary.bindings {
+                    assert_ne!(b.agent_id.as_deref(), Some(""));
+                }
+                for item in &decoded.history.items {
+                    let key = match item {
+                        frozen_v450_wire::HistoryItem::Binding(b) => (b.ordinal, 0u8),
+                        frozen_v450_wire::HistoryItem::Repair(r) => (r.ordinal, 1u8),
+                    };
+                    if let Some(&prev) = seen_keys.last() {
+                        assert!(
+                            key > prev,
+                            "v1 order must be strictly ascending: {prev:?} -> {key:?}"
+                        );
+                    }
+                    seen_keys.push(key);
+                }
+                if !decoded.history.has_more {
+                    break;
+                }
+                let next = decoded
+                    .history
+                    .next_cursor
+                    .expect("next_cursor when has_more");
+                let parsed = Cursor::decode(&next).unwrap();
+                assert_eq!(parsed.direction, CursorDirection::Ascending);
+                cursor = Some(next);
+            }
+            assert!(
+                pages >= 16,
+                "expected multi-page v1 walk, got {pages} pages"
+            );
+            assert_eq!(
+                seen_keys.iter().filter(|(_, k)| *k == 0).count(),
+                314,
+                "all 314 bindings must be visited"
+            );
+            assert_eq!(
+                seen_keys.iter().filter(|(_, k)| *k == 1).count(),
+                5,
+                "all 5 repairs (including same-ordinal ties) must be visited"
+            );
+        }
+    }
+}
+
+/// P1-B: `Command::SeatInspectV2` paginates deterministically in `(live_rank DESC, activity DESC,
+/// ordinal DESC, kind DESC)` order with ties across bindings and repairs, tight byte/limit bounds,
+/// and a path to every retained binding carrying all 7 presence fields in both JSON and Text.
+#[test]
+fn seat_inspect_v2_pages_every_binding_and_repair_by_last_activity_with_ties() {
+    let (store, db) = fixture();
+    // 1. Live connected binding with OLDER observed_at (10) -> must still sort FIRST (`live_rank=1`).
+    db.execute(
+        "INSERT INTO occupant_bindings(ordinal,seat_id,generation,target_generation,target_id,host_boot,host_epoch,harness,native_session,agent_id,role,liveness,execution_id,observation_provenance,observed_at,registered_at,terminal_id,incarnation,binding_id) \
+         VALUES (1,'s',1,1,'w:p1','host',1,'agy','sess-live-old','','top_level','connected','exec-1','cooperative_top_level',10,10,'term','inc','bid-live-old')",
+        [],
+    )
+    .unwrap();
+    // 2. Two disconnected bindings tied on activity=500 (ordinals 2 and 5), one top_level and one subagent.
+    db.execute(
+        "INSERT INTO occupant_bindings(ordinal,seat_id,generation,target_generation,target_id,host_boot,host_epoch,harness,native_session,agent_id,role,liveness,disconnected_at,disconnect_reason,execution_id,observation_provenance,observed_at,registered_at,terminal_id,incarnation,binding_id) \
+         VALUES (2,'s',1,1,'w:p1','host',1,'codex','sess-tie-2','','top_level','disconnected',500,'liveness_end_event','exec-2','cooperative_top_level',400,400,'term','inc','bid-tie-2')",
+        [],
+    )
+    .unwrap();
+    db.execute(
+        "INSERT INTO occupant_bindings(ordinal,seat_id,generation,target_generation,target_id,host_boot,host_epoch,harness,native_session,agent_id,role,liveness,disconnected_at,disconnect_reason,execution_id,observation_provenance,observed_at,registered_at,terminal_id,incarnation,binding_id) \
+         VALUES (5,'s',1,1,'w:p1','host',1,'claude','sess-tie-5','agent-5','subagent','disconnected',500,'liveness_end_event','exec-5','cooperative_hook_agent',450,450,'term','inc','bid-tie-5')",
+        [],
+    )
+    .unwrap();
+    // 3. Ended binding at activity=300 (ordinal 3).
+    db.execute(
+        "INSERT INTO occupant_bindings(ordinal,seat_id,generation,target_generation,target_id,host_boot,host_epoch,harness,native_session,agent_id,role,liveness,disconnected_at,disconnect_reason,ended_at,execution_id,observation_provenance,observed_at,registered_at,terminal_id,incarnation,binding_id) \
+         VALUES (3,'s',1,1,'w:p1','host',1,'claude','sess-ended-3','','top_level','disconnected',300,'seat_unresolved',300,'exec-3','cooperative_top_level',200,200,'term','inc','bid-ended-3')",
+        [],
+    )
+    .unwrap();
+    // 4. Repair decision tied on BOTH activity=500 AND ordinal=5 with `bid-tie-5` (`kind=1 > 0`).
+    db.execute(
+        "INSERT INTO allocation_decisions(ordinal,host_id,seat_id,target_id,kind,decided_at,host_boot,epoch,generation) \
+         VALUES (5,(SELECT min(host_id) FROM herdr_hosts),'s','w:p1','operator_rebind',500,'host',1,1)",
+        [],
+    )
+    .unwrap();
+    // 5. Another repair decision at activity=700 (ordinal 1) -> sorts after live binding, before activity=500.
+    db.execute(
+        "INSERT INTO allocation_decisions(ordinal,host_id,seat_id,target_id,kind,decided_at,host_boot,epoch,generation) \
+         VALUES (1,(SELECT min(host_id) FROM herdr_hosts),'s','w:p1','ordinary',700,'host',1,1)",
+        [],
+    )
+    .unwrap();
+
+    for format in [OutputFormat::Json, OutputFormat::Text] {
+        let out = OutputSpec {
+            format,
+            context: Default::default(),
+        };
+        let mut cursor = None;
+        let mut collected = Vec::new();
+        for _ in 0..10 {
+            let CommandResult::SeatInspect(insp) = query_with_output(
+                &store,
+                "34750f98bd59fcfc946da45aaabe933b",
+                &Command::SeatInspectV2(SeatInspectV2Query {
+                    seat: SeatId::new("s"),
+                    page: PageRequest {
+                        cursor: cursor.clone(),
+                        limit: 2,
+                        max_bytes: 16_384,
+                    },
+                    binding_details: false,
+                }),
+                &out,
+                &budget(),
+            )
+            .unwrap() else {
+                panic!("expected SeatInspect");
+            };
+            assert_eq!(insp.omitted_bindings, Some(0));
+            for item in insp.history.items {
+                collected.push(item);
+            }
+            if !insp.history.has_more {
+                break;
+            }
+            cursor = insp.history.next_cursor;
+            assert!(cursor.is_some());
+        }
+        let keys: Vec<_> = collected
+            .iter()
+            .map(|item| match item {
+                SeatHistoryItem::Binding(b) => (
+                    "binding",
+                    b.ordinal,
+                    b.binding_id.as_ref().unwrap().as_str().to_owned(),
+                    b.harness.clone().unwrap(),
+                    b.role.clone().unwrap(),
+                    b.connected.unwrap(),
+                    b.agent_id.clone(),
+                ),
+                SeatHistoryItem::Repair(r) => (
+                    "repair",
+                    r.ordinal,
+                    r.decision_kind.clone(),
+                    String::new(),
+                    String::new(),
+                    false,
+                    None,
+                ),
+            })
+            .collect();
+        assert_eq!(
+            keys,
+            vec![
+                (
+                    "binding",
+                    1,
+                    "bid-live-old".into(),
+                    "agy".into(),
+                    "top_level".into(),
+                    true,
+                    None
+                ),
+                (
+                    "repair",
+                    1,
+                    "ordinary".into(),
+                    "".into(),
+                    "".into(),
+                    false,
+                    None
+                ),
+                (
+                    "repair",
+                    5,
+                    "operator_rebind".into(),
+                    "".into(),
+                    "".into(),
+                    false,
+                    None
+                ),
+                (
+                    "binding",
+                    5,
+                    "bid-tie-5".into(),
+                    "claude".into(),
+                    "subagent".into(),
+                    false,
+                    Some("agent-5".into())
+                ),
+                (
+                    "binding",
+                    2,
+                    "bid-tie-2".into(),
+                    "codex".into(),
+                    "top_level".into(),
+                    false,
+                    None
+                ),
+                (
+                    "binding",
+                    3,
+                    "bid-ended-3".into(),
+                    "claude".into(),
+                    "top_level".into(),
+                    false,
+                    None
+                ),
+            ],
+            "format={format:?} must preserve strict live_rank/activity/ordinal/kind order across pages with ties"
+        );
+    }
 }
 
 // presence_adds_one_query_per_page_not_per_member: skipped. The store has no query-count

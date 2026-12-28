@@ -566,8 +566,9 @@ where
             Command::SeatInspect(SeatInspectQuery {
                 seat: seat.clone(),
                 page: PageRequest {
+                    cursor: None,
                     limit: 1,
-                    ..Default::default()
+                    max_bytes: crate::protocol::pagination::MAX_PAGE_BYTES,
                 },
             }),
             &super::cooperative_budget(self.clock.as_ref()),

@@ -310,3 +310,82 @@ fn a_keyed_claim_never_takes_a_seat_by_pane_continuity() {
     drop(conn);
     let _ = std::fs::remove_file(path);
 }
+
+/// Trap #2 (TRUST-POLICY A4 / ht-2x2x): a child harness nested under an outer harness or invoked
+/// in a non-interactive mode must never take over an unresolved pane via pane continuity, while a
+/// legitimate interactive session on that pane still succeeds.
+#[test]
+fn outer_harness_and_non_interactive_callers_never_take_pane_continuity() {
+    use crate::ports::{ProcessInfo, ProcessRecord};
+    use crate::protocol::{authority::LivenessFingerprint, results::ErrorCode};
+    use std::collections::HashMap;
+    use std::sync::Arc;
+
+    struct FakeTable(HashMap<u32, ProcessRecord>);
+    impl ProcessInfo for FakeTable {
+        fn process(&self, pid: u32) -> Option<ProcessRecord> {
+            self.0.get(&pid).cloned()
+        }
+    }
+    let rec = |pid: u32, parent: u32, argv: &[&str]| ProcessRecord {
+        pid,
+        parent: Some(parent),
+        start: 100,
+        argv: argv.iter().map(|s| (*s).to_owned()).collect(),
+    };
+    let table = Arc::new(FakeTable(HashMap::from([
+        (10, rec(10, 1, &["/usr/bin/agy"])),
+        (20, rec(20, 10, &["/bin/bash"])),
+        (30, rec(30, 20, &["/usr/local/bin/claude"])),
+        (40, rec(40, 1, &["claude", "-p", "one-shot"])),
+        (50, rec(50, 1, &["claude"])),
+    ])));
+
+    let (context, mut conn, path) = d3_fixture();
+    let context = context.with_processes(table);
+
+    // Nested under outer harness (`agy -> bash -> claude`): refused.
+    let nested = crate::protocol::commands::ContinuityCheckIn {
+        liveness: Some(LivenessFingerprint {
+            pid: 30,
+            start: 100,
+        }),
+        ..fresh("held-pane", "sess-nested", "d3-nested")
+    };
+    let refused_nested = c1_decide(&context, &mut conn, &nested, "absent").unwrap_err();
+    assert_eq!(
+        refused_nested.code,
+        ErrorCode::NotFound,
+        "{refused_nested:?}"
+    );
+    assert!(kinds(&conn).is_empty());
+
+    // Non-interactive (`claude -p`): refused.
+    let non_interactive = crate::protocol::commands::ContinuityCheckIn {
+        liveness: Some(LivenessFingerprint {
+            pid: 40,
+            start: 100,
+        }),
+        ..fresh("held-pane", "sess-ni", "d3-ni")
+    };
+    let refused_ni = c1_decide(&context, &mut conn, &non_interactive, "absent").unwrap_err();
+    assert_eq!(refused_ni.code, ErrorCode::NotFound, "{refused_ni:?}");
+    assert!(kinds(&conn).is_empty());
+
+    // Legitimate interactive session (`claude`): reattaches via pane continuity.
+    let interactive = crate::protocol::commands::ContinuityCheckIn {
+        liveness: Some(LivenessFingerprint {
+            pid: 50,
+            start: 100,
+        }),
+        ..fresh("held-pane", "sess-interactive", "d3-ok")
+    };
+    let ok = c1_decide(&context, &mut conn, &interactive, "absent").unwrap();
+    assert!(
+        matches!(&ok, CommandResult::ContinuityReattached(r) if r.seat.as_str() == "s1"),
+        "{ok:?}"
+    );
+    assert_eq!(kinds(&conn), vec!["pane_continuity".to_owned()]);
+    drop(conn);
+    let _ = std::fs::remove_file(path);
+}

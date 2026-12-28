@@ -1235,6 +1235,7 @@ fn watch_claim_carries_pane_host() {
                     directory: None,
                     continuity_key: None,
                     retirement_state: None,
+                    omitted_bindings: None,
                 })),
                 other => panic!("unexpected command {other:?}"),
             }),

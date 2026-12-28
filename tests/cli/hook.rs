@@ -2758,6 +2758,7 @@ mod pane_seat_selection {
                         directory: None,
                         continuity_key: None,
                         retirement_state: None,
+                        omitted_bindings: None,
                     }))
                 }
                 other => panic!("unexpected {other:?}"),
@@ -6218,6 +6219,14 @@ mod mod_channel_live {
                     }))
                 }
                 Command::InboxBatchV2(_) => Ok(CommandResult::InboxBatchV2(empty())),
+                Command::AdvanceCursors(cursors) => {
+                    assert_eq!(
+                        cursors.claim.role,
+                        crate::protocol::authority::CallerRole::Subagent,
+                        "only read-only subagent bindings touch or advance cursors here"
+                    );
+                    Ok(CommandResult::CursorsAdvanced(cursors.displayed))
+                }
                 other => panic!("unexpected hook call {other:?}"),
             }
         }
@@ -6781,6 +6790,14 @@ mod mod_channel_live {
                     }))
                 }
                 Command::InboxBatchV2(_) => Ok(CommandResult::InboxBatchV2(empty())),
+                Command::AdvanceCursors(cursors) => {
+                    assert_eq!(
+                        cursors.claim.role,
+                        crate::protocol::authority::CallerRole::Subagent,
+                        "only read-only subagent bindings touch or advance cursors here"
+                    );
+                    Ok(CommandResult::CursorsAdvanced(cursors.displayed))
+                }
                 other => panic!("unexpected hook call {other:?}"),
             }
         }
@@ -7497,6 +7514,7 @@ mod enum_callback {
                     directory: None,
                     continuity_key: None,
                     retirement_state: None,
+                    omitted_bindings: None,
                 })),
                 Command::Directory(_) => Ok(CommandResult::Directory(empty())),
                 Command::AttentionDigest(_) => {
@@ -8395,6 +8413,7 @@ mod registered_resume {
                         directory: None,
                         continuity_key: None,
                         retirement_state: None,
+                        omitted_bindings: None,
                     }))
                 }
                 Command::ContinuityCheckIn(c) => {
@@ -12539,6 +12558,7 @@ mod terminal_turn_edge {
                     directory: None,
                     continuity_key: None,
                     retirement_state: None,
+                    omitted_bindings: None,
                 })),
                 Command::TurnState(report) => {
                     self.reports.lock().unwrap().push(report);

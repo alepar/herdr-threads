@@ -878,10 +878,8 @@ class BridgeTests(unittest.TestCase):
         payload = dict(self.callbacks["qualified"])
         del payload["parent_session_id"]
         self.assertIsNone(self.request(payload=payload))
-        # Native delegate_task children call with platform "subagent" (Hermes 0.21.5).
-        child = self.request(payload=self.callbacks["child"])
-        self.assertIn("never check in", child["context"])
-        self.assertIn("forbidden to subagents", child["context"])
+        # Native delegate_task children call with platform "subagent" (Hermes 0.21.5) and forward
+        # with role_association.role == "child" (no enrollment witness) for real-time read-only delivery.
         self.assertIsNone(self.request(payload={**self.callbacks["child"], "parent_session_id": ""}))
         subagent = {**self.callbacks["tool"], "platform": "subagent", "parent_session_id": "session-Ω"}
         for callback in ("post_tool_call", "on_session_start"):
@@ -890,6 +888,12 @@ class BridgeTests(unittest.TestCase):
             self.assertIsNone(self.request(payload={**self.callbacks["qualified"], field: "bad\nvalue"}))
         self.assertIsNone(self.request(payload={**self.callbacks["qualified"], "platform": "gateway"}))
         self.assertEqual(self.requests(), [])
+        child = self.request(payload=self.callbacks["child"])
+        self.assertEqual(child, {"context": "bounded cooperative context"})
+        child_req = self.requests()[-1]["request"]
+        self.assertEqual(child_req["platform"], "subagent")
+        self.assertEqual(child_req["role_association"]["role"], "child")
+        self.assertIsNone(child_req["role_association"]["enrollment_witness"])
         self.assertEqual(self.request(payload={**self.callbacks["qualified"], "platform": ""}), {"context": "bounded cooperative context"})
 
     def test_pre_llm_call_forwards_parent_session_id_and_platform(self):
@@ -903,11 +907,16 @@ class BridgeTests(unittest.TestCase):
         self.assertEqual(request["platform"], "cli")
         self.assertEqual(request["role_association"]["role"], "top")
         self.assertEqual(request["role_association"]["enrollment_witness"], "cli_platform")
-        # A native delegate child (platform subagent) is answered locally and never forwarded.
+        # A native delegate child (platform subagent) forwards with role "child" for real-time
+        # read-only delivery (no enrollment witness, no top-level lifecycle_ack required).
         before = len(self.requests())
         child = self.request(payload=self.callbacks["child"])
-        self.assertIn("forbidden to subagents", child["context"])
-        self.assertEqual(len(self.requests()), before)
+        self.assertEqual(child, {"context": "bounded cooperative context"})
+        self.assertEqual(len(self.requests()), before + 1)
+        child_req = self.requests()[-1]["request"]
+        self.assertEqual(child_req["platform"], "subagent")
+        self.assertEqual(child_req["role_association"]["role"], "child")
+        self.assertIsNone(child_req["role_association"]["enrollment_witness"])
 
     def test_observer_cache_exact_key_expiry_capacity_busy_and_reset(self):
         self.load()

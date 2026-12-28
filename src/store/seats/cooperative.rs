@@ -670,7 +670,17 @@ pub(crate) fn decide_cooperative(
     let mapping = decide_cooperative_fence(
         ctx, tx, at, instance, permit, claim, mode, operation, obligation, digest,
     )?;
-    let resolution = resolve_cooperative(tx, ctx.processes(), at, claim, mode, &mapping)?;
+    let resolution = resolve_cooperative_checked(
+        tx,
+        ctx.processes(),
+        at,
+        claim,
+        mode,
+        &mapping,
+        None,
+        false,
+        true,
+    )?;
     Ok((mapping, resolution))
 }
 
@@ -764,37 +774,72 @@ fn ancestor_pids(processes: &dyn crate::ports::ProcessInfo, pid: u32) -> Vec<u32
     chain
 }
 
-/// The live-holder guard (SA16, D19; TRUST-POLICY N rows): when a named seat would gain or
-/// reconnect a top-level binding, refuse with `seat_name_in_use` (M7) if another connected
-/// top-level binding of the seat is held by a live process that differs from the caller's with
-/// neither in the other's parent chain. Admitted beside a live holder: the same process, an
-/// ancestor or descendant, subagents, a `readonly` holder or caller, a Codex fork, and any holder whose
-/// pid is gone or reused (its start stamp no longer matches). A claim without a fingerprint is
-/// left to the admission check that requires one. Cooperative same-user consistency, not
-/// verification.
-fn guard_live_holder(
+/// Daemon A2 occupancy verdict for an incoming cooperative agent claim (TRUST-POLICY A4).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum CallerOccupancy {
+    /// Admitted to act or enroll as a top-level binding (or declared subagent with an existing
+    /// parent binding).
+    TopLevel,
+    /// Classified as a child harness session of the seat: reads/enrolls only as `role = 'subagent'`
+    /// with `parent_binding = parent`, never `top_level`; all writes fail `subagent_read_only`.
+    Child { parent: Option<BindingId> },
+    /// Named seat is already held by a distinct, unrelated live process (M7 `seat_name_in_use`).
+    NamedSeatInUse { name: String, pid: u32 },
+}
+
+/// Whether `seat` currently holds an open `managed_launch` placeholder for `harness`.
+fn has_open_managed_launch_placeholder(
+    tx: &Connection,
+    seat: &SeatId,
+    harness: &str,
+) -> Result<bool, ApiError> {
+    tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM occupant_bindings \
+         WHERE seat_id=?1 AND ended_at IS NULL AND harness=?2 AND observation_provenance=?3)",
+        params![
+            seat.as_str(),
+            harness,
+            crate::protocol::authority::MANAGED_LAUNCH_PROVENANCE
+        ],
+        |r| r.get(0),
+    )
+    .map_err(store_error)
+}
+
+/// Daemon A2 occupancy classifier (TRUST-POLICY A4, Option C): decides against canonical binding
+/// state and live `/proc` whether `claim` may hold a top-level binding, must enroll/act only as a
+/// read-only `subagent` binding (`Child`), or collides with an unrelated holder on a named seat
+/// (`NamedSeatInUse`, M7). Never relies on environment markers.
+pub(crate) fn classify_caller_occupancy(
     tx: &Connection,
     processes: &dyn crate::ports::ProcessInfo,
     claim: &crate::protocol::authority::CallerClaim,
-    fork: bool,
     readonly: bool,
-) -> Result<(), ApiError> {
+) -> Result<CallerOccupancy, ApiError> {
+    if readonly || claim.harness == crate::protocol::authority::Harness::Human {
+        return Ok(CallerOccupancy::TopLevel);
+    }
+    if let Some(existing) =
+        bindings::match_claim_or_registered_child(tx, &bindings::BindingKey::from_claim(claim))?
+    {
+        if existing.role == bindings::BindingRole::Subagent {
+            return Ok(CallerOccupancy::Child {
+                parent: existing.parent_binding,
+            });
+        }
+        if existing.liveness == bindings::Liveness::Connected {
+            return Ok(CallerOccupancy::TopLevel);
+        }
+    }
+    // Trap #1: exempt a declared subagent only when its parent binding already exists; otherwise
+    // classify it so an unparented subagent cannot auto-enroll a top-level parent on an occupied
+    // pane or under an outer/non-interactive harness.
+    if claim.is_subagent() && bindings::resolve_parent(tx, claim)?.is_some() {
+        return Ok(CallerOccupancy::TopLevel);
+    }
     let Some(caller) = claim.liveness else {
-        return Ok(());
+        return Ok(CallerOccupancy::TopLevel);
     };
-    if fork
-        || readonly
-        || claim.is_subagent()
-        || claim.harness == crate::protocol::authority::Harness::Human
-    {
-        return Ok(());
-    }
-    // An open, connected binding of the caller's own key is already a holder: a touch.
-    if bindings::match_claim(tx, &bindings::BindingKey::from_claim(claim))?
-        .is_some_and(|row| row.liveness == bindings::Liveness::Connected)
-    {
-        return Ok(());
-    }
     let name: Option<String> = tx
         .query_row(
             "SELECT name FROM seats WHERE id=?1",
@@ -804,16 +849,18 @@ fn guard_live_holder(
         .optional()
         .map_err(store_error)?
         .flatten();
-    let Some(name) = name else {
-        return Ok(());
-    };
+    // Rule 1: live writable top-level holder on any local seat (pane, hc, or named).
+    // Skips harnesses whose process spans seats (Hermes gateway carve-out, TRUST-POLICY A4),
+    // same-process calls (same pid and start: /clear, /resume, Codex /side, Pi /fork), dead or
+    // reused pids, readonly holders, concurrent sessions, and managed_launch placeholders.
     let mut stmt = tx
         .prepare(
-            "SELECT liveness_pid,liveness_start FROM occupant_bindings \
+            "SELECT binding_id,harness,liveness_pid,liveness_start FROM occupant_bindings \
              WHERE seat_id=?1 AND ended_at IS NULL AND liveness='connected' AND role='top_level' \
              AND concurrent_session=0 AND readonly=0 AND liveness_pid IS NOT NULL \
              AND observation_provenance<>?2 \
-             AND NOT (harness=?3 AND native_session=?4 AND agent_id='')",
+             AND NOT (harness=?3 AND native_session=?4 AND agent_id='') \
+             ORDER BY ordinal DESC",
         )
         .map_err(store_error)?;
     let holders = stmt
@@ -824,31 +871,106 @@ fn guard_live_holder(
                 claim.harness.as_str(),
                 claim.native_session.as_str(),
             ],
-            |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?)),
+            |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, i64>(2)?,
+                    r.get::<_, i64>(3)?,
+                ))
+            },
         )
         .map_err(store_error)?
         .collect::<Result<Vec<_>, _>>()
         .map_err(store_error)?;
     let caller_ancestors = ancestor_pids(processes, caller.pid);
-    for (pid, start) in holders {
+    for (binding_id, holder_harness, pid, start) in holders {
         let (Ok(pid), Ok(start)) = (u32::try_from(pid), u64::try_from(start)) else {
             continue;
         };
         let holder = crate::protocol::authority::LivenessFingerprint { pid, start };
-        if holder.pid == caller.pid
-            || !holder.is_alive(processes)
-            || caller_ancestors.contains(&holder.pid)
-            || ancestor_pids(processes, holder.pid).contains(&caller.pid)
+        if (holder.pid == caller.pid && holder.start == caller.start) || !holder.is_alive(processes)
         {
             continue;
         }
-        return Err(api_error(
-            ErrorCode::SeatNameInUse,
-            // M7 (59 bytes + fields) after the CLI's `herdr-threads: ` prefix.
-            format!("seat {name} is held by live pid {pid}; use another name"),
-        ));
+        if name.is_none() && bindings::process_spans_seats(&holder_harness) {
+            // On an unnamed pane a shared-process gateway (Hermes) stays alive across sequential
+            // switches, so an unrelated interactive successor is admitted; a direct descendant of
+            // that live holder is still its read-only child. On a named seat, the live holder
+            // guard below still applies (descendant -> Child, unrelated -> NamedSeatInUse).
+            if caller_ancestors.contains(&holder.pid) {
+                return Ok(CallerOccupancy::Child {
+                    parent: Some(BindingId::new(binding_id)),
+                });
+            }
+            continue;
+        }
+        if let Some(seat_name) = name.as_deref() {
+            if caller_ancestors.contains(&holder.pid) {
+                return Ok(CallerOccupancy::Child {
+                    parent: Some(BindingId::new(binding_id)),
+                });
+            }
+            if ancestor_pids(processes, holder.pid).contains(&caller.pid) {
+                continue;
+            }
+            if claim.is_subagent() {
+                return Ok(CallerOccupancy::Child { parent: None });
+            }
+            return Ok(CallerOccupancy::NamedSeatInUse {
+                name: seat_name.to_owned(),
+                pid,
+            });
+        }
+        // Unnamed pane / hc seat: any distinct live writable process is a child of the pane's
+        // top-level holder (including descendants, siblings, Setsid-reparented children, and
+        // distinct-PID forks).
+        return Ok(CallerOccupancy::Child {
+            parent: Some(BindingId::new(binding_id)),
+        });
     }
-    Ok(())
+    // Rules 2 & 3 apply only on unnamed pane / hc seats; unoccupied named seats retain headless
+    // top-level enrollment.
+    if name.is_none() {
+        // Rule 2: env-free `/proc` outer-harness ancestry walk.
+        if crate::harness::caller_env::has_outer_harness_ancestor(
+            processes,
+            caller.pid,
+            claim.harness.as_str(),
+        ) {
+            return Ok(CallerOccupancy::Child { parent: None });
+        }
+        // Rule 3: adapter-declared non-interactive invocation on an unoccupied pane without an
+        // open `managed_launch` placeholder for that harness.
+        if processes.process(caller.pid).is_some_and(|record| {
+            crate::harness::caller_env::is_non_interactive(claim.harness.as_str(), &record)
+        }) && !has_open_managed_launch_placeholder(tx, &claim.seat, claim.harness.as_str())?
+        {
+            return Ok(CallerOccupancy::Child { parent: None });
+        }
+    }
+    // A standalone self-marked subagent (for example Pi `role="child"` carrying
+    // `agent_id == native_session`) without a live top-level parent stays a read-only child so
+    // it never auto-enrolls a top-level parent row.
+    if claim.is_subagent()
+        && claim.agent_id.as_ref().map(|a| a.as_str()) == Some(claim.native_session.as_str())
+    {
+        return Ok(CallerOccupancy::Child { parent: None });
+    }
+    Ok(CallerOccupancy::TopLevel)
+}
+
+/// Whether daemon A2 classifies `claim` as a child/non-top-level caller (used by `native_turn`
+/// to prevent child hooks from updating legacy seat turn state).
+pub(crate) fn is_child_caller(
+    tx: &Connection,
+    processes: &dyn crate::ports::ProcessInfo,
+    claim: &crate::protocol::authority::CallerClaim,
+) -> Result<bool, ApiError> {
+    Ok(!matches!(
+        classify_caller_occupancy(tx, processes, claim, false)?,
+        CallerOccupancy::TopLevel
+    ))
 }
 
 /// Resolve the claim to its own binding (ht-54r.3): enroll, reconnect, reopen, attach or touch.
@@ -861,7 +983,7 @@ pub(crate) fn resolve_cooperative(
     mode: Option<crate::protocol::commands::CheckInMode>,
     mapping: &CooperativeMapping,
 ) -> Result<bindings::Resolution, ApiError> {
-    resolve_cooperative_with_lineage(tx, processes, at, claim, mode, mapping, None, false)
+    resolve_cooperative_checked(tx, processes, at, claim, mode, mapping, None, false, false)
 }
 
 /// [`resolve_cooperative`] with a lineage predecessor hint (Hermes `parent_session_id`, spec §1
@@ -882,6 +1004,31 @@ pub(crate) fn resolve_cooperative_with_lineage(
     lineage_parent: Option<&crate::protocol::ids::NativeSessionId>,
     readonly: bool,
 ) -> Result<bindings::Resolution, ApiError> {
+    resolve_cooperative_checked(
+        tx,
+        processes,
+        at,
+        claim,
+        mode,
+        mapping,
+        lineage_parent,
+        readonly,
+        mode.is_some(),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn resolve_cooperative_checked(
+    tx: &Transaction<'_>,
+    processes: &dyn crate::ports::ProcessInfo,
+    at: DecisionInstant,
+    claim: &crate::protocol::authority::CallerClaim,
+    mode: Option<crate::protocol::commands::CheckInMode>,
+    mapping: &CooperativeMapping,
+    lineage_parent: Option<&crate::protocol::ids::NativeSessionId>,
+    readonly: bool,
+    require_top_level: bool,
+) -> Result<bindings::Resolution, ApiError> {
     let lifecycle = matches!(
         mode,
         Some(
@@ -889,16 +1036,25 @@ pub(crate) fn resolve_cooperative_with_lineage(
                 | crate::protocol::commands::CheckInMode::Fork { .. }
         )
     );
-    guard_live_holder(
-        tx,
-        processes,
-        claim,
-        matches!(
-            mode,
-            Some(crate::protocol::commands::CheckInMode::Fork { .. })
-        ),
-        readonly,
-    )?;
+    let occupancy = match classify_caller_occupancy(tx, processes, claim, readonly)? {
+        CallerOccupancy::TopLevel => bindings::OccupancyClass::TopLevel,
+        CallerOccupancy::Child { parent } => {
+            if require_top_level {
+                return Err(api_error(
+                    ErrorCode::SubagentReadOnly,
+                    crate::protocol::authority::SUBAGENT_READ_ONLY_DETAIL,
+                ));
+            }
+            bindings::OccupancyClass::Child { parent }
+        }
+        CallerOccupancy::NamedSeatInUse { name, pid } => {
+            return Err(api_error(
+                ErrorCode::SeatNameInUse,
+                // M7 (59 bytes + fields) after the CLI's `herdr-threads: ` prefix.
+                format!("seat {name} is held by live pid {pid}; use another name"),
+            ));
+        }
+    };
     let placement = cooperative_placement(tx, at, claim, lifecycle, mapping)?;
     let predecessor = match lineage_parent {
         Some(parent)
@@ -922,7 +1078,7 @@ pub(crate) fn resolve_cooperative_with_lineage(
         }
         _ => None,
     };
-    let resolution = bindings::resolve_claim(
+    let resolution = bindings::resolve_claim_with_occupancy(
         tx,
         &bindings::ResolveRequest {
             claim,
@@ -934,6 +1090,7 @@ pub(crate) fn resolve_cooperative_with_lineage(
             placement: &placement,
             lineage: predecessor.as_ref(),
         },
+        &occupancy,
         at.utc,
     )?;
     if let Some(predecessor) = &predecessor

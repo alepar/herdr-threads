@@ -605,14 +605,14 @@ pub(super) fn claude_tool(session: &str, command: &str, agent: Option<&str>) -> 
     payload
 }
 
-fn codex_start(session: &str, source: &str) -> Value {
+pub(super) fn codex_start(session: &str, source: &str) -> Value {
     json!({
         "hook_event_name": "SessionStart", "session_id": session, "source": source,
         "turn_id": "turn-1",
     })
 }
 
-fn codex_subagent_start(session: &str, agent: &str) -> Value {
+pub(super) fn codex_subagent_start(session: &str, agent: &str) -> Value {
     json!({
         "hook_event_name": "SubagentStart", "session_id": session, "turn_id": "turn-1",
         "cwd": "/tmp", "model": "m", "permission_mode": "default",
@@ -758,11 +758,19 @@ fn config1_claude_main_and_two_subagents() {
             "from a subagent",
         ],
     );
-    assert_eq!(sent.code, REFUSED, "{}", sent.text());
-    assert!(sent.text().contains("subagent"), "{}", sent.text());
+    assert_eq!(sent.code, 1, "{}", sent.text());
+    assert!(
+        sent.text().contains("subagent_read_only"),
+        "{}",
+        sent.text()
+    );
     let acked = smoke.cli(&main, &["--agent-id=agent-2", "ack", &thread]);
-    assert_eq!(acked.code, REFUSED, "{}", acked.text());
-    assert!(acked.text().contains("subagent"), "{}", acked.text());
+    assert_eq!(acked.code, 1, "{}", acked.text());
+    assert!(
+        acked.text().contains("subagent_read_only"),
+        "{}",
+        acked.text()
+    );
     assert_eq!(
         smoke.count(
             "SELECT COUNT(*) FROM messages WHERE thread_id=?1 AND body LIKE '%from a subagent%'",
@@ -937,8 +945,12 @@ fn config2_codex_embedded_and_managed_daemon() {
         &child,
         &["thread", "create", "--topic", "from a child thread"],
     );
-    assert_eq!(write.code, REFUSED, "{}", write.text());
-    assert!(write.text().contains("subagent"), "{}", write.text());
+    assert_eq!(write.code, 1, "{}", write.text());
+    assert!(
+        write.text().contains("subagent_read_only"),
+        "{}",
+        write.text()
+    );
     let write = smoke.cli(
         &root,
         &["thread", "create", "--topic", "from the root thread"],
@@ -1007,10 +1019,12 @@ impl Smoke {
     }
 }
 
-// Kills: a one-shot taking the outer Claude's session (inherited env) or the outer binding's
-// identity, a Claude binding that stops receiving notices or ACKing beside a Hermes one, sends
-// attributed to the seat instead of the binding, a one-shot that stays connected after its
-// process is gone, and the per-turn `on_session_end` disconnecting the interactive Hermes.
+// Option C (TRUST-POLICY A4): while Claude is live in the pane, a `hermes -z` one-shot inheriting
+// Claude's session variable gets its own Hermes `subagent` binding (writes refused
+// `subagent_read_only`, reads work without settling Claude's receipt, process exit disconnects it
+// without disturbing Claude). Once Claude exits, an interactive Hermes in the pane enrolls cleanly
+// as `top_level`, sends attributed to its binding, ignores `on_session_end`, and disconnects on
+// `on_session_finalize`.
 #[test]
 fn config3_hermes_interactive_and_a_one_shot_in_a_claude_pane() {
     let Some(mut smoke) =
@@ -1020,7 +1034,8 @@ fn config3_hermes_interactive_and_a_one_shot_in_a_claude_pane() {
     };
     let (pane, peer_pane) = (smoke.pane(), smoke.pane());
     let (seat, peer_seat) = (smoke.seat(&pane), smoke.seat(&peer_pane));
-    let claude = Agent::claude("sess-claude", &pane);
+    let claude_pid = smoke.stand_in();
+    let claude = Agent::claude("sess-claude", &pane).in_process(claude_pid);
     let peer = Agent::claude("sess-peer", &peer_pane);
     for who in [&claude, &peer] {
         assert_eq!(
@@ -1029,54 +1044,22 @@ fn config3_hermes_interactive_and_a_one_shot_in_a_claude_pane() {
         );
     }
     let thread = joined_thread(&smoke, &peer, &claude, &seat);
-
-    // An interactive Hermes in the same pane: start, then its first turn.
-    let hermes = Agent::hermes("herm-1", &pane);
-    assert!(smoke.hermes(&hermes, "cli_start", "start-1").is_null());
-    let first = smoke.hermes(&hermes, "top_turn_cli", "turn-1");
-    assert!(
-        first["context"].is_string(),
-        "the first turn delivers context: {first}"
-    );
     let claude_binding = smoke.binding(&seat, "claude", "sess-claude", "");
-    let hermes_binding = smoke.binding(&seat, "hermes", "herm-1", "");
-    assert_eq!(hermes_binding.role, "top_level");
-    assert_eq!(hermes_binding.liveness, "connected");
 
     // `hermes -z` from Claude's Bash tool: a Hermes process (nearest harness) whose environment
-    // still carries Claude's session variable. It gets its own Hermes binding.
+    // still carries Claude's session variable. Under Option C it is classified as a read-only
+    // Hermes `subagent` binding: writes fail `subagent_read_only`, reads enroll and display mail
+    // without touching Claude's binding or settling receipts.
     let one_shot = Agent::hermes("herm-z", &pane)
         .shimmed()
         .inheriting("CLAUDE_CODE_SESSION_ID", "sess-claude");
-    // Its first call is a write (a read never enrolls), so the binding exists once it returns.
-    let one_shot_sent = smoke
-        .cli(&one_shot, &["send", &thread, "--body", "from herm-z"])
-        .data()
-        .as_str()
-        .unwrap()
-        .to_owned();
-    let z_binding = smoke.binding(&seat, "hermes", "herm-z", "");
-    assert_eq!(z_binding.role, "top_level", "{z_binding:?}");
-    assert_eq!(z_binding.provenance, "cooperative_env_session");
-    assert_ne!(z_binding.id, hermes_binding.id);
-    assert_ne!(z_binding.id, claude_binding.id);
-    assert_eq!(
-        smoke
-            .bindings(&seat)
-            .iter()
-            .filter(|b| b.harness == "claude")
-            .count(),
-        1,
-        "the inherited Claude variable made no Claude binding"
+    let refused = smoke.cli(&one_shot, &["send", &thread, "--body", "from herm-z"]);
+    assert_ne!(refused.code, 0, "{}", refused.text());
+    assert!(
+        refused.text().contains("subagent_read_only"),
+        "{}",
+        refused.text()
     );
-    assert_eq!(
-        smoke.binding(&seat, "claude", "sess-claude", "").liveness,
-        "connected",
-        "Claude's binding is untouched by the one-shot"
-    );
-
-    // Claude keeps its notices and its ACKs: an ACK-required message reaches the Claude hook,
-    // and Claude's own display settles it, recorded against Claude's binding.
     let message = smoke
         .cli(
             &peer,
@@ -1093,6 +1076,30 @@ fn config3_hermes_interactive_and_a_one_shot_in_a_claude_pane() {
         .as_str()
         .unwrap()
         .to_owned();
+    let z_read = smoke.text(&one_shot, &["inbox"]);
+    assert_eq!(z_read.code, 0, "{}", z_read.text());
+    assert!(z_read.stdout.contains("please ack"), "{}", z_read.text());
+    let z_binding = smoke.binding(&seat, "hermes", "herm-z", "");
+    assert_eq!(z_binding.role, "subagent", "{z_binding:?}");
+    assert_eq!(z_binding.provenance, "cooperative_env_session");
+    assert_ne!(z_binding.id, claude_binding.id);
+    assert_eq!(
+        smoke
+            .bindings(&seat)
+            .iter()
+            .filter(|b| b.harness == "claude")
+            .count(),
+        1,
+        "the inherited Claude variable made no Claude binding"
+    );
+    assert_eq!(
+        smoke.binding(&seat, "claude", "sess-claude", "").liveness,
+        "connected",
+        "Claude's binding is untouched by the one-shot"
+    );
+
+    // Claude keeps its notices and its ACKs: the one-shot's read did not settle the receipt, so
+    // it reaches Claude's tool hook and settles against Claude's binding.
     let notice = smoke.hook(&claude, &claude_tool("sess-claude", "ls", None));
     assert_eq!(notice.code, 0, "{}", notice.text());
     assert!(
@@ -1100,7 +1107,6 @@ fn config3_hermes_interactive_and_a_one_shot_in_a_claude_pane() {
         "Claude's tool hook still carries the notice: {}",
         notice.stdout
     );
-    // Complete hook display settles the receipt without a separate ACK call.
     let acker: Option<String> = smoke
         .db()
         .query_row(
@@ -1121,45 +1127,22 @@ fn config3_hermes_interactive_and_a_one_shot_in_a_claude_pane() {
     let observation: serde_json::Value = serde_json::from_str(&observation).unwrap();
     assert_eq!(observation["action_provenance"], "cooperative_hook_context");
 
-    // Sends are attributed per binding (the one-shot's was sent above).
-    for (who, binding) in [(&claude, &claude_binding), (&hermes, &hermes_binding)] {
-        let sent = smoke
-            .cli(
-                who,
-                &["send", &thread, "--body", &format!("from {}", who.session)],
-            )
-            .data()
-            .as_str()
-            .unwrap()
-            .to_owned();
-        let sender: Option<String> = smoke
-            .db()
-            .query_row(
-                "SELECT sender_binding_id FROM messages WHERE id=?1",
-                [&sent],
-                |r| r.get(0),
-            )
-            .unwrap();
-        assert_eq!(
-            sender.as_deref(),
-            Some(binding.id.as_str()),
-            "{}",
-            who.session
-        );
-    }
+    // Claude's send is attributed to Claude's binding.
+    let claude_sent = smoke
+        .cli(&claude, &["send", &thread, "--body", "from sess-claude"])
+        .data()
+        .as_str()
+        .unwrap()
+        .to_owned();
     let sender: Option<String> = smoke
         .db()
         .query_row(
             "SELECT sender_binding_id FROM messages WHERE id=?1",
-            [&one_shot_sent],
+            [&claude_sent],
             |r| r.get(0),
         )
         .unwrap();
-    assert_eq!(
-        sender.as_deref(),
-        Some(z_binding.id.as_str()),
-        "the one-shot"
-    );
+    assert_eq!(sender.as_deref(), Some(claude_binding.id.as_str()));
 
     // The one-shot's process is gone: the liveness worker disconnects exactly that binding.
     wait_until(
@@ -1173,13 +1156,40 @@ fn config3_hermes_interactive_and_a_one_shot_in_a_claude_pane() {
         Some("liveness_process_exit"),
         "{z_after:?}"
     );
-    for (harness, session) in [("claude", "sess-claude"), ("hermes", "herm-1")] {
-        assert_eq!(
-            smoke.binding(&seat, harness, session, "").liveness,
-            "connected",
-            "{session} survives the one-shot's exit"
-        );
-    }
+    assert_eq!(
+        smoke.binding(&seat, "claude", "sess-claude", "").liveness,
+        "connected",
+        "sess-claude survives the one-shot's exit"
+    );
+
+    // Sequential switch: once Claude's process exits, an interactive Hermes in the pane enrolls
+    // cleanly as `top_level` and delivers context on its first turn.
+    smoke.end_stand_in(claude_pid);
+    let hermes = Agent::hermes("herm-1", &pane);
+    assert!(smoke.hermes(&hermes, "cli_start", "start-1").is_null());
+    let first = smoke.hermes(&hermes, "top_turn_cli", "turn-1");
+    assert!(
+        first["context"].is_string(),
+        "the first turn delivers context: {first}"
+    );
+    let hermes_binding = smoke.binding(&seat, "hermes", "herm-1", "");
+    assert_eq!(hermes_binding.role, "top_level");
+    assert_eq!(hermes_binding.liveness, "connected");
+    let hermes_sent = smoke
+        .cli(&hermes, &["send", &thread, "--body", "from herm-1"])
+        .data()
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let hermes_sender: Option<String> = smoke
+        .db()
+        .query_row(
+            "SELECT sender_binding_id FROM messages WHERE id=?1",
+            [&hermes_sent],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(hermes_sender.as_deref(), Some(hermes_binding.id.as_str()));
 
     // Between turns: Hermes fires `on_session_end` after every turn. It is not an end event.
     let between = smoke.hook(
@@ -1201,10 +1211,6 @@ fn config3_hermes_interactive_and_a_one_shot_in_a_claude_pane() {
         ended.reason.as_deref(),
         Some("liveness_end_event"),
         "{ended:?}"
-    );
-    assert_eq!(
-        smoke.binding(&seat, "claude", "sess-claude", "").liveness,
-        "connected"
     );
     let _ = peer_seat;
 
@@ -2003,7 +2009,12 @@ fn config9_foreground_and_background_agents_in_one_pane() {
     );
     let foreground_pid = foreground_pid.unwrap();
     let fg = Agent::claude("sess-fg", &pane).in_process(foreground_pid);
-    let bg = Agent::claude("sess-bg", &pane).in_process(smoke.stand_in());
+    // A background sibling admitted beside the live foreground holder via `HERDR_THREADS_SEAT_READONLY=1`
+    // (D3), plus a distinct-PID `claude -p` one-shot without the readonly marker (Option C:
+    // classified as a read-only `subagent` binding, never a wake target).
+    let bg = Agent::claude("sess-bg", &pane)
+        .in_process(smoke.stand_in())
+        .inheriting("HERDR_THREADS_SEAT_READONLY", "1");
     let peer = Agent::claude("sess-peer", &peer_pane);
     for who in [&fg, &peer] {
         assert_eq!(
@@ -2012,16 +2023,25 @@ fn config9_foreground_and_background_agents_in_one_pane() {
         );
     }
     let thread = joined_thread(&smoke, &peer, &fg, &seat);
-    // The background session and a `claude -p` one-shot join the pane after the thread exists.
+    // The readonly background sibling and a `claude -p` one-shot join the pane after the thread exists.
     assert_eq!(smoke.hook(&bg, &claude_start("sess-bg", "startup")).code, 0);
     // A long-lived stand-in, not a shim that exits at once: the liveness worker (5 s) would
     // otherwise disconnect the one-shot before the assertions below read it as connected.
     let one_shot_pid = smoke.stand_in();
     let one_shot = Agent::claude("sess-p", &pane).in_process(one_shot_pid);
-    let created = smoke.cli(&one_shot, &["thread", "create", "--topic", "one-shot's"]);
-    assert_eq!(created.code, 0, "{}", created.text());
+    let refused_create = smoke.cli(&one_shot, &["thread", "create", "--topic", "one-shot's"]);
+    assert_ne!(refused_create.code, 0, "{}", refused_create.text());
+    assert!(
+        refused_create.text().contains("subagent_read_only"),
+        "{}",
+        refused_create.text()
+    );
+    // Seed a message so text `inbox` enrolls the one-shot as `role='subagent'`.
+    smoke.cli(&peer, &["send", &thread, "--body", "seed child"]);
+    let one_shot_read = smoke.text(&one_shot, &["inbox"]);
+    assert_eq!(one_shot_read.code, 0, "{}", one_shot_read.text());
 
-    // Separate bindings, all top level, each with its own fingerprint.
+    // Separate bindings: `fg` and readonly `bg` are top_level, while `one_shot` is `subagent`.
     let (b_fg, b_bg, b_p) = (
         smoke.binding(&seat, "claude", "sess-fg", ""),
         smoke.binding(&seat, "claude", "sess-bg", ""),
@@ -2032,17 +2052,19 @@ fn config9_foreground_and_background_agents_in_one_pane() {
         ids[0] != ids[1] && ids[1] != ids[2] && ids[0] != ids[2],
         "{ids:?}"
     );
-    for binding in [&b_fg, &b_bg, &b_p] {
+    for binding in [&b_fg, &b_bg] {
         assert_eq!(binding.role, "top_level", "{binding:?}");
         assert_eq!(binding.liveness, "connected", "{binding:?}");
     }
+    assert_eq!(b_p.role, "subagent", "{b_p:?}");
+    assert_eq!(b_p.liveness, "connected", "{b_p:?}");
     assert_eq!(b_fg.pid, Some(foreground_pid));
     assert_ne!(b_bg.pid, Some(foreground_pid));
     assert_ne!(b_p.pid, Some(foreground_pid));
 
     // Kills: a composer wake that guesses. Asserted through the production predicate
-    // (`wake_targets` + `ReservedWakeAuthority::composer_choice`): the foreground binding only,
-    // and nothing for a pid no target holds. Herdr's foreground pid is available here.
+    // (`wake_targets` + `ReservedWakeAuthority::composer_choice`): only the two top-level bindings
+    // are wake targets (the child `subagent` is excluded), and only the foreground pid matches.
     let wake_pid = u32::try_from(foreground_pid).unwrap();
     let targets = herdr_threads::store::wake::wake_targets(
         &smoke.db(),
@@ -2052,11 +2074,11 @@ fn config9_foreground_and_background_agents_in_one_pane() {
     .unwrap();
     let mut target_ids: Vec<&str> = targets.iter().map(|t| t.binding.as_str()).collect();
     target_ids.sort_unstable();
-    let mut expected_ids = vec![b_fg.id.as_str(), b_bg.id.as_str(), b_p.id.as_str()];
+    let mut expected_ids = vec![b_fg.id.as_str(), b_bg.id.as_str()];
     expected_ids.sort_unstable();
     assert_eq!(
         target_ids, expected_ids,
-        "the wake targets are the three bindings"
+        "the wake targets are the top-level bindings only (child subagent excluded)"
     );
     // One more than the largest target pid is, by construction, no target's pid.
     let absent = targets
@@ -2182,7 +2204,10 @@ fn config9_a_late_drain_after_a_sibling_settles_still_delivers() {
     let (pane, peer_pane) = (smoke.pane(), smoke.pane());
     let (seat, _) = (smoke.seat(&pane), smoke.seat(&peer_pane));
     let fg = Agent::claude("sess-fg", &pane).in_process(smoke.stand_in());
-    let bg = Agent::claude("sess-bg", &pane).in_process(smoke.stand_in());
+    // Explicit readonly sibling admitted beside the live foreground holder (D3, Option C).
+    let bg = Agent::claude("sess-bg", &pane)
+        .in_process(smoke.stand_in())
+        .inheriting("HERDR_THREADS_SEAT_READONLY", "1");
     let peer = Agent::claude("sess-peer", &peer_pane);
     for who in [&fg, &peer] {
         assert_eq!(

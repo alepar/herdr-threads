@@ -994,6 +994,76 @@ impl super::adapter::CanaryStrategy for ClaudeCanary {
         }
     }
 }
+/// Non-interactive Claude invocations (`-p`/`--print`, `--bg`/`--background`) before `--`,
+/// after skipping any JS launcher prefix and value-taking options.
+fn is_non_interactive(record: &crate::ports::ProcessRecord) -> bool {
+    let argv0 = record.argv.first().map_or("", String::as_str);
+    let argv0 = argv0.rsplit('/').next().unwrap_or(argv0);
+    let args: &[String] = match argv0 {
+        "node" | "nodejs" | "bun" => {
+            let Some(pos) = record
+                .argv
+                .iter()
+                .enumerate()
+                .skip(1)
+                .find_map(|(idx, arg)| {
+                    (arg.contains("@anthropic-ai/claude-code") || arg.ends_with("/claude"))
+                        .then_some(idx)
+                })
+            else {
+                return false;
+            };
+            &record.argv[pos + 1..]
+        }
+        _ => record.argv.get(1..).unwrap_or(&[]),
+    };
+    let mut i = 0;
+    while i < args.len() {
+        let arg = args[i].as_str();
+        if arg == "--" {
+            break;
+        }
+        if matches!(arg, "-p" | "--print" | "--bg" | "--background") {
+            return true;
+        }
+        if matches!(
+            arg,
+            "-m" | "--model"
+                | "--permission-mode"
+                | "--resume"
+                | "-r"
+                | "--session-id"
+                | "--append-system-prompt"
+                | "--system-prompt"
+                | "--output-format"
+                | "--input-format"
+                | "--max-turns"
+                | "--allowedTools"
+                | "--allowed-tools"
+                | "--disallowedTools"
+                | "--disallowed-tools"
+                | "--mcp-config"
+                | "--settings"
+                | "--setting-sources"
+                | "--add-dir"
+                | "--agent"
+                | "--agents"
+                | "--effort"
+                | "--fallback-model"
+                | "--plugin-dir"
+                | "--from-pr"
+                | "--betas"
+                | "--tools"
+                | "--autocompact"
+        ) {
+            i += 2;
+        } else {
+            i += 1;
+        }
+    }
+    false
+}
+
 impl HarnessAdapter for ClaudeAdapter {
     fn child_scrub_vars(&self) -> &'static [&'static str] {
         &["CLAUDE_CONFIG_DIR"]
@@ -1030,6 +1100,7 @@ impl HarnessAdapter for ClaudeAdapter {
             pid_var: Some("CLAUDE_PID"),
             paneless: None,
             session_marker_vars: &[],
+            non_interactive: Some(is_non_interactive),
         })
     }
     /// Claude's hook passes a subagent's id to the CLI as `--agent-id`.

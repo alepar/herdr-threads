@@ -503,9 +503,15 @@ fn parse_at(input: &HookInput, now: i64) -> Result<Envelope, DecodeFailure> {
         || !EVENTS.iter().any(|event| event.native_event == e.callback)
         || !text(&e.event_id, 256, false)
         || e.session_id.as_ref().is_none_or(|s| !text(s, 256, false))
-        || e.platform
-            .as_deref()
-            .is_some_and(|p| !p.is_empty() && p != "cli")
+        || e.platform.as_deref().is_some_and(|p| {
+            !p.is_empty()
+                && p != "cli"
+                && !(p == "subagent"
+                    && e.callback == "pre_llm_call"
+                    && e.role_association
+                        .as_ref()
+                        .is_some_and(|a| a.role == "child"))
+        })
     {
         return Err(invalid());
     }
@@ -817,6 +823,79 @@ fn is_hermes_launcher(record: &crate::ports::ProcessRecord) -> bool {
             .any(|a| a.contains("hermes_cli") || a.contains("/.hermes/"))
 }
 
+/// Non-interactive Hermes invocations (`-z`/`--oneshot` or subcommand `acp`) before `--`.
+/// `-q`/`--query` is used by interactive `HermesLaunch` to supply a first turn and is NOT
+/// treated as non-interactive.
+fn is_non_interactive(record: &crate::ports::ProcessRecord) -> bool {
+    let argv0 = record.argv.first().map_or("", String::as_str);
+    let argv0 = argv0.rsplit('/').next().unwrap_or(argv0);
+    let args: &[String] = if argv0.starts_with("python") {
+        let rest = record.argv.get(1..).unwrap_or(&[]);
+        let mut idx = 0;
+        let mut found = None;
+        while idx < rest.len() {
+            let arg = rest[idx].as_str();
+            if arg == "-c" || arg == "-m" {
+                found = Some((idx + 2).min(rest.len()));
+                break;
+            }
+            if !arg.starts_with('-') {
+                found = Some(idx + 1);
+                break;
+            }
+            idx += 1;
+        }
+        match found {
+            Some(start) => &rest[start..],
+            None => return false,
+        }
+    } else {
+        record.argv.get(1..).unwrap_or(&[])
+    };
+    let mut i = 0;
+    let mut seen_positional = false;
+    while i < args.len() {
+        let arg = args[i].as_str();
+        if arg == "--" {
+            break;
+        }
+        if matches!(arg, "-z" | "--oneshot") || arg.starts_with("--oneshot=") {
+            return true;
+        }
+        if matches!(
+            arg,
+            "-p" | "--profile"
+                | "-m"
+                | "--model"
+                | "--provider"
+                | "-q"
+                | "--query"
+                | "-r"
+                | "--resume"
+                | "--toolsets"
+                | "--max-turns"
+                | "--config"
+                | "-w"
+                | "--workdir"
+        ) {
+            i += 2;
+            continue;
+        }
+        if arg.starts_with('-') {
+            i += 1;
+            continue;
+        }
+        if !seen_positional {
+            seen_positional = true;
+            if arg == "acp" {
+                return true;
+            }
+        }
+        i += 1;
+    }
+    false
+}
+
 impl HarnessAdapter for HermesAdapter {
     fn child_scrub_vars(&self) -> &'static [&'static str] {
         &["HERMES_HOME"]
@@ -846,6 +925,7 @@ impl HarnessAdapter for HermesAdapter {
             pid_var: None,
             paneless: None,
             session_marker_vars: &[],
+            non_interactive: Some(is_non_interactive),
         })
     }
     /// The parent registers a Hermes child session as a subagent binding keyed by the child.
@@ -1025,6 +1105,10 @@ impl HarnessAdapter for HermesAdapter {
             ),
             _ => (role, None),
         };
+        let subagent_id = (role == EventRole::Subagent
+            && e.callback == "pre_llm_call"
+            && e.platform.as_deref() == Some("subagent"))
+        .then(|| session.clone());
         Ok(DecodedEvent {
             harness: super::registry::builtins().agent("hermes").unwrap(),
             role,
@@ -1046,7 +1130,7 @@ impl HarnessAdapter for HermesAdapter {
                 skill_pointer: false,
                 capability: super::Capability::ObservedInput,
                 domain: ContractDomain::Bridge,
-                agent_id: None,
+                agent_id: subagent_id,
             },
             delivery: if observer {
                 DeliveryEligibility::ObserverOnly
@@ -1071,6 +1155,28 @@ impl HarnessAdapter for HermesAdapter {
             || event.metadata.native_event != state.envelope.callback
         {
             return Err(EncodeFailure::RegistrationMismatch);
+        }
+        if state.envelope.callback == "pre_llm_call" && event.role == EventRole::Subagent {
+            if offer.fixed_guidance.is_empty() {
+                return Ok(EncodedOutput::ObserverOnly {
+                    bytes: br#"{"context":null,"lifecycle_ack":null}"#.to_vec(),
+                });
+            }
+            if offer.fixed_guidance.len() > 4096 {
+                return Err(EncodeFailure::Invalid(
+                    "Hermes context exceeds4096 bytes".into(),
+                ));
+            }
+            let bytes = serde_json::to_vec(
+                &serde_json::json!({"context": offer.fixed_guidance, "lifecycle_ack": null}),
+            )
+            .map_err(|_| EncodeFailure::Invalid("Hermes result encoding failed".into()))?;
+            if bytes.len() > 8192 {
+                return Err(EncodeFailure::Invalid(
+                    "Hermes output exceeds8192 bytes".into(),
+                ));
+            }
+            return Ok(EncodedOutput::ObserverOnly { bytes });
         }
         let consuming = state.envelope.callback == "pre_llm_call"
             && event.role == EventRole::TopLevel

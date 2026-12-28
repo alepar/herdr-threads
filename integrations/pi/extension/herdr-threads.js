@@ -153,13 +153,21 @@ const size = text => Buffer.byteLength(text, 'utf8')
 export const frame = frameBlock
 const compare = compareItems
 
+const PI_MODES = ['tui', 'print', 'json', 'rpc']
+const SUBAGENT_PREFIX = 'Subagents may discover, read and summarize;'
+
 /** Register native callbacks. IO isolates process/clock operations, never pi persistence. */
 export function register(pi, io) {
   const inherited = Object.fromEntries(['SESSION', 'ROLE', 'MODE', 'PID'].map(key => [key, io.env[PREFIX + key]]))
-  const forbidden = (inherited.PID !== undefined && inherited.PID !== String(io.pid))
-    || (inherited.ROLE !== undefined && inherited.ROLE !== 'top_level')
+  const validPid = v => typeof v === 'string' && /^[1-9][0-9]*$/.test(v)
+  const foreignPid = inherited.PID !== undefined && inherited.PID !== String(io.pid)
+  const forbidden = (inherited.PID !== undefined && !validPid(inherited.PID))
+    || (inherited.ROLE !== undefined && inherited.ROLE !== 'top_level' && inherited.ROLE !== 'child')
+    || (inherited.MODE !== undefined && !PI_MODES.includes(inherited.MODE))
+    || (inherited.SESSION !== undefined && inherited.PID === undefined)
+  const inheritedChild = inherited.ROLE === 'child'
+    || foreignPid
     || (inherited.MODE !== undefined && inherited.MODE !== 'tui')
-    || (inherited.SESSION !== undefined && inherited.PID !== String(io.pid))
   const token = {}
   let owner = null
   let sequence = 0
@@ -169,7 +177,7 @@ export function register(pi, io) {
     try {
       const text = `herdr-threads: pi ${reason}`
       if (o) {
-        if (!current(o)) return
+        if (!current(o) || o.subagent) return
         // Raw stderr bypasses Pi's renderer and can land in its composer.
         // Missing/throwing native notification never falls back to that path.
         if (o.ctx.mode === 'tui') { o.ctx.ui?.notify?.(text, 'warning'); return }
@@ -178,8 +186,8 @@ export function register(pi, io) {
     } catch {}
   }
   const current = o => owner === o && !o.closed && io.registry[OWNER] === token
-    && o.ctx.mode === 'tui' && o.ctx.sessionManager.getSessionId() === o.sid
-  const callbackOwner = ctx => owner && current(owner) && ctx?.mode === 'tui'
+    && PI_MODES.includes(o.ctx.mode) && o.ctx.sessionManager.getSessionId() === o.sid
+  const callbackOwner = ctx => owner && current(owner) && PI_MODES.includes(ctx?.mode)
     && ctx.sessionManager?.getSessionId() === owner.sid ? owner : null
   function branch(o) {
     try { const entries = o.ctx.sessionManager.getBranch(); if (Array.isArray(entries)) { o.branchMissing = false; return entries } } catch {}
@@ -188,7 +196,7 @@ export function register(pi, io) {
     return null
   }
   const exact = (entry, p) => entry.type === 'custom_message' && entry.customType === p.customType && entry.content === p.text
-  const claims = o => ({ event: '', session_id: o.sid, role: 'top_level', mode: 'tui', pid: io.pid, cwd: o.ctx.cwd ?? io.cwd })
+  const claims = o => ({ event: '', session_id: o.sid, role: o.role, mode: o.mode, pid: io.pid, cwd: o.ctx.cwd ?? io.cwd })
   const childEnv = o => ({ ...io.env, ...o.env })
   function run(o, argv, options) {
     const task = Promise.resolve(io.run(argv, options))
@@ -229,9 +237,12 @@ export function register(pi, io) {
     o.admission = (async () => {
       const guidance = await hook(o, 'SessionStart', o.source)
       if (!current(o) || guidance === null) return false
+      if (!o.subagent && guidance.startsWith(SUBAGENT_PREFIX)) o.subagent = true
       o.bound = true; o.guidance = guidance
-      startWatch(o)
-      await hook(o, 'TurnEnd', 'startup')
+      if (!o.subagent) {
+        startWatch(o)
+        await hook(o, 'TurnEnd', 'startup')
+      }
       return true
     })()
     try { return await o.admission } finally { o.admission = null }
@@ -605,7 +616,7 @@ export function register(pi, io) {
       } catch {}
       return
     }
-    if (ctx.mode !== 'tui') return
+    if (!PI_MODES.includes(ctx.mode)) return
     if (typeof ctx.sessionManager?.getSessionId !== 'function' || typeof ctx.sessionManager?.getBranch !== 'function') { diagnostic('boundary API unavailable'); return }
     const sid = ctx.sessionManager.getSessionId()
     if (typeof sid !== 'string' || !sid || size(sid) > 128 || /[\x00-\x20\x7f]/.test(sid)) { diagnostic('session unavailable'); return }
@@ -617,8 +628,12 @@ export function register(pi, io) {
     if (ticket !== lifecycle || io.registry[OWNER] !== token) return
     let recovery = event.reason === 'reload' && io.registry[RECOVERY]?.sid === sid ? io.registry[RECOVERY] : null
     delete io.registry[RECOVERY]
+    const subagent = inheritedChild || ctx.mode !== 'tui'
+    const role = subagent ? 'child' : 'top_level'
+    const mode = ctx.mode
     owner = { sid, ctx, execution: io.nonce(), source: ['startup', 'reload', 'new', 'resume', 'fork'].includes(event.reason) ? event.reason : null,
-      env: { [PREFIX + 'SESSION']: sid, [PREFIX + 'ROLE']: 'top_level', [PREFIX + 'MODE']: 'tui', [PREFIX + 'PID']: String(io.pid) },
+      subagent, role, mode,
+      env: { [PREFIX + 'SESSION']: sid, [PREFIX + 'ROLE']: role, [PREFIX + 'MODE']: mode, [PREFIX + 'PID']: String(io.pid) },
       bound: false, closed: false, admission: null, active: false, compacting: false, abort: new AbortController(),
       pending: new Map(), proposals: recovery?.proposals.filter(p => typeof p.ordinaryArena === 'boolean'
         && p.items.every(r => (r.protected === false && ordinary(r)) || (r.protected === true
@@ -649,16 +664,29 @@ export function register(pi, io) {
     if (!await admit(o)) return
     const live = await hook(o, 'TurnStart')
     if (!current(o) || live === null) return
+    if (o.subagent) {
+      const parts = []
+      if (o.guidance) { parts.push(o.guidance.trimEnd()); o.guidance = '' }
+      if (live) parts.push(live.trimEnd())
+      if (!parts.length) return
+      return { message: { customType: `herdr-threads:${o.execution}:${io.nonce()}`, content: parts.join('\n\n'), display: false } }
+    }
     if (!reconcile(o)) return
     const p = proposal(o)
     return p ? { message: p.message } : undefined
   })
-  for (const name of ['turn_end', 'agent_before_settle']) pi.on(name, (event, ctx) => {
+  for (const name of ['turn_end', 'agent_before_settle']) pi.on(name, async (event, ctx) => {
     const o = callbackOwner(ctx)
     if (!o || !o.bound || !o.active || o.compacting) return
     if (event.outcome !== 'completed') return
     if (!Array.isArray(event.entries) || typeof event.continue !== 'boolean' || !event.context) { diagnostic('boundary API unavailable'); return }
     o.ctx = ctx
+    if (o.subagent) {
+      const live = await hook(o, 'TurnStart')
+      if (!current(o) || !live) return
+      const message = { customType: `herdr-threads:${o.execution}:${io.nonce()}`, content: live.trimEnd(), display: false }
+      return { entries: [...event.entries, { type: 'custom_message', ...message }], continue: true }
+    }
     const projection = Array.isArray(event.context.contextMessages) ? event.context.contextMessages
       : Array.isArray(event.context.contextEntries) ? event.context.contextEntries.flatMap(e => e.messages ?? []) : undefined
     if (!reconcile(o, branch(o), projection)) return
@@ -667,7 +695,7 @@ export function register(pi, io) {
   })
   pi.on('context', (event, ctx) => {
     const o = callbackOwner(ctx)
-    if (!o || !o.bound || !Array.isArray(event.messages)) return
+    if (!o || !o.bound || o.subagent || !Array.isArray(event.messages)) return
     o.ctx = ctx
     const entries = branch(o)
     if (!reconcile(o, entries, event.messages)) return
@@ -683,7 +711,7 @@ export function register(pi, io) {
     const o = callbackOwner(ctx)
     if (o) {
       o.ctx = ctx; o.active = false
-      if (o.bound) await hook(o, 'TurnEnd', 'settled')
+      if (o.bound && !o.subagent) await hook(o, 'TurnEnd', 'settled')
     }
   })
   pi.on('session_before_compact', (_event, ctx) => { const o = callbackOwner(ctx); if (o) o.compacting = true })

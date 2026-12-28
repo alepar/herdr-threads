@@ -268,6 +268,7 @@ fn capability_constants_are_stable() {
     assert_eq!(PEER_LAUNCH_MODEL_V1, "peer.launch_model_v1");
     assert_eq!(PEER_MODELS_V1, "peer.models_v1");
     assert_eq!(OPERATOR_OPERATION_STATUS_V1, "operator.operation_status_v1");
+    assert_eq!(SEAT_INSPECT_V2, "seat.inspect_v2");
     assert_eq!(
         ADVERTISED,
         &[
@@ -278,6 +279,7 @@ fn capability_constants_are_stable() {
             "peer.launch_model_v1",
             "peer.models_v1",
             "operator.operation_status_v1",
+            "seat.inspect_v2",
         ]
     );
 }
@@ -308,6 +310,7 @@ fn every_advertised_capability_has_a_handler() {
             PEER_LAUNCH_MODEL_V1 => probe_peer_launch_model(),
             PEER_MODELS_V1 => probe_peer_models(),
             OPERATOR_OPERATION_STATUS_V1 => probe_operator_operation_status(),
+            SEAT_INSPECT_V2 => probe_seat_inspect_v2(),
             other => panic!("{other} is advertised but has no handler probe here"),
         }
     }
@@ -2328,6 +2331,7 @@ fn v2_capability_is_negotiated_only_with_recorder() {
                     && **name != PEER_LAUNCH_MODEL_V1
                     && **name != PEER_MODELS_V1
                     && **name != OPERATOR_OPERATION_STATUS_V1
+                    && **name != SEAT_INSPECT_V2
             })
             .copied()
             .collect::<Vec<_>>()
@@ -3473,4 +3477,282 @@ fn probe_operator_operation_status() {
         Capabilities::from_list(advertised.capabilities).supports(OPERATOR_OPERATION_STATUS_V1),
         "guarded DomainService daemon must advertise operator.operation_status_v1"
     );
+}
+
+fn probe_seat_inspect_v2() {
+    use crate::protocol::{commands::SeatInspectV2Query, ids::SeatId};
+    let probe = Command::SeatInspectV2(SeatInspectV2Query {
+        seat: SeatId::new("missing-seat"),
+        page: Default::default(),
+        binding_details: true,
+    });
+    assert!(probe.validate().is_ok());
+    assert_eq!(
+        serde_json::from_value::<Command>(serde_json::to_value(&probe).unwrap()).unwrap(),
+        probe
+    );
+    let isolation = crate::test_support::isolation::TestIsolation::new("probe-seat-inspect-v2");
+    let context = crate::store::connection::StoreContext::new(
+        isolation.path("store.db"),
+        Arc::new(FixedClock),
+    )
+    .with_test_host();
+    let store = Arc::new(
+        crate::store::SqliteStore::new(
+            context,
+            "34750f98bd59fcfc946da45aaabe933b",
+            Default::default(),
+        )
+        .unwrap(),
+    );
+    let domain = crate::service::dispatch::DomainService::new(
+        "34750f98bd59fcfc946da45aaabe933b".into(),
+        store,
+        Arc::new(FixedClock),
+    );
+    let instance = crate::node::NodeUuid::new_v4();
+    let boot = Uuid::new_v4();
+    let guarded = ControlService::new_guarded(
+        StopController::new(instance, boot, Cancellation::default()),
+        move |_: &CallBudget| HealthInputs::unknown(instance, boot),
+        domain,
+    );
+    let CommandResult::Capabilities(advertised) = guarded
+        .handle(
+            Command::Capabilities,
+            PeerIdentity::from_kernel(501),
+            &budget(),
+        )
+        .unwrap()
+    else {
+        panic!("expected Capabilities result");
+    };
+    assert!(
+        Capabilities::from_list(advertised.capabilities).supports(SEAT_INSPECT_V2),
+        "guarded DomainService daemon must advertise seat.inspect_v2"
+    );
+    assert_eq!(
+        guarded
+            .handle(probe, PeerIdentity::from_kernel(501), &budget())
+            .unwrap_err()
+            .code,
+        ErrorCode::NotFound
+    );
+}
+
+#[test]
+fn seat_inspect_v2_advertised_and_cli_falls_back_on_old_protocol_10_daemon() {
+    use crate::cli::run_wire;
+    use crate::protocol::{
+        commands::SeatInspectQuery,
+        ids::{HostTargetId, SeatId},
+        output::{ContinuationContext, OutputFormat, OutputSpec},
+        pagination::{Cursor, CursorDirection, CursorScope},
+        results::{ContinuityStatus, MappingStatus, SeatInspection, SeatSummary},
+    };
+    use crate::test_support::counting_client::{CountingLocalClient, DaemonVintage};
+
+    // 1. Guarded daemon advertises `seat.inspect_v2` and round-trips `Command::SeatInspectV2`.
+    probe_seat_inspect_v2();
+
+    let fake_inspection = |seat: SeatId, omitted: Option<u64>| {
+        CommandResult::SeatInspect(SeatInspection {
+            summary: SeatSummary {
+                seat,
+                continuity: ContinuityStatus::Resolved,
+                target: Some(HostTargetId::new("w1:p1")),
+                generation: 1,
+                created_at: UtcMillis(1),
+                retired_at: None,
+                active: true,
+                bindings: vec![],
+                availability: None,
+                directory: None,
+            },
+            mapping: MappingStatus {
+                state: ContinuityStatus::Resolved,
+                target: Some(HostTargetId::new("w1:p1")),
+                detail_argv: None,
+            },
+            hold: None,
+            retirement: None,
+            open_binding: None,
+            history: Page {
+                items: vec![],
+                next_cursor: None,
+                next_argv: None,
+                high_water_ordinal: 0,
+                scope_revision: None,
+                has_more: false,
+                stop_reason: StopReason::Complete,
+                consistency: Consistency::BoundedLive,
+            },
+            directory: None,
+            continuity_key: None,
+            retirement_state: None,
+            omitted_bindings: omitted,
+        })
+    };
+
+    // 2. New CLI against an old protocol-10 daemon (no `seat.inspect_v2`): falls back cleanly to v1.
+    let seen_old = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let seen_old_c = Arc::clone(&seen_old);
+    let old_client = CountingLocalClient::scripted(
+        move |cmd| {
+            let tag = match cmd {
+                Command::SeatInspect(_) => "v1",
+                Command::SeatInspectBindings(_) => "v1_details",
+                Command::SeatInspectV2(_) => "v2",
+                _ => "other",
+            };
+            seen_old_c.lock().unwrap().push(tag.to_owned());
+            match cmd {
+                Command::SeatInspect(q) | Command::SeatInspectBindings(q) => {
+                    Ok(fake_inspection(q.seat.clone(), None))
+                }
+                _ => Err(api_error(ErrorCode::Unsupported, "old v4.5.0 daemon")),
+            }
+        },
+        DaemonVintage::Older,
+    );
+    let mut out = Vec::new();
+    run_wire(
+        Command::SeatInspect(SeatInspectQuery {
+            seat: SeatId::new("seat-a"),
+            page: Default::default(),
+        }),
+        &OutputSpec {
+            format: OutputFormat::Json,
+            context: ContinuationContext::default(),
+        },
+        &old_client,
+        &budget,
+        &mut out,
+    )
+    .expect("new CLI must fall back to v1 SeatInspect against old protocol-10 daemon");
+    let mut out_details = Vec::new();
+    run_wire(
+        Command::SeatInspectBindings(SeatInspectQuery {
+            seat: SeatId::new("seat-a"),
+            page: Default::default(),
+        }),
+        &OutputSpec {
+            format: OutputFormat::Json,
+            context: ContinuationContext::default(),
+        },
+        &old_client,
+        &budget,
+        &mut out_details,
+    )
+    .expect("new CLI must fall back to v1 SeatInspectBindings against old protocol-10 daemon");
+    assert_eq!(seen_old.lock().unwrap().as_slice(), ["v1", "v1_details"]);
+    let json: serde_json::Value = serde_json::from_slice(&out).unwrap();
+    assert!(json["result"]["data"].get("omitted_bindings").is_none());
+    let json_details: serde_json::Value = serde_json::from_slice(&out_details).unwrap();
+    assert!(
+        json_details["result"]["data"]
+            .get("omitted_bindings")
+            .is_none()
+    );
+
+    // 3. New CLI against a current protocol-10 daemon (`seat.inspect_v2` advertised): upgrades to
+    //    `SeatInspectV2`, EXCEPT when given an explicit v1 ascending cursor.
+    let seen_new = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let seen_new_c = Arc::clone(&seen_new);
+    let new_client = CountingLocalClient::scripted(
+        move |cmd| {
+            let tag = match cmd {
+                Command::SeatInspect(_) => "v1",
+                Command::SeatInspectBindings(_) => "v1_details",
+                Command::SeatInspectV2(q) if q.binding_details => "v2_details",
+                Command::SeatInspectV2(_) => "v2",
+                _ => "other",
+            };
+            seen_new_c.lock().unwrap().push(tag.to_owned());
+            match cmd {
+                Command::SeatInspect(q) | Command::SeatInspectBindings(q) => {
+                    Ok(fake_inspection(q.seat.clone(), None))
+                }
+                Command::SeatInspectV2(q) => Ok(fake_inspection(q.seat.clone(), Some(7))),
+                _ => Err(api_error(ErrorCode::NotFound, "unexpected")),
+            }
+        },
+        DaemonVintage::Current,
+    );
+    let mut out2 = Vec::new();
+    run_wire(
+        Command::SeatInspectBindings(SeatInspectQuery {
+            seat: SeatId::new("seat-a"),
+            page: Default::default(),
+        }),
+        &OutputSpec {
+            format: OutputFormat::Json,
+            context: ContinuationContext::default(),
+        },
+        &new_client,
+        &budget,
+        &mut out2,
+    )
+    .expect("new CLI should upgrade to SeatInspectV2 when advertised");
+    let v1_cursor = Cursor {
+        instance: "inst".into(),
+        scope: CursorScope::SeatInspect,
+        scope_key: "seat-a".into(),
+        filter_digest: "f".into(),
+        direction: CursorDirection::Ascending,
+        order_version: 1,
+        after_ordinal: 1,
+        high_water_ordinal: 1,
+        last_examined_key: Some("1,0,0".into()),
+        scope_revision: None,
+        filter_revision: None,
+        search: None,
+        inbox: None,
+        attention: None,
+        binding: None,
+    }
+    .encode()
+    .unwrap();
+    let mut out3 = Vec::new();
+    run_wire(
+        Command::SeatInspect(SeatInspectQuery {
+            seat: SeatId::new("seat-a"),
+            page: crate::protocol::pagination::PageRequest {
+                cursor: Some(v1_cursor.clone()),
+                ..Default::default()
+            },
+        }),
+        &OutputSpec {
+            format: OutputFormat::Json,
+            context: ContinuationContext::default(),
+        },
+        &new_client,
+        &budget,
+        &mut out3,
+    )
+    .expect("pasted v1 ascending cursor must keep using v1 SeatInspect");
+    let mut out4 = Vec::new();
+    run_wire(
+        Command::SeatInspectBindings(SeatInspectQuery {
+            seat: SeatId::new("seat-a"),
+            page: crate::protocol::pagination::PageRequest {
+                cursor: Some(v1_cursor),
+                ..Default::default()
+            },
+        }),
+        &OutputSpec {
+            format: OutputFormat::Json,
+            context: ContinuationContext::default(),
+        },
+        &new_client,
+        &budget,
+        &mut out4,
+    )
+    .expect("pasted v1 ascending cursor must keep using v1 SeatInspectBindings");
+    assert_eq!(
+        seen_new.lock().unwrap().as_slice(),
+        ["v2_details", "v1", "v1_details"]
+    );
+    let json2: serde_json::Value = serde_json::from_slice(&out2).unwrap();
+    assert_eq!(json2["result"]["data"]["omitted_bindings"], 7);
 }

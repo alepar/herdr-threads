@@ -67,20 +67,23 @@ pub(super) fn decode(_: &PiAdmission, input: &HookInput) -> Result<DecodedEvent,
         .and_then(Value::as_str)
         .filter(|id| witness::valid_session(id))
         .ok_or_else(|| invalid("missing or invalid session_id"))?;
-    if payload["role"].as_str() != Some("top_level")
-        || payload["mode"].as_str() != Some("tui")
-        || payload["pid"]
-            .as_u64()
-            .filter(|pid| *pid > 0 && *pid <= u64::from(u32::MAX))
-            .is_none()
+    let role = match (payload["role"].as_str(), payload["mode"].as_str()) {
+        (Some("top_level"), Some("tui")) => EventRole::TopLevel,
+        (Some("child"), Some(mode)) if witness::valid_mode(mode) => EventRole::Subagent,
+        _ => return Err(invalid("invalid pi owner claim")),
+    };
+    if payload["pid"]
+        .as_u64()
+        .filter(|pid| *pid > 0 && *pid <= u64::from(u32::MAX))
+        .is_none()
         || payload["cwd"]
             .as_str()
             .filter(|cwd| !cwd.is_empty() && !cwd.chars().any(char::is_control))
             .is_none()
     {
-        return Err(invalid("invalid TUI owner claim"));
+        return Err(invalid("invalid pi owner claim"));
     }
-    let role = EventRole::TopLevel;
+    let is_child = role == EventRole::Subagent;
     let (intent, context_source, skill_pointer) = match event {
         PiEvent::SessionStart => {
             let source = payload
@@ -95,12 +98,13 @@ pub(super) fn decode(_: &PiAdmission, input: &HookInput) -> Result<DecodedEvent,
                 "fork" => EventKind::Fork,
                 _ => return Err(invalid("unknown source")),
             };
-            (EventIntent::Lifecycle(kind), source.to_owned(), true)
+            (EventIntent::Lifecycle(kind), source.to_owned(), !is_child)
         }
         // A turn start checks in like a tool boundary (Current mode).
         PiEvent::TurnStart => (EventIntent::Current, event.as_str().to_owned(), false),
         PiEvent::TurnEnd => {
-            if payload["idle"] != true
+            if is_child
+                || payload["idle"] != true
                 || !matches!(payload["source"].as_str(), Some("startup" | "settled"))
             {
                 return Err(invalid("TurnEnd requires a current explicit idle witness"));
@@ -108,6 +112,27 @@ pub(super) fn decode(_: &PiAdmission, input: &HookInput) -> Result<DecodedEvent,
             (EventIntent::Observer, event.as_str().to_owned(), false)
         }
         PiEvent::SessionEnd => (EventIntent::Observer, event.as_str().to_owned(), false),
+    };
+    let binding_event = match (event, is_child) {
+        (PiEvent::SessionStart, true) => Some(crate::harness::adapter::BindingEventDecode {
+            kind: crate::protocol::commands::BindingEventKind::SubagentStart,
+            agent_id: Some(session.to_owned()),
+            child_session: None,
+            claim_session: None,
+        }),
+        (PiEvent::SessionEnd, true) => Some(crate::harness::adapter::BindingEventDecode {
+            kind: crate::protocol::commands::BindingEventKind::SubagentStop,
+            agent_id: Some(session.to_owned()),
+            child_session: None,
+            claim_session: None,
+        }),
+        (PiEvent::SessionEnd, false) => Some(crate::harness::adapter::BindingEventDecode {
+            kind: crate::protocol::commands::BindingEventKind::SessionEnd,
+            agent_id: None,
+            child_session: None,
+            claim_session: None,
+        }),
+        _ => None,
     };
     Ok(DecodedEvent {
         harness: builtins()
@@ -128,7 +153,7 @@ pub(super) fn decode(_: &PiAdmission, input: &HookInput) -> Result<DecodedEvent,
             domain: ContractDomain::Native,
             native_event: event.as_str().into(),
             shape_fields: vec![],
-            agent_id: None,
+            agent_id: is_child.then(|| session.to_owned()),
             enrollment_witness: None,
         },
         delivery: if event == PiEvent::TurnEnd {
@@ -139,14 +164,7 @@ pub(super) fn decode(_: &PiAdmission, input: &HookInput) -> Result<DecodedEvent,
         runtime: RuntimeAttribution::Unavailable {
             diagnostic: "pi payload carries no runtime version".into(),
         },
-        binding_event: (event == PiEvent::SessionEnd).then_some(
-            crate::harness::adapter::BindingEventDecode {
-                kind: crate::protocol::commands::BindingEventKind::SessionEnd,
-                agent_id: None,
-                child_session: None,
-                claim_session: None,
-            },
-        ),
+        binding_event,
     })
 }
 

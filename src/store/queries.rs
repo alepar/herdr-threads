@@ -18,11 +18,11 @@ use crate::protocol::{
         ActiveWarningsQuery, Command, DeliveryInspectQuery, DiagnosticsQuery, DirectoryMembership,
         DirectoryQuery, FULL_BODY_FETCH_BYTES, HistoryRange, InboxQuery, MessageQuery,
         OperationStatusQuery, ParticipantsQuery, RecipientsQuery, RetirementJobsQuery, SearchQuery,
-        SeatInspectQuery, SeatsQuery, ThreadQuery, WarningsQuery,
+        SeatInspectQuery, SeatInspectV2Query, SeatsQuery, ThreadQuery, WarningsQuery,
     },
     ids::{
-        ExecutionId, HostBootId, HostTargetId, MessageId, NativeSessionId, RetirementJobId, SeatId,
-        TerminalId, ThreadId,
+        BindingId, ExecutionId, HostBootId, HostTargetId, MessageId, NativeSessionId,
+        RetirementJobId, SeatId, TerminalId, ThreadId,
     },
     output::{
         OutputFormat, OutputSpec, PREVIEW_SNIPPET_CHARS, encode_selected, is_inlined_full_body,
@@ -431,11 +431,26 @@ fn query_inner(
         ),
         Command::Diagnostics(q) => diagnostics(&db, instance, q, store.clock().utc_now(), output),
         Command::Recipients(q) => recipients(&db, instance, q, store.clock().utc_now(), output),
-        Command::SeatInspect(q) => {
-            seat_inspect(&db, instance, q, store.clock().utc_now(), output, false)
-        }
-        Command::SeatInspectBindings(q) => {
-            seat_inspect(&db, instance, q, store.clock().utc_now(), output, true)
+        Command::SeatInspect(q) => seat_inspect(
+            &db,
+            instance,
+            q,
+            store.clock().utc_now(),
+            output,
+            false,
+            false,
+        ),
+        Command::SeatInspectBindings(q) => seat_inspect(
+            &db,
+            instance,
+            q,
+            store.clock().utc_now(),
+            output,
+            true,
+            false,
+        ),
+        Command::SeatInspectV2(q) => {
+            seat_inspect_v2(&db, instance, q, store.clock().utc_now(), output)
         }
         Command::DeliveryInspect(q) => {
             delivery_inspect(&db, instance, q, store.clock().utc_now(), output)
@@ -505,7 +520,7 @@ fn attention_digest(
                 ));
             }
             let key = super::bindings::BindingKey::from_claim(claim);
-            match super::bindings::match_claim(db, &key)? {
+            match super::bindings::match_claim_or_registered_child(db, &key)? {
                 Some(row) => {
                     let run =
                         super::attention::binding_digest(db, instance, &row.binding_id, &check)?;
@@ -1183,6 +1198,35 @@ fn seat_inspect_cursor(
         .map_err(|e| api_error(ErrorCode::InvalidCursor, e))
 }
 
+#[allow(clippy::too_many_arguments)]
+fn seat_inspect_v2_cursor(
+    instance: &str,
+    key: &str,
+    filter: &str,
+    after_ordinal: u64,
+    live_rank: u8,
+    activity: i64,
+    kind: u8,
+    binding_high: u64,
+    repair_high: u64,
+) -> Result<String, ApiError> {
+    let mut cursor = cursor_for(
+        instance,
+        CursorScope::SeatInspect,
+        key,
+        filter,
+        CursorDirection::Descending,
+        after_ordinal,
+        binding_high.max(repair_high),
+    );
+    cursor.last_examined_key = Some(format!(
+        "v2:{binding_high},{repair_high},{live_rank},{activity},{kind}"
+    ));
+    cursor
+        .encode()
+        .map_err(|e| api_error(ErrorCode::InvalidCursor, e))
+}
+
 /// A representative open (not ended) binding, or none: prefer a connected top-level
 /// binding, then a disconnected top-level binding, then any remaining open binding;
 /// break ties by newest ordinal. For presentation and the human branch
@@ -1263,6 +1307,20 @@ fn evidence_or_none(value: String) -> String {
     }
 }
 
+fn seat_inspect_v2(
+    db: &QueryConnection,
+    instance: &str,
+    q: &SeatInspectV2Query,
+    now: UtcMillis,
+    output: &OutputSpec,
+) -> Result<CommandResult, ApiError> {
+    let inner = SeatInspectQuery {
+        seat: q.seat.clone(),
+        page: q.page.clone(),
+    };
+    seat_inspect(db, instance, &inner, now, output, q.binding_details, true)
+}
+
 fn seat_inspect(
     db: &QueryConnection,
     instance: &str,
@@ -1270,6 +1328,7 @@ fn seat_inspect(
     now: UtcMillis,
     output: &OutputSpec,
     binding_details: bool,
+    v2: bool,
 ) -> Result<CommandResult, ApiError> {
     type SeatRow = (String, Option<String>, i64, i64, Option<i64>);
     let row:SeatRow=db.query_row("SELECT state,target_id,generation,created_at,retired_at FROM seats WHERE id=?1 AND instance_id=?2",params![q.seat.as_str(),instance],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?))).optional().map_err(|e|db.map_error(e))?.ok_or_else(||api_error(ErrorCode::NotFound,"seat not found"))?;
@@ -1290,8 +1349,10 @@ fn seat_inspect(
     let retirement_state =
         super::seats::reversible::retirement_state(db, &q.seat, summary.continuity)?;
     let mut summary = summary;
-    (summary.active, summary.bindings) =
-        presence_with_details(db, q.seat.as_str(), binding_details)?;
+    let omitted_count;
+    (summary.active, summary.bindings, omitted_count) =
+        presence_with_details_counted(db, q.seat.as_str(), binding_details)?;
+    let omitted_bindings = v2.then_some(omitted_count);
     // A remote seat's state column already says `remote`; it has no availability.
     summary.availability = if row.0 == "remote" {
         None
@@ -1359,6 +1420,26 @@ fn seat_inspect(
         })
         .transpose()?;
     let open_binding = open_binding(db, q.seat.as_str())?;
+    if v2 {
+        return seat_inspect_history_v2(
+            db,
+            instance,
+            q,
+            output,
+            binding_details,
+            SeatInspectHeader {
+                summary,
+                omitted_bindings,
+                mapping,
+                hold,
+                retirement,
+                open_binding,
+                directory,
+                continuity_key,
+                retirement_state,
+            },
+        );
+    }
     let filter = if binding_details {
         digest(&(q.seat.as_str(), "binding_details"))?
     } else {
@@ -1487,7 +1568,7 @@ fn seat_inspect(
                 (
                     ordinal as u64,
                     0,
-                    SeatHistoryItem::Binding(BindingHistory {
+                    SeatHistoryItem::Binding(Box::new(BindingHistory {
                         ordinal: ordinal as u64,
                         generation: generation as u64,
                         target: HostTargetId::new(target),
@@ -1502,7 +1583,15 @@ fn seat_inspect(
                         ended_at: ended.map(UtcMillis),
                         provenance,
                         locator_hint,
-                    }),
+                        binding_id: None,
+                        harness: None,
+                        role: None,
+                        connected: None,
+                        liveness: None,
+                        disconnect_reason: None,
+                        agent_id: None,
+                        disconnected_at: None,
+                    })),
                 )
             } else {
                 let (
@@ -1566,6 +1655,7 @@ fn seat_inspect(
                 directory: directory.clone(),
                 continuity_key: continuity_key.clone(),
                 retirement_state,
+                omitted_bindings,
             })
         },
         |pos, before| *pos = before,
@@ -1595,6 +1685,421 @@ fn seat_inspect(
         directory,
         continuity_key,
         retirement_state,
+        omitted_bindings,
+    });
+    ensure_fit(&result, output, q.page.max_bytes)?;
+    Ok(result)
+}
+
+struct SeatInspectHeader {
+    summary: SeatSummary,
+    omitted_bindings: Option<u64>,
+    mapping: MappingStatus,
+    hold: Option<HoldSummary>,
+    retirement: Option<RetirementStatus>,
+    open_binding: Option<OpenBindingSummary>,
+    directory: Option<Box<crate::protocol::results::SeatDirectory>>,
+    continuity_key: Option<Box<crate::protocol::results::SeatContinuityKey>>,
+    retirement_state: Option<crate::protocol::results::SeatRetirementState>,
+}
+
+/// Paginate seat history for `Command::SeatInspectV2` (`seat.inspect_v2`): open connected
+/// bindings first, then all other bindings and repair decisions by most-recent activity first
+/// (`live_rank DESC, activity DESC, ordinal DESC, kind DESC`), populating full per-binding
+/// presence fields (`binding_id`, `harness`, `role`, `connected`, `liveness`, `disconnect_reason`,
+/// `agent_id`, `disconnected_at`).
+fn seat_inspect_history_v2(
+    db: &QueryConnection,
+    instance: &str,
+    q: &SeatInspectQuery,
+    output: &OutputSpec,
+    binding_details: bool,
+    header: SeatInspectHeader,
+) -> Result<CommandResult, ApiError> {
+    let filter = digest(&(q.seat.as_str(), "v2", binding_details))?;
+    let cursor = decode_cursor(
+        &q.page,
+        instance,
+        CursorScope::SeatInspect,
+        q.seat.as_str(),
+        &filter,
+        CursorDirection::Descending,
+    )?;
+    type V2Pos = Option<(u8, i64, u64, u8)>;
+    let (binding_high, repair_high, start_pos): (u64, u64, V2Pos) = if let Some(c) = cursor.as_ref()
+    {
+        let raw = c
+            .last_examined_key
+            .as_deref()
+            .and_then(|key| key.strip_prefix("v2:"))
+            .ok_or_else(|| api_error(ErrorCode::InvalidCursor, "seat history bounds missing"))?;
+        let parts: Vec<_> = raw.split(',').collect();
+        if parts.len() != 5 {
+            return Err(api_error(
+                ErrorCode::InvalidCursor,
+                "seat history bounds malformed",
+            ));
+        }
+        let parse_u64 = |s: &str| {
+            s.parse::<u64>()
+                .map_err(|_| api_error(ErrorCode::InvalidCursor, "seat history bounds malformed"))
+        };
+        let parse_i64 = |s: &str| {
+            s.parse::<i64>()
+                .map_err(|_| api_error(ErrorCode::InvalidCursor, "seat history bounds malformed"))
+        };
+        let binding_high = parse_u64(parts[0])?;
+        let repair_high = parse_u64(parts[1])?;
+        let live_rank = parse_u64(parts[2])?;
+        let activity = parse_i64(parts[3])?;
+        let kind = parse_u64(parts[4])?;
+        if live_rank > 1 || kind > 1 || c.after_ordinal > binding_high.max(repair_high) {
+            return Err(api_error(
+                ErrorCode::InvalidCursor,
+                "seat history position invalid",
+            ));
+        }
+        (
+            binding_high,
+            repair_high,
+            Some((live_rank as u8, activity, c.after_ordinal, kind as u8)),
+        )
+    } else {
+        let binding_high: i64 = db
+            .query_row(
+                "SELECT coalesce(max(ordinal),0) FROM occupant_bindings WHERE seat_id=?1",
+                [q.seat.as_str()],
+                |r| r.get(0),
+            )
+            .map_err(|e| db.map_error(e))?;
+        let repair_high: i64 = db
+            .query_row(
+                "SELECT coalesce(max(ordinal),0) FROM allocation_decisions WHERE seat_id=?1",
+                [q.seat.as_str()],
+                |r| r.get(0),
+            )
+            .map_err(|e| db.map_error(e))?;
+        (binding_high as u64, repair_high as u64, None)
+    };
+    let high = binding_high.max(repair_high);
+    let pag = paginate_candidates(
+        PaginateConfig {
+            limit: q.page.limit as usize,
+            max_examined: CANDIDATE_LIMIT,
+            initial_examined: 0,
+            high,
+            output,
+            max_bytes: q.page.max_bytes,
+            oversize_detail: "seat history item cannot fit",
+            work_at_limit: true,
+        },
+        start_pos,
+        Vec::new(),
+        |pos, _| {
+            let (has_pos, last_live, last_act, last_ord, last_kind) = match *pos {
+                Some((live, act, ord, kind)) => {
+                    (1i64, i64::from(live), act, ord as i64, i64::from(kind))
+                }
+                None => (0i64, 0i64, 0i64, 0i64, 0i64),
+            };
+            #[allow(clippy::type_complexity)]
+            type BindingRowV2 = (
+                i64,
+                i64,
+                String,
+                Option<String>,
+                Option<String>,
+                String,
+                i64,
+                String,
+                String,
+                i64,
+                Option<i64>,
+                Option<i64>,
+                String,
+                Option<String>,
+                String,
+                String,
+                String,
+                String,
+                Option<String>,
+                String,
+                Option<i64>,
+                i64,
+                i64,
+            );
+            let binding: Option<BindingRowV2> = db
+                .query_row(
+                    "SELECT ordinal,generation,target_id,terminal_id,incarnation,host_boot,host_epoch,\
+                     native_session,execution_id,observed_at,registered_at,ended_at,\
+                     observation_provenance,locator_hint,\
+                     binding_id,harness,role,liveness,disconnect_reason,agent_id,disconnected_at,\
+                     CASE WHEN ended_at IS NULL AND liveness='connected' THEN 1 ELSE 0 END AS live_rank,\
+                     MAX(observed_at, COALESCE(disconnected_at, observed_at), COALESCE(registered_at, observed_at)) AS activity \
+                     FROM occupant_bindings \
+                     WHERE seat_id=?1 AND ordinal<=?2 \
+                       AND (?3=0 \
+                         OR (CASE WHEN ended_at IS NULL AND liveness='connected' THEN 1 ELSE 0 END) < ?4 \
+                         OR ((CASE WHEN ended_at IS NULL AND liveness='connected' THEN 1 ELSE 0 END) = ?4 \
+                           AND (MAX(observed_at, COALESCE(disconnected_at, observed_at), COALESCE(registered_at, observed_at)) < ?5 \
+                             OR (MAX(observed_at, COALESCE(disconnected_at, observed_at), COALESCE(registered_at, observed_at)) = ?5 \
+                               AND (ordinal < ?6 OR (ordinal = ?6 AND 0 < ?7)))))) \
+                     ORDER BY live_rank DESC, activity DESC, ordinal DESC LIMIT 1",
+                    params![
+                        q.seat.as_str(),
+                        binding_high as i64,
+                        has_pos,
+                        last_live,
+                        last_act,
+                        last_ord,
+                        last_kind,
+                    ],
+                    |r| {
+                        Ok((
+                            r.get(0)?,
+                            r.get(1)?,
+                            r.get(2)?,
+                            r.get(3)?,
+                            r.get(4)?,
+                            r.get(5)?,
+                            r.get(6)?,
+                            r.get(7)?,
+                            r.get(8)?,
+                            r.get(9)?,
+                            r.get(10)?,
+                            r.get(11)?,
+                            r.get(12)?,
+                            r.get(13)?,
+                            r.get(14)?,
+                            r.get(15)?,
+                            r.get(16)?,
+                            r.get(17)?,
+                            r.get(18)?,
+                            r.get(19)?,
+                            r.get(20)?,
+                            r.get(21)?,
+                            r.get(22)?,
+                        ))
+                    },
+                )
+                .optional()
+                .map_err(|e| db.map_error(e))?;
+            type RepairRow = (
+                i64,
+                String,
+                String,
+                i64,
+                String,
+                i64,
+                i64,
+                Option<String>,
+                Option<String>,
+            );
+            let repair: Option<RepairRow> = db
+                .query_row(
+                    "SELECT ordinal,target_id,kind,decided_at,host_boot,epoch,generation,operator_label,continuity_diagnostic \
+                     FROM allocation_decisions \
+                     WHERE seat_id=?1 AND ordinal<=?2 \
+                       AND (?3=0 \
+                         OR 0 < ?4 \
+                         OR (0 = ?4 \
+                           AND (decided_at < ?5 \
+                             OR (decided_at = ?5 \
+                               AND (ordinal < ?6 OR (ordinal = ?6 AND 1 < ?7)))))) \
+                     ORDER BY decided_at DESC, ordinal DESC LIMIT 1",
+                    params![
+                        q.seat.as_str(),
+                        repair_high as i64,
+                        has_pos,
+                        last_live,
+                        last_act,
+                        last_ord,
+                        last_kind,
+                    ],
+                    |r| {
+                        Ok((
+                            r.get(0)?,
+                            r.get(1)?,
+                            r.get(2)?,
+                            r.get(3)?,
+                            r.get(4)?,
+                            r.get(5)?,
+                            r.get(6)?,
+                            r.get(7)?,
+                            r.get(8)?,
+                        ))
+                    },
+                )
+                .optional()
+                .map_err(|e| db.map_error(e))?;
+            let pick_binding = match (&binding, &repair) {
+                (Some(b), Some(r)) => {
+                    (b.21 as u8, b.22, b.0 as u64, 0u8) > (0u8, r.3, r.0 as u64, 1u8)
+                }
+                (Some(_), None) => true,
+                _ => false,
+            };
+            if binding.is_none() && repair.is_none() {
+                return Ok(WalkStep::Stop(StopReason::Complete));
+            }
+            let (live_rank, activity, ordinal, kind, item) = if pick_binding {
+                let (
+                    ordinal,
+                    generation,
+                    target,
+                    terminal,
+                    incarnation,
+                    boot,
+                    epoch,
+                    native,
+                    execution,
+                    observed,
+                    registered,
+                    ended,
+                    provenance,
+                    locator_hint,
+                    binding_id,
+                    harness,
+                    role,
+                    liveness,
+                    disconnect_reason,
+                    agent_id,
+                    disconnected_at,
+                    live_rank,
+                    activity,
+                ) = binding.unwrap();
+                let connected = ended.is_none() && liveness == "connected";
+                let agent_id = (role == "subagent" && !agent_id.is_empty()).then_some(agent_id);
+                (
+                    live_rank as u8,
+                    activity,
+                    ordinal as u64,
+                    0u8,
+                    SeatHistoryItem::Binding(Box::new(BindingHistory {
+                        ordinal: ordinal as u64,
+                        generation: generation as u64,
+                        target: HostTargetId::new(target),
+                        terminal: terminal.map(TerminalId::new),
+                        incarnation,
+                        host_boot: HostBootId::new(boot),
+                        host_epoch: epoch as u64,
+                        native_session: NativeSessionId::new(native),
+                        execution: ExecutionId::new(execution),
+                        observed_at: UtcMillis(observed),
+                        registered_at: registered.map(UtcMillis),
+                        ended_at: ended.map(UtcMillis),
+                        provenance,
+                        locator_hint,
+                        binding_id: Some(BindingId::new(binding_id)),
+                        harness: Some(harness),
+                        role: Some(role),
+                        connected: Some(connected),
+                        liveness: Some(liveness),
+                        disconnect_reason,
+                        agent_id,
+                        disconnected_at: disconnected_at.map(UtcMillis),
+                    })),
+                )
+            } else {
+                let (
+                    ordinal,
+                    target,
+                    decision_kind,
+                    decided,
+                    boot,
+                    epoch,
+                    generation,
+                    operator_label,
+                    continuity_diagnostic,
+                ) = repair.unwrap();
+                (
+                    0u8,
+                    decided,
+                    ordinal as u64,
+                    1u8,
+                    SeatHistoryItem::Repair(RepairHistory {
+                        ordinal: ordinal as u64,
+                        target: HostTargetId::new(evidence_or_none(target)),
+                        decision_kind,
+                        decided_at: UtcMillis(decided),
+                        host_boot: HostBootId::new(evidence_or_none(boot)),
+                        host_epoch: epoch as u64,
+                        generation: generation as u64,
+                        operator_label,
+                        continuity_diagnostic,
+                    }),
+                )
+            };
+            let raw = seat_inspect_v2_cursor(
+                instance,
+                q.seat.as_str(),
+                &filter,
+                ordinal,
+                live_rank,
+                activity,
+                kind,
+                binding_high,
+                repair_high,
+            )?;
+            let cand = Cand {
+                item,
+                argv: seat_inspect_argv(q, &raw, binding_details),
+                raw,
+                before: *pos,
+            };
+            *pos = Some((live_rank, activity, ordinal, kind));
+            Ok(WalkStep::Continue {
+                cands: vec![cand],
+                examined: 1,
+                has_more: true,
+            })
+        },
+        |history, _| {
+            CommandResult::SeatInspect(SeatInspection {
+                summary: header.summary.clone(),
+                mapping: header.mapping.clone(),
+                hold: header.hold.clone(),
+                retirement: header.retirement.clone(),
+                open_binding: header.open_binding.clone(),
+                history,
+                directory: header.directory.clone(),
+                continuity_key: header.continuity_key.clone(),
+                retirement_state: header.retirement_state,
+                omitted_bindings: header.omitted_bindings,
+            })
+        },
+        |pos, before| *pos = before,
+    )?;
+    let (items, last_pos, stop) = (pag.items, pag.pos, pag.stop);
+    let next = if stop == StopReason::Complete {
+        None
+    } else if let Some((live_rank, activity, ordinal, kind)) = last_pos {
+        let raw = seat_inspect_v2_cursor(
+            instance,
+            q.seat.as_str(),
+            &filter,
+            ordinal,
+            live_rank,
+            activity,
+            kind,
+            binding_high,
+            repair_high,
+        )?;
+        Some((raw.clone(), seat_inspect_argv(q, &raw, binding_details)))
+    } else {
+        None
+    };
+    let result = CommandResult::SeatInspect(SeatInspection {
+        summary: header.summary,
+        mapping: header.mapping,
+        hold: header.hold,
+        retirement: header.retirement,
+        open_binding: header.open_binding,
+        history: page(items, next, high, stop, output),
+        directory: header.directory,
+        continuity_key: header.continuity_key,
+        retirement_state: header.retirement_state,
+        omitted_bindings: header.omitted_bindings,
     });
     ensure_fit(&result, output, q.page.max_bytes)?;
     Ok(result)
@@ -1887,41 +2392,58 @@ fn availability_label(db: &QueryConnection, seat: &str) -> Result<PresenceAvaila
     )
 }
 
-/// Disconnected subagent bindings listed in presence, most recent first. A subagent stop
+/// Disconnected top-level bindings listed in presence, most recently active first.
+const PRESENCE_DISCONNECTED_TOP_LEVEL: usize = 4;
+/// Disconnected subagent bindings listed in presence, most recently active first. A subagent stop
 /// disconnects its binding but never ends it, so they accumulate without bound on a long-lived
 /// seat; older ones stay in the paged `seat inspect` history.
-const PRESENCE_DISCONNECTED_SUBAGENTS: i64 = 4;
+const PRESENCE_DISCONNECTED_SUBAGENTS: usize = 4;
+/// Hard serialized JSON byte ceiling for `summary.bindings` across `SeatInspect`, `SeatInspectV2`,
+/// `Seats`, `Participants`, and `Thread`: guarantees a 1-item response fits `DEFAULT_PAGE_BYTES`
+/// (16,384 B) even under `--binding-details` with max-length fields and protocol-max envelopes.
+const PRESENCE_MAX_JSON_BYTES: usize = 3_584;
 
-/// Presence of one seat (spec §3): `active` from the seat-active predicate, plus its open
-/// bindings in ordinal order: every connected or top-level one and the
-/// [`PRESENCE_DISCONNECTED_SUBAGENTS`] most recent disconnected subagents.
+/// Presence of one seat (spec §3): `active` from the seat-active predicate, plus its bounded open
+/// bindings sorted by priority and most-recent activity first: connected top-level, then connected
+/// subagents, then up to [`PRESENCE_DISCONNECTED_TOP_LEVEL`] disconnected top-level and
+/// [`PRESENCE_DISCONNECTED_SUBAGENTS`] disconnected subagents within [`PRESENCE_MAX_JSON_BYTES`].
 fn presence(db: &QueryConnection, seat: &str) -> Result<(bool, Vec<BindingPresence>), ApiError> {
-    presence_with_details(db, seat, false)
+    let (active, bindings, _) = presence_with_details_counted(db, seat, false)?;
+    Ok((active, bindings))
 }
 
-fn presence_with_details(
+fn presence_with_details_counted(
     db: &QueryConnection,
     seat: &str,
     binding_details: bool,
-) -> Result<(bool, Vec<BindingPresence>), ApiError> {
+) -> Result<(bool, Vec<BindingPresence>, u64), ApiError> {
     let active = super::bindings::seat_active(db, &SeatId::new(seat))?;
     let mut stmt = db
         .prepare_cached(
-            "SELECT harness,role,liveness,agent_id,binding_id,native_session,observation_provenance FROM occupant_bindings \
-             WHERE seat_id=?1 AND ended_at IS NULL AND (role<>'subagent' OR liveness='connected' \
-             OR ordinal IN (SELECT ordinal FROM occupant_bindings WHERE seat_id=?1 \
-             AND ended_at IS NULL AND role='subagent' AND liveness<>'connected' \
-             ORDER BY ordinal DESC LIMIT ?2)) ORDER BY ordinal",
+            "SELECT harness,role,liveness,agent_id,binding_id,native_session,observation_provenance \
+             FROM occupant_bindings \
+             WHERE seat_id=?1 AND ended_at IS NULL \
+             ORDER BY \
+               (liveness='connected') DESC, \
+               (role='top_level') DESC, \
+               MAX(observed_at, COALESCE(disconnected_at, observed_at), COALESCE(registered_at, observed_at)) DESC, \
+               ordinal DESC",
         )
         .map_err(|e| db.map_error(e))?;
-    let bindings = stmt
-        .query_map(params![seat, PRESENCE_DISCONNECTED_SUBAGENTS], |r| {
+    let mut total: u64 = 0;
+    let mut disc_top: usize = 0;
+    let mut disc_sub: usize = 0;
+    let mut used_bytes: usize = 0;
+    let mut budget_full = false;
+    let mut bindings = Vec::new();
+    let rows = stmt
+        .query_map(params![seat], |r| {
             let role: String = r.get(1)?;
             let liveness: String = r.get(2)?;
             let agent_id: String = r.get(3)?;
             Ok(BindingPresence {
                 binding_id: if binding_details {
-                    Some(crate::protocol::ids::BindingId::new(r.get::<_, String>(4)?))
+                    Some(BindingId::new(r.get::<_, String>(4)?))
                 } else {
                     None
                 },
@@ -1937,14 +2459,45 @@ fn presence_with_details(
                 },
                 harness: r.get(0)?,
                 connected: liveness == "connected",
-                agent_id: (role == "subagent").then_some(agent_id),
+                agent_id: (role == "subagent" && !agent_id.is_empty()).then_some(agent_id),
                 role,
             })
         })
-        .map_err(|e| db.map_error(e))?
-        .collect::<Result<Vec<_>, _>>()
         .map_err(|e| db.map_error(e))?;
-    Ok((active, bindings))
+    for row in rows {
+        let entry = row.map_err(|e| db.map_error(e))?;
+        total += 1;
+        if budget_full {
+            continue;
+        }
+        if !entry.connected {
+            if entry.role == "subagent" {
+                if disc_sub >= PRESENCE_DISCONNECTED_SUBAGENTS {
+                    continue;
+                }
+            } else if disc_top >= PRESENCE_DISCONNECTED_TOP_LEVEL {
+                continue;
+            }
+        }
+        let encoded = serde_json::to_vec(&entry)
+            .map_err(|e| api_error(ErrorCode::StoreCorrupt, format!("presence encode: {e}")))?;
+        let add = encoded.len() + usize::from(!bindings.is_empty());
+        if used_bytes + add > PRESENCE_MAX_JSON_BYTES {
+            budget_full = true;
+            continue;
+        }
+        used_bytes += add;
+        if !entry.connected {
+            if entry.role == "subagent" {
+                disc_sub += 1;
+            } else {
+                disc_top += 1;
+            }
+        }
+        bindings.push(entry);
+    }
+    let omitted = total.saturating_sub(bindings.len() as u64);
+    Ok((active, bindings, omitted))
 }
 
 /// `Some` for the first row of a remote seat's unreachable home node; the

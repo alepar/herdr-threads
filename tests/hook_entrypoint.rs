@@ -2181,8 +2181,9 @@ fn lazy_mail_moves_the_digest_and_the_next_tool_hook_injects_inbox_rows() {
     assert_eq!(displayed(), 1);
     quiet("after lazy completion");
 
-    // 2. A subagent call gets its own read-only notice that lazy mail is pending (ht-54r.9), but
-    // neither shows the row nor completes it: that stays with the top level.
+    // 2. A subagent call gets its own read-only realtime delivery of the pending lazy mail
+    // (ht-54r.9, ht-2x2x), advancing only its own cursor without completing the seat-wide lazy
+    // row or moving the top level's cursor: completion stays with the top level.
     let second = lazy("lazy for the top level only");
     let child = fx.hook(
         "w9:p1",
@@ -2203,8 +2204,8 @@ fn lazy_mail_moves_the_digest_and_the_next_tool_hook_injects_inbox_rows() {
         ),
         "{notice}"
     );
-    assert!(!notice.contains(INBOX_HEADER), "{notice}");
-    assert!(!notice.contains("lazy for the top level only"), "{notice}");
+    assert!(notice.contains(INBOX_HEADER), "{notice}");
+    assert!(notice.contains("lazy for the top level only"), "{notice}");
     assert_eq!(displayed(), 1);
 
     // 3. Ordinary and lazy together: both rows injected, the ACK-required

@@ -75,6 +75,10 @@ pub struct RenderedInbox {
 #[derive(Debug, Clone)]
 pub struct InboxOffer {
     pub receipt_completion: bool,
+    /// Subagent / child-harness realtime delivery: render every whole incoming message into hook
+    /// context and advance ONLY this binding's own cursor (`AdvanceCursors`), never settling
+    /// receipts, completing seat lazy delivery, or recording `in_turn_offer`.
+    pub no_ack: bool,
     pub page: Page<InboxBatchV2Item>,
     pub claim: CallerClaim,
     /// The daemon keeps per-binding cursors: the page is this binding's own stream, and a full
@@ -95,6 +99,42 @@ pub fn read_page<C: LocalClient + ?Sized>(
     if claim.role != CallerRole::TopLevel {
         return Ok(None);
     }
+    let page = read_v2_page(client, &claim, budget)?;
+    Ok(Some(InboxOffer {
+        receipt_completion: true,
+        no_ack: false,
+        page,
+        claim,
+        cursors: true,
+        in_turn_offer: true,
+    }))
+}
+
+/// Read a bounded inbox page for a native subagent or daemon-classified child harness.
+/// Delivers incoming messages in real time on this binding's own cursor with `no_ack = true`:
+/// never settles receipts, never completes seat-level lazy rows, and never moves the parent's
+/// cursor.
+pub fn read_subagent_page<C: LocalClient + ?Sized>(
+    client: &C,
+    claim: CallerClaim,
+    budget: &CallBudget,
+) -> Result<Option<InboxOffer>, String> {
+    let page = read_v2_page(client, &claim, budget)?;
+    Ok(Some(InboxOffer {
+        receipt_completion: false,
+        no_ack: true,
+        page,
+        claim,
+        cursors: true,
+        in_turn_offer: false,
+    }))
+}
+
+fn read_v2_page<C: LocalClient + ?Sized>(
+    client: &C,
+    claim: &CallerClaim,
+    budget: &CallBudget,
+) -> Result<Page<InboxBatchV2Item>, String> {
     let output = OutputSpec {
         format: OutputFormat::Text,
         context: ContinuationContext::default(),
@@ -144,13 +184,7 @@ pub fn read_page<C: LocalClient + ?Sized>(
             Err(error) => return Err(fmt_err(error)),
         }
     }
-    Ok(Some(InboxOffer {
-        receipt_completion: true,
-        page,
-        claim,
-        cursors: true,
-        in_turn_offer: true,
-    }))
+    Ok(page)
 }
 
 fn call_inbox_v2<C: LocalClient + ?Sized>(
@@ -262,7 +296,8 @@ pub fn render(
         .iter()
         .take_while(|item| {
             whole(item)
-                && (offer.receipt_completion
+                && (offer.no_ack
+                    || offer.receipt_completion
                     || !matches!(
                         item,
                         InboxBatchV2Item::Message {
@@ -315,7 +350,9 @@ pub fn render(
         for item in &items[..shown] {
             match item {
                 InboxBatchV2Item::LazyMessage { message, .. } => {
-                    result.lazy.push(message.clone());
+                    if !offer.no_ack {
+                        result.lazy.push(message.clone());
+                    }
                     result.displayed.push(message.clone());
                 }
                 InboxBatchV2Item::Message {
@@ -324,10 +361,12 @@ pub fn render(
                     ..
                 } => {
                     result.displayed.push(message.clone());
-                    result.receipts.extend(ack_candidate.iter().cloned());
+                    if !offer.no_ack {
+                        result.receipts.extend(ack_candidate.iter().cloned());
+                    }
                 }
-                InboxBatchV2Item::Invitation { invitation, .. } => {
-                    result.invitations.push(invitation.clone())
+                InboxBatchV2Item::Invitation { invitation, .. } if !offer.no_ack => {
+                    result.invitations.push(invitation.clone());
                 }
                 _ => {}
             }

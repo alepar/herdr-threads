@@ -109,8 +109,12 @@ pub(super) fn record(
     let mut writer = store.writer(budget)?;
     store.context.execute_budgeted_decision(&mut writer,budget,|tx|canonical(tx,&store.instance,&request.claim),|tx,_,canonical| {
         let Some(canonical)=canonical else {
-            // Queue qualification does not gate cooperative legacy activity.
-            let legacy=request.claim.instance==store.instance && request.claim.role==CallerRole::TopLevel && !request.claim.is_subagent();
+            // Queue qualification does not gate cooperative legacy activity, but a daemon-classified
+            // child/subagent caller must never flip the top-level pane's legacy turn state (Trap #3).
+            let legacy = request.claim.instance == store.instance
+                && request.claim.role == CallerRole::TopLevel
+                && !request.claim.is_subagent()
+                && !super::seats::is_child_caller(tx, store.context.processes(), &request.claim)?;
             return Ok(NativeTurnUpdate {edge:legacy.then_some(request.edge),changed:legacy,hint_eligible:false})
         };
         let old=load(tx,&store.instance,&canonical.binding)?;

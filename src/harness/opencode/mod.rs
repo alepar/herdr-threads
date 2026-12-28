@@ -60,6 +60,42 @@ static TEXT: AdapterText = AdapterText {
     ..AdapterText::NONE
 };
 
+/// Non-interactive opencode subcommands (`run`, `serve`, `acp`) before `--`.
+fn is_non_interactive(record: &crate::ports::ProcessRecord) -> bool {
+    let args = record.argv.get(1..).unwrap_or(&[]);
+    let mut i = 0;
+    while i < args.len() {
+        let arg = args[i].as_str();
+        if arg == "--" {
+            return false;
+        }
+        if arg.starts_with('-') {
+            if matches!(
+                arg,
+                "-m" | "--model"
+                    | "-s"
+                    | "--session"
+                    | "--agent"
+                    | "--port"
+                    | "--hostname"
+                    | "--log-level"
+                    | "-f"
+                    | "--file"
+                    | "--title"
+                    | "--dir"
+                    | "--prompt"
+            ) {
+                i += 2;
+            } else {
+                i += 1;
+            }
+            continue;
+        }
+        return matches!(arg, "run" | "serve" | "acp");
+    }
+    false
+}
+
 impl HarnessAdapter for OpencodeAdapter {
     fn metadata(&self) -> &'static AdapterMetadata {
         &METADATA
@@ -80,6 +116,7 @@ impl HarnessAdapter for OpencodeAdapter {
             paneless: None,
             // The plugin's parent and pid-echo variables name the session's role (D2).
             session_marker_vars: &[witness::PARENT_VAR, witness::PID_ECHO_VAR],
+            non_interactive: Some(is_non_interactive),
         })
     }
     fn output_policy(&self) -> OutputPolicy {

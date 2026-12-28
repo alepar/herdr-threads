@@ -128,6 +128,13 @@ fn unsupported(detail: &str) -> RunError {
     RunError::Api(ApiError::unsupported(detail))
 }
 
+pub(crate) fn subagent_read_only(detail: &str) -> RunError {
+    RunError::Api(ApiError::new(
+        crate::protocol::results::ErrorCode::SubagentReadOnly,
+        detail,
+    ))
+}
+
 /// The one-shot CLI never starts the daemon implicitly for reads; say how to.
 pub(crate) fn daemon_unavailable() -> RunError {
     RunError::Api(ApiError::host_unavailable(format!(
@@ -1993,6 +2000,24 @@ fn run_wire_result<C: LocalClient + ?Sized, W: Write>(
             ));
         }
     }
+    let binding_details = matches!(command, Command::SeatInspectBindings(_));
+    let command = match command {
+        Command::SeatInspect(query) | Command::SeatInspectBindings(query)
+            if !query.page.cursor.as_deref().is_some_and(|raw| {
+                crate::protocol::pagination::Cursor::decode(raw).is_ok_and(|c| {
+                    c.direction == crate::protocol::pagination::CursorDirection::Ascending
+                })
+            }) && client
+                .supports_capability(crate::protocol::capabilities::SEAT_INSPECT_V2, &budget()) =>
+        {
+            Command::SeatInspectV2(crate::protocol::commands::SeatInspectV2Query {
+                seat: query.seat,
+                page: query.page,
+                binding_details,
+            })
+        }
+        other => other,
+    };
     // Service recovery deliberately accepts only the default wire output.
     // Its result has no server-generated continuations, so render the user's
     // selected text or JSON locally after the ordinary typed request returns.
@@ -2631,7 +2656,7 @@ fn role_claim(
         return Ok(claim);
     }
     let refused = || {
-        unsupported(
+        subagent_read_only(
             "subagents may read and summarize; only top-level agents check in, accept or ACK",
         )
     };
@@ -3240,7 +3265,7 @@ pub(crate) fn run_selected<C: LocalClient + ?Sized, W: Write>(
     };
     if compound {
         if selection.role != crate::harness::context::Role::TopLevel {
-            return Err(unsupported("handoff requires the top-level caller"));
+            return Err(subagent_read_only("handoff requires the top-level caller"));
         }
         let saved = current
             .as_ref()
@@ -5050,7 +5075,7 @@ pub fn run_cooperative<C: LocalClient + ?Sized, W: Write>(
         return Ok(());
     }
     if role != Role::TopLevel {
-        return Err(unsupported(
+        return Err(subagent_read_only(
             "subagents may read and summarize; only top-level agents check in, accept or ACK",
         ));
     }

@@ -1036,7 +1036,7 @@ fn cli_pane_derivation_covers_retry_and_seat_default_reads() {
 
     // A pane-derived send whose output is lost stays journaled.
     let mut lost = LostOutput;
-    let _agent = crate::agent_caller("claude", "operator-session");
+    let _agent = crate::agent_caller("claude", "operator-session-w1:p1");
     assert!(
         run_in_pane(
             base(&[

@@ -143,6 +143,7 @@ impl crate::ports::LocalService for Service {
                 directory: None,
                 continuity_key: None,
                 retirement_state: None,
+                omitted_bindings: None,
             })),
             Command::Directory(_) => Ok(CommandResult::Directory(empty())),
             Command::AttentionDigest(_) => {

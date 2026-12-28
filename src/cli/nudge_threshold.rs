@@ -79,7 +79,7 @@ pub(crate) fn run<C: LocalClient + ?Sized, W: Write>(
 ) -> Result<(), RunError> {
     let budget = super::cooperative_budget(clock);
     if value.is_some() && selection.role != Role::TopLevel {
-        return Err(super::unsupported(
+        return Err(super::subagent_read_only(
             "subagents cannot set nudge-threshold; only the top-level agent does",
         ));
     }

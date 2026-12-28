@@ -43,7 +43,9 @@ impl CallKind {
         match command {
             Command::Seats(_) => Self::Seats,
             Command::Participants(_) => Self::Participants,
-            Command::SeatInspect(_) => Self::SeatInspect,
+            Command::SeatInspect(_)
+            | Command::SeatInspectBindings(_)
+            | Command::SeatInspectV2(_) => Self::SeatInspect,
             Command::History(_) => Self::History,
             Command::Message(_) => Self::Message,
             Command::Capabilities => Self::Capabilities,

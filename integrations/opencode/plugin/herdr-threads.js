@@ -841,11 +841,15 @@ function createCore(io) {
     const root = await rootOf(sid)
     if (root === '?') return // unknown role fails toward child: nothing now, retried next message
     if (root !== '') {
-      if (S.children.has(sid)) return
-      const r = await hook('SubagentStart', { event: 'SubagentStart', session_id: sid, parent_session_id: root, cwd: io.directory }, sid, root)
-      if (S.disposed) return
-      if (r.text) S.children.add(sid)
-      inject(sid, output, r.text)
+      if (!S.children.has(sid)) {
+        const r = await hook('SubagentStart', { event: 'SubagentStart', session_id: sid, parent_session_id: root, cwd: io.directory }, sid, root)
+        if (S.disposed) return
+        if (r.text) S.children.add(sid)
+        inject(sid, output, r.text)
+        return
+      }
+      const r = await hook('UserPromptSubmit', { event: 'UserPromptSubmit', session_id: sid, parent_session_id: root, cwd: io.directory }, sid, root)
+      if (!S.disposed) inject(sid, output, r.text)
       return
     }
     // The plugin's own wake carries the recorded fields already: it never replaces them.
@@ -861,6 +865,24 @@ function createCore(io) {
       return
     }
     await lifecycle(sid, sourceFor(sid), output)
+  }
+
+  async function onToolAfter(input, output) {
+    const sid = input?.sessionID
+    if (S.disposed || typeof sid !== 'string' || !SESSION_ID.test(sid)) return
+    const root = await rootOf(sid)
+    if (root === '?') return
+    // Live top-level watch channels already push incoming mail asynchronously; only native
+    // subagents and channelless/daemon-classified child sessions pull at tool boundaries.
+    if (root === '' && S.live && S.chanSid === sid) return
+    const payload = root
+      ? { event: 'UserPromptSubmit', session_id: sid, parent_session_id: root, cwd: io.directory }
+      : { event: 'UserPromptSubmit', session_id: sid, cwd: io.directory }
+    const r = await hook('UserPromptSubmit', payload, sid, root)
+    if (S.disposed || !r.text) return
+    if (output && typeof output.output === 'string') {
+      output.output = output.output ? `${output.output}\n${r.text}` : r.text
+    }
   }
 
   function freeAppend() {
@@ -1282,6 +1304,7 @@ function createCore(io) {
 
   return {
     onChatMessage,
+    onToolAfter,
     onShellEnv,
     onEvent,
     onLine,
@@ -1519,6 +1542,7 @@ async function makePlugin(input, sys = DEFAULT_SYS, options = {}) {
     }),
     'shell.env': wrap((i, o) => core.onShellEnv(i, o)),
     'chat.message': wrap((i, o) => core.onChatMessage(i, o)),
+    'tool.execute.after': wrap((i, o) => core.onToolAfter(i, o)),
     event: wrap(async ({ event } = {}) => core.onEvent(event)),
     dispose: async () => {
       try {

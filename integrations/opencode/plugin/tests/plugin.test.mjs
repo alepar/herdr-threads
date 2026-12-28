@@ -1106,17 +1106,28 @@ test('after /new the previous session stays bound and is still the wake target',
 
 // ---- D5: subagents ---------------------------------------------------------------------------
 
-test('a subagent session gets SubagentStart once and never a channel', async () => {
+test('a subagent session gets SubagentStart once, pulls realtime mail on later turns and tools, and never opens a channel', async () => {
   const h = await harness().boot(A)
-  h.hookReply = (event) => ({ code: 0, stdout: event === 'SubagentStart' ? '<child restriction>' : '' })
+  h.hookReply = (event) => ({
+    code: 0,
+    stdout: event === 'SubagentStart' ? '<child restriction>'
+      : event === 'UserPromptSubmit' ? '<child realtime mail>' : '',
+  })
   await h.created(B, A)
   const first = await h.turn(B)
   const second = await h.turn(B)
-  assert.deepEqual(h.hookEvents(), ['SessionStart:startup', 'SubagentStart'])
+  const toolOut = { output: 'tool result' }
+  await h.core.onToolAfter({ sessionID: B }, toolOut)
+  assert.deepEqual(h.hookEvents(), ['SessionStart:startup', 'SubagentStart', 'UserPromptSubmit', 'UserPromptSubmit'])
   assert.equal(first.parts[1].text, '<child restriction>')
-  assert.equal(second.parts.length, 1)
+  assert.equal(second.parts[1].text, '<child realtime mail>')
+  assert.equal(toolOut.output, 'tool result\n<child realtime mail>')
   assert.equal(h.spawns.length, 1)
   assert.equal(h.core.snapshot().bound.sid, A)
+  // Live top-level session skips tool.execute.after hook (watch channel handles delivery).
+  const topToolOut = { output: 'top tool' }
+  await h.core.onToolAfter({ sessionID: A }, topToolOut)
+  assert.equal(topToolOut.output, 'top tool')
   // a waking item still goes to the parent, never to the child
   await h.line(waking('m1'))
   assert.deepEqual(h.calls.map((c) => c.sid), [A, A])

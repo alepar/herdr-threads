@@ -279,8 +279,13 @@ Read-only `seat inspect --binding-details` (guaranteed by `PROTOCOL_VERSION = 10
 binding's id, native session, connected state and observation provenance together. These are
 canonical stored cooperative claims (A1–A3), not native attestation or proof that a session is
 ready for work. Consumers check the exact session's entry, never a sibling's presence or the
-representative `open_binding` scalar. Legacy inspection and routine presence listings omit the
-added identity fields; the opt-in read changes no binding, receipt, membership or authority.
+representative `open_binding` scalar. Presence summaries are bounded by priority and byte budget
+(connected top-level first, then connected subagents, then the most recently active disconnected
+bindings, at most 3,584 JSON bytes); `seat.inspect_v2` reports `omitted_bindings` and pages every
+retained binding newest-activity-first with its full identity, harness, role, liveness and
+disconnect reason, while legacy v1 inspection omits those optional fields for protocol-10 wire
+compatibility. Routine presence listings omit the added identity fields; the opt-in read changes
+no binding, receipt, membership or authority.
 
 ## Continuity invariants
 
@@ -1057,17 +1062,69 @@ model open work, and summary closure never changes receipt state or installs glo
   supersedes its predecessor only after copying its cursors (except the plain-first late link, see
   *Lineage*). A seat is active while any open binding is
   connected, or while its open human binding sits on a resolved seat.
-- *Live-holder guard (named seats, D19, SA16)*: when a named seat (`seats.name` set) would gain or
-  reconnect a top-level agent binding, the daemon's enrolling transaction reads the seat's other connected
-  top-level bindings and refuses with `seat_name_in_use` (M7, `herdr-threads: seat <name> is held by live pid
-  <pid>; use another name`) when a holder is alive (`LivenessFingerprint::is_alive` against the daemon's
-  process table: pid and start stamp, so an exited or pid-reused holder frees the name at once), differs
-  from the caller, and neither process is in the other's parent chain. Admitted beside a live holder: the
-  same process (a new session id in it), its ancestors and descendants, subagents (`agent_id`), `readonly`
-  bindings (D3), independent forks (`concurrent_session=1`) and `managed_launch` placeholders. A call by an
-  already-connected binding is a touch, never judged. The refusal rolls the transaction back, so two
-  concurrent unrelated enrolls of one name yield one binding (SA7). The guard is cooperative same-user
-  consistency, not verification (see Accepted limits).
+- *Single live writable occupant and child-harness attribution (Option C, ht-2x2x; named seats D19, SA16)*:
+  when an enrolling, reconnecting, or write claim reaches the daemon, daemon A2 classifies occupancy
+  against canonical `occupant_bindings` and its own live process table (never environment markers):
+  1. **Rule 1 — Live writable holder (any local seat).** Query other open, connected, writable,
+     non-concurrent `top_level` bindings of the seat (`readonly = 0`, `concurrent_session = 0`,
+     not `managed_launch`), skipping harnesses declaring `BindingPolicy::process_spans_seats` (today
+     Hermes' shared gateway) **on unnamed panes only when the caller is not a direct descendant of
+     that holder** (`caller_ancestors.contains(&holder.pid)` still classifies direct descendants
+     as `role = 'subagent'` on both unnamed panes and named seats), dead or PID-reused holders
+     (`LivenessFingerprint::is_alive`), and same-process calls (`holder.pid == caller.pid &&
+     holder.start == caller.start`, preserving `/clear`, `/resume`, Codex `/side`, and Pi `/fork`).
+     - On an **unnamed pane or `hc` terminal seat**, any distinct live process (descendants,
+       siblings, `Setsid`-reparented children, or distinct-PID forks such as `codex exec fork`) is
+       classified as a read-only child (`role = 'subagent'`, `parent_binding = holder`), never
+       `top_level`. Sequential switches remain `top_level` once the prior holder exits.
+     - On a **named seat** (`seats.name` set), a descendant of the live holder
+       (`caller_ancestors.contains(&holder.pid)`) is classified as a read-only child
+       (`role = 'subagent'`, `parent_binding = holder`), an ancestor of the holder is admitted, and
+       an unrelated live process is refused with `seat_name_in_use` (M7, `herdr-threads: seat <name>
+       is held by live pid <pid>; use another name`; rollback keeps SA7 single-holder atomicity).
+       `process_spans_seats` does not waive the named-seat live-holder guard.
+  2. **Rule 2 — Env-free `/proc` outer-harness walk (unoccupied pane/`hc` seats only).** On an
+     unnamed pane or `hc` seat, the daemon walks ancestors strictly above `caller.pid` using
+     `caller_env::classify(record, None)` (zero env reads), skipping a contiguous prefix of
+     immediate same-harness launcher wrappers whose `argv[0]` basename differs (e.g.
+     `node .../codex.js -> codex`) and stopping at PID 1 or a terminal-root wall (`herdr`,
+     `herdr-server`, `herdr-core`, `hc`, `tmux`). Any registered outer harness above the caller
+     classifies it as `role = 'subagent'` (`parent_binding = NULL`). Unoccupied named seats skip
+     Rules 2 and 3 so headless named seats retain top-level enrollment.
+  3. **Rule 3 — Non-interactive invocation (unoccupied pane/`hc` seats only).** When the caller's
+     process argv matches its adapter's declared `CallerEnvShape::non_interactive` predicate
+     (`codex exec`/`e`/`review`/`app-server`/`exec-server`, `claude -p`/`--print`/`--bg`/`--background`,
+     `agy -p`/`--print`/`--prompt`/`acp`, `opencode run`/`serve`/`acp`, `pi -p`/`--print`/`--mode json|rpc`,
+     `hermes -z`/`--oneshot`/`acp`) and the seat has no open `managed_launch` placeholder for that
+     harness, daemon A2 classifies it as `role = 'subagent'` (`parent_binding = NULL`).
+  4. **Enforce read-only, realtime no-ACK delivery, and lifecycle boundaries.**
+     - Any accountable write (`CheckIn`, `SendMessage`, `Ack`, `Accept`, `Join`, `Leave`, `Invite`,
+       `CompleteInboxDelivery`, etc.) by a classified child or subagent fails with
+       `subagent_read_only` and rolls back; `AdvanceCursors` and reads enroll/resolve the child as
+       `role = 'subagent'` (`agent_id = ''`, `cooperative_env_session`) seeded at the seat frontier.
+     - Unparented declared subagents (`claim.is_subagent()` when `resolve_parent` is `None`) go
+       through the same occupancy classification and never auto-enroll a stray `top_level` parent
+       row on an occupied, nested, or non-interactive pane.
+     - Both native subagents and daemon-classified child harnesses receive incoming ordinary and
+       lazy messages in real time through their normal hook/plugin/extension/bridge entry points
+       across all six adapters (`claude`/`codex` `UserPromptSubmit`/`PreToolUse`, `agy`
+       `PreInvocation`, OpenCode plugin `chat.message`/`tool.execute.after` with `watch` stopping
+       on `disabled`, Pi extension `before_agent_start`/`turn_end`/`agent_before_settle` across
+       `tui|print|json|rpc` with `admit()` child promotion, and Hermes Python bridge
+       `pre_llm_call` for both native `platform="subagent"` delegates and daemon-classified
+       children; `PageSubset::SubagentPushed`, `hook_inbox` `no_ack = true`) and text `inbox`,
+       advancing only their own binding cursor (`AdvanceCursors`) with zero ACK, zero receipt
+       settlement, zero seat-wide lazy completion, and zero advance of the parent's cursor.
+     - Child/subagent hooks never flip top-level `TurnState`, never receive `TurnEndDue`
+       continuations (which require a connected `top_level` binding), never record top-level wake
+       receipt contact on refused or subagent calls, and never claim an unresolved pane via
+       `ContinuityCheckIn` `pane_continuity`. A standalone child-harness `role = 'subagent'` binding
+       (`agent_id = ''`) disconnects with `liveness_end_event` on its `SessionEnd`.
+  Admitted beside a live holder: the same process (same pid and start, e.g. `/clear`, `/resume`,
+  same-PID Codex `/side` and Pi `/fork`), `readonly` bindings (D3), `managed_launch` placeholders,
+  and human claims (governed by human exclusivity). A call by an already-connected `top_level`
+  binding is a touch, never re-judged; an existing `subagent` binding never promotes to `top_level`.
+  The guard is cooperative same-user consistency, not adversarial verification (see Accepted limits).
 - *Named CLI caller and handoff (named seats, N5-cli)*: a seat-acting CLI call under a name (no pane, no
   `--cooperative-*` flag: M14) resolves the seat at the reserved named-host locator through the journaled
   `ResolveSeat` every time (the hook's request, tmux hint included), so the daemon's M6 and M7 guards run on
@@ -2747,11 +2804,37 @@ introduced.
 - Service-asserted key binding (ht-ma6i). A service that names the wrong seat in `ReserveContinuityKey` makes that
   seat reversible and reattachable by the key. Accepted because the model is cooperative and the service is the
   same user; `bound_by` `service_reservation` records that the agent did not present the key itself.
-- Live-holder guard (named seats). The guard compares process fingerprints and parent chains from the
-  daemon's process table; a same-user process that fakes a fingerprint, runs under a holder's ancestor, or
-  starts after a holder's liveness row disconnected is admitted. Two unrelated sessions sharing a name through
-  a common ancestor (for example one shell starting both) are treated as one holder family. It prevents
-  accidental sharing of one role's ACK obligations, not an adversary (D19).
+- Live-holder and child-harness attribution (Option C, ht-2x2x). Occupancy and outer-harness checks
+  read canonical bindings and the daemon's live process table (cooperative same-user consistency, not
+  adversarial verification). Accepted limits:
+  - **Hermes gateway carve-out (`process_spans_seats`).** A Hermes gateway PID serves many panes and
+    stays alive after one pane's client exits without `on_session_finalize`, so on unnamed panes
+    Rule 1 skips unrelated successors beside a `process_spans_seats` holder while still classifying
+    direct descendants (`caller_ancestors.contains(&holder.pid)`) as read-only children on both
+    unnamed panes and named seats (and keeping named-seat M7 intact). A child launched inside a
+    Hermes pane is caught by Rule 1 (descendant), Rule 2 (outer `hermes` in `/proc`), or Rule 3
+    (non-interactive argv); an interactive child that detached via `setsid` (`ppid == 1`) on an
+    unnamed Hermes-held pane, or a second session inside the same gateway PID arriving with
+    `platform = "cli"` and empty `parent_session_id`, cannot be distinguished from a normal
+    sequential switch.
+  - **Runtime-disabled plugin/extension modes.** `pi --no-extensions` (without `-e`) and
+    `opencode --pure` / `OPENCODE_PURE=1` do not load the extension or plugin at all, so they have
+    no runtime hook entry point for automatic in-turn child delivery; CLI calls from those processes
+    still obey daemon A2 Rules 1–3 (`subagent_read_only` on writes and no-ACK reads).
+  - **Custom launcher wrappers.** Rule 2's env-free `/proc` classification matches each adapter's
+    `CallerEnvShape` (`process_names` / `process_match`); an outer harness invoked through an
+    unrecognized custom wrapper (for example `opencode` via a custom `node`/`bun` wrapper outside
+    its `opencode` basename) is not recognized in `/proc` if the pane is otherwise unoccupied.
+  - **Plain shell scripts without a child harness.** A shell script or command run inside the
+    top-level agent's tool shell that invokes `herdr-threads` directly (without spawning a child
+    harness process) shares the top-level harness's PID and session environment and remains
+    attributed to the top-level session.
+  - **Named-seat families.** Two unrelated sessions sharing a named seat through a common ancestor
+    where the caller is an ancestor of the holder remain admitted; descendants of a live named-seat
+    holder are classified as read-only children, and unrelated live processes are refused M7.
+  - **Same-user process forgery.** A same-user process that fakes a fingerprint or starts after a
+    holder's liveness row disconnected is admitted. It prevents accidental hijacking and duplicate
+    ACK/top-level obligations, not an adversary (D19, ht-2x2x).
 - Typo seats (named seats). A seat-acting call under a name allocates the live seat of that name when none
   exists (`seats.name` on the built-in named host, the CLI prints M8 `herdr-threads: created seat <seat>
   (<name>)` once), so a misspelled name is a new seat, not an error. Reads (`inbox`, `seat list`,

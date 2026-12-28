@@ -161,6 +161,7 @@ impl crate::ports::LocalClient for Client {
                 directory: None,
                 continuity_key: None,
                 retirement_state: None,
+                omitted_bindings: None,
             })),
             Command::CheckIn(c) => {
                 let mut context = c.claim;

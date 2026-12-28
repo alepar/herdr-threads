@@ -83,6 +83,14 @@ struct Proxy {
 }
 impl Proxy {
     fn interpose(paths: &NodePaths, root: &Path) -> Self {
+        Self::interpose_with_mode(paths, root, false)
+    }
+    /// Simulates a shipped v4.5.0 protocol-10 daemon: strips `seat.inspect_v2` from `Capabilities`
+    /// replies and rejects any `seat_inspect_v2` frame with `unsupported`.
+    fn interpose_as_v450(paths: &NodePaths, root: &Path) -> Self {
+        Self::interpose_with_mode(paths, root, true)
+    }
+    fn interpose_with_mode(paths: &NodePaths, root: &Path, emulate_v450: bool) -> Self {
         let instance = read_node_uuid_hint(paths).unwrap().unwrap();
         read_descriptor(paths, instance).expect("a published daemon");
         let socket = paths.socket_path.clone();
@@ -107,7 +115,7 @@ impl Proxy {
                 match listener.accept() {
                     Ok((stream, _)) => {
                         let (log, real) = (log_c.clone(), real_c.clone());
-                        std::thread::spawn(move || serve(stream, &log, &real));
+                        std::thread::spawn(move || serve(stream, &log, &real, emulate_v450));
                     }
                     Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
                         std::thread::sleep(Duration::from_millis(5));
@@ -128,6 +136,9 @@ impl Proxy {
     }
     fn seen(&self) -> Vec<Seen> {
         self.log.lock().unwrap().clone()
+    }
+    fn clear(&self) {
+        self.log.lock().unwrap().clear();
     }
     fn count(&self, kind: &str) -> usize {
         self.seen().iter().filter(|seen| seen.kind == kind).count()
@@ -153,7 +164,7 @@ fn write_private(path: &Path, bytes: &[u8]) {
     fs::rename(&temporary, path).unwrap();
 }
 
-fn serve(mut client: UnixStream, log: &Mutex<Vec<Seen>>, real: &Path) {
+fn serve(mut client: UnixStream, log: &Mutex<Vec<Seen>>, real: &Path, emulate_v450: bool) {
     client.set_nonblocking(false).unwrap();
     client
         .set_read_timeout(Some(Duration::from_secs(10)))
@@ -170,9 +181,27 @@ fn serve(mut client: UnixStream, log: &Mutex<Vec<Seen>>, real: &Path) {
         .as_object()
         .is_some_and(|args| args.contains_key("full_bodies"));
     log.lock().unwrap().push(Seen {
-        kind,
+        kind: kind.clone(),
         full_bodies_field,
     });
+    if emulate_v450 && kind == "seat_inspect_v2" {
+        let reply = json!({
+            "version": PROTOCOL_VERSION,
+            "request_id": request["request_id"],
+            "instance": request["expected_instance"],
+            "daemon_boot": "00000000-0000-4000-8000-000000000000",
+            "result": {
+                "Err": {
+                    "code": "unsupported",
+                    "detail": "v4.5.0 protocol-10 daemon does not implement seat_inspect_v2",
+                    "restart_argv": null,
+                    "required_minimum_bytes": null
+                }
+            }
+        });
+        let _ = write_frame(&mut client, &serde_json::to_vec(&reply).unwrap());
+        return;
+    }
     let Ok(mut daemon) = UnixStream::connect(real) else {
         return;
     };
@@ -182,7 +211,15 @@ fn serve(mut client: UnixStream, log: &Mutex<Vec<Seen>>, real: &Path) {
     if write_frame(&mut daemon, &body).is_err() {
         return;
     }
-    if let Some(reply) = read_frame(&mut daemon) {
+    if let Some(mut reply) = read_frame(&mut daemon) {
+        if emulate_v450
+            && kind == "capabilities"
+            && let Ok(mut parsed) = serde_json::from_slice::<Value>(&reply)
+            && let Some(caps) = parsed["result"]["Ok"]["data"]["capabilities"].as_array_mut()
+        {
+            caps.retain(|c| c.as_str() != Some("seat.inspect_v2"));
+            reply = serde_json::to_vec(&parsed).unwrap();
+        }
         let _ = write_frame(&mut client, &reply);
     }
 }
@@ -632,4 +669,702 @@ fn fixture_drop_stops_daemon_before_removing_state() {
         );
         std::thread::sleep(Duration::from_millis(10));
     }
+}
+
+/// Direction A E2E (New CLI -> Old v4.5.0 Protocol-10 Daemon): real built CLI against a proxy
+/// stripping `seat.inspect_v2` from `Capabilities` and refusing `seat_inspect_v2`. Proves:
+/// - multi-page `seat inspect` (JSON & Text) and `seat inspect --binding-details` with same-ordinal
+///   binding/repair ties fall back to v1 (`capabilities` probed on page 1 only; pages 2..N skip
+///   `capabilities` on v1 `Ascending` cursors; zero `seat_inspect_v2` calls ever hit the wire);
+/// - pasting a v2 descending cursor into the old-daemon proxy falls back cleanly to v1 and returns
+///   `invalid_cursor` (never `seat_inspect_v2`);
+/// - `seat list`, `thread participants`, `thread show`, `send --seat`, and
+///   `handoff --existing --seat` all succeed through the old-daemon proxy with zero
+///   `seat_inspect_v2` calls.
+#[test]
+fn new_cli_against_v450_protocol10_proxy_falls_back_and_paginates() {
+    let world = World::new();
+    let paths = world.plugin.paths();
+    let alice_seat = world
+        .plugin
+        .ok(None, &["seat", "resolve", "--pane", "w1:p1"])["data"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let hatter_seat = world
+        .plugin
+        .ok(None, &["seat", "resolve", "--pane", "w1:p2"])["data"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let hatter = (hatter_seat.as_str(), "w1:p2", "codex");
+
+    // Seed 24 disconnected bindings + 3 repairs (including same-ordinal binding/repair ties) on
+    // `alice_seat` so pagination spans multiple pages cleanly.
+    {
+        let db = rusqlite::Connection::open(&paths.database_path).unwrap();
+        let alice_ord: i64 = db
+            .query_row(
+                "SELECT MAX(ordinal) FROM occupant_bindings WHERE seat_id=?1",
+                [&alice_seat],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let base_ord: i64 = db
+            .query_row("SELECT MAX(ordinal) FROM occupant_bindings", [], |r| {
+                r.get::<_, i64>(0)
+            })
+            .unwrap()
+            .max(
+                db.query_row(
+                    "SELECT COALESCE(MAX(ordinal), 0) FROM allocation_decisions",
+                    [],
+                    |r| r.get::<_, i64>(0),
+                )
+                .unwrap(),
+            );
+        for n in 1..=24_i64 {
+            let ord = base_ord + n;
+            db.execute(
+                "INSERT INTO occupant_bindings(ordinal,seat_id,generation,target_generation,target_id,\
+                 terminal_id,incarnation,host_boot,host_epoch,harness,native_session,execution_id,\
+                 observation_provenance,observed_at,registered_at,role,parent_binding,agent_id,\
+                 liveness,disconnected_at,disconnect_reason) \
+                 SELECT ?2,seat_id,generation,target_generation,target_id,terminal_id,incarnation,\
+                 host_boot,host_epoch,'codex',?3,?4,observation_provenance,observed_at+?5,\
+                 registered_at+?5,'top_level',NULL,'','disconnected',100+?5,'liveness_end_event' \
+                 FROM occupant_bindings WHERE seat_id=?1 AND ordinal=?6",
+                rusqlite::params![
+                    alice_seat,
+                    ord,
+                    format!("v450-compat-{n:02}"),
+                    format!("00000000-0000-4000-8000-{n:012}"),
+                    n,
+                    alice_ord,
+                ],
+            )
+            .unwrap();
+        }
+        // 3 repairs including same-ordinal ties at base_ord+1, base_ord+10, base_ord+24.
+        for tie in [1_i64, 10, 24] {
+            db.execute(
+                "INSERT INTO allocation_decisions(ordinal,host_id,seat_id,target_id,kind,decided_at,host_boot,epoch,generation) \
+                 VALUES (?1,(SELECT min(host_id) FROM herdr_hosts),?2,'w1:p1','operator_rebind',?3,'boot',1,1)",
+                rusqlite::params![base_ord + tie, alice_seat, 500 + tie],
+            )
+            .unwrap();
+        }
+    }
+
+    // Grab a real v2 descending cursor from the current daemon BEFORE installing the v4.5.0 proxy.
+    let v2_first = world
+        .plugin
+        .ok(None, &["seat", "inspect", &alice_seat, "--limit", "5"]);
+    let v2_desc_cursor = v2_first["data"]["history"]["next_cursor"]
+        .as_str()
+        .expect("v2 page must emit descending cursor")
+        .to_owned();
+
+    let proxy = Proxy::interpose_as_v450(&paths, &world.plugin.root);
+
+    // 1. Multi-page `seat inspect` (JSON) against v4.5.0 proxy: page 1 probes `capabilities` +
+    //    sends `seat_inspect`; pages 2..N skip `capabilities` on ascending cursor; zero v2 calls.
+    let mut cursor: Option<String> = None;
+    let mut seen_keys = Vec::<(u64, u8)>::new();
+    let mut pages = 0usize;
+    for _ in 0..15 {
+        proxy.clear();
+        let mut args = vec!["seat", "inspect", &alice_seat, "--limit", "10"];
+        if let Some(ref c) = cursor {
+            args.push("--cursor");
+            args.push(c.as_str());
+        }
+        let res = world.plugin.ok(None, &args);
+        pages += 1;
+        assert_eq!(proxy.count("seat_inspect_v2"), 0, "{:?}", proxy.seen());
+        // `seat_resolution` performs one v1 `seat_inspect` lookup plus one v1 `seat_inspect` for
+        // the command itself (zero `seat_inspect_v2`).
+        assert_eq!(proxy.count("seat_inspect"), 2, "{:?}", proxy.seen());
+        if pages == 1 {
+            assert_eq!(proxy.count("capabilities"), 1, "page 1 probes capabilities");
+        } else {
+            assert_eq!(
+                proxy.count("capabilities"),
+                0,
+                "pages 2..N must short-circuit capabilities on ascending cursor: {:?}",
+                proxy.seen()
+            );
+        }
+        let data = &res["data"];
+        assert!(data.get("omitted_bindings").is_none());
+        for item in data["history"]["items"].as_array().unwrap() {
+            let ord = item["data"]["ordinal"].as_u64().unwrap();
+            let kind = if item["kind"] == "binding" { 0 } else { 1 };
+            if let Some(&prev) = seen_keys.last() {
+                assert!(
+                    (ord, kind) > prev,
+                    "ascending order broken: {prev:?} -> ({ord},{kind})"
+                );
+            }
+            seen_keys.push((ord, kind));
+        }
+        if data["history"]["has_more"] != true {
+            break;
+        }
+        cursor = data["history"]["next_cursor"].as_str().map(str::to_owned);
+    }
+    assert!(pages >= 3, "expected multi-page walk, got {pages}");
+    assert_eq!(seen_keys.iter().filter(|(_, k)| *k == 0).count(), 25);
+    assert_eq!(seen_keys.iter().filter(|(_, k)| *k == 1).count(), 4);
+
+    // 2. Text `seat inspect` and JSON `seat inspect --binding-details` fallback cleanly.
+    proxy.clear();
+    let text_out = world
+        .plugin
+        .raw(None, &["seat", "inspect", &alice_seat, "--limit", "10"]);
+    assert!(text_out.status.success(), "{}", text(&text_out.stderr));
+    assert!(!text(&text_out.stdout).contains("omitted_bindings:"));
+    assert_eq!(proxy.count("seat_inspect_v2"), 0);
+    assert_eq!(proxy.count("seat_inspect"), 2);
+
+    proxy.clear();
+    let mut det_cursor: Option<String> = None;
+    let mut det_bindings = 0usize;
+    for _ in 0..15 {
+        let mut args = vec![
+            "seat",
+            "inspect",
+            &alice_seat,
+            "--binding-details",
+            "--limit",
+            "10",
+        ];
+        if let Some(ref c) = det_cursor {
+            args.push("--cursor");
+            args.push(c.as_str());
+        }
+        let res = world.plugin.ok(None, &args);
+        det_bindings += res["data"]["history"]["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|i| i["kind"] == "binding")
+            .count();
+        if res["data"]["history"]["has_more"] != true {
+            break;
+        }
+        det_cursor = res["data"]["history"]["next_cursor"]
+            .as_str()
+            .map(str::to_owned);
+    }
+    assert_eq!(det_bindings, 25);
+    assert_eq!(proxy.count("seat_inspect_v2"), 0);
+    assert!(proxy.count("seat_inspect_bindings") >= 3);
+
+    // 3. Pasted v2 descending cursor against v4.5.0 proxy falls back to v1 and yields clean
+    //    `invalid_cursor`, never sending `seat_inspect_v2`.
+    proxy.clear();
+    let bad = world.plugin.raw(
+        None,
+        &[
+            "--json",
+            "seat",
+            "inspect",
+            &alice_seat,
+            "--cursor",
+            &v2_desc_cursor,
+        ],
+    );
+    assert!(!bad.status.success());
+    assert_eq!(proxy.count("seat_inspect_v2"), 0);
+    assert_eq!(proxy.count("seat_inspect"), 2);
+    let bad_err = format!("{}{}", text(&bad.stdout), text(&bad.stderr));
+    assert!(bad_err.contains("invalid_cursor"), "{bad_err}");
+
+    // 4. Companion commands (`seat list`, `thread participants`, `thread show`, `send --seat`,
+    //    `handoff --existing --seat`) all succeed through the v4.5.0 proxy with zero v2 calls.
+    proxy.clear();
+    world.plugin.ok(None, &["seat", "list"]);
+    world
+        .plugin
+        .ok(None, &["thread", "participants", &world.thread]);
+    world.plugin.ok(None, &["thread", "show", &world.thread]);
+    world.plugin.ok(
+        Some(hatter),
+        &[
+            "send",
+            "--seat",
+            &alice_seat,
+            "--body",
+            "compat direct send",
+        ],
+    );
+    world.plugin.ok(
+        Some(hatter),
+        &[
+            "handoff",
+            "--existing",
+            "--seat",
+            &alice_seat,
+            "--",
+            "compat handoff",
+        ],
+    );
+    assert_eq!(proxy.count("seat_inspect_v2"), 0, "{:?}", proxy.seen());
+}
+
+/// Direction B E2E (Old v4.5.0 Protocol-10 CLI -> New Daemon): sends raw protocol-10 `WireRequest`
+/// frames directly over the real daemon's Unix socket against a 314-binding seat (including
+/// daemon-classified child `role='subagent', agent_id=''` + same-ordinal binding/repair ties) for
+/// multi-page `seat_inspect`, multi-page `seat_inspect_bindings`, `seats`, `participants`, and
+/// `thread` at default `max_bytes: 16384`. Decodes EVERY raw `WireResponse` through recursive
+/// frozen v4.5.0 `#[serde(deny_unknown_fields)]` structs.
+#[test]
+fn v450_protocol10_wire_frames_paginate_314_bindings_on_new_daemon() {
+    use serde::Deserialize;
+
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    #[allow(dead_code)]
+    struct FrozenBindingPresence {
+        #[serde(default)]
+        binding_id: Option<String>,
+        #[serde(default)]
+        native_session: Option<String>,
+        #[serde(default)]
+        provenance: Option<String>,
+        harness: String,
+        role: String,
+        connected: bool,
+        #[serde(default)]
+        agent_id: Option<String>,
+    }
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    #[allow(dead_code)]
+    struct FrozenSeatDirectory {
+        #[serde(default)]
+        node: String,
+        #[serde(default)]
+        machine: Option<String>,
+        #[serde(default)]
+        state: String,
+        #[serde(default)]
+        since: Option<i64>,
+        #[serde(default)]
+        harness: Option<String>,
+        #[serde(default)]
+        activity_at: Option<i64>,
+        #[serde(default)]
+        seen_at: Option<i64>,
+        #[serde(default)]
+        workspace: Option<String>,
+        #[serde(default)]
+        tab: Option<String>,
+        #[serde(default)]
+        pane: Option<String>,
+        #[serde(default)]
+        name: Option<String>,
+    }
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    #[allow(dead_code)]
+    struct FrozenSeatSummary {
+        seat: String,
+        continuity: String,
+        target: Option<String>,
+        generation: u64,
+        created_at: i64,
+        retired_at: Option<i64>,
+        #[serde(default)]
+        active: bool,
+        #[serde(default)]
+        bindings: Vec<FrozenBindingPresence>,
+        #[serde(default)]
+        availability: Option<String>,
+        #[serde(default)]
+        directory: Option<Box<FrozenSeatDirectory>>,
+    }
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    #[allow(dead_code)]
+    struct FrozenMappingStatus {
+        state: String,
+        target: Option<String>,
+        detail_argv: Option<Vec<String>>,
+    }
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    #[allow(dead_code)]
+    struct FrozenOpenBinding {
+        provenance: String,
+        harness: String,
+        target: String,
+    }
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    #[allow(dead_code)]
+    struct FrozenBindingHistory {
+        ordinal: u64,
+        generation: u64,
+        target: String,
+        terminal: Option<String>,
+        incarnation: Option<String>,
+        host_boot: String,
+        host_epoch: u64,
+        native_session: String,
+        execution: String,
+        observed_at: i64,
+        registered_at: Option<i64>,
+        ended_at: Option<i64>,
+        provenance: String,
+        #[serde(default)]
+        locator_hint: Option<String>,
+    }
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    #[allow(dead_code)]
+    struct FrozenRepairHistory {
+        ordinal: u64,
+        target: String,
+        decision_kind: String,
+        decided_at: i64,
+        host_boot: String,
+        host_epoch: u64,
+        generation: u64,
+        operator_label: Option<String>,
+        #[serde(default)]
+        continuity_diagnostic: Option<String>,
+    }
+    #[derive(Deserialize)]
+    #[serde(tag = "kind", content = "data", rename_all = "snake_case")]
+    #[allow(dead_code)]
+    enum FrozenHistoryItem {
+        Binding(Box<FrozenBindingHistory>),
+        Repair(FrozenRepairHistory),
+    }
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    #[allow(dead_code)]
+    struct FrozenPage<T> {
+        items: Vec<T>,
+        next_cursor: Option<String>,
+        next_argv: Option<Vec<String>>,
+        high_water_ordinal: u64,
+        #[serde(default)]
+        scope_revision: Option<u64>,
+        has_more: bool,
+        stop_reason: String,
+        consistency: String,
+    }
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    #[allow(dead_code)]
+    struct FrozenSeatInspection {
+        summary: FrozenSeatSummary,
+        mapping: FrozenMappingStatus,
+        hold: Option<Value>,
+        retirement: Option<Value>,
+        #[serde(default)]
+        open_binding: Option<FrozenOpenBinding>,
+        history: FrozenPage<FrozenHistoryItem>,
+        #[serde(default)]
+        directory: Option<Box<FrozenSeatDirectory>>,
+        #[serde(default)]
+        continuity_key: Option<Value>,
+        #[serde(default)]
+        retirement_state: Option<String>,
+    }
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    #[allow(dead_code)]
+    struct FrozenInvitationAcceptance {
+        invitation: String,
+        actor: String,
+        generation: u64,
+        native_observation: String,
+        accepted_at: i64,
+    }
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    #[allow(dead_code)]
+    struct FrozenParticipant {
+        seat: String,
+        #[serde(rename = "self", default)]
+        is_self: bool,
+        #[serde(default)]
+        requirement: Option<Value>,
+        episode: u64,
+        joined: bool,
+        retired: bool,
+        physical_state: String,
+        effective_state: String,
+        joined_at: Option<i64>,
+        left_at: Option<i64>,
+        retirement_cutover: Option<i64>,
+        cleanup_state: Option<String>,
+        accepted_invitation: Option<FrozenInvitationAcceptance>,
+        #[serde(default)]
+        active: bool,
+        #[serde(default)]
+        bindings: Vec<FrozenBindingPresence>,
+        #[serde(default)]
+        availability: Option<String>,
+        #[serde(default)]
+        home_unreachable: Option<Value>,
+        #[serde(default)]
+        directory: Option<Box<FrozenSeatDirectory>>,
+    }
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    #[allow(dead_code)]
+    struct FrozenThreadSummary {
+        #[serde(default)]
+        last_activity: Option<i64>,
+        #[serde(default)]
+        name: Option<String>,
+        thread: String,
+        #[serde(default)]
+        managed_owner: Option<String>,
+        topic_data: String,
+        topic_omitted: bool,
+        topic_detail_argv: Option<Vec<String>>,
+        archived: bool,
+        orphaned: bool,
+        message_count: u64,
+        created_at: i64,
+        ordinary_count: u64,
+        system_count: u64,
+        joined_count: u64,
+    }
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    #[allow(dead_code)]
+    struct FrozenThreadDetails {
+        summary: FrozenThreadSummary,
+        goal_data: String,
+        created_at: i64,
+        participant_count: u64,
+        participants: FrozenPage<FrozenParticipant>,
+        pending_receipt_count: u64,
+        pending_receipts_argv: Vec<String>,
+    }
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    #[allow(dead_code)]
+    struct FrozenCommandOk<T> {
+        kind: String,
+        data: T,
+    }
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    #[allow(dead_code)]
+    struct FrozenWireResponse<T> {
+        version: u16,
+        request_id: String,
+        instance: String,
+        daemon_boot: String,
+        result: std::result::Result<FrozenCommandOk<T>, Value>,
+    }
+
+    let world = World::new();
+    let paths = world.plugin.paths();
+    let instance = read_node_uuid_hint(&paths).unwrap().unwrap();
+    let descriptor = read_descriptor(&paths, instance).unwrap();
+    let alice_seat = world
+        .plugin
+        .ok(None, &["seat", "resolve", "--pane", "w1:p1"])["data"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    // Seed 313 additional disconnected bindings (total 314) + 3 repairs with same-ordinal ties.
+    {
+        let db = rusqlite::Connection::open(&paths.database_path).unwrap();
+        let alice_ord: i64 = db
+            .query_row(
+                "SELECT MAX(ordinal) FROM occupant_bindings WHERE seat_id=?1",
+                [&alice_seat],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let base_ord: i64 = db
+            .query_row("SELECT MAX(ordinal) FROM occupant_bindings", [], |r| {
+                r.get::<_, i64>(0)
+            })
+            .unwrap()
+            .max(
+                db.query_row(
+                    "SELECT COALESCE(MAX(ordinal), 0) FROM allocation_decisions",
+                    [],
+                    |r| r.get::<_, i64>(0),
+                )
+                .unwrap(),
+            );
+        for n in 1..=313_i64 {
+            let (role, agent_id) = match n % 3 {
+                0 => ("subagent", format!("agent-{n}")),
+                1 => ("subagent", String::new()),
+                _ => ("top_level", String::new()),
+            };
+            db.execute(
+                "INSERT INTO occupant_bindings(ordinal,seat_id,generation,target_generation,target_id,\
+                 terminal_id,incarnation,host_boot,host_epoch,harness,native_session,execution_id,\
+                 observation_provenance,observed_at,registered_at,role,parent_binding,agent_id,\
+                 liveness,disconnected_at,disconnect_reason) \
+                 SELECT ?2,seat_id,generation,target_generation,target_id,terminal_id,incarnation,\
+                 host_boot,host_epoch,'codex',?3,?4,observation_provenance,observed_at+?5,\
+                 registered_at+?5,?6,NULL,?7,'disconnected',100+?5,'liveness_end_event' \
+                 FROM occupant_bindings WHERE seat_id=?1 AND ordinal=?8",
+                rusqlite::params![
+                    alice_seat,
+                    base_ord + n,
+                    format!("raw-v450-{n:03}"),
+                    format!("00000000-0000-4000-8000-{n:012}"),
+                    n,
+                    role,
+                    agent_id,
+                    alice_ord,
+                ],
+            )
+            .unwrap();
+        }
+        for tie in [1_i64, 150, 313] {
+            db.execute(
+                "INSERT INTO allocation_decisions(ordinal,host_id,seat_id,target_id,kind,decided_at,host_boot,epoch,generation) \
+                 VALUES (?1,(SELECT min(host_id) FROM herdr_hosts),?2,'w1:p1','operator_rebind',?3,'boot',1,1)",
+                rusqlite::params![base_ord + tie, alice_seat, 1000 + tie],
+            )
+            .unwrap();
+        }
+    }
+
+    let send_raw = |req_id: &str, command: Value| -> Vec<u8> {
+        let frame = json!({
+            "version": PROTOCOL_VERSION,
+            "request_id": req_id,
+            "expected_instance": descriptor.node_uuid.to_string(),
+            "expected_boot": descriptor.boot_id.to_string(),
+            "output": { "format": "json", "context": {} },
+            "command": command,
+        });
+        let mut stream = UnixStream::connect(&descriptor.endpoint).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(10)))
+            .unwrap();
+        write_frame(&mut stream, &serde_json::to_vec(&frame).unwrap()).unwrap();
+        read_frame(&mut stream).expect("daemon replied")
+    };
+
+    // 1. Multi-page raw v1 `seat_inspect` and `seat_inspect_bindings` at default 16 KiB.
+    for kind in ["seat_inspect", "seat_inspect_bindings"] {
+        let mut cursor: Option<String> = None;
+        let mut seen = Vec::<(u64, u8)>::new();
+        let mut pages = 0usize;
+        for step in 0..60 {
+            let bytes = send_raw(
+                &format!("raw-{kind}-{step}"),
+                json!({
+                    "kind": kind,
+                    "args": {
+                        "seat": alice_seat,
+                        "page": { "cursor": cursor, "limit": 20, "max_bytes": 16384 }
+                    }
+                }),
+            );
+            let decoded: FrozenWireResponse<FrozenSeatInspection> = serde_json::from_slice(&bytes)
+                .unwrap_or_else(|e| {
+                    panic!(
+                        "raw {kind} page {step} rejected by frozen v4.5.0 decoder: {e}\n{}",
+                        String::from_utf8_lossy(&bytes)
+                    )
+                });
+            assert_eq!(decoded.version, PROTOCOL_VERSION);
+            let insp = decoded.result.unwrap().data;
+            pages += 1;
+            for b in &insp.summary.bindings {
+                assert_ne!(b.agent_id.as_deref(), Some(""));
+            }
+            for item in &insp.history.items {
+                let k = match item {
+                    FrozenHistoryItem::Binding(b) => (b.ordinal, 0u8),
+                    FrozenHistoryItem::Repair(r) => (r.ordinal, 1u8),
+                };
+                if let Some(&prev) = seen.last() {
+                    assert!(k > prev, "{kind} order broken: {prev:?} -> {k:?}");
+                }
+                seen.push(k);
+            }
+            if !insp.history.has_more {
+                break;
+            }
+            cursor = insp.history.next_cursor;
+            assert!(cursor.is_some());
+        }
+        assert!(pages >= 16, "{kind} expected >=16 pages, got {pages}");
+        assert_eq!(seen.iter().filter(|(_, k)| *k == 0).count(), 314);
+        assert_eq!(seen.iter().filter(|(_, k)| *k == 1).count(), 4);
+    }
+
+    // 2. Raw v1 `seats`, `participants`, and `thread` at default 16 KiB.
+    let seats_bytes = send_raw(
+        "raw-seats",
+        json!({
+            "kind": "seats",
+            "args": {
+                "page": { "cursor": null, "limit": 20, "max_bytes": 16384 },
+                "target": null,
+                "include_retired": false
+            }
+        }),
+    );
+    let seats_dec: FrozenWireResponse<FrozenPage<FrozenSeatSummary>> =
+        serde_json::from_slice(&seats_bytes).expect("raw seats must decode under v4.5.0");
+    assert!(
+        seats_dec
+            .result
+            .unwrap()
+            .data
+            .items
+            .iter()
+            .any(|s| s.seat == alice_seat)
+    );
+
+    let part_bytes = send_raw(
+        "raw-participants",
+        json!({
+            "kind": "participants",
+            "args": {
+                "thread": world.thread,
+                "page": { "cursor": null, "limit": 20, "max_bytes": 16384 },
+                "caller": null
+            }
+        }),
+    );
+    let part_dec: FrozenWireResponse<FrozenPage<FrozenParticipant>> =
+        serde_json::from_slice(&part_bytes).expect("raw participants must decode under v4.5.0");
+    assert!(
+        part_dec
+            .result
+            .unwrap()
+            .data
+            .items
+            .iter()
+            .any(|p| p.seat == alice_seat)
+    );
+
+    let thread_bytes = send_raw(
+        "raw-thread",
+        json!({
+            "kind": "thread",
+            "args": {
+                "thread": world.thread,
+                "page": { "cursor": null, "limit": 20, "max_bytes": 16384 },
+                "caller": null
+            }
+        }),
+    );
+    let thread_dec: FrozenWireResponse<FrozenThreadDetails> =
+        serde_json::from_slice(&thread_bytes).expect("raw thread must decode under v4.5.0");
+    assert_eq!(thread_dec.result.unwrap().data.summary.thread, world.thread);
 }

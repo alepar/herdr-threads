@@ -58,6 +58,7 @@ fn selected_service_mapping_rejects_wrong_target_and_repair_hold() {
         directory: None,
         continuity_key: None,
         retirement_state: None,
+        omitted_bindings: None,
     };
     assert_eq!(
         crate::cli::selected_generation(&selection, &inspection).unwrap(),
@@ -168,6 +169,7 @@ fn selected_first_lifecycle_fixture(replace_human: bool) {
                     directory: None,
                     continuity_key: None,
                     retirement_state: None,
+                    omitted_bindings: None,
                 })),
                 Command::CheckIn(c) => {
                     assert_eq!(
@@ -362,6 +364,7 @@ fn completed_predecessor_replays_after_successor_without_a_new_check_in() {
                     directory: None,
                     continuity_key: None,
                     retirement_state: None,
+                    omitted_bindings: None,
                 })),
                 Command::CheckIn(c) => {
                     if let Some((key, original)) = self.saved.lock().unwrap().as_ref()
@@ -2248,6 +2251,7 @@ mod scoped_runtime {
                 directory: None,
                 continuity_key: None,
                 retirement_state: None,
+                omitted_bindings: None,
             }
         }
     }

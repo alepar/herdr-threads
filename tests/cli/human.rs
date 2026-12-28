@@ -461,6 +461,7 @@ impl crate::ports::LocalClient for HumanClient {
                 directory: None,
                 continuity_key: None,
                 retirement_state: None,
+                omitted_bindings: None,
             })),
             Command::CheckIn(c) | Command::OperatorCheckIn(c) => {
                 if self.lose_check_in.load(SeqCst) {
@@ -829,6 +830,7 @@ fn named_seat_labels_render_dash_dash_and_the_name_once() {
         directory: Some(Box::new(by_name)),
         continuity_key: None,
         retirement_state: None,
+        omitted_bindings: None,
     });
     let compact = crate::protocol::output::with_render_now(UtcMillis(1_790_773_200_000), || {
         String::from_utf8(encode_selected(&inspect, &text()).expect("encodes")).expect("utf8")
@@ -897,6 +899,7 @@ fn seat_inspect_human_output_prints_the_key_line_once() {
             directory: None,
             continuity_key,
             retirement_state: None,
+            omitted_bindings: None,
         })
     };
     let human = |result: &CommandResult| {
@@ -968,6 +971,7 @@ fn compact_and_human_show_retired_reversible() {
             directory: None,
             continuity_key: None,
             retirement_state,
+            omitted_bindings: None,
         })
     };
     const LINE: &str = "state: retired (reversible)\n";

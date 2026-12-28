@@ -357,8 +357,8 @@ fn seat_inspect_exposes_exact_binding_identity_and_liveness() {
     let rows = serde_json::to_value(&inspection.summary.bindings).unwrap();
     assert_eq!(rows.as_array().unwrap().len(), 3);
     for (row, (session, connected, provenance)) in rows.as_array().unwrap().iter().zip([
-        ("sess-A", true, "cooperative_top_level"),
         ("sess-B", true, "cooperative_env_session"),
+        ("sess-A", true, "cooperative_top_level"),
         ("sess-C", false, "cooperative_top_level"),
     ]) {
         let binding =

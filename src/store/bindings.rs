@@ -451,6 +451,19 @@ pub fn match_claim(db: &Connection, key: &BindingKey) -> Result<Option<BindingRo
     .next())
 }
 
+/// Like [`match_claim`], falling back to a harness's registered child subagent binding
+/// (`agent_id = native_session`) when `key` carries no explicit `agent_id` (e.g., Hermes child
+/// CLI calls and reads).
+pub fn match_claim_or_registered_child(
+    db: &Connection,
+    key: &BindingKey,
+) -> Result<Option<BindingRow>, ApiError> {
+    if let Some(row) = match_claim(db, key)? {
+        return Ok(Some(row));
+    }
+    registered_child(db, key)
+}
+
 /// Refresh the fingerprint of an open binding; NEVER changes liveness (spec §1, r2). It is the
 /// primitive: `plain_reconnect` decides whether a plain call also reconnects, and only a binding
 /// disconnected by process exit or migration ever does (ht-54r.87); every other plain call on a
@@ -1365,9 +1378,10 @@ pub fn end_event_subagent(
     }
 }
 
-/// A top-level session's end event (spec §3): disconnects the open top-level binding `key` names
-/// and every open subagent binding attached to it. Returns how many changed; an unknown binding
-/// is a no-op. It never ends a binding (TRUST-POLICY).
+/// A session's end event (spec §3): disconnects the open top-level binding `key` names and
+/// every open subagent binding attached to it, or disconnects a standalone child-harness
+/// `subagent` binding (`agent_id = ''`) when `key.agent_id.is_none()`. Returns how many changed;
+/// an unknown binding is a no-op. It never ends a binding (TRUST-POLICY).
 pub fn end_event_session(
     tx: &Connection,
     key: &BindingKey,
@@ -1376,7 +1390,8 @@ pub fn end_event_session(
     let Some(root) = match_claim(tx, key)? else {
         return Ok(0);
     };
-    if root.role != BindingRole::TopLevel {
+    let standalone_child = root.role == BindingRole::Subagent && key.agent_id.is_none();
+    if root.role != BindingRole::TopLevel && !standalone_child {
         return Ok(0);
     }
     let mut changed = u32::from(disconnect(
@@ -1385,20 +1400,22 @@ pub fn end_event_session(
         DisconnectReason::EndEvent,
         now,
     )?);
-    let children = query_rows(
-        tx,
-        &format!(
-            "SELECT {COLUMNS} FROM occupant_bindings WHERE parent_binding=?1 AND ended_at IS NULL AND liveness='connected' ORDER BY ordinal"
-        ),
-        &[&root.binding_id.as_str()],
-    )?;
-    for child in &children {
-        changed += u32::from(disconnect(
+    if root.role == BindingRole::TopLevel {
+        let children = query_rows(
             tx,
-            &child.binding_id,
-            DisconnectReason::EndEvent,
-            now,
-        )?);
+            &format!(
+                "SELECT {COLUMNS} FROM occupant_bindings WHERE parent_binding=?1 AND ended_at IS NULL AND liveness='connected' ORDER BY ordinal"
+            ),
+            &[&root.binding_id.as_str()],
+        )?;
+        for child in &children {
+            changed += u32::from(disconnect(
+                tx,
+                &child.binding_id,
+                DisconnectReason::EndEvent,
+                now,
+            )?);
+        }
     }
     Ok(changed)
 }
@@ -1476,12 +1493,38 @@ pub fn link_lineage(
     Ok(changed > 0)
 }
 
+/// Daemon A2 occupancy decision passed into binding resolution (TRUST-POLICY A4).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum OccupancyClass {
+    #[default]
+    TopLevel,
+    /// Caller was classified by daemon A2 as a child harness session of the seat: enroll/resolve
+    /// as `role = 'subagent'` with `parent_binding = parent`, never `top_level` and never
+    /// auto-enrolling a `top_level` parent row.
+    Child { parent: Option<BindingId> },
+}
+
 pub fn resolve_claim(
     tx: &Connection,
     request: &ResolveRequest<'_>,
     now: UtcMillis,
 ) -> Result<Resolution, ApiError> {
-    resolve_claim_with_hooks(tx, request, now, ENROLL_HOOKS)
+    resolve_claim_with_occupancy_and_hooks(
+        tx,
+        request,
+        &OccupancyClass::TopLevel,
+        now,
+        ENROLL_HOOKS,
+    )
+}
+
+pub fn resolve_claim_with_occupancy(
+    tx: &Connection,
+    request: &ResolveRequest<'_>,
+    occupancy: &OccupancyClass,
+    now: UtcMillis,
+) -> Result<Resolution, ApiError> {
+    resolve_claim_with_occupancy_and_hooks(tx, request, occupancy, now, ENROLL_HOOKS)
 }
 
 /// Rewrites the placement columns of an open binding from the deciding mapping.
@@ -1517,14 +1560,27 @@ fn refresh_placement(
 /// (spec §1, §2 Enrollment). The only bindings it ends are exclusivity ends (TRUST-POLICY A4): any
 /// agent claim (enroll, reconnect, reopen or plain touch) ends the seat's open human binding, and
 /// the enroll hooks end a launch placeholder.
+#[cfg(test)]
 pub(crate) fn resolve_claim_with_hooks(
     tx: &Connection,
     request: &ResolveRequest<'_>,
     now: UtcMillis,
     hooks: &[(&str, EnrollHook)],
 ) -> Result<Resolution, ApiError> {
-    let resolution = resolve_claim_inner(tx, request, now, hooks)?;
-    if request.claim.harness != crate::protocol::authority::Harness::Human {
+    resolve_claim_with_occupancy_and_hooks(tx, request, &OccupancyClass::TopLevel, now, hooks)
+}
+
+fn resolve_claim_with_occupancy_and_hooks(
+    tx: &Connection,
+    request: &ResolveRequest<'_>,
+    occupancy: &OccupancyClass,
+    now: UtcMillis,
+    hooks: &[(&str, EnrollHook)],
+) -> Result<Resolution, ApiError> {
+    let resolution = resolve_claim_inner(tx, request, occupancy, now, hooks)?;
+    if request.claim.harness != crate::protocol::authority::Harness::Human
+        && resolution.binding().role == BindingRole::TopLevel
+    {
         end_human_binding(tx, &request.claim.seat, now)?;
     }
     mark_auxiliary(tx, request.claim, &resolution)?;
@@ -1652,13 +1708,16 @@ fn plain_reconnect(
 fn resolve_claim_inner(
     tx: &Connection,
     request: &ResolveRequest<'_>,
+    occupancy: &OccupancyClass,
     now: UtcMillis,
     hooks: &[(&str, EnrollHook)],
 ) -> Result<Resolution, ApiError> {
     let claim = request.claim;
+    let is_child = matches!(occupancy, OccupancyClass::Child { .. });
     if request.fork
         && (!request.lifecycle
             || claim.is_subagent()
+            || is_child
             || request.lineage.is_some()
             || claim.harness == crate::protocol::authority::Harness::Human)
     {
@@ -1731,6 +1790,28 @@ fn resolve_claim_inner(
         ..request.placement.clone()
     };
     if let Some(existing) = found {
+        // A subagent binding (native or daemon-classified child harness) never runs top-level
+        // lifecycle hooks or supersedes another binding.
+        if existing.role == BindingRole::Subagent {
+            plain_reconnect(tx, &existing, claim, now)?;
+            let binding = get(tx, &existing.binding_id)?
+                .ok_or_else(|| corrupt("touched subagent binding vanished"))?;
+            return Ok(Resolution::Existing {
+                binding,
+                reconnected: false,
+            });
+        }
+        // A previously disconnected top-level binding called under a daemon-classified child
+        // occupancy (for example, resumed inside an occupied pane) must not reconnect as top-level.
+        if is_child && existing.liveness == Liveness::Disconnected {
+            touch(tx, &existing.binding_id, claim.liveness, now)?;
+            let binding = get(tx, &existing.binding_id)?
+                .ok_or_else(|| corrupt("touched binding vanished"))?;
+            return Ok(Resolution::Existing {
+                binding,
+                reconnected: false,
+            });
+        }
         if request.fork {
             tx.execute(
                 "UPDATE occupant_bindings SET concurrent_session=1 WHERE binding_id=?1",
@@ -1836,6 +1917,7 @@ fn resolve_claim_inner(
     if let Some(ended) = ended
         && ended.disconnect_reason.as_deref() == Some(DisconnectReason::SeatUnresolved.as_str())
         && seat_is_resolved(tx, &key.seat)?
+        && !(is_child && ended.role == BindingRole::TopLevel)
     {
         // One fence over reopening, reconnecting and refreshing the placement.
         super::schema::fence_seat_availability(tx, key.seat.as_str(), || {
@@ -1882,7 +1964,28 @@ fn resolve_claim_inner(
     } else {
         EnrollTrigger::PlainCall
     };
-    let outcome = if subagent {
+    let outcome = if let OccupancyClass::Child { parent } = occupancy {
+        let provenance = if subagent {
+            sub_provenance
+        } else {
+            crate::protocol::authority::COOPERATIVE_ENV_SESSION_PROVENANCE
+        };
+        let place = placed(provenance);
+        enroll_with_hooks(
+            tx,
+            &EnrollRequest {
+                key: &key,
+                role: BindingRole::Subagent,
+                parent: parent.as_ref(),
+                lineage: None,
+                fingerprint: claim.liveness,
+                placement: &place,
+                trigger: EnrollTrigger::PlainCall,
+            },
+            now,
+            hooks,
+        )?
+    } else if subagent {
         let parent = match resolve_parent(tx, claim)? {
             Some(parent) => parent,
             None => {

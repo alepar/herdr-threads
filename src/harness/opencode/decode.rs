@@ -117,12 +117,28 @@ pub(super) fn decode(
             )
         }
     };
+    let (native_session, agent_id, binding_event) = match (event, parent) {
+        (OpencodeEvent::SubagentStart, Some(parent)) => (
+            Some(parent.to_owned()),
+            Some(session.to_owned()),
+            Some(crate::harness::adapter::BindingEventDecode {
+                kind: crate::protocol::commands::BindingEventKind::SubagentStart,
+                agent_id: Some(session.to_owned()),
+                child_session: None,
+                claim_session: Some(parent.to_owned()),
+            }),
+        ),
+        (OpencodeEvent::UserPromptSubmit, Some(parent)) => {
+            (Some(parent.to_owned()), Some(session.to_owned()), None)
+        }
+        _ => (Some(session.to_owned()), None, None),
+    };
     Ok(DecodedEvent {
         harness: builtins()
             .agent("opencode")
             .map_err(|_| invalid("adapter not registered"))?,
         role,
-        native_session: Some(session.to_owned()),
+        native_session,
         event_id: uuid::Uuid::new_v4().to_string(),
         intent,
         metadata: EventMetadata {
@@ -136,16 +152,14 @@ pub(super) fn decode(
             domain: ContractDomain::Native,
             native_event: event.as_str().into(),
             shape_fields: vec![],
-            // A child session reaches the CLI through the plugin's session variables, not as a
-            // hook-registered subagent binding.
-            agent_id: None,
+            agent_id,
             enrollment_witness: None,
         },
         delivery: DeliveryEligibility::Context,
         runtime: RuntimeAttribution::Unavailable {
             diagnostic: "opencode payload carries no runtime version".into(),
         },
-        binding_event: None,
+        binding_event,
     })
 }
 

@@ -46,6 +46,10 @@ pub const PEER_MODELS_V1: &str = "peer.models_v1";
 /// Peer-UID-gated operator read of canonical `operations` commit status (`Command::OperatorOperationStatus`).
 pub const OPERATOR_OPERATION_STATUS_V1: &str = "operator.operation_status_v1";
 
+/// Bounded seat inspection with `omitted_bindings` count and full-detail binding history sorted
+/// by most-recent activity first (`Command::SeatInspectV2`).
+pub const SEAT_INSPECT_V2: &str = "seat.inspect_v2";
+
 /// Static capability entries whose runtime availability `ControlService` filters per call.
 /// Guarded handoff capabilities are appended separately from `DomainService::guarded_answers()`.
 pub const ADVERTISED: &[&str] = &[
@@ -56,6 +60,7 @@ pub const ADVERTISED: &[&str] = &[
     PEER_LAUNCH_MODEL_V1,
     PEER_MODELS_V1,
     OPERATOR_OPERATION_STATUS_V1,
+    SEAT_INSPECT_V2,
 ];
 
 /// The capability set a daemon advertised to this client session.

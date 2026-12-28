@@ -1341,3 +1341,419 @@ fn p0_to_hermes_seat_warns_no_sender_and_doctor_lists_no_block() {
     let text = String::from_utf8_lossy(&text.stdout);
     assert!(!text.contains("wake=no_wake"), "{text}");
 }
+
+/// Real installed Hermes Python plugin (`integrations/hermes/__init__.py`) end-to-end positive
+/// verification for BOTH:
+/// (A) same-harness native delegate subagent (`hermes` parent -> `subagent_start` + `pre_llm_call`
+///     with `platform="subagent"` -> real-time `--require-ack` & lazy delivery on 2nd turn ->
+///     quiet 3rd turn -> `subagent_stop`), and
+/// (B) cross-harness parent (`claude` live top-level occupant -> child `hermes` via real Python
+///     plugin `pre_llm_call` with `platform="cli"` demoted by daemon A2 Rule 1 -> real-time
+///     `--require-ack` & lazy delivery on 2nd turn with `lifecycle_ack: None` -> quiet 3rd turn).
+/// Both verify: receipt stays `pending`, parent cursor stays unchanged, child cursor advances
+/// independently, and child CLI writes (`send`, `ack`) are refused with `subagent_read_only`.
+#[test]
+fn hermes_real_plugin_subagent_and_cross_harness_child_deliver_realtime_without_acking() {
+    let Some(mut smoke) = Smoke::new(
+        "hermes_real_plugin_subagent_and_cross_harness_child_deliver_realtime_without_acking",
+        true,
+    ) else {
+        return;
+    };
+    let pane_a = smoke.pane();
+    let pane_b = smoke.pane();
+    let person_pane = smoke.pane();
+    let person = |args: &[&str]| -> Value {
+        let mut command = smoke.base(spawn::command(BIN));
+        spawn::tag(&mut command);
+        let out = command
+            .args(["human", "--json", "--state-dir"])
+            .arg(&smoke.state)
+            .arg("--host-endpoint")
+            .arg(smoke.herdr.socket_path())
+            .env("HERDR_PANE_ID", &person_pane)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "person {args:?}: {}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        serde_json::from_slice(&out.stdout).unwrap_or(Value::Null)
+    };
+    let hermes_cli = |pane: &str, session: &str, args: &[&str]| -> std::process::Output {
+        let mut command = smoke.base(spawn::command(BIN));
+        spawn::tag(&mut command);
+        command
+            .arg("--state-dir")
+            .arg(&smoke.state)
+            .arg("--host-endpoint")
+            .arg(smoke.herdr.socket_path())
+            .env("HERDR_PANE_ID", pane)
+            .env("HERDR_ENV", "1")
+            .env("HERDR_SOCKET_PATH", smoke.herdr.socket_path())
+            .env("HT_TEST_HARNESS", "hermes")
+            .env("HERMES_SESSION_ID", session)
+            .args(args);
+        command.output().unwrap()
+    };
+
+    person(&["me", "init"]);
+    let thread =
+        person(&["thread", "create", "--topic", "hermes child realtime"])["result"]["data"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+
+    // ---- Scenario A: same-harness native Hermes delegate subagent on pane_a ----
+    let child_step = |session: &str, parent: &str, turn_id: &str| {
+        let mut step = child_turn(session, parent);
+        step["kwargs"]["turn_id"] = turn_id.into();
+        step["kwargs"]["task_id"] = format!("task-{turn_id}").into();
+        step["repeat_if_slow"] = true.into();
+        step
+    };
+    let mut pause_a = 0;
+    let mut seat_a = String::new();
+    let mut ack_a = String::new();
+    let driven_a = smoke.drive_script(
+        &pane_a,
+        json!({
+            "steps": [
+                session_start("HS-top", Some("cli")),
+                turn("HS-top", "T1"),
+                PAUSE.clone(),
+                callback("subagent_start", json!({
+                    "session_id": "HS-sub",
+                    "parent_session_id": "HS-top",
+                    "platform": "subagent",
+                })),
+                child_step("HS-sub", "HS-top", "CT1"),
+                PAUSE.clone(),
+                child_step("HS-sub", "HS-top", "CT2"),
+                child_step("HS-sub", "HS-top", "CT3"),
+                PAUSE.clone(),
+                callback("subagent_stop", json!({
+                    "session_id": "HS-sub",
+                    "parent_session_id": "HS-top",
+                    "platform": "subagent",
+                })),
+                PAUSE.clone(),
+            ]
+        }),
+        true,
+        &mut || {
+            pause_a += 1;
+            if pause_a == 1 {
+                seat_a = smoke.seat(&pane_a);
+                person(&["invite", &thread, "--seat", &seat_a]);
+                let acc = hermes_cli(&pane_a, "HS-top", &["accept", &thread]);
+                assert!(
+                    acc.status.success(),
+                    "HS-top accept: {}",
+                    String::from_utf8_lossy(&acc.stderr)
+                );
+            } else if pause_a == 2 {
+                // Send both `--require-ack` and lazy mail while native subagent is active.
+                ack_a = person(&[
+                    "send",
+                    &thread,
+                    "--body",
+                    "hermes subagent ack body",
+                    "--require-ack",
+                    &seat_a,
+                ])["result"]["data"]
+                    .as_str()
+                    .unwrap()
+                    .to_owned();
+                person(&["send", &thread, "--body", "hermes subagent lazy body"]);
+            } else if pause_a == 3 {
+                // Verify DB state while HS-sub is connected & active, and verify write refusal.
+                let db = smoke.db();
+                let head: i64 = db
+                    .query_row(
+                        "SELECT COALESCE(MAX(sequence),0) FROM messages WHERE thread_id=?1",
+                        [&thread],
+                        |r| r.get(0),
+                    )
+                    .unwrap();
+                let (top_id, sub_id): (String, String) = (
+                    db.query_row(
+                        "SELECT binding_id FROM occupant_bindings WHERE seat_id=?1 AND native_session='HS-top' AND role='top_level' AND ended_at IS NULL",
+                        [&seat_a],
+                        |r| r.get(0),
+                    )
+                    .unwrap(),
+                    db.query_row(
+                        "SELECT binding_id FROM occupant_bindings WHERE seat_id=?1 AND native_session='HS-sub' AND role='subagent' AND liveness='connected' AND ended_at IS NULL",
+                        [&seat_a],
+                        |r| r.get(0),
+                    )
+                    .unwrap(),
+                );
+                let top_cursor: Option<i64> = db
+                    .query_row(
+                        "SELECT seq FROM binding_cursors WHERE binding_id=?1 AND thread_id=?2",
+                        [&top_id, &thread],
+                        |r| r.get(0),
+                    )
+                    .ok();
+                let sub_cursor: Option<i64> = db
+                    .query_row(
+                        "SELECT seq FROM binding_cursors WHERE binding_id=?1 AND thread_id=?2",
+                        [&sub_id, &thread],
+                        |r| r.get(0),
+                    )
+                    .ok();
+                assert_eq!(sub_cursor, Some(head), "HS-sub cursor must reach head");
+                assert!(
+                    top_cursor.is_none_or(|seq| seq < head),
+                    "HS-top parent cursor must stay untouched: {top_cursor:?}"
+                );
+                let pending_a = person(&["pending-receipts", "--seat", &seat_a]);
+                assert!(
+                    pending_a["result"]["data"]["items"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .any(|item| item["message"] == ack_a.as_str()),
+                    "HS-sub must never ACK {ack_a}: {pending_a}"
+                );
+                let settled_a: i64 = db
+                    .query_row(
+                        "SELECT COUNT(*) FROM receipt_state WHERE seat_id=?1 AND state<>'pending'",
+                        [&seat_a],
+                        |r| r.get(0),
+                    )
+                    .unwrap();
+                assert_eq!(settled_a, 0, "HS-sub must never settle any receipt");
+                for write_args in [
+                    &["send", &thread, "--body", "illegal hermes sub write"][..],
+                    &["ack", &ack_a][..],
+                ] {
+                    let out = hermes_cli(&pane_a, "HS-sub", write_args);
+                    assert!(!out.status.success(), "{write_args:?} must fail");
+                    let err = String::from_utf8_lossy(&out.stderr);
+                    assert!(err.contains("subagent_read_only"), "{write_args:?}: {err}");
+                }
+            } else if pause_a == 4 {
+                // After `subagent_stop`, ONLY HS-sub is disconnected while HS-top stays connected.
+                let db = smoke.db();
+                let (sub_live, sub_reason): (String, Option<String>) = db
+                    .query_row(
+                        "SELECT liveness, disconnect_reason FROM occupant_bindings WHERE seat_id=?1 AND native_session='HS-sub' AND role='subagent' AND ended_at IS NULL",
+                        [&seat_a],
+                        |r| Ok((r.get(0)?, r.get(1)?)),
+                    )
+                    .unwrap();
+                assert_eq!(sub_live, "disconnected");
+                assert_eq!(sub_reason.as_deref(), Some("liveness_end_event"));
+                let top_live: String = db
+                    .query_row(
+                        "SELECT liveness FROM occupant_bindings WHERE seat_id=?1 AND native_session='HS-top' AND role='top_level' AND ended_at IS NULL",
+                        [&seat_a],
+                        |r| r.get(0),
+                    )
+                    .unwrap();
+                assert_eq!(top_live, "connected");
+            }
+        },
+    );
+    assert_eq!(pause_a, 4);
+    assert_seated_turn(&driven_a, 1, "startup");
+    // Step 4 = CT1 (first child pre_llm_call -> subagent guidance, no lifecycle_ack).
+    assert!(
+        driven_a
+            .context(4)
+            .is_some_and(|c| c.contains("Subagents may discover")),
+        "CT1 guidance missing: {}",
+        driven_a.steps[4]
+    );
+    assert!(driven_a.ack_mode(4).is_none(), "{}", driven_a.steps[4]);
+    // Step 6 = CT2 (both incoming messages delivered in real time, no lifecycle_ack).
+    let ct2 = driven_a.context(6).unwrap_or("");
+    assert!(
+        ct2.contains("hermes subagent ack body") && ct2.contains("hermes subagent lazy body"),
+        "CT2 must deliver both messages in real time: {}",
+        driven_a.steps[6]
+    );
+    assert!(driven_a.ack_mode(6).is_none(), "{}", driven_a.steps[6]);
+    // Step 7 = CT3 (repeat with no new mail -> quiet Null).
+    assert!(
+        driven_a.result(7).is_null(),
+        "CT3 must stay quiet: {}",
+        driven_a.steps[7]
+    );
+
+    // ---- Scenario B: cross-harness parent (live Claude on pane_b -> child Hermes plugin) ----
+    let seat_b = smoke.ok(&["seat", "resolve", "--pane", &pane_b])["result"]["data"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let claude_cli = |args: &[&str]| -> std::process::Output {
+        let mut command = smoke.base(spawn::command(BIN));
+        spawn::tag(&mut command);
+        command
+            .arg("--state-dir")
+            .arg(&smoke.state)
+            .arg("--host-endpoint")
+            .arg(smoke.herdr.socket_path())
+            .env("HERDR_PANE_ID", &pane_b)
+            .env("HERDR_ENV", "1")
+            .env("HERDR_SOCKET_PATH", smoke.herdr.socket_path());
+        herdr_threads::test_support::isolation::as_agent_in(
+            &mut command,
+            "claude",
+            "claude-parent-b",
+            "claude-parent-b-proc",
+        );
+        command.args(args);
+        command.output().unwrap()
+    };
+    let c_check = claude_cli(&["check-in", "--lifecycle-event", "ev-claude-b"]);
+    assert!(
+        c_check.status.success(),
+        "claude check-in: {}",
+        String::from_utf8_lossy(&c_check.stderr)
+    );
+    person(&["invite", &thread, "--seat", &seat_b]);
+    let c_acc = claude_cli(&["accept", &thread]);
+    assert!(
+        c_acc.status.success(),
+        "claude accept: {}",
+        String::from_utf8_lossy(&c_acc.stderr)
+    );
+
+    let mut pause_b = 0;
+    let mut ack_b = String::new();
+    let driven_b = smoke.drive_script(
+        &pane_b,
+        json!({
+            "steps": [
+                session_start("H-cross-child", Some("cli")),
+                turn("H-cross-child", "T1"),
+                PAUSE.clone(),
+                turn("H-cross-child", "T2"),
+                turn("H-cross-child", "T3"),
+                PAUSE.clone(),
+            ]
+        }),
+        true,
+        &mut || {
+            pause_b += 1;
+            if pause_b == 1 {
+                ack_b = person(&[
+                    "send",
+                    &thread,
+                    "--body",
+                    "cross-harness hermes ack",
+                    "--require-ack",
+                    &seat_b,
+                ])["result"]["data"]
+                    .as_str()
+                    .unwrap()
+                    .to_owned();
+                person(&["send", &thread, "--body", "cross-harness hermes lazy"]);
+            } else if pause_b == 2 {
+                let db = smoke.db();
+                let head: i64 = db
+                    .query_row(
+                        "SELECT COALESCE(MAX(sequence),0) FROM messages WHERE thread_id=?1",
+                        [&thread],
+                        |r| r.get(0),
+                    )
+                    .unwrap();
+                let parent_id: String = db
+                    .query_row(
+                        "SELECT binding_id FROM occupant_bindings WHERE seat_id=?1 AND harness='claude' AND native_session='claude-parent-b' AND role='top_level' AND ended_at IS NULL",
+                        [&seat_b],
+                        |r| r.get(0),
+                    )
+                    .unwrap();
+                let (child_id, child_role, child_parent): (String, String, Option<String>) = db
+                    .query_row(
+                        "SELECT binding_id, role, parent_binding FROM occupant_bindings WHERE seat_id=?1 AND harness='hermes' AND native_session='H-cross-child' AND ended_at IS NULL",
+                        [&seat_b],
+                        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                    )
+                    .unwrap();
+                assert_eq!(child_role, "subagent");
+                assert_eq!(child_parent.as_deref(), Some(parent_id.as_str()));
+                let parent_cursor: Option<i64> = db
+                    .query_row(
+                        "SELECT seq FROM binding_cursors WHERE binding_id=?1 AND thread_id=?2",
+                        [&parent_id, &thread],
+                        |r| r.get(0),
+                    )
+                    .ok();
+                let child_cursor: Option<i64> = db
+                    .query_row(
+                        "SELECT seq FROM binding_cursors WHERE binding_id=?1 AND thread_id=?2",
+                        [&child_id, &thread],
+                        |r| r.get(0),
+                    )
+                    .ok();
+                assert_eq!(child_cursor, Some(head), "H-cross-child cursor must reach head");
+                assert!(
+                    parent_cursor.is_none_or(|seq| seq < head),
+                    "Claude parent cursor must stay untouched: {parent_cursor:?}"
+                );
+                let pending_b = person(&["pending-receipts", "--seat", &seat_b]);
+                assert!(
+                    pending_b["result"]["data"]["items"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .any(|item| item["message"] == ack_b.as_str()),
+                    "cross-harness child Hermes must never ACK {ack_b}: {pending_b}"
+                );
+                let settled_b: i64 = db
+                    .query_row(
+                        "SELECT COUNT(*) FROM receipt_state WHERE seat_id=?1 AND state<>'pending'",
+                        [&seat_b],
+                        |r| r.get(0),
+                    )
+                    .unwrap();
+                assert_eq!(
+                    settled_b, 0,
+                    "cross-harness child Hermes must never settle any receipt"
+                );
+                for write_args in [
+                    &["send", &thread, "--body", "illegal cross hermes write"][..],
+                    &["ack", &ack_b][..],
+                ] {
+                    let out = hermes_cli(&pane_b, "H-cross-child", write_args);
+                    assert!(!out.status.success(), "{write_args:?} must fail");
+                    let err = String::from_utf8_lossy(&out.stderr);
+                    assert!(err.contains("subagent_read_only"), "{write_args:?}: {err}");
+                }
+            }
+        },
+    );
+    assert_eq!(pause_b, 2);
+    // Step 1 = T1: demoted to read-only child (subagent guidance, ZERO lifecycle_ack).
+    assert!(
+        driven_b
+            .context(1)
+            .is_some_and(|c| c.contains("Subagents may discover")),
+        "cross-harness T1 guidance missing: {}",
+        driven_b.steps[1]
+    );
+    assert!(driven_b.ack_mode(1).is_none(), "{}", driven_b.steps[1]);
+    // Step 3 = T2: both incoming messages delivered in real time, ZERO lifecycle_ack.
+    let t2 = driven_b.context(3).unwrap_or("");
+    assert!(
+        t2.contains("cross-harness hermes ack") && t2.contains("cross-harness hermes lazy"),
+        "cross-harness T2 must deliver both messages in real time: {}",
+        driven_b.steps[3]
+    );
+    assert!(driven_b.ack_mode(3).is_none(), "{}", driven_b.steps[3]);
+    // Step 4 = T3: quiet Null.
+    assert!(
+        driven_b.result(4).is_null(),
+        "cross-harness T3 must stay quiet: {}",
+        driven_b.steps[4]
+    );
+}

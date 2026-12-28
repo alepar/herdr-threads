@@ -376,6 +376,12 @@ pub struct CallerEnvShape {
     /// Other variables naming the harness's session or its role in its descendants (a subagent's
     /// thread id), beyond `session_var` and `pid_var`. Default: none.
     pub session_marker_vars: &'static [&'static str],
+    /// Whether a process matched as this harness was invoked in a non-interactive / headless
+    /// subcommand or flag mode (`codex exec`, `claude -p`, `agy -p`, `opencode run`, `pi -p`,
+    /// `hermes --oneshot`, etc.). A non-interactive harness process on a pane or `hc` seat
+    /// without an open `managed_launch` placeholder is attributed as `subagent`, never
+    /// `top_level` (TRUST-POLICY A4). `None`: no argv non-interactive heuristic declared.
+    pub non_interactive: Option<fn(&crate::ports::ProcessRecord) -> bool>,
 }
 
 pub type ProcessClaimValidator =
@@ -952,6 +958,11 @@ pub trait HookStep: Send + Sync {
             completion: None,
             diagnostic: None,
         }
+    }
+    /// Whether this adapter's `Observer` events should fall through to neutral subagent/child
+    /// realtime no-ACK delivery when invoked for a subagent or daemon-classified child harness.
+    fn supports_subagent_observer_delivery(&self, _decoded: &DecodedEvent) -> bool {
+        false
     }
     /// Invoked only after all prepared stdout was written and flushed. The daemon
     /// remains pinned to the original instance and boot; failure leaves work replayable.

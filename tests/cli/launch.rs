@@ -1405,6 +1405,7 @@ fn inspection_with(
         directory: None,
         continuity_key: None,
         retirement_state: None,
+        omitted_bindings: None,
     }
 }
 

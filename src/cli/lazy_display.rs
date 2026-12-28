@@ -181,7 +181,7 @@ where
     }
     let mut failures = Vec::new();
     for reference in refs {
-        if let Err(error) = retry::run_retry_api_to_writer(
+        match retry::run_retry_api_to_writer(
             journal,
             &reference,
             &scope,
@@ -190,10 +190,21 @@ where
             output,
             &mut std::io::sink(),
         ) {
-            failures.push(format!(
-                "{error:?}{}",
-                recovery_commands(&[reference], human, output)
-            ));
+            Ok(_) => {}
+            // Daemon A2 classified this caller as a read-only child/subagent binding: its own
+            // cursor was already advanced above, it cannot settle receipts or seat-wide lazy rows,
+            // and the local settlement intent must not remain stuck in `pending-ops`.
+            Err(retry::RetryFailure::Submit(ref error))
+                if error.code == crate::protocol::results::ErrorCode::SubagentReadOnly =>
+            {
+                let _ = journal.complete(&reference);
+            }
+            Err(error) => {
+                failures.push(format!(
+                    "{error:?}{}",
+                    recovery_commands(&[reference], human, output)
+                ));
+            }
         }
     }
     if failures.is_empty() {

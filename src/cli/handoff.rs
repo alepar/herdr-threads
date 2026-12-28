@@ -2014,8 +2014,9 @@ pub(crate) fn sender_line<C: LocalClient + ?Sized>(
         Command::SeatInspect(crate::protocol::commands::SeatInspectQuery {
             seat: seat.clone(),
             page: crate::protocol::pagination::PageRequest {
+                cursor: None,
                 limit: 1,
-                ..Default::default()
+                max_bytes: crate::protocol::pagination::MAX_PAGE_BYTES,
             },
         }),
         &super::cooperative_budget(clock),

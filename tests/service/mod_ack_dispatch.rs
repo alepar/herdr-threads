@@ -1113,3 +1113,138 @@ fn subagent_calls_do_not_record_wake_contact() {
         "subagent calls sharing parent session_id must not clear queued root AwaitingReceipt"
     );
 }
+
+// Trap #3a (TRUST-POLICY A4 / ht-2x2x): a daemon-classified child caller (top-level wire claim on a
+// distinct live process inside an occupied pane) must not record top-level wake contact either on
+// a refused write (`CheckIn -> SubagentReadOnly`) or on its read/cursor commands (`AdvanceCursors`,
+// `AttentionDigest`, `InboxBatchV2`), while the live top-level holder still records contact.
+#[test]
+fn daemon_classified_child_calls_do_not_record_wake_contact() {
+    use crate::ports::HookPullOutlook;
+    use crate::protocol::commands::{AdvanceCursors, AttentionDigestQuery, InboxQuery};
+    use crate::protocol::pagination::PageRequest;
+    use crate::test_support::isolation::stand_in_fingerprint;
+
+    let f = fixture();
+    let parent_fp = stand_in_fingerprint("codex", "trap3a-parent");
+    let child_fp = stand_in_fingerprint("codex", "trap3a-child");
+    assert_ne!(parent_fp.pid, child_fp.pid);
+
+    // Seed seat `s`'s live top-level holder directly in SQLite so `delivery_pull` starts with zero
+    // contact recorded for `s`.
+    let mut parent = claim("s", "p", Harness::Codex, "trap3a-parent", 0);
+    parent.liveness = Some(parent_fp);
+    f.db.execute(
+        "INSERT INTO occupant_bindings(binding_id,seat_id,generation,target_generation,target_id,\
+         terminal_id,incarnation,host_boot,host_epoch,harness,native_session,execution_id,\
+         observation_provenance,observed_at,registered_at,role,parent_binding,agent_id,\
+         liveness,liveness_pid,liveness_start) \
+         VALUES ('b-parent','s',0,0,'p','term-p','inc','b',1,'codex','trap3a-parent',\
+         '00000000-0000-4000-8000-000000000001','cooperative_top_level',100,100,'top_level',\
+         NULL,'','connected',?1,?2)",
+        rusqlite::params![parent_fp.pid as i64, parent_fp.start as i64],
+    )
+    .unwrap();
+
+    let mut child = fresh_execution(claim("s", "p", Harness::Codex, "trap3a-child", 0), 2);
+    child.liveness = Some(child_fp);
+
+    // 1. Refused child CheckIn (`SubagentReadOnly`) records zero wake contact.
+    let err = f
+        .service
+        .handle(
+            Command::CheckIn(CheckIn {
+                mode: CheckInMode::Lifecycle {
+                    expected_binding_generation: 0,
+                },
+                claim: child.clone(),
+                operation: OperationId::new("child-checkin"),
+                lineage_parent: None,
+                readonly: false,
+                continuity_key: None,
+            }),
+            peer(),
+            &budget(),
+        )
+        .unwrap_err();
+    assert_eq!(err.code, ErrorCode::SubagentReadOnly);
+
+    // 2. Child `AdvanceCursors` enrolls its canonical `role = 'subagent'` binding and records zero
+    //    top-level wake contact.
+    f.service
+        .handle(
+            Command::AdvanceCursors(AdvanceCursors {
+                claim: child.clone(),
+                operation: OperationId::new("child-enroll"),
+                displayed: Vec::new(),
+                in_turn: false,
+                invitations: Vec::new(),
+                alerts: Vec::new(),
+            }),
+            peer(),
+            &budget(),
+        )
+        .unwrap();
+
+    // 3. Subsequent child reads (`AttentionDigest`, `InboxBatchV2`) record zero wake contact.
+    f.service
+        .handle(
+            Command::AttentionDigest(AttentionDigestQuery {
+                seat: SeatId::new("s"),
+                lazy: false,
+                claim: Some(child.clone()),
+                cli_hint: false,
+            }),
+            peer(),
+            &budget(),
+        )
+        .unwrap();
+    f.service
+        .handle(
+            Command::InboxBatchV2(InboxQuery {
+                seat: Some(SeatId::new("s")),
+                claim: Some(child.clone()),
+                page: PageRequest::default(),
+                seat_alerts: false,
+                pushed: true,
+                thread: None,
+            }),
+            peer(),
+            &budget(),
+        )
+        .unwrap();
+
+    let pull = &f.service.delivery_pull;
+    assert_eq!(
+        pull.contacted_since(&SeatId::new("s"), UtcMillis(0)),
+        Some(false),
+        "daemon-classified child calls must not record top-level seat wake contact"
+    );
+    assert_eq!(
+        pull.contacted_since_session(
+            &SeatId::new("s"),
+            &NativeSessionId::new("trap3a-child"),
+            UtcMillis(0),
+        ),
+        Some(false),
+    );
+
+    // Control: the live top-level holder DOES record wake contact.
+    f.service
+        .handle(
+            Command::AttentionDigest(AttentionDigestQuery {
+                seat: SeatId::new("s"),
+                lazy: false,
+                claim: Some(parent),
+                cli_hint: false,
+            }),
+            peer(),
+            &budget(),
+        )
+        .unwrap();
+    assert_eq!(
+        pull.contacted_since(&SeatId::new("s"), UtcMillis(0)),
+        Some(true),
+        "top-level holder calls must still record wake contact"
+    );
+}

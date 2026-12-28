@@ -133,15 +133,24 @@ fn user_prompt_submit_is_a_current_turn_check_in() {
 }
 
 #[test]
-fn subagent_start_is_a_child_lifecycle_with_no_binding_event() {
+fn subagent_start_is_a_child_lifecycle_with_subagent_binding_event() {
     let event = decoded(fixture("payloads/subagent-start.json"), "SubagentStart").unwrap();
     assert_eq!(kind(&event), Some(EventKind::Startup));
     assert_eq!(event.role, EventRole::Subagent);
-    assert_eq!(event.native_session.as_deref(), Some(CHILD));
+    assert_eq!(event.native_session.as_deref(), Some(TOP));
     assert_eq!(event.metadata.native_event, "SubagentStart");
-    assert!(event.metadata.agent_id.is_none());
-    assert!(event.binding_event.is_none());
-    // A child never checks in: its restriction is rendered locally.
+    assert_eq!(event.metadata.agent_id.as_deref(), Some(CHILD));
+    assert_eq!(
+        event.binding_event,
+        Some(crate::harness::adapter::BindingEventDecode {
+            kind: crate::protocol::commands::BindingEventKind::SubagentStart,
+            agent_id: Some(CHILD.to_owned()),
+            child_session: None,
+            claim_session: Some(TOP.to_owned()),
+        })
+    );
+    // A child never checks in: its restriction is rendered locally and its subagent binding is
+    // enrolled read-only via SubagentStart.
     assert!(!event.can_check_in());
 }
 
@@ -159,6 +168,8 @@ fn the_role_is_declared_by_the_parent_field() {
     }
     let child = decoded(base(serde_json::json!(TOP)), "UserPromptSubmit").unwrap();
     assert_eq!(child.role, EventRole::Subagent);
+    assert_eq!(child.native_session.as_deref(), Some(TOP));
+    assert_eq!(child.metadata.agent_id.as_deref(), Some(CHILD));
     // An unknown role is refused, never read as top-level.
     for parent in [
         serde_json::json!("?"),

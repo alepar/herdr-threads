@@ -630,7 +630,7 @@ fn session_start(harness: &str, session: &str, source: &str) -> Vec<u8> {
 }
 
 /// `(decision_kind, operator_label, continuity_diagnostic)` of every repair
-/// row in the seat's inspect history, oldest first.
+/// row in the seat's inspect history, newest first (`seat.inspect_v2`).
 fn repairs(world: &World, seat: &str) -> Vec<(String, Option<String>, Option<String>)> {
     world.inspect(seat)["history"]["items"]
         .as_array()
@@ -788,7 +788,7 @@ fn f6_walking_skeleton() {
     );
     // ht-iygh D1: Herdr reports no session in the restored pane, so the diagnostic is absent.
     assert_eq!(
-        repairs(&world, &a).last(),
+        repairs(&world, &a).first(),
         Some(&("cooperative_continuity".into(), None, Some("absent".into())))
     );
     assert_eq!(world.seat_state(&b), "unresolved");
@@ -899,11 +899,11 @@ fn f6_walking_skeleton() {
     );
     let label = format!("operator:local-user:{}", unsafe { libc::geteuid() });
     assert_eq!(
-        repairs(&world, &b).last(),
+        repairs(&world, &b).first(),
         Some(&("operator_retire".into(), Some(label.clone()), None))
     );
     assert_eq!(
-        repairs(&world, &c).last().map(|row| row.0.as_str()),
+        repairs(&world, &c).first().map(|row| row.0.as_str()),
         Some("operator_rebind")
     );
     assert!(
@@ -983,7 +983,7 @@ fn reattached(harness: &str, before: Value, restored: Value) -> (World, String) 
         state == "unresolved"
             || state == "resolved"
                 && repairs(&world, &a)
-                    .last()
+                    .first()
                     .is_some_and(|(kind, _, _)| kind == "host_session_continuity"),
         "{state}: {:?}",
         repairs(&world, &a)
@@ -1221,7 +1221,7 @@ fn carried_forward_binding_still_matches_session_after_later_incarnation_change(
     assert_eq!(world.seat_state(&a), "resolved");
     // ht-iygh D1: Herdr reports no session in the restored pane, so the diagnostic is absent.
     assert_eq!(
-        repairs(&world, &a).last(),
+        repairs(&world, &a).first(),
         Some(&("cooperative_continuity".into(), None, Some("absent".into())))
     );
     assert_eq!(world.hold_unclaimed(), 0);
@@ -1491,7 +1491,7 @@ fn codex_reattachment_without_herdr_hint_then_wake() {
             )]
         );
         assert_eq!(
-            repairs(&world, seat).last(),
+            repairs(&world, seat).first(),
             Some(&("cooperative_continuity".into(), None, Some("absent".into())))
         );
     }
@@ -1816,7 +1816,7 @@ fn pane_agent_observation_reads_the_same_in_me_init_launch_and_diagnostics() {
                 "{seat}: a read never blocks"
             );
             let rows = repairs(&world, seat);
-            match rows.last() {
+            match rows.first() {
                 Some((kind, None, None)) if kind == "host_session_continuity" => "match".to_owned(),
                 Some((_, _, Some(diagnostic))) => diagnostic.clone(),
                 _ => panic!("{seat}: {rows:?}"),
@@ -2520,7 +2520,7 @@ fn kept_claim_of_another_session_takes_nothing() {
     );
     std::thread::sleep(Duration::from_secs(2));
     assert_eq!(
-        repairs(&world, &a).last(),
+        repairs(&world, &a).first(),
         Some(&("host_session_continuity".into(), None, None))
     );
     assert_eq!(

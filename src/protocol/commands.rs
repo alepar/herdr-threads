@@ -37,6 +37,9 @@ pub enum Command {
     SeatInspect(SeatInspectQuery),
     /// Read-only per-binding identity and liveness; gated by seat.binding_details_v1.
     SeatInspectBindings(SeatInspectQuery),
+    /// Bounded presence with `omitted_bindings` and enriched last-activity-first history;
+    /// gated by `seat.inspect_v2`.
+    SeatInspectV2(SeatInspectV2Query),
     Inbox(InboxQuery),
     /// Read-only v2 inbox contract.
     InboxBatchV2(InboxQuery),
@@ -504,6 +507,14 @@ impl SeatFilter {
 pub struct SeatInspectQuery {
     pub seat: SeatId,
     pub page: PageRequest,
+}
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SeatInspectV2Query {
+    pub seat: SeatId,
+    pub page: PageRequest,
+    #[serde(default)]
+    pub binding_details: bool,
 }
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -1942,6 +1953,7 @@ impl Command {
             Self::PickerDirectory(v) => Some(&v.page),
             Self::Seats(v) => Some(&v.page),
             Self::SeatInspect(v) | Self::SeatInspectBindings(v) => Some(&v.page),
+            Self::SeatInspectV2(v) => Some(&v.page),
             Self::Inbox(v) | Self::InboxBatchV2(v) => Some(&v.page),
             Self::Warnings(v) => Some(&v.page),
             Self::ActiveWarnings(v) => Some(&v.page),
