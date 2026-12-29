@@ -8,7 +8,7 @@
 - Never restart, stop or kill the shared Herdr server, and never close Herdr workspaces/panes you did not create. Tests that need Herdr up/down use an isolated named Herdr test session (see `scripts/lib/isolated-herdr.sh`).
 - Tests that need a real herdr-core use the isolated-core helper `scripts/lib/isolated-core.sh` (private `HC_SESSION=ht-test-*`, scratch XDG dirs, started only with `hc run --bg`, stopped with `server.stop`, skipped when `hc` is absent); never `hc server status`, which autostarts a core.
 - Never write to the real user config: `~/.claude`, `~/.codex`, `~/.aisw`, `~/.gemini`, `~/.config/opencode`, `~/.opencode`. Tests use isolated HOME / CLAUDE_CONFIG_DIR / CODEX_HOME under a temp dir.
-- Never run `git push` or `git stash` (the stash stack is shared across worktrees). Commit on your own branch.
+- Implementers prepare complete integration branches in their own worktrees and hand them to the release coordinator with the exact commit and verification results. Only the release coordinator pushes, under the policy in [RELEASE.md](RELEASE.md). Never run `git stash` because worktrees share the stash stack.
 - A new worktree starts from a warm build: `scripts/seed-worktree-target <warm-worktree>/target` (copy-on-write clone; dependencies and the release proof's persistent incremental directories are reused, only this checkout's crate rebuilds).
 - A finished task stops its processes: every daemon, private Herdr server and helper process a test or script starts is stopped before the task reports done. Spawn test children with `herdr_threads::test_support::spawn` (`spawn_owned` / `command` / `tag`); never a bare `Command::spawn` in `tests/`. `tag` (so `spawn_owned`) removes every inherited variable `SCRUBBED_PREFIXES` names (`HERDR_`, `HC_`, `TMUX`, ...) unless the command sets or removes it itself, keeping config-dir variables; `command` drops those too. A test never scrubs per test. An in-process hook test gives `HookEnv.caller` a `CallerEnv::from_lookup` env, never the process env.
 - After a full-suite run (and after each run of the 10-run gate or the integration sweep), run `scripts/check-no-leaked-processes`. Export `HT_LEAK_RUN_ID=<uuid>` before the suite and pass `--run-id "$HT_LEAK_RUN_ID"` to it, so another worktree's live run is never flagged. A non-zero exit lists each leaked pid; stop them (or rerun with `--kill`) and fix the test that leaked them. With `--run-id` it also runs `scripts/check-no-leaked-temp-files`, which lists scratch paths the run left in the temp dir (`--kill` removes them). Tests create temp paths only through `test_support::scratch::temp_path` (removed at process exit, with SQLite `-wal`/`-shm` sidecars; ledgered under `HT_LEAK_RUN_ID`), never a bare `std::env::temp_dir().join(..)`.
@@ -17,6 +17,8 @@
 - The daemon's owner watch exists only in `test-support` builds: always test with `--all-features`.
 
 ## Releasing
+
+The release coordinator validates the handoff against its checklist, squash-merges approved changes into `main`, and cuts the release, including the required pushes.
 
 [RELEASE.md](RELEASE.md) is the release process (versioning, qualification, CI, tag, archive verification, install, record, announcement, cleanup). The pre-release wake e2e below is part of it; release evidence is recorded in [docs/release.md](docs/release.md).
 
