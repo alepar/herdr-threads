@@ -21,7 +21,6 @@
 use std::path::Path;
 
 use herdr_threads::node::NodeIdentity;
-use herdr_threads::sync::LogKey;
 use herdr_threads::sync::envelope::{Deps, Envelope, UnsignedEnvelope, WireEnvelope};
 use herdr_threads::sync::facts::{
     FactKind, FactRegistry, NodeGenesis, NodeRetag, invitation, membership, message, receipt, seat,
@@ -32,12 +31,26 @@ use herdr_threads::sync::frame::{
     PeerLimits, Role, SeenAge, TipRef,
 };
 use herdr_threads::sync::hlc::HlcStamp;
+use herdr_threads::sync::{EntityKey, LogKey};
 use serde_json::{Value, json};
 use uuid::Uuid;
 
 /// The label of the `message.sent` variant without `author_role`, the shape
 /// older releases signed.
 pub const NO_AUTHOR_ROLE: &str = "message.sent/no-author-role";
+
+/// The label of the `message.sent` variant carrying the additive v6.0.0
+/// `sender_binding` field.
+pub const WITH_SENDER_BINDING: &str = "message.sent/with-sender-binding";
+
+/// Session-messaging `(kind, major)` entries added in `v6.0.0`, spelled as
+/// string literals so this file still compiles when overlaid onto
+/// `v2.0.4`..`v5.0.0` by `scripts/freeze-peer-wire`.
+pub const SESSION_KINDS: &[(&str, u32)] = &[
+    ("thread.direct_session", 1),
+    ("message.sent_session", 1),
+    ("receipt.session_settled", 1),
+];
 
 /// Every builtin `(kind, major)`, in chain order after the genesis. A rename
 /// or a dropped kind fails to compile here; a new kind fails
@@ -105,6 +118,9 @@ const THREAD: &str = "tAbc12345678";
 /// `direct_thread_id(SEAT_A, SEAT_B)`, spelled out so the generator needs no
 /// protocol helper that an older release may lack.
 const DIRECT_THREAD: &str = "d5hPrtBxfUW";
+/// `direct_session_thread_id((SEAT_A, "bAbc12345678"), (SEAT_B, ""))`, spelled
+/// out so the generator needs no v6.0.0 protocol helper when overlaid onto older tags.
+const DIRECT_SESSION_THREAD: &str = "dsZJLxWv5CU3";
 const MESSAGE: &str = "mAbc12345678";
 const INVITATION: &str = "iAbc12345678";
 
@@ -825,6 +841,271 @@ pub fn models_frames() -> Vec<(&'static str, Vec<u8>)> {
         .collect()
 }
 
+/// Whether this release supports `AddrTarget::Session` and `AddrOutcome::Session`
+/// (`addr.session.v1`). Older releases (`2.0.4`..`5.0.0`) decode the target as `Unknown` (or the
+/// whole frame as `Unknown` on `2.0.4`/`2.1.1`) and keep their exact existing `session.jsonl`.
+fn supports_addr_session_frames() -> bool {
+    let probe = br#"{"t":"addr_resolve","id":"00000000-0000-0000-0000-000000000001","target":{"k":"session","location":"bXyz98765432"}}"#;
+    let Ok(frame) = PeerFrame::decode(probe) else {
+        return false;
+    };
+    let Ok(reencoded) = frame.encode() else {
+        return false;
+    };
+    let Ok(value) = serde_json::from_slice::<Value>(&reencoded) else {
+        return false;
+    };
+    value.get("t").and_then(Value::as_str) == Some("addr_resolve")
+        && value
+            .get("target")
+            .and_then(|t| t.get("k"))
+            .and_then(Value::as_str)
+            == Some("session")
+}
+
+/// Deterministic `addr_resolve` (`AddrTarget::Session`) and `addr_resolved`
+/// (`AddrOutcome::Session` both with and without `label`) frames, emitted only on releases that
+/// support `addr.session.v1` (`v6.0.0+`).
+pub fn session_addr_frames() -> Vec<(&'static str, Vec<u8>)> {
+    if !supports_addr_session_frames() {
+        return Vec::new();
+    }
+    let inputs = [
+        (
+            "a>b",
+            json!({
+                "t": "addr_resolve",
+                "id": "00000000-0000-0000-0000-000000000301",
+                "target": {
+                    "k": "session",
+                    "location": "bXyz98765432",
+                },
+            }),
+        ),
+        (
+            "b>a",
+            json!({
+                "t": "addr_resolved",
+                "id": "00000000-0000-0000-0000-000000000301",
+                "outcome": {
+                    "k": "session",
+                    "seat": SEAT_B,
+                    "binding": "bXyz98765432",
+                    "harness": "codex",
+                    "role": "child_of_seat",
+                    "label": "worker-1",
+                    "liveness": "live",
+                },
+            }),
+        ),
+        (
+            "b>a",
+            json!({
+                "t": "addr_resolved",
+                "id": "00000000-0000-0000-0000-000000000302",
+                "outcome": {
+                    "k": "session",
+                    "seat": SEAT_B,
+                    "binding": "bXyz98765433",
+                    "harness": "agy",
+                    "role": "top_level_of_seat",
+                    "liveness": "live",
+                },
+            }),
+        ),
+    ];
+    inputs
+        .into_iter()
+        .map(|(dir, input)| {
+            let bytes = serde_json::to_vec(&input).expect("session addr frame json");
+            let decoded = PeerFrame::decode(&bytes).expect("session addr frame decodes");
+            let encoded = decoded.encode().expect("session addr frame encodes");
+            (dir, encoded)
+        })
+        .collect()
+}
+
+/// Whether this release registers the three session-messaging fact kinds (`v6.0.0+`).
+/// Older releases (`2.0.4`..`5.0.0`) return `false` and keep their exact existing
+/// `envelopes.jsonl`, `session.jsonl`, and `kinds.txt`.
+fn supports_session_facts() -> bool {
+    let reg = FactRegistry::builtins();
+    SESSION_KINDS
+        .iter()
+        .all(|(kind, major)| reg.lookup(kind, *major).is_some())
+}
+
+struct RawFact<'a> {
+    kind: &'a str,
+    kind_version: u32,
+    creates: Option<&'a str>,
+    needs: &'a [&'a str],
+    payload: Value,
+}
+
+fn seal_raw(
+    identity: &NodeIdentity,
+    counter: u64,
+    prev_hash: [u8; 32],
+    fact: RawFact<'_>,
+) -> Envelope {
+    let bytes = serde_json::to_vec(&fact.payload).expect("payload serializes");
+    let creates = fact
+        .creates
+        .map(|k| EntityKey::new(k).expect("valid creates key"));
+    let mut needs: Vec<EntityKey> = fact
+        .needs
+        .iter()
+        .map(|k| EntityKey::new(*k).expect("valid needs key"))
+        .collect();
+    needs.sort();
+    needs.dedup();
+    let unsigned = UnsignedEnvelope {
+        log: LogKey {
+            node: identity.uuid(),
+            incarnation: 1,
+        },
+        counter,
+        prev_hash,
+        hlc: HlcStamp::from_parts(BASE_MS + counter, 0),
+        kind: fact.kind.to_owned(),
+        kind_version: fact.kind_version,
+        deps: Deps::empty(),
+        creates,
+        needs,
+        payload: bytes,
+    };
+    unsigned
+        .validate_shape()
+        .unwrap_or_else(|e| panic!("{} shape: {e}", fact.kind));
+    unsigned.seal(identity)
+}
+
+/// Deterministic `v6.0.0+` session-messaging envelopes (`thread.direct_session`,
+/// `message.sent_session`, `receipt.session_settled`, and `message.sent` with `sender_binding`),
+/// sealed on top of `base_chain` using only `v2.0.4` envelope APIs.
+pub fn session_fact_envelopes(base_chain: &[(String, Envelope)]) -> Vec<(String, Envelope)> {
+    if !supports_session_facts() {
+        return Vec::new();
+    }
+    let a = author();
+    let base_len = base_chain.len() as u64;
+    let mut out: Vec<(String, Envelope)> = Vec::new();
+    let mut push = |label: &str, build: &dyn Fn(u64, [u8; 32]) -> Envelope| {
+        let counter = base_len + out.len() as u64 + 1;
+        let prev = out
+            .last()
+            .or_else(|| base_chain.last())
+            .map_or([0u8; 32], |(_, e)| e.hash);
+        out.push((label.to_owned(), build(counter, prev)));
+    };
+    push("thread.direct_session", &|c, p| {
+        seal_raw(
+            &a,
+            c,
+            p,
+            RawFact {
+                kind: "thread.direct_session",
+                kind_version: 1,
+                creates: Some(DIRECT_SESSION_THREAD),
+                needs: &[SEAT_A, SEAT_B],
+                payload: json!({
+                    "thread": DIRECT_SESSION_THREAD,
+                    "seat_a": SEAT_A,
+                    "binding_a": "bAbc12345678",
+                    "seat_b": SEAT_B,
+                    "binding_b": "",
+                    "creator_seat": SEAT_A,
+                    "creator_binding": "bAbc12345678",
+                }),
+            },
+        )
+    });
+    push("message.sent_session", &|c, p| {
+        seal_raw(
+            &a,
+            c,
+            p,
+            RawFact {
+                kind: "message.sent_session",
+                kind_version: 1,
+                creates: Some("mAbc12345680"),
+                needs: &[DIRECT_SESSION_THREAD, SEAT_A, SEAT_B],
+                payload: json!({
+                    "message": "mAbc12345680",
+                    "thread": DIRECT_SESSION_THREAD,
+                    "author": SEAT_A,
+                    "sender_binding": "bAbc12345678",
+                    "body": "freeze: session message",
+                    "author_role": "agent",
+                    "priority": 0,
+                    "require_ack": true,
+                    "relays_user": false,
+                    "sent_at": BASE_MS + 115,
+                    "duration_ms": 60_000,
+                    "seat_recipients": [],
+                    "session_receipts": [{
+                        "seat": SEAT_B,
+                        "target_binding": "bXyz98765432",
+                        "receipt": "ack",
+                        "deadline_at": BASE_MS + 60_115,
+                    }],
+                }),
+            },
+        )
+    });
+    push("receipt.session_settled", &|c, p| {
+        seal_raw(
+            &a,
+            c,
+            p,
+            RawFact {
+                kind: "receipt.session_settled",
+                kind_version: 1,
+                creates: Some("mAbc12345680/sXyz98765432/bXyz98765432"),
+                needs: &["mAbc12345680"],
+                payload: json!({
+                    "message": "mAbc12345680",
+                    "seat": SEAT_B,
+                    "binding": "bXyz98765432",
+                    "how": "acked",
+                    "settled_at": BASE_MS + 116,
+                    "batch": { "id": "freeze-session-op", "last_in_thread": true },
+                }),
+            },
+        )
+    });
+    push(WITH_SENDER_BINDING, &|c, p| {
+        seal_raw(
+            &a,
+            c,
+            p,
+            RawFact {
+                kind: "message.sent",
+                kind_version: 1,
+                creates: Some("mAbc12345681"),
+                needs: &[THREAD, SEAT_A, SEAT_B],
+                payload: json!({
+                    "message": "mAbc12345681",
+                    "thread": THREAD,
+                    "author": SEAT_A,
+                    "sender_binding": "bAbc12345678",
+                    "body": "freeze: ordinary message from session",
+                    "author_role": "agent",
+                    "priority": 1,
+                    "require_ack": false,
+                    "relays_user": false,
+                    "user_intent": null,
+                    "sent_at": BASE_MS + 117,
+                    "duration_ms": 0,
+                    "recipients": [{ "seat": SEAT_B, "receipt": "none", "deadline_at": null }],
+                }),
+            },
+        )
+    });
+    out
+}
+
 /// Write `session.jsonl`, `envelopes.jsonl` and `kinds.txt` into `out`.
 /// Lines are built by concatenation so each frame and wire envelope keeps the
 /// exact text the codec emitted.
@@ -835,12 +1116,31 @@ pub fn write_fixture(out: &Path) {
     );
     std::fs::create_dir_all(out).expect("create the output directory");
     let envelopes = envelopes();
+    let session_envelopes = session_fact_envelopes(&envelopes);
+    let session_entries_frames: Vec<(&'static str, Vec<u8>)> = if session_envelopes.is_empty() {
+        Vec::new()
+    } else {
+        let a = author();
+        let entries = session_envelopes.iter().map(|(_, e)| e.into()).collect();
+        vec![(
+            "a>b",
+            PeerFrame::Entries {
+                node: a.uuid(),
+                inc: 1,
+                entries,
+            }
+            .encode()
+            .expect("session entries frame encodes"),
+        )]
+    };
     let mut session_text = String::new();
     for (dir, frame) in session(&envelopes)
         .into_iter()
         .chain(launch_request_frames())
         .chain(launch_reply_frames())
         .chain(models_frames())
+        .chain(session_addr_frames())
+        .chain(session_entries_frames)
     {
         session_text.push_str(&format!(
             "{{\"dir\":\"{dir}\",\"frame\":{}}}\n",
@@ -848,15 +1148,21 @@ pub fn write_fixture(out: &Path) {
         ));
     }
     let mut envelope_text = String::new();
-    for (label, envelope) in &envelopes {
+    for (label, envelope) in envelopes.iter().chain(&session_envelopes) {
         let wire = serde_json::to_string(&WireEnvelope::from(envelope)).expect("wire serializes");
         envelope_text.push_str(&format!(
             "{{\"label\":\"{label}\",\"canonical\":\"{}\",\"wire\":{wire}}}\n",
             hex(&envelope.canonical_bytes())
         ));
     }
+    let extra_kinds: &[(&str, u32)] = if supports_session_facts() {
+        SESSION_KINDS
+    } else {
+        &[]
+    };
     let kinds: String = KINDS
         .iter()
+        .chain(extra_kinds)
         .map(|(name, major)| format!("- {name} v{major}\n"))
         .collect();
     std::fs::write(out.join("session.jsonl"), session_text).expect("write session.jsonl");

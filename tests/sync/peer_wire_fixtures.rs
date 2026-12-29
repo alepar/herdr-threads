@@ -43,18 +43,6 @@ const UNCHAINED_KINDS: &[(&str, u32)] = &[
         <seat::SeatObligationsExpired as FactKind>::NAME,
         <seat::SeatObligationsExpired as FactKind>::MAJOR,
     ),
-    (
-        <thread::ThreadDirectSession as FactKind>::NAME,
-        <thread::ThreadDirectSession as FactKind>::MAJOR,
-    ),
-    (
-        <message::MessageSentSession as FactKind>::NAME,
-        <message::MessageSentSession as FactKind>::MAJOR,
-    ),
-    (
-        <receipt::ReceiptSessionSettled as FactKind>::NAME,
-        <receipt::ReceiptSessionSettled as FactKind>::MAJOR,
-    ),
 ];
 
 fn fixtures_root() -> PathBuf {
@@ -157,11 +145,30 @@ fn decode_payload(kind: &str, payload: &[u8]) -> Result<(), String> {
         "thread.created" => parse::<thread::ThreadCreatedPayload>(payload),
         "thread.register" => parse::<thread::ThreadRegisterPayload>(payload),
         "thread.direct" => parse::<thread::ThreadDirectPayload>(payload),
+        "thread.direct_session" => {
+            let p: thread::ThreadDirectSessionPayload =
+                serde_json::from_slice(payload).map_err(|e| e.to_string())?;
+            p.check_id().map_err(|e| e.detail)
+        }
         "invitation.created" => parse::<invitation::InvitationCreatedPayload>(payload),
         "invitation.answered" => parse::<invitation::InvitationAnsweredPayload>(payload),
         "membership.joined" | "membership.left" => parse::<membership::MembershipPayload>(payload),
-        "message.sent" => parse::<message::MessageSentPayload>(payload),
+        "message.sent" => {
+            let p: message::MessageSentPayload =
+                serde_json::from_slice(payload).map_err(|e| e.to_string())?;
+            p.check().map_err(|e| e.detail)
+        }
+        "message.sent_session" => {
+            let p: message::MessageSentSessionPayload =
+                serde_json::from_slice(payload).map_err(|e| e.to_string())?;
+            p.check().map_err(|e| e.detail)
+        }
         "receipt.settled" => parse::<receipt::ReceiptSettledPayload>(payload),
+        "receipt.session_settled" => {
+            let p: receipt::ReceiptSessionSettledPayload =
+                serde_json::from_slice(payload).map_err(|e| e.to_string())?;
+            p.check().map_err(|e| e.detail)
+        }
         other => Err(format!("no payload decoder for kind {other}")),
     }
 }
@@ -181,6 +188,9 @@ fn check_session(dir: &Path) -> Vec<Envelope> {
     let mut models_reply_available = false;
     let mut models_reply_unavailable = false;
     let mut models_reply_refused = false;
+    let mut addr_resolve_session = false;
+    let mut addr_resolved_session_labeled = false;
+    let mut addr_resolved_session_unlabeled = false;
     let mut from_frames = Vec::new();
     for line in lines_of(&dir.join("session.jsonl")) {
         let parsed: SessionLine =
@@ -256,6 +266,26 @@ fn check_session(dir: &Path) -> Vec<Envelope> {
                 }
                 _ => {}
             },
+            PeerFrame::AddrResolve(req) => {
+                if matches!(
+                    req.target,
+                    herdr_threads::sync::frame::AddrTarget::Session { ref location }
+                        if !location.is_empty()
+                ) {
+                    addr_resolve_session = true;
+                }
+            }
+            PeerFrame::AddrResolved(rep) => {
+                if let herdr_threads::sync::frame::AddrOutcome::Session { ref label, .. } =
+                    rep.outcome
+                {
+                    if label.is_some() {
+                        addr_resolved_session_labeled = true;
+                    } else {
+                        addr_resolved_session_unlabeled = true;
+                    }
+                }
+            }
             _ => {}
         }
     }
@@ -289,8 +319,22 @@ fn check_session(dir: &Path) -> Vec<Envelope> {
                 || tag == "launch_request"
                 || tag == "launch_reply"
                 || tag == "models_query"
-                || tag == "models_reply",
+                || tag == "models_reply"
+                || tag == "addr_resolve"
+                || tag == "addr_resolved",
             "{name}: unexpected frame kind {tag} in session"
+        );
+    }
+    if tags.contains("addr_resolve") {
+        assert!(
+            addr_resolve_session,
+            "{name}: addr_resolve fixtures must cover AddrTarget::Session"
+        );
+    }
+    if tags.contains("addr_resolved") {
+        assert!(
+            addr_resolved_session_labeled && addr_resolved_session_unlabeled,
+            "{name}: addr_resolved fixtures must cover AddrOutcome::Session both with and without label"
         );
     }
     if tags.contains("models_query") {
@@ -391,6 +435,25 @@ fn check_envelopes(dir: &Path, from_frames: &[Envelope]) -> BTreeSet<(String, u3
     let typed: message::MessageSentPayload =
         serde_json::from_slice(&variant.payload).expect("variant decodes");
     assert_eq!(typed.author_role, None, "{name}: variant author_role");
+    if let Some((bound, _)) = envelopes
+        .iter()
+        .zip(&labels)
+        .find(|(_, label)| label.as_str() == peer_wire_freeze::WITH_SENDER_BINDING)
+    {
+        let payload: serde_json::Value =
+            serde_json::from_slice(&bound.payload).expect("sender_binding variant payload");
+        assert_eq!(
+            payload["sender_binding"], "bAbc12345678",
+            "{name}: sender_binding variant payload"
+        );
+        let typed: message::MessageSentPayload =
+            serde_json::from_slice(&bound.payload).expect("sender_binding variant decodes");
+        assert_eq!(
+            typed.sender_binding.as_ref().map(|b| b.as_str()),
+            Some("bAbc12345678"),
+            "{name}: sender_binding variant typed field"
+        );
+    }
     kinds
 }
 
@@ -463,11 +526,34 @@ fn fixture_files_match_manifest_hashes() {
 #[test]
 fn generator_kind_table_covers_builtins() {
     assert_eq!(
-        peer_wire_freeze::KINDS.len() + UNCHAINED_KINDS.len(),
-        FactRegistry::builtins().len(),
-        "a builtin kind is missing from the freeze generator's KINDS"
+        peer_wire_freeze::SESSION_KINDS,
+        &[
+            (
+                <thread::ThreadDirectSession as FactKind>::NAME,
+                <thread::ThreadDirectSession as FactKind>::MAJOR,
+            ),
+            (
+                <message::MessageSentSession as FactKind>::NAME,
+                <message::MessageSentSession as FactKind>::MAJOR,
+            ),
+            (
+                <receipt::ReceiptSessionSettled as FactKind>::NAME,
+                <receipt::ReceiptSessionSettled as FactKind>::MAJOR,
+            ),
+        ]
     );
-    for (name, major) in peer_wire_freeze::KINDS.iter().chain(UNCHAINED_KINDS) {
+    assert_eq!(
+        peer_wire_freeze::KINDS.len()
+            + peer_wire_freeze::SESSION_KINDS.len()
+            + UNCHAINED_KINDS.len(),
+        FactRegistry::builtins().len(),
+        "a builtin kind is missing from the freeze generator's KINDS / SESSION_KINDS"
+    );
+    for (name, major) in peer_wire_freeze::KINDS
+        .iter()
+        .chain(peer_wire_freeze::SESSION_KINDS)
+        .chain(UNCHAINED_KINDS)
+    {
         assert!(
             FactRegistry::builtins().lookup(name, *major).is_some(),
             "generator kind ({name}, {major}) is not registered"
@@ -491,10 +577,26 @@ fn generator_writes_both_files() {
             "{file} differs between two runs"
         );
     }
-    // At HEAD (`LaunchPlan.model` present), the generated fixture directory exercises `LaunchPlan`
-    // both with and without `model`, and passes `check_session`.
+    // At HEAD, the generated fixture directory exercises LaunchPlan model, LaunchState note,
+    // models_query/models_reply, addr_resolve/addr_resolved session targets/outcomes, and the
+    // v6.0.0 session-messaging fact envelopes + kinds manifest.
     let from_frames = check_session(&first);
-    let _ = check_envelopes(&first, &from_frames);
+    let kinds = check_envelopes(&first, &from_frames);
+    let kinds_manifest = format!(
+        "## Fact kinds\n\n{}",
+        std::fs::read_to_string(first.join("kinds.txt")).unwrap()
+    );
+    assert_eq!(
+        kinds,
+        manifest_kinds(&kinds_manifest),
+        "generated kinds.txt must match envelopes.jsonl fact kinds"
+    );
+    for expected_kind in peer_wire_freeze::SESSION_KINDS {
+        assert!(
+            kinds.contains(&(expected_kind.0.to_owned(), expected_kind.1)),
+            "generated envelopes must cover {expected_kind:?}"
+        );
+    }
     let session_text = std::fs::read_to_string(first.join("session.jsonl")).unwrap();
     assert!(
         session_text.contains("\"launch_request\"")
@@ -502,7 +604,20 @@ fn generator_writes_both_files() {
             && session_text.contains("\"launch_reply\"")
             && session_text.contains("\"note\":\"herdr-threads: note: codex model=gpt-future-remote unverified (models_cache.json absent or unreadable)\"")
             && session_text.contains("\"models_query\"")
-            && session_text.contains("\"models_reply\""),
-        "generated session must freeze LaunchPlan model, LaunchState note, and models_query/models_reply variants"
+            && session_text.contains("\"models_reply\"")
+            && session_text.contains("\"addr_resolve\"")
+            && session_text.contains("\"addr_resolved\"")
+            && session_text.contains("\"k\":\"session\"")
+            && session_text.contains("\"label\":\"worker-1\""),
+        "generated session must freeze LaunchPlan model, LaunchState note, models_query/models_reply, and session addr_resolve/addr_resolved variants"
+    );
+    let envelopes_text = std::fs::read_to_string(first.join("envelopes.jsonl")).unwrap();
+    assert!(
+        envelopes_text.contains("\"thread.direct_session\"")
+            && envelopes_text.contains("\"message.sent_session\"")
+            && envelopes_text.contains("\"receipt.session_settled\"")
+            && envelopes_text.contains(peer_wire_freeze::WITH_SENDER_BINDING)
+            && envelopes_text.contains("\"sender_binding\":\"bAbc12345678\""),
+        "generated envelopes must freeze thread.direct_session, message.sent_session, receipt.session_settled, and message.sent with sender_binding"
     );
 }

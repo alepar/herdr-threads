@@ -103,6 +103,8 @@ mod legacy_wire_v211;
 mod legacy_wire_v410;
 #[path = "support/legacy_wire_v411.rs"]
 mod legacy_wire_v411;
+#[path = "support/legacy_wire_v500.rs"]
+mod legacy_wire_v500;
 #[path = "lifecycle_ux.rs"]
 mod lifecycle_ux;
 #[path = "local_endpoint.rs"]

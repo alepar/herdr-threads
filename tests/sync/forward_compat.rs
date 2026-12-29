@@ -27,7 +27,7 @@ use herdr_threads::test_support::opaque_entry::{synthetic_entry, synthetic_unsig
 
 use super::{
     legacy_wire_v211 as legacy, legacy_wire_v410 as legacy_v410, legacy_wire_v411 as legacy_v411,
-    peer_wire_freeze,
+    legacy_wire_v500 as legacy_v500, peer_wire_freeze,
 };
 
 fn hex(bytes: &[u8]) -> String {
@@ -1141,4 +1141,683 @@ fn models_frames_are_forward_compatible_and_unknown_to_2_1_1_4_1_0_and_4_1_1() {
         }
         other => panic!("expected ModelsReply, got {other:?}"),
     }
+}
+
+#[test]
+fn emitted_frames_without_session_caps_decode_with_5_0_0_shadow() {
+    use herdr_threads::protocol::ids::{MessageId, SeatId};
+    use herdr_threads::protocol::summary::AuthorRole;
+    use herdr_threads::sync::frame::{
+        ADDR_SESSION_CAP, AddrCandidate, AddrOutcome, AddrResolve, AddrResolved, AddrTarget,
+        LaunchPlan, LaunchReply, LaunchRequest, LaunchStaged, LaunchState, LaunchTarget,
+        ModelsQuery, ModelsReply, ModelsWireOutcome, NodeInfo, PEER_MODELS_CAP,
+        SESSION_MESSAGING_CAP, SeatStatusEntry, SeatStatusFrame, WireCatalogModel,
+    };
+    use herdr_threads::sync::handoff_block::SenderBlock;
+
+    let who = signer();
+    let mut exact_roundtrip_frames = corpus();
+
+    // PeerHello advertising the v6.0.0 session capabilities (`session.msg.v1`,
+    // `addr.session.v1`) alongside older capabilities decodes and round-trips in 5.0.0.
+    for (label, role) in [
+        ("hello/v6_caps/dialer", Role::Dialer),
+        ("hello/v6_caps/dialed", Role::Dialed),
+    ] {
+        let mut h = hello(role);
+        h.caps.push(PEER_MODELS_CAP.to_owned());
+        h.caps.push(SESSION_MESSAGING_CAP.to_owned());
+        h.caps.push(ADDR_SESSION_CAP.to_owned());
+        exact_roundtrip_frames.push((label.into(), PeerFrame::Hello(h)));
+    }
+
+    exact_roundtrip_frames.push((
+        "node_info".into(),
+        PeerFrame::NodeInfo(NodeInfo {
+            version: "6.0.0".into(),
+        }),
+    ));
+    exact_roundtrip_frames.push((
+        "seat_status".into(),
+        PeerFrame::SeatStatus(SeatStatusFrame {
+            origin: who.uuid(),
+            boot: Uuid::from_u128(0xb007),
+            rev: 2,
+            age_ms: 42,
+            version: "6.0.0".into(),
+            seats: vec![SeatStatusEntry {
+                seat: "snSGseat0001".into(),
+                presence: "idle".into(),
+                harness: Some("codex".into()),
+                activity_age_ms: Some(15),
+                workspace: Some("w1".into()),
+                tab: Some("t1".into()),
+                pane: Some("w1:p1".into()),
+            }],
+        }),
+    ));
+    exact_roundtrip_frames.extend([
+        (
+            "addr_resolve/seat_location".into(),
+            PeerFrame::AddrResolve(AddrResolve {
+                id: Uuid::from_u128(10),
+                target: AddrTarget::Seat {
+                    location: "office/main/codex".into(),
+                },
+            }),
+        ),
+        (
+            "addr_resolve/pane".into(),
+            PeerFrame::AddrResolve(AddrResolve {
+                id: Uuid::from_u128(11),
+                target: AddrTarget::Pane {
+                    space: Some("office".into()),
+                    tab: Some("main".into()),
+                    pane: Some("codex".into()),
+                },
+            }),
+        ),
+        (
+            "addr_resolve/check".into(),
+            PeerFrame::AddrResolve(AddrResolve {
+                id: Uuid::from_u128(12),
+                target: AddrTarget::Check {
+                    seat: "snSGseat0001".into(),
+                },
+            }),
+        ),
+        (
+            "addr_resolved/seat".into(),
+            PeerFrame::AddrResolved(AddrResolved {
+                id: Uuid::from_u128(10),
+                outcome: AddrOutcome::Seat {
+                    seat: "snSGseat0001".into(),
+                    path: "office / main / codex".into(),
+                    pane: "w1:p1".into(),
+                },
+            }),
+        ),
+        (
+            "addr_resolved/no_seat".into(),
+            PeerFrame::AddrResolved(AddrResolved {
+                id: Uuid::from_u128(11),
+                outcome: AddrOutcome::NoSeat {
+                    path: "office / main / shell".into(),
+                    pane: "w1:p2".into(),
+                },
+            }),
+        ),
+        (
+            "addr_resolved/no_match".into(),
+            PeerFrame::AddrResolved(AddrResolved {
+                id: Uuid::from_u128(13),
+                outcome: AddrOutcome::NoMatch,
+            }),
+        ),
+        (
+            "addr_resolved/ambiguous".into(),
+            PeerFrame::AddrResolved(AddrResolved {
+                id: Uuid::from_u128(14),
+                outcome: AddrOutcome::Ambiguous {
+                    candidates: vec![AddrCandidate {
+                        path: "office / main / codex".into(),
+                        pane: "w1:p1".into(),
+                        seat: Some("snSGseat0001".into()),
+                    }],
+                    omitted: 1,
+                },
+            }),
+        ),
+        (
+            "addr_resolved/host_unavailable".into(),
+            PeerFrame::AddrResolved(AddrResolved {
+                id: Uuid::from_u128(15),
+                outcome: AddrOutcome::HostUnavailable,
+            }),
+        ),
+        (
+            "addr_resolved/refused".into(),
+            PeerFrame::AddrResolved(AddrResolved {
+                id: Uuid::from_u128(16),
+                outcome: AddrOutcome::Refused {
+                    detail: "unsupported address target".into(),
+                },
+            }),
+        ),
+        (
+            "addr_resolved/eligible".into(),
+            PeerFrame::AddrResolved(AddrResolved {
+                id: Uuid::from_u128(12),
+                outcome: AddrOutcome::Eligible,
+            }),
+        ),
+        (
+            "addr_resolved/ineligible".into(),
+            PeerFrame::AddrResolved(AddrResolved {
+                id: Uuid::from_u128(17),
+                outcome: AddrOutcome::Ineligible {
+                    reason: "retired".into(),
+                },
+            }),
+        ),
+        (
+            "addr_resolved/unavailable".into(),
+            PeerFrame::AddrResolved(AddrResolved {
+                id: Uuid::from_u128(18),
+                outcome: AddrOutcome::Unavailable {
+                    reason: "busy".into(),
+                },
+            }),
+        ),
+    ]);
+
+    let mut block = SenderBlock {
+        v: 1,
+        request: Uuid::from_u128(30),
+        sender_node: Some(who.uuid()),
+        author: Some(SeatId::new("sQ0Vseat0001")),
+        author_role: Some(AuthorRole::Agent),
+        message: Some(MessageId::new("mQ0Vabcd1234")),
+        body: "run remote task".into(),
+        priority: 0,
+        require_ack: true,
+        requested_at: 1_760_000_000_100,
+        ack_after_ms: Some(60_000),
+        sig: String::new(),
+    };
+    block.sign(&who).unwrap();
+
+    let note_text = "herdr-threads: note: codex model=gpt-future-remote unverified (models_cache.json absent or unreadable)";
+    exact_roundtrip_frames.extend([
+        (
+            "launch_request/model_none".into(),
+            PeerFrame::LaunchRequest(Box::new(LaunchRequest {
+                id: Uuid::from_u128(29),
+                requester_seat: "sQ0Vseat0001".into(),
+                plan: LaunchPlan {
+                    target: LaunchTarget::Pane {
+                        space: None,
+                        tab: None,
+                        pane: "w1:p2".into(),
+                    },
+                    kind: "codex".into(),
+                    argv: vec!["-m".into(), "gpt-6.3-astra".into()],
+                    cwd: None,
+                    profile_dir: None,
+                    handoff_prompt: None,
+                    message: None,
+                    model: None,
+                },
+            })),
+        ),
+        (
+            "launch_request/model_deferred".into(),
+            PeerFrame::LaunchRequest(Box::new(LaunchRequest {
+                id: Uuid::from_u128(30),
+                requester_seat: "sQ0Vseat0001".into(),
+                plan: LaunchPlan {
+                    target: LaunchTarget::NewTab {
+                        space: "w1".into(),
+                        label: "review".into(),
+                    },
+                    kind: "agy".into(),
+                    argv: Vec::new(),
+                    cwd: Some("/work".into()),
+                    profile_dir: Some("/profiles/agy".into()),
+                    handoff_prompt: Some("review parser".into()),
+                    message: Some(Box::new(block)),
+                    model: Some("neon:xhigh".into()),
+                },
+            })),
+        ),
+        (
+            "launch_reply/running_no_note".into(),
+            PeerFrame::LaunchReply(LaunchReply {
+                id: Uuid::from_u128(31),
+                state: LaunchState::Running {
+                    pane: Some("w1:p2".into()),
+                    note: None,
+                },
+            }),
+        ),
+        (
+            "launch_reply/running_with_note".into(),
+            PeerFrame::LaunchReply(LaunchReply {
+                id: Uuid::from_u128(32),
+                state: LaunchState::Running {
+                    pane: Some("w1:p3".into()),
+                    note: Some(note_text.into()),
+                },
+            }),
+        ),
+        (
+            "launch_reply/launched_no_note".into(),
+            PeerFrame::LaunchReply(LaunchReply {
+                id: Uuid::from_u128(33),
+                state: LaunchState::Launched {
+                    seat: "snSGseat0001".into(),
+                    pane: "w1:p9".into(),
+                    note: None,
+                },
+            }),
+        ),
+        (
+            "launch_reply/launched_with_note".into(),
+            PeerFrame::LaunchReply(LaunchReply {
+                id: Uuid::from_u128(34),
+                state: LaunchState::Launched {
+                    seat: "snSGseat0042".into(),
+                    pane: "w1:p4".into(),
+                    note: Some(note_text.into()),
+                },
+            }),
+        ),
+        (
+            "launch_reply/refused".into(),
+            PeerFrame::LaunchReply(LaunchReply {
+                id: Uuid::from_u128(35),
+                state: LaunchState::Refused {
+                    detail: "unsupported codex model".into(),
+                },
+            }),
+        ),
+        (
+            "launch_reply/failed_staged".into(),
+            PeerFrame::LaunchReply(LaunchReply {
+                id: Uuid::from_u128(36),
+                state: LaunchState::Failed {
+                    detail: "interrupted".into(),
+                    pane: Some("w1:p9".into()),
+                    unconfirmed: true,
+                    staged: Some(LaunchStaged {
+                        thread: "tQ0V12345678".into(),
+                        message: "mQ0V12345678".into(),
+                    }),
+                },
+            }),
+        ),
+        (
+            "launch_reply/unavailable".into(),
+            PeerFrame::LaunchReply(LaunchReply {
+                id: Uuid::from_u128(37),
+                state: LaunchState::Unavailable {
+                    reason: "busy".into(),
+                },
+            }),
+        ),
+        (
+            "models_query/with_profile".into(),
+            PeerFrame::ModelsQuery(ModelsQuery {
+                id: Uuid::from_u128(51),
+                kind: "codex".into(),
+                profile_dir: Some("/remote/codex-home".into()),
+            }),
+        ),
+        (
+            "models_query/plain".into(),
+            PeerFrame::ModelsQuery(ModelsQuery {
+                id: Uuid::from_u128(52),
+                kind: "agy".into(),
+                profile_dir: None,
+            }),
+        ),
+        (
+            "models_reply/available".into(),
+            PeerFrame::ModelsReply(Box::new(ModelsReply {
+                id: Uuid::from_u128(51),
+                outcome: ModelsWireOutcome::Available {
+                    harness: "codex".into(),
+                    authority: "authoritative".into(),
+                    source: "codex_models_cache".into(),
+                    binary: Some("/usr/bin/codex".into()),
+                    scope: Some("/remote/codex-home".into()),
+                    fetched_at: Some("2026-12-26T00:00:00Z".into()),
+                    note: Some("cached".into()),
+                    models: vec![WireCatalogModel {
+                        id: "gpt-5.4".into(),
+                        display_name: Some("GPT-5.4".into()),
+                        aliases: vec!["sol".into()],
+                        default_effort: Some("high".into()),
+                        efforts: vec!["low".into(), "high".into()],
+                        thinking: Some(true),
+                        hidden: false,
+                        disabled: false,
+                    }],
+                },
+            })),
+        ),
+        (
+            "models_reply/unavailable".into(),
+            PeerFrame::ModelsReply(Box::new(ModelsReply {
+                id: Uuid::from_u128(52),
+                outcome: ModelsWireOutcome::Unavailable {
+                    harness: "hermes".into(),
+                    source: None,
+                    binary: None,
+                    scope: None,
+                    reason: "no catalog source".into(),
+                },
+            })),
+        ),
+        (
+            "models_reply/refused".into(),
+            PeerFrame::ModelsReply(Box::new(ModelsReply {
+                id: Uuid::from_u128(53),
+                outcome: ModelsWireOutcome::Refused {
+                    detail: "--profile-dir is unsupported".into(),
+                },
+            })),
+        ),
+    ]);
+
+    for (name, frame) in &exact_roundtrip_frames {
+        let bytes = frame.encode().unwrap();
+        let shadow = legacy_v500::decode(&bytes)
+            .unwrap_or_else(|e| panic!("{name}: the 5.0.0 decoder refuses it: {e}"));
+        assert!(
+            !matches!(shadow, legacy_v500::PeerFrame::Unknown),
+            "{name}: decodes to Unknown in 5.0.0"
+        );
+        let back = shadow.encode().unwrap();
+        let (ours, theirs): (Value, Value) = (
+            serde_json::from_slice(&bytes).unwrap(),
+            serde_json::from_slice(&back).unwrap(),
+        );
+        assert_eq!(ours, theirs, "{name}: fields differ after the 5.0.0 decode");
+        assert_eq!(back, bytes, "{name}: bytes differ after the 5.0.0 decode");
+    }
+}
+
+#[test]
+fn session_addr_frames_are_forward_compatible_and_unknown_to_older_peers() {
+    use herdr_threads::sync::frame::{AddrOutcome, AddrResolve, AddrResolved, AddrTarget};
+
+    let req_id = Uuid::from_u128(61);
+    let resolve = PeerFrame::AddrResolve(AddrResolve {
+        id: req_id,
+        target: AddrTarget::Session {
+            location: "bXyz98765432".into(),
+        },
+    });
+    let labeled_id = Uuid::from_u128(62);
+    let resolved_labeled = PeerFrame::AddrResolved(AddrResolved {
+        id: labeled_id,
+        outcome: AddrOutcome::Session {
+            seat: "sXyz98765432".into(),
+            binding: "bXyz98765432".into(),
+            harness: "codex".into(),
+            role: "child_of_seat".into(),
+            label: Some("worker-1".into()),
+            liveness: "live".into(),
+        },
+    });
+    let unlabeled_id = Uuid::from_u128(63);
+    let resolved_unlabeled = PeerFrame::AddrResolved(AddrResolved {
+        id: unlabeled_id,
+        outcome: AddrOutcome::Session {
+            seat: "sXyz98765432".into(),
+            binding: "bXyz98765433".into(),
+            harness: "agy".into(),
+            role: "top_level_of_seat".into(),
+            label: None,
+            liveness: "live".into(),
+        },
+    });
+
+    for (name, frame, expect_label) in [
+        ("addr_resolve/session", &resolve, None),
+        (
+            "addr_resolved/session_labeled",
+            &resolved_labeled,
+            Some(true),
+        ),
+        (
+            "addr_resolved/session_unlabeled",
+            &resolved_unlabeled,
+            Some(false),
+        ),
+    ] {
+        let bytes = frame.encode().unwrap();
+        let decoded = PeerFrame::decode(&bytes).expect("current peer decodes session addr frame");
+        assert_eq!(decoded.encode().unwrap(), bytes, "{name}: round-trip bytes");
+
+        let as_value: Value = serde_json::from_slice(&bytes).unwrap();
+        if let Some(has_label) = expect_label {
+            assert_eq!(
+                as_value["outcome"].get("label").is_some(),
+                has_label,
+                "{name}: wire label presence: {as_value}"
+            );
+        }
+        for variant in with_one_extra_field(&as_value) {
+            let mutated = serde_json::to_vec(&variant).unwrap();
+            let parsed = PeerFrame::decode(&mutated).expect("extra field tolerated");
+            match parsed {
+                PeerFrame::AddrResolve(r) => assert!(
+                    matches!(r.target, AddrTarget::Session { .. }),
+                    "{name}: extra field degraded AddrTarget::Session: {variant}"
+                ),
+                PeerFrame::AddrResolved(r) => assert!(
+                    matches!(r.outcome, AddrOutcome::Session { .. }),
+                    "{name}: extra field degraded AddrOutcome::Session: {variant}"
+                ),
+                other => panic!("{name}: unexpected decoded frame {other:?} for {variant}"),
+            }
+        }
+        // 2.1.1 predates addr_resolve / addr_resolved altogether and decodes both as Unknown.
+        assert!(matches!(
+            legacy::decode(&bytes).expect("2.1.1 decodes session addr frame as Unknown"),
+            legacy::PeerFrame::Unknown
+        ));
+    }
+
+    // 4.1.0, 4.1.1, and 5.0.0 decode capability-gated `AddrTarget::Session` and
+    // `AddrOutcome::Session` cleanly with preserved correlation `id` and `Unknown` target/outcome.
+    let resolve_bytes = resolve.encode().unwrap();
+    match legacy_v500::decode(&resolve_bytes).expect("5.0.0 decodes AddrTarget::Session") {
+        legacy_v500::PeerFrame::AddrResolve(r) => {
+            assert_eq!(r.id, req_id);
+            assert_eq!(r.target, legacy_v500::AddrTarget::Unknown);
+        }
+        other => panic!("5.0.0 expected AddrResolve, got {other:?}"),
+    }
+    match legacy_v411::decode(&resolve_bytes).expect("4.1.1 decodes AddrTarget::Session") {
+        legacy_v411::PeerFrame::AddrResolve(r) => {
+            assert_eq!(r.id, req_id);
+            assert_eq!(r.target, legacy_v411::AddrTarget::Unknown);
+        }
+        other => panic!("4.1.1 expected AddrResolve, got {other:?}"),
+    }
+    match legacy_v410::decode(&resolve_bytes).expect("4.1.0 decodes AddrTarget::Session") {
+        legacy_v410::PeerFrame::AddrResolve(r) => {
+            assert_eq!(r.id, req_id);
+            assert_eq!(r.target, legacy_v410::AddrTarget::Unknown);
+        }
+        other => panic!("4.1.0 expected AddrResolve, got {other:?}"),
+    }
+
+    for (id, frame) in [
+        (labeled_id, &resolved_labeled),
+        (unlabeled_id, &resolved_unlabeled),
+    ] {
+        let bytes = frame.encode().unwrap();
+        match legacy_v500::decode(&bytes).expect("5.0.0 decodes AddrOutcome::Session") {
+            legacy_v500::PeerFrame::AddrResolved(r) => {
+                assert_eq!(r.id, id);
+                assert_eq!(r.outcome, legacy_v500::AddrOutcome::Unknown);
+            }
+            other => panic!("5.0.0 expected AddrResolved, got {other:?}"),
+        }
+        match legacy_v411::decode(&bytes).expect("4.1.1 decodes AddrOutcome::Session") {
+            legacy_v411::PeerFrame::AddrResolved(r) => {
+                assert_eq!(r.id, id);
+                assert_eq!(r.outcome, legacy_v411::AddrOutcome::Unknown);
+            }
+            other => panic!("4.1.1 expected AddrResolved, got {other:?}"),
+        }
+        match legacy_v410::decode(&bytes).expect("4.1.0 decodes AddrOutcome::Session") {
+            legacy_v410::PeerFrame::AddrResolved(r) => {
+                assert_eq!(r.id, id);
+                assert_eq!(r.outcome, legacy_v410::AddrOutcome::Unknown);
+            }
+            other => panic!("4.1.0 expected AddrResolved, got {other:?}"),
+        }
+    }
+}
+
+#[test]
+fn message_sent_with_and_without_sender_binding_decodes_in_5_0_0_shadow() {
+    use herdr_threads::protocol::ids::{BindingId, MessageId, SeatId, ThreadId};
+    use herdr_threads::protocol::summary::{AuthorRole, UserIntent};
+    use herdr_threads::sync::LogKey;
+    use herdr_threads::sync::envelope::{Deps, UnsignedEnvelope};
+    use herdr_threads::sync::facts::{
+        FactKind,
+        message::{MessageSent, MessageSentPayload},
+        payload::{ReceiptObligation, RecipientSpec},
+    };
+    use herdr_threads::sync::hlc::HlcStamp;
+
+    let who = signer();
+    let chain = peer_wire_freeze::envelopes();
+    let head = &chain.last().unwrap().1;
+
+    let build_payload = |msg_id: &str, sender_binding: Option<BindingId>| MessageSentPayload {
+        message: MessageId::new(msg_id),
+        thread: ThreadId::new("tAbc12345678"),
+        author: SeatId::new("sAbc12345678"),
+        sender_binding,
+        body: "session-authored ordinary message".into(),
+        author_role: Some(AuthorRole::Agent),
+        priority: 0,
+        require_ack: true,
+        relays_user: true,
+        user_intent: Some(UserIntent::Request),
+        sent_at: 1_760_000_000_200,
+        duration_ms: 60_000,
+        recipients: vec![RecipientSpec {
+            seat: SeatId::new("sXyz98765432"),
+            receipt: ReceiptObligation::Ack,
+            deadline_at: Some(1_760_000_060_200),
+        }],
+        handoff: None,
+    };
+
+    let seal_message = |counter: u64, prev_hash: [u8; 32], payload: &MessageSentPayload| {
+        payload.check().expect("valid message.sent payload");
+        let payload_bytes = serde_json::to_vec(payload).expect("payload serializes");
+        let mut needs = MessageSent::needs(payload);
+        needs.sort();
+        needs.dedup();
+        let unsigned = UnsignedEnvelope {
+            log: LogKey {
+                node: who.uuid(),
+                incarnation: 1,
+            },
+            counter,
+            prev_hash,
+            hlc: HlcStamp::from_parts(1_760_000_000_000 + counter, 0),
+            kind: MessageSent::NAME.to_owned(),
+            kind_version: MessageSent::MAJOR,
+            deps: Deps::empty(),
+            creates: MessageSent::creates(payload),
+            needs,
+            payload: payload_bytes,
+        };
+        unsigned.validate_shape().expect("valid envelope shape");
+        unsigned.seal(&who)
+    };
+
+    // 1. Without `sender_binding`: omits `"sender_binding"` on wire and round-trips
+    //    byte-identically through `legacy_wire_v500::decode` and `legacy_wire_v500::MessageSentPayload`.
+    let plain_payload = build_payload("mAbc12345690", None);
+    let plain_env = seal_message(head.counter + 1, head.hash, &plain_payload);
+    let plain_json: Value = serde_json::from_slice(&plain_env.payload).unwrap();
+    assert!(
+        plain_json.get("sender_binding").is_none(),
+        "message.sent with sender_binding=None must omit sender_binding: {plain_json}"
+    );
+    let plain_frame = PeerFrame::Entries {
+        node: who.uuid(),
+        inc: 1,
+        entries: vec![WireItem::from(&plain_env)],
+    };
+    let plain_bytes = plain_frame.encode().unwrap();
+    let plain_shadow = legacy_v500::decode(&plain_bytes).expect("5.0.0 decodes plain Entries");
+    assert_eq!(
+        plain_shadow.encode().unwrap(),
+        plain_bytes,
+        "plain message.sent Entries frame round-trips byte-identically in 5.0.0"
+    );
+    let legacy_v500::PeerFrame::Entries { entries, .. } = plain_shadow else {
+        panic!("expected 5.0.0 Entries frame");
+    };
+    assert_eq!(entries.len(), 1);
+    let legacy_v500::WireItem::Known(plain_wire_env) = &entries[0] else {
+        panic!("expected Known WireEnvelope");
+    };
+    assert_eq!(plain_wire_env.kind, "message.sent");
+    assert_eq!(plain_wire_env.ver, 1);
+    let plain_v500_payload: legacy_v500::MessageSentPayload =
+        serde_json::from_str(plain_wire_env.payload.get()).expect("5.0.0 payload decodes");
+    assert_eq!(
+        serde_json::to_vec(&plain_v500_payload).unwrap(),
+        plain_env.payload,
+        "plain message.sent payload round-trips byte-identically in 5.0.0"
+    );
+
+    // 2. With `sender_binding: Some("bAbc12345678")`: serializes `"sender_binding"` on wire,
+    //    preserves raw envelope payload bytes through `legacy_wire_v500::decode`, and decodes
+    //    cleanly into `legacy_wire_v500::MessageSentPayload` with every 5.0.0 field intact.
+    let bound_payload = build_payload("mAbc12345691", Some(BindingId::new("bAbc12345678")));
+    let bound_env = seal_message(plain_env.counter + 1, plain_env.hash, &bound_payload);
+    let bound_json: Value = serde_json::from_slice(&bound_env.payload).unwrap();
+    assert_eq!(
+        bound_json["sender_binding"], "bAbc12345678",
+        "message.sent with sender_binding=Some must serialize sender_binding: {bound_json}"
+    );
+    let bound_frame = PeerFrame::Entries {
+        node: who.uuid(),
+        inc: 1,
+        entries: vec![WireItem::from(&bound_env)],
+    };
+    let bound_bytes = bound_frame.encode().unwrap();
+    let bound_shadow = legacy_v500::decode(&bound_bytes).expect("5.0.0 decodes bound Entries");
+    assert_eq!(
+        bound_shadow.encode().unwrap(),
+        bound_bytes,
+        "5.0.0 WireEnvelope preserves raw signed payload bytes including sender_binding"
+    );
+    let legacy_v500::PeerFrame::Entries { entries, .. } = bound_shadow else {
+        panic!("expected 5.0.0 Entries frame");
+    };
+    assert_eq!(entries.len(), 1);
+    let legacy_v500::WireItem::Known(bound_wire_env) = &entries[0] else {
+        panic!("expected Known WireEnvelope");
+    };
+    let bound_v500_payload: legacy_v500::MessageSentPayload =
+        serde_json::from_str(bound_wire_env.payload.get())
+            .expect("5.0.0 MessageSentPayload ignores additive sender_binding");
+    assert_eq!(
+        bound_v500_payload,
+        legacy_v500::MessageSentPayload {
+            message: MessageId::new("mAbc12345691"),
+            thread: ThreadId::new("tAbc12345678"),
+            author: SeatId::new("sAbc12345678"),
+            body: "session-authored ordinary message".into(),
+            author_role: Some(AuthorRole::Agent),
+            priority: 0,
+            require_ack: true,
+            relays_user: true,
+            user_intent: Some(UserIntent::Request),
+            sent_at: 1_760_000_000_200,
+            duration_ms: 60_000,
+            recipients: vec![RecipientSpec {
+                seat: SeatId::new("sXyz98765432"),
+                receipt: ReceiptObligation::Ack,
+                deadline_at: Some(1_760_000_060_200),
+            }],
+            handoff: None,
+        }
+    );
 }
