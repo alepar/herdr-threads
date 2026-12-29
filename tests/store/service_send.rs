@@ -779,6 +779,7 @@ fn reads_and_notify_create_no_acks() {
         seat: Some(SeatId::new("s1")),
         thread: None,
         page: PageRequest::default(),
+        binding: None,
     }));
     f.op(ServiceOperation::Notify(ServiceNotify {
         thread: ThreadId::new("t"),
@@ -801,6 +802,9 @@ fn reads_and_notify_create_no_acks() {
         target: HostTargetId::new("s1"),
         agent_id: None,
         liveness: Some(crate::protocol::authority::LivenessFingerprint::TEST),
+        expected_binding: None,
+        child_hint: false,
+        child_label: None,
     };
     let check_in = CheckIn {
         readonly: false,
@@ -1004,6 +1008,7 @@ fn send_attention_job_and_pending_receipts_attribution() {
             seat: Some(SeatId::new("s1")),
             thread: None,
             page: PageRequest::default(),
+            binding: None,
         }))
     else {
         panic!("not pending receipts")

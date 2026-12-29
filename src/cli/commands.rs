@@ -32,6 +32,8 @@ pub struct ParsedCli {
     /// `--agent-id`: the subagent id the harness integration inserts.
     /// Carried into a cooperative claim by [`ParsedCli::stamp_agent_id`].
     pub agent_id: Option<crate::protocol::ids::AgentId>,
+    /// `--as <BINDING_ID>`: optional caller session fence verified by the daemon (`CallerMismatch`).
+    pub expected_binding: Option<crate::protocol::ids::BindingId>,
     /// Raw seat arguments, consumed once by the runtime stage before any journal or dispatch;
     /// never journaled (spec D5).
     pub seat_selectors: Vec<SeatSelectorArg>,
@@ -73,6 +75,8 @@ pub enum SeatSlot {
     RequireAck(usize),
     /// `seat inspect SEAT`.
     InspectSeat,
+    /// `seat sessions [SEAT]`.
+    SeatSessions,
     /// `seat retire SEAT`.
     RetireSeat,
     /// `seat rebind SEAT` (the `seat` of Rebind and Replace).
@@ -156,10 +160,25 @@ impl SeatSlot {
             }
             (
                 Self::RequireAck(index),
-                CliAction::Mutation(
-                    MutationSpec::Send { require_ack, .. }
-                    | MutationSpec::DirectSend(super::direct_send::Request { require_ack, .. }),
-                ),
+                CliAction::Mutation(MutationSpec::Send {
+                    require_ack,
+                    receipt_targets,
+                    ..
+                }),
+            ) => {
+                *require_ack
+                    .get_mut(index)
+                    .ok_or_else(|| invalid("ACK recipient slot is out of range"))? = seat.clone();
+                if let Some(target) = receipt_targets.get_mut(index) {
+                    *target = crate::protocol::authority::ReceiptTarget::top_level(seat);
+                }
+            }
+            (
+                Self::RequireAck(index),
+                CliAction::Mutation(MutationSpec::DirectSend(super::direct_send::Request {
+                    require_ack,
+                    ..
+                })),
             ) => {
                 *require_ack
                     .get_mut(index)
@@ -171,6 +190,9 @@ impl SeatSlot {
                     WireCommand::SeatInspect(query) | WireCommand::SeatInspectBindings(query),
                 ),
             ) => query.seat = seat,
+            (Self::SeatSessions, CliAction::Wire(WireCommand::SeatSessions(query))) => {
+                query.seat = Some(seat)
+            }
             (Self::RetireSeat, CliAction::Mutation(MutationSpec::Retire(slot))) => *slot = seat,
             (
                 Self::RebindSeat,
@@ -241,6 +263,9 @@ impl SeatSlot {
                     WireCommand::SeatInspect(query) | WireCommand::SeatInspectBindings(query),
                 ),
             ) => Some(query.seat.as_str()),
+            (Self::SeatSessions, CliAction::Wire(WireCommand::SeatSessions(query))) => {
+                query.seat.as_ref().map(SeatId::as_str)
+            }
             (Self::RetireSeat, CliAction::Mutation(MutationSpec::Retire(seat))) => {
                 Some(seat.as_str())
             }
@@ -268,6 +293,74 @@ impl SeatSlot {
         }
     }
 
+    /// Write a frozen `(seat, binding)` session target into slots that accept an explicit session
+    /// binding ID (`b<tag><8>` or legacy 32-hex).
+    pub fn set_session(
+        self,
+        action: &mut CliAction,
+        seat: SeatId,
+        binding: BindingId,
+    ) -> Result<(), ApiError> {
+        match (self, &mut *action) {
+            (Self::DirectSendTarget, CliAction::Mutation(MutationSpec::DirectSend(request))) => {
+                request.target = seat;
+                request.target_binding = Some(binding);
+                request.session_pair = true;
+                Ok(())
+            }
+            (
+                Self::RequireAck(index),
+                CliAction::Mutation(MutationSpec::Send {
+                    require_ack,
+                    receipt_targets,
+                    ..
+                }),
+            ) => {
+                *require_ack
+                    .get_mut(index)
+                    .ok_or_else(|| invalid("ACK recipient slot is out of range"))? = seat.clone();
+                if let Some(target) = receipt_targets.get_mut(index) {
+                    *target = crate::protocol::authority::ReceiptTarget::session(seat, binding);
+                }
+                Ok(())
+            }
+            (Self::RequireAck(index), CliAction::Mutation(MutationSpec::DirectSend(request))) => {
+                *request
+                    .require_ack
+                    .get_mut(index)
+                    .ok_or_else(|| invalid("ACK recipient slot is out of range"))? = seat;
+                if request.target_binding.is_none() {
+                    request.target_binding = Some(binding);
+                    request.session_pair = true;
+                }
+                Ok(())
+            }
+            (Self::ReadSeat, CliAction::Wire(WireCommand::PendingReceipts(query))) => {
+                query.seat = Some(seat);
+                query.binding = Some(binding);
+                Ok(())
+            }
+            (Self::ReadSeat, CliAction::Wire(WireCommand::Warnings(query))) => {
+                query.seat = seat;
+                query.binding = Some(binding);
+                Ok(())
+            }
+            (
+                Self::ReadSeat,
+                CliAction::Wire(WireCommand::Inbox(query) | WireCommand::InboxBatchV2(query)),
+            ) => {
+                query.seat = Some(seat);
+                Ok(())
+            }
+            (Self::SeatSessions, CliAction::Wire(WireCommand::SeatSessions(query))) => {
+                query.seat = Some(seat);
+                query.binding = Some(binding);
+                Ok(())
+            }
+            _ => self.set(action, seat),
+        }
+    }
+
     /// The read slot an omitted or pane-selected read seat fills, else `None`. Used by
     /// `default_seat` and `resolve_recipient_seats` so neither matches action kinds itself.
     pub fn read_slot_of(action: &CliAction) -> Option<Self> {
@@ -280,6 +373,7 @@ impl SeatSlot {
                 | WireCommand::Warnings(_),
             ) => Some(Self::ReadSeat),
             CliAction::Wire(WireCommand::Directory(_)) => Some(Self::ThreadListMembership),
+            CliAction::Wire(WireCommand::SeatSessions(_)) => Some(Self::SeatSessions),
             _ => None,
         }
     }
@@ -367,6 +461,7 @@ fn collect_seat_selectors(command: &Top) -> Vec<SeatSelectorArg> {
         }
         Top::Seat { command } => match command {
             SeatSub::Inspect { seat, .. } => record(SeatSlot::InspectSeat, &Some(seat.clone())),
+            SeatSub::Sessions { seat, .. } => record(SeatSlot::SeatSessions, seat),
             SeatSub::Retire { seat, .. } => record(SeatSlot::RetireSeat, seat),
             SeatSub::Rebind { seat, replace, .. } => {
                 record(SeatSlot::RebindSeat, &Some(seat.clone()));
@@ -846,6 +941,7 @@ pub enum MutationSpec {
         thread: ThreadId,
         body: String,
         require_ack: Vec<SeatId>,
+        receipt_targets: Vec<crate::protocol::authority::ReceiptTarget>,
         deadline_millis: Option<u64>,
         relays_user: bool,
         user_intent: Option<UserIntent>,
@@ -1008,18 +1104,26 @@ impl MutationSpec {
                 thread,
                 body,
                 require_ack,
+                receipt_targets,
                 deadline_millis,
                 relays_user,
                 user_intent,
             } => {
-                // The current wire shape: the priority is carried and `delivery_mode` is omitted.
+                // Only send explicit `receipt_targets` on the wire when at least one session
+                // target (`binding.is_some()`) is present; otherwise preserve the v5 shape.
+                let has_session = receipt_targets.iter().any(|t| t.binding.is_some());
                 WireCommand::SendMessage(SendMessage {
                     priority: Some(priority),
                     delivery_mode: DeliveryMode::Ordinary,
                     thread,
                     body,
                     direct_recipient: None,
-                    invited_recipients: require_ack,
+                    invited_recipients: if has_session { Vec::new() } else { require_ack },
+                    receipt_targets: if has_session {
+                        receipt_targets
+                    } else {
+                        Vec::new()
+                    },
                     deadline_millis,
                     operation,
                     claim: claim.unwrap(),
@@ -1132,6 +1236,10 @@ struct Cli {
     /// cooperative claim.
     #[arg(long, global = true, value_name = "ID", hide = true)]
     agent_id: Option<String>,
+    /// Verify that the resolved calling session matches this binding ID (fails with caller_mismatch
+    /// otherwise). Emitted on subagent ready commands to prevent parent misattribution.
+    #[arg(long = "as", global = true, value_name = "BINDING_ID")]
+    as_binding: Option<String>,
     #[command(subcommand)]
     command: Top,
 }
@@ -1950,6 +2058,14 @@ enum SeatSub {
         #[command(flatten)]
         page: PageArgs,
     },
+    /// List open (or all) session bindings of a seat with their binding IDs, roles and labels.
+    Sessions {
+        /// SEAT: exact ID or SPACE/TAB/PANE[@MACHINE]; defaults to the caller's seat.
+        seat: Option<String>,
+        /// Include ended historical session bindings.
+        #[arg(long)]
+        include_ended: bool,
+    },
     /// Rebind a seat to a pane through explicit operator repair; also resurrects a closed tab's seat while its retirement is reversible (7 days for a keyless seat).
     Rebind {
         /// SEAT: exact ID or SPACE/TAB/PANE[@MACHINE]; single-quote path: names with \/ \\ \@ escapes
@@ -2077,6 +2193,9 @@ struct ThreadListArgs {
     /// Match a case-sensitive literal substring in thread name or topic.
     #[arg(long)]
     search: Option<String>,
+    /// Include direct session-pair (`ds<10>`) threads in the listing.
+    #[arg(long)]
+    include_session_threads: bool,
     #[command(flatten)]
     page: PageArgs,
 }
@@ -2087,6 +2206,10 @@ struct InboxArgs {
     /// SEAT: exact ID or SPACE/TAB/PANE[@MACHINE]; single-quote path: names with \/ \\ \@ escapes
     #[arg(long)]
     seat: Option<String>,
+    /// For subagents: include general seat-scoped mail (read-only for seat receipts) alongside
+    /// own session receipts and `ds<10>` threads.
+    #[arg(long)]
+    include_seat_mail: bool,
     #[command(flatten)]
     page: PageArgs,
 }
@@ -2117,13 +2240,23 @@ struct InviteArgs {
 struct SendArgs {
     #[command(flatten)]
     selector: super::panes::PaneSelector,
-    /// Thread that receives the message, or select a direct recipient with --seat.
-    #[arg(required_unless_present = "seat", conflicts_with = "seat")]
+    /// Thread that receives the message, or select a direct recipient with --seat or --parent.
+    #[arg(
+        required_unless_present_any = ["seat", "parent"],
+        conflicts_with_all = ["seat", "parent"]
+    )]
     thread: Option<String>,
-    /// Recipient seat for an automatic one-to-one channel.
-    /// SEAT: exact ID or SPACE/TAB/PANE[@MACHINE]; single-quote path: names with \/ \\ \@ escapes
-    #[arg(long, required_unless_present = "thread", conflicts_with = "thread")]
+    /// Recipient seat or session ID for an automatic one-to-one channel.
+    /// SEAT: exact ID, session binding ID, or SPACE/TAB/PANE[@MACHINE]
+    #[arg(
+        long,
+        required_unless_present_any = ["thread", "parent"],
+        conflicts_with_all = ["thread", "parent"]
+    )]
     seat: Option<String>,
+    /// Subagent convenience: send 1:1 to this pane's top-level parent role (survives /clear).
+    #[arg(long, conflicts_with_all = ["thread", "seat"])]
+    parent: bool,
     /// Message body given directly on the command line.
     #[arg(long, group = "body_source")]
     body: Option<String>,
@@ -3489,6 +3622,9 @@ fn parse_cli_in_registry(
         Top::Warnings(args) => {
             args.seat.is_none() && !args.selector.is_explicit() && args.active.is_none()
         }
+        Top::Seat {
+            command: SeatSub::Sessions { seat, .. },
+        } => seat.is_none(),
         _ => false,
     };
     let selected = match &cli.command {
@@ -3695,6 +3831,7 @@ fn parse_cli_in_registry(
                     DirectoryMembership::Default
                 },
                 topic_contains: args.search.map(|s| bounded(s, "search")).transpose()?,
+                include_session_threads: args.include_session_threads,
                 page: page(args.page)?,
             })),
             ThreadSub::Show { thread, page: args } => {
@@ -3778,7 +3915,15 @@ fn parse_cli_in_registry(
                 .iter()
                 .map(|_| placeholder_seat())
                 .collect();
-            let direct_target = args.seat.map(|_| placeholder_seat());
+            let receipt_targets: Vec<crate::protocol::authority::ReceiptTarget> = args
+                .require_ack
+                .iter()
+                .map(|_| crate::protocol::authority::ReceiptTarget::top_level(placeholder_seat()))
+                .collect();
+            let direct_target = args
+                .seat
+                .map(|_| placeholder_seat())
+                .or_else(|| args.parent.then(placeholder_seat));
             let thread = args.thread.map(thread_id).transpose()?;
             let deadline_millis = deadline(args.deadline)?;
             let relays_user = args.relays_user;
@@ -3786,6 +3931,9 @@ fn parse_cli_in_registry(
             if let Some(target) = direct_target {
                 CliAction::Mutation(MutationSpec::DirectSend(super::direct_send::Request {
                     target,
+                    target_binding: None,
+                    session_pair: args.parent,
+                    parent_target: args.parent,
                     delivery_mode: DeliveryMode::Ordinary,
                     priority: Some(priority),
                     body,
@@ -3800,6 +3948,7 @@ fn parse_cli_in_registry(
                     thread: thread.expect("clap requires selector"),
                     body,
                     require_ack: recipients,
+                    receipt_targets,
                     deadline_millis,
                     relays_user,
                     user_intent: args.user_intent,
@@ -3828,6 +3977,7 @@ fn parse_cli_in_registry(
             seat: args.seat.map(|_| placeholder_seat()),
             page: page(args.page)?,
             seat_alerts: false,
+            include_seat_mail: args.include_seat_mail,
         })),
         Top::Warnings(args) => match (
             args.seat.map(|_| placeholder_seat()).or_else(|| {
@@ -3839,6 +3989,7 @@ fn parse_cli_in_registry(
         ) {
             (Some(seat), None) => CliAction::Wire(WireCommand::Warnings(WarningsQuery {
                 seat,
+                binding: None,
                 page: page(args.page)?,
             })),
             (None, Some(thread)) => CliAction::Wire(WireCommand::ActiveWarnings(
@@ -3849,6 +4000,7 @@ fn parse_cli_in_registry(
             )),
             (None, None) => CliAction::Wire(WireCommand::Warnings(WarningsQuery {
                 seat: SeatId::new("pending-pane-selector"),
+                binding: None,
                 page: page(args.page)?,
             })),
             _ => return Err(invalid("warnings cannot combine seat and active thread")),
@@ -3867,6 +4019,7 @@ fn parse_cli_in_registry(
         Top::PendingReceipts(args) => {
             CliAction::Wire(WireCommand::PendingReceipts(PendingReceiptsQuery {
                 seat: args.seat.map(|_| placeholder_seat()),
+                binding: None,
                 thread: args.thread.map(thread_id).transpose()?,
                 page: page(args.page)?,
             }))
@@ -4030,6 +4183,14 @@ fn parse_cli_in_registry(
                     WireCommand::SeatInspect(query)
                 })
             }
+            SeatSub::Sessions {
+                seat,
+                include_ended,
+            } => CliAction::Wire(WireCommand::SeatSessions(SeatSessionsQuery {
+                seat: seat.map(|_| placeholder_seat()),
+                binding: None,
+                include_ended,
+            })),
             SeatSub::Retirements(args) => {
                 CliAction::Wire(WireCommand::RetirementJobs(RetirementJobsQuery {
                     page: page(args)?,
@@ -4887,6 +5048,10 @@ fn parse_cli_in_registry(
         require_ack_panes,
         thread_selector,
         agent_id,
+        expected_binding: cli
+            .as_binding
+            .map(|raw| BindingId::parse(raw).map_err(|_| invalid("invalid --as binding id")))
+            .transpose()?,
         seat_selectors,
         seat_narrowing,
         caller_site: None,

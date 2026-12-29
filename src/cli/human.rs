@@ -425,6 +425,7 @@ mod seat_list_tests {
                             role: role.into(),
                             connected,
                             agent_id: agent.map(str::to_owned),
+                            label: None,
                         },
                     )
                     .collect(),

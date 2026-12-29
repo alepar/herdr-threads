@@ -153,6 +153,22 @@ pub const CONVERTED_TABLES: &[TableSpec] = &[
         src_column: None,
     },
     TableSpec {
+        name: "direct_session_threads",
+        filter: Some("thread_id IN (SELECT id FROM threads WHERE journaled=1)"),
+        key_columns: &["thread_id"],
+        replicated_columns: &[
+            "seat_a",
+            "binding_a",
+            "seat_b",
+            "binding_b",
+            "created_hlc",
+            "created_node",
+        ],
+        origin_column: None,
+        position_columns: &[],
+        src_column: None,
+    },
+    TableSpec {
         // `nudge_threshold` and `wake_on` are node-local (reconcile 1.1) and
         // deliberately not projected.
         name: "seats",
@@ -237,6 +253,7 @@ pub const CONVERTED_TABLES: &[TableSpec] = &[
             "(SELECT m.message_id FROM send_manifests m WHERE \
              m.preparation_id=prepared_recipients.preparation_id) AS message",
             "seat_id AS seat",
+            "target_binding_id AS target_binding",
         ],
         replicated_columns: &["frozen_duration_ms", "eligible_at_snapshot AS eligible"],
         origin_column: None,
@@ -249,7 +266,11 @@ pub const CONVERTED_TABLES: &[TableSpec] = &[
             "message_id IN (SELECT id FROM messages WHERE kind='ordinary' AND thread_id IN \
              (SELECT id FROM threads WHERE journaled=1))",
         ),
-        key_columns: &["message_id AS message", "seat_id AS seat"],
+        key_columns: &[
+            "message_id AS message",
+            "seat_id AS seat",
+            "target_binding_id AS target_binding",
+        ],
         replicated_columns: &[
             "state",
             "deadline_at",

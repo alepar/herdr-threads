@@ -517,7 +517,19 @@ fn set_archived(
         digest,
         |tx| {
             validate_actor(tx, &caller, target)?;
-            if !joined_in_thread(tx, &command.thread, &caller)? {
+            if let Some((ep_a, ep_b)) =
+                super::direct_session::direct_session_pair(tx, &command.thread)?
+            {
+                if archived {
+                    // Archiving any thread remains top-level only (checked in decide_accountable).
+                }
+                if caller != ep_a.seat && caller != ep_b.seat {
+                    return Err(api_error(
+                        ErrorCode::Unauthorized,
+                        "caller is not an endpoint of this session channel",
+                    ));
+                }
+            } else if !joined_in_thread(tx, &command.thread, &caller)? {
                 return Err(api_error(ErrorCode::Unauthorized, "caller is not joined"));
             }
             if crate::store::service_substrate::managed_owner(tx, &command.thread)?.is_some() {
@@ -529,17 +541,47 @@ fn set_archived(
             Ok(())
         },
         |tx, decision| {
-            decide_accountable(
-                context,
-                tx,
-                decision,
-                &mut permit,
-                &command.claim,
-                &caller,
-                &command.operation,
-                &obligation,
-                &digest,
-            )?;
+            let session_pair = super::direct_session::direct_session_pair(tx, &command.thread)?;
+            if !archived && let Some((ep_a, ep_b)) = session_pair {
+                let (_actor, binding) = super::decide_accountable_for_session(
+                    context,
+                    tx,
+                    decision,
+                    &mut permit,
+                    &command.claim,
+                    &caller,
+                    &command.operation,
+                    &obligation,
+                    &digest,
+                )?;
+                let peer = if super::direct_session::caller_matches_endpoint(tx, &binding, &ep_a)? {
+                    ep_b
+                } else if super::direct_session::caller_matches_endpoint(tx, &binding, &ep_b)? {
+                    ep_a
+                } else {
+                    return Err(api_error(
+                        ErrorCode::Unauthorized,
+                        "caller is not an endpoint of this session channel",
+                    ));
+                };
+                super::direct_session::validate_session_target_live(
+                    tx,
+                    &command.claim.instance,
+                    &peer,
+                )?;
+            } else {
+                decide_accountable(
+                    context,
+                    tx,
+                    decision,
+                    &mut permit,
+                    &command.claim,
+                    &caller,
+                    &command.operation,
+                    &obligation,
+                    &digest,
+                )?;
+            }
             let current: bool = tx
                 .query_row(
                     "SELECT archived FROM threads WHERE id=?1",

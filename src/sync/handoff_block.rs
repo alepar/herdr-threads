@@ -168,6 +168,7 @@ impl SenderBlock {
             message: message.clone(),
             thread,
             author: author.clone(),
+            sender_binding: None,
             body: self.body.clone(),
             author_role: self.author_role,
             priority: 0,

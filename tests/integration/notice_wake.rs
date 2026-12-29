@@ -110,6 +110,9 @@ impl Fixture {
             target: HostTargetId::new(seat),
             agent_id: None,
             liveness: Some(herdr_threads::protocol::authority::LivenessFingerprint::TEST),
+            expected_binding: None,
+            child_hint: false,
+            child_label: None,
         }
     }
     fn mutate(&self, mutation: PermitMutation) -> CommandResult {
@@ -137,6 +140,7 @@ impl Fixture {
             claim: self.claim("author"),
             relays_user: false,
             user_intent: None,
+            receipt_targets: Vec::new(),
         };
         for _ in 0..100 {
             if matches!(
@@ -252,6 +256,7 @@ impl Fixture {
                     seat: Some(SeatId::new(seat)),
                     page: PageRequest::default(),
                     seat_alerts: false,
+                    include_seat_mail: false,
                 }),
                 &read_context(),
                 &budget(),

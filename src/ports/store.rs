@@ -421,6 +421,18 @@ pub trait StorePort: ModStoreReads + Send + Sync {
     ) -> Result<usize, ApiError> {
         Ok(0)
     }
+    /// Read-only check for excess open disconnected or expired ended subagent bindings.
+    fn has_prunable_subagent_bindings(&self, _budget: &CallBudget) -> Result<bool, ApiError> {
+        Ok(false)
+    }
+    /// Bounded subagent hygiene pass (ends excess open disconnected unpinned subagents and
+    /// durably prunes old/excess ended unpinned subagents within one row quantum).
+    fn prune_subagent_bindings(
+        &self,
+        _budget: &CallBudget,
+    ) -> Result<crate::store::bindings::SubagentPruneStats, ApiError> {
+        Ok(crate::store::bindings::SubagentPruneStats::default())
+    }
     /// Persists one `wake_status` read for `observer`: a row for each `persist` seat, none for
     /// each `clear` seat. Returns the `persist` seats whose row is new, or `None` when the
     /// store keeps no such rows (the caller falls back to its in-memory set).

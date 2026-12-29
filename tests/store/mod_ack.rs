@@ -133,6 +133,9 @@ fn claim() -> CallerClaim {
         target: HostTargetId::new("pb"),
         agent_id: None,
         liveness: Some(crate::protocol::authority::LivenessFingerprint::TEST),
+        expected_binding: None,
+        child_hint: false,
+        child_label: None,
     }
 }
 fn request(ids: &[&str]) -> AckModDelivered {

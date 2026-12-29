@@ -448,6 +448,9 @@ fn claim(seat: &str, socket: &str, target: &str) -> CallerClaim {
         target: HostTargetId::new(target),
         agent_id: None,
         liveness: None,
+        expected_binding: None,
+        child_hint: false,
+        child_label: None,
     }
 }
 
@@ -643,6 +646,7 @@ fn remote_seat_refused_on_every_path() {
                 fingerprint: None,
                 placement: &place,
                 trigger: EnrollTrigger::Lifecycle,
+                label: None,
             },
             UtcMillis(5),
         ),

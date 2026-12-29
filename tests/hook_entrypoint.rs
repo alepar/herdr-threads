@@ -2181,9 +2181,10 @@ fn lazy_mail_moves_the_digest_and_the_next_tool_hook_injects_inbox_rows() {
     assert_eq!(displayed(), 1);
     quiet("after lazy completion");
 
-    // 2. A subagent call gets its own read-only realtime delivery of the pending lazy mail
-    // (ht-54r.9, ht-2x2x), advancing only its own cursor without completing the seat-wide lazy
-    // row or moving the top level's cursor: completion stays with the top level.
+    // 2. Under D-2, a subagent's unsolicited tool hook receives zero seat-level mail by default
+    // (only own `Session(self)` receipts and own `ds<10>` threads), so it stays quiet on
+    // seat-level lazy mail without completing the seat-wide lazy row or moving the top level's
+    // cursor: delivery and completion stay with the top level.
     let second = lazy("lazy for the top level only");
     let child = fx.hook(
         "w9:p1",
@@ -2193,19 +2194,11 @@ fn lazy_mail_moves_the_digest_and_the_next_tool_hook_injects_inbox_rows() {
             .bytes(),
     );
     assert_eq!(child.code, Some(0), "{}", child.stderr);
-    let notice = context_of(&child);
     assert!(
-        notice.contains(&format!("messages=1 [{second}@{thread}]")),
-        "{notice}"
+        child.stdout.is_empty(),
+        "subagent hook must stay quiet on seat-level lazy mail: {}",
+        String::from_utf8_lossy(&child.stdout)
     );
-    assert!(
-        notice.contains(
-            "new mail (read-only: you may read and summarize; your parent session ACKs and replies)"
-        ),
-        "{notice}"
-    );
-    assert!(notice.contains(INBOX_HEADER), "{notice}");
-    assert!(notice.contains("lazy for the top level only"), "{notice}");
     assert_eq!(displayed(), 1);
 
     // 3. Ordinary and lazy together: both rows injected, the ACK-required
@@ -2994,7 +2987,7 @@ fn lazy_mail_reaches_the_next_codex_tool_hook() {
 #[test]
 fn codex_static_guidance_rides_lifecycle_check_ins_only() {
     const INSTRUCTION: &str = "Before using threads, run herdr-threads skill";
-    const CHILD: &str = "Subagents may discover, read and summarize";
+    const CHILD: &str = "Subagent session <b_id>:";
     const GUIDANCE: &str =
         "Codex: herdr-threads (ht) needs host access, so run its commands outside the sandbox";
     let fx = Fixture::start();
@@ -3101,7 +3094,7 @@ fn codex_static_guidance_rides_lifecycle_check_ins_only() {
 #[test]
 fn claude_static_guidance_rides_every_delivering_hook() {
     const INSTRUCTION: &str = "Before using threads, run herdr-threads skill";
-    const CHILD: &str = "Subagents may discover, read and summarize";
+    const CHILD: &str = "Subagent session <b_id>:";
     let fx = Fixture::start();
     fx.register("w9:p2", "peer-sess");
     let started = fx.hook("w9:p1", &start("cl-sess"));
@@ -8796,6 +8789,10 @@ mod codex_auxiliary_entrypoint {
                         pid: pid as u32,
                         start: start as u64,
                     }),
+                    expected_binding: None,
+                    child_hint: false,
+                    child_label: None,
+
                 },
                 edge,
                 tmux_hint: None,

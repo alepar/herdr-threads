@@ -16,6 +16,7 @@ use crate::store::schema;
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 
 mod direct;
+pub(crate) mod direct_session;
 mod invitation;
 mod membership;
 mod retirement;
@@ -30,6 +31,7 @@ pub(crate) use direct::guard_pair_service_owner;
 pub(crate) use direct::pending_auto_join;
 pub(crate) use direct::validate_pair_send;
 pub use direct::{direct_auto_join_payloads, open_pair, resolve_direct_pair};
+pub use direct_session::ensure_session_direct_thread;
 pub use invitation::accept;
 pub use invitation::accept_required;
 pub(crate) use invitation::author_invitation;
@@ -163,8 +165,12 @@ impl AccountableActor {
 }
 
 // Allowed: one deciding mutation: transaction, permit, claim and the obligation it proves.
+/// Decide an accountable cooperative operation that is permitted for both `top_level` and
+/// `subagent` bindings (session-scoped writes: `SendMessage`, `EnsureSessionDirectThread`,
+/// `Ack`, `AckDisplayed`, `CompleteInboxDelivery`, own-`ds` `Reopen`).
+/// Seat-wide governance commands must call [`decide_accountable`], which enforces `top_level`.
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn decide_accountable(
+pub(crate) fn decide_accountable_for_session(
     context: &StoreContext,
     tx: &Transaction<'_>,
     at: DecisionInstant,
@@ -174,7 +180,7 @@ pub(crate) fn decide_accountable(
     operation: &crate::protocol::ids::OperationId,
     obligation: &ObligationRef,
     digest: &[u8; 32],
-) -> Result<AccountableActor, ApiError> {
+) -> Result<(AccountableActor, super::bindings::BindingRow), ApiError> {
     if claim.seat != *seat {
         return Err(api_error(
             ErrorCode::CallerUnverified,
@@ -191,7 +197,7 @@ pub(crate) fn decide_accountable(
             operation.as_str(),
         )?;
     }
-    let (mapping, resolution) = super::seats::decide_cooperative(
+    let (mapping, resolution) = super::seats::decide_cooperative_for_session(
         context,
         tx,
         at,
@@ -203,11 +209,8 @@ pub(crate) fn decide_accountable(
         obligation,
         digest,
     )?;
-    let binding = resolution.binding();
-    // The daemon decides read-only from the resolved binding's role (TRUST-POLICY A2); the
-    // claim-shape check in dispatch is only an early refusal.
-    require_top_level_binding(binding)?;
-    Ok(AccountableActor {
+    let binding = resolution.binding().clone();
+    let actor = AccountableActor {
         harness: claim.harness,
         native_session: claim.native_session.clone(),
         execution: claim.execution.clone(),
@@ -218,17 +221,39 @@ pub(crate) fn decide_accountable(
         provenance: claim.harness.cooperative_provenance(),
         binding_id: binding.binding_id.clone(),
         binding_connected: binding.liveness == super::bindings::Liveness::Connected,
-    })
+    };
+    Ok((actor, binding))
 }
 
-/// The resolved binding must be top-level: a subagent binding is read-only (spec decision 13).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn decide_accountable(
+    context: &StoreContext,
+    tx: &Transaction<'_>,
+    at: DecisionInstant,
+    permit: &mut MutationPermit,
+    claim: &crate::protocol::authority::CallerClaim,
+    seat: &SeatId,
+    operation: &crate::protocol::ids::OperationId,
+    obligation: &ObligationRef,
+    digest: &[u8; 32],
+) -> Result<AccountableActor, ApiError> {
+    let (actor, binding) = decide_accountable_for_session(
+        context, tx, at, permit, claim, seat, operation, obligation, digest,
+    )?;
+    // The daemon decides top-level requirement from the resolved binding's role (TRUST-POLICY A2);
+    // the claim-shape check in dispatch is only an early refusal.
+    require_top_level_binding(&binding)?;
+    Ok(actor)
+}
+
+/// The resolved binding must be top-level: seat-wide governance requires a top-level binding.
 pub(crate) fn require_top_level_binding(
     binding: &super::bindings::BindingRow,
 ) -> Result<(), ApiError> {
     if binding.role == super::bindings::BindingRole::Subagent {
         return Err(api_error(
-            ErrorCode::SubagentReadOnly,
-            crate::protocol::authority::SUBAGENT_READ_ONLY_DETAIL,
+            ErrorCode::TopLevelRequired,
+            crate::protocol::authority::TOP_LEVEL_REQUIRED_DETAIL,
         ));
     }
     Ok(())
@@ -254,12 +279,10 @@ pub fn complete_inbox_delivery(
     request: &crate::protocol::commands::CompleteInboxDelivery,
     mut permit: MutationPermit,
 ) -> Result<CommandResult, ApiError> {
-    use crate::protocol::authority::CallerRole;
     let distinct: std::collections::BTreeSet<_> = request.messages.iter().collect();
     let receipt_distinct: std::collections::BTreeSet<_> =
         request.receipt_candidates.iter().collect();
-    if request.claim.role == CallerRole::Subagent
-        || request.messages.len() + request.receipt_candidates.len() == 0
+    if request.messages.len() + request.receipt_candidates.len() == 0
         || request.messages.len() + request.receipt_candidates.len() > 100
         || distinct.len() != request.messages.len()
         || receipt_distinct.len() != request.receipt_candidates.len()
@@ -321,7 +344,7 @@ pub fn complete_inbox_delivery(
             Ok(())
         },
         |tx, decision| {
-            let actor = decide_accountable(
+            let (actor, _binding) = decide_accountable_for_session(
                 context,
                 tx,
                 decision,
@@ -418,8 +441,12 @@ pub fn advance_cursors(
                     Some(joined) => *joined,
                     None => {
                         let joined: bool = tx.query_row(
-                            "SELECT EXISTS(SELECT 1 FROM memberships WHERE thread_id=?1 AND seat_id=?2 AND state='joined')",
-                            params![thread, claim.seat.as_str()], |r| r.get(0),
+                            "SELECT EXISTS(SELECT 1 FROM memberships WHERE thread_id=?1 AND seat_id=?2 AND state='joined') \
+                             OR EXISTS(SELECT 1 FROM direct_session_threads ds WHERE ds.thread_id=?1 \
+                               AND ((ds.seat_a=?2 AND (ds.binding_a=?3 OR (ds.binding_a='' AND EXISTS(SELECT 1 FROM occupant_bindings ob WHERE ob.binding_id=?3 AND ob.role='top_level')))) \
+                                 OR (ds.seat_b=?2 AND (ds.binding_b=?3 OR (ds.binding_b='' AND EXISTS(SELECT 1 FROM occupant_bindings ob WHERE ob.binding_id=?3 AND ob.role='top_level'))))))",
+                            params![thread, claim.seat.as_str(), binding.as_str()],
+                            |r| r.get(0),
                         ).map_err(store_error)?;
                         joined_threads.insert(thread.clone(), joined);
                         joined

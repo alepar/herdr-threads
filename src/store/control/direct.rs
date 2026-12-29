@@ -146,6 +146,36 @@ pub(crate) fn validate_pair_send(
     request: &crate::protocol::commands::SendMessage,
 ) -> Result<(), ApiError> {
     let Some((a, b)) = direct_pair(db, &request.thread)? else {
+        if let Some((ep_a, ep_b)) = super::direct_session::direct_session_pair(db, &request.thread)?
+        {
+            let caller = &request.claim.seat;
+            if caller != &ep_a.seat && caller != &ep_b.seat {
+                return Err(api_error(
+                    ErrorCode::Unauthorized,
+                    "sender outside session-pair channel",
+                ));
+            }
+            if request
+                .invited_recipients
+                .iter()
+                .any(|s| s != &ep_a.seat && s != &ep_b.seat)
+            {
+                return Err(api_error(
+                    ErrorCode::Unauthorized,
+                    "session-pair channel reserves exactly its original two seats",
+                ));
+            }
+            if let Some(recipient) = &request.direct_recipient
+                && recipient != &ep_a.seat
+                && recipient != &ep_b.seat
+            {
+                return Err(api_error(
+                    ErrorCode::InvalidRequest,
+                    "direct recipient does not match session-pair channel",
+                ));
+            }
+            return Ok(());
+        }
         return if request.direct_recipient.is_some() {
             Err(api_error(
                 ErrorCode::InvalidRequest,

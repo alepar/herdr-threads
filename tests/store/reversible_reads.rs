@@ -72,6 +72,9 @@ fn claim(seat: &str) -> CallerClaim {
         target: HostTargetId::new(seat),
         agent_id: None,
         liveness: Some(LivenessFingerprint::TEST),
+        expected_binding: None,
+        child_hint: false,
+        child_label: None,
     }
 }
 
@@ -122,6 +125,7 @@ impl Fx {
             operation: OperationId::new(operation),
             claim: claim(seat),
             relays_user: false,
+            receipt_targets: Vec::new(),
         };
         while !matches!(
             self.store.prepare_send_step(
@@ -272,6 +276,7 @@ impl Fx {
                 seat: Some(reader.seat.clone()),
                 page: page(),
                 seat_alerts: false,
+                include_seat_mail: false,
             }),
             &read_context(INSTANCE),
             &budget(),
@@ -740,6 +745,7 @@ fn own_ack_request_keeps_its_deadline_and_shows_in_pending_receipts() {
             seat: None,
             thread: Some(thread),
             page: page(),
+            binding: None,
         }),
         &read_context(INSTANCE),
         &budget(),
@@ -786,6 +792,7 @@ fn own_invitation_overdue_warning_is_visible() {
         &Command::Warnings(WarningsQuery {
             seat: SeatId::new("s1"),
             page: page(),
+            binding: None,
         }),
         &read_context(INSTANCE),
         &budget(),

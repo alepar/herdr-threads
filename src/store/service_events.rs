@@ -1953,6 +1953,7 @@ mod tests {
                 membership_filter: DirectoryMembership::All,
                 topic_contains: None,
                 page: page.clone(),
+                include_session_threads: false,
             }),
             &budget(),
         )

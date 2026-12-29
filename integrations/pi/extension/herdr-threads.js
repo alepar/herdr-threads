@@ -154,7 +154,7 @@ export const frame = frameBlock
 const compare = compareItems
 
 const PI_MODES = ['tui', 'print', 'json', 'rpc']
-const SUBAGENT_PREFIX = 'Subagents may discover, read and summarize;'
+const SUBAGENT_PREFIX = 'Subagent session'
 
 /** Register native callbacks. IO isolates process/clock operations, never pi persistence. */
 export function register(pi, io) {

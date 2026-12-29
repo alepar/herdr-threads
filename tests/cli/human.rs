@@ -315,6 +315,7 @@ fn pending_table_carries_the_deferral_line() {
         overdue: false,
         effective_deadline: deferred_until.map(UtcMillis),
         deferred_until: deferred_until.map(UtcMillis),
+        target_binding: None,
     };
     let deferred = human(&CommandResult::PendingReceipts(page(vec![receipt(Some(
         12 * 3_600_000 + 5 * 60_000,

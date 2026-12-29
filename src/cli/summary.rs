@@ -16,7 +16,7 @@ use super::{
 use crate::daemon::paths::NodePaths;
 use crate::ports::LocalClient;
 use crate::{
-    harness::{context::Role, shell_word},
+    harness::shell_word,
     protocol::{
         commands::Command,
         ids::{LeaseToken, SummaryJobId, ThreadId},
@@ -124,11 +124,6 @@ pub(crate) fn run_with_input<C: LocalClient + ?Sized, W: Write>(
         SummaryCli::Submit { .. } => Some(read_submission(input)?),
         _ => None,
     };
-    if selection.role != Role::TopLevel {
-        return Err(super::subagent_read_only(
-            "subagents may read and summarize; only top-level agents run summary commands",
-        ));
-    }
     let inspection = client.call_with_output(
         Command::SeatInspect(SeatInspectQuery {
             seat: selection.seat.clone(),
@@ -167,7 +162,12 @@ pub(crate) fn run_with_input<C: LocalClient + ?Sized, W: Write>(
             "local context differs from current service mapping",
         ));
     }
-    let claim = contexts.claim(&context).map_err(super::context_run_error)?;
+    let claim = super::role_claim(
+        &contexts,
+        &context,
+        selection.role,
+        parsed.expected_binding.as_ref(),
+    )?;
     let command = match action {
         SummaryCli::Summary { thread } => Command::Summary(SummaryRequest {
             thread: thread.clone(),

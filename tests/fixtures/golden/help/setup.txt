@@ -42,6 +42,8 @@ Options:
           Agent role for the cooperative call [possible values: top-level, subagent]
       --without-pane-env
           setup: remove the pane environment block setup owns, keeping the hooks
+      --as <BINDING_ID>
+          Verify that the resolved calling session matches this binding ID (fails with caller_mismatch otherwise). Emitted on subagent ready commands to prevent parent misattribution
   -h, --help
           Print help
 

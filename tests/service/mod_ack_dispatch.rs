@@ -180,6 +180,9 @@ fn claim(
         target: HostTargetId::new(target),
         agent_id: None,
         liveness: Some(crate::protocol::authority::LivenessFingerprint::TEST),
+        expected_binding: None,
+        child_hint: false,
+        child_label: None,
     }
 }
 /// A lifecycle check-in needs an execution UUID the seat has not used yet.
@@ -578,7 +581,11 @@ fn subagent_claim_is_refused_read_only() {
     let mut child = claude(&f, "n1");
     child.role = CallerRole::Subagent;
     let error = ack(&f, child, &["m1"], "op").unwrap_err();
-    assert_eq!(error.code, ErrorCode::SubagentReadOnly);
+    assert_eq!(error.code, ErrorCode::TopLevelRequired);
+    assert_eq!(
+        error.detail,
+        crate::protocol::authority::TOP_LEVEL_REQUIRED_DETAIL
+    );
     assert_eq!(state(&f, "m1"), "pending");
     assert!(f.channels.asked.lock().unwrap().is_empty());
 }
@@ -1149,7 +1156,7 @@ fn daemon_classified_child_calls_do_not_record_wake_contact() {
     let mut child = fresh_execution(claim("s", "p", Harness::Codex, "trap3a-child", 0), 2);
     child.liveness = Some(child_fp);
 
-    // 1. Refused child CheckIn (`SubagentReadOnly`) records zero wake contact.
+    // 1. Refused child CheckIn (`TopLevelRequired`) records zero wake contact.
     let err = f
         .service
         .handle(
@@ -1167,7 +1174,7 @@ fn daemon_classified_child_calls_do_not_record_wake_contact() {
             &budget(),
         )
         .unwrap_err();
-    assert_eq!(err.code, ErrorCode::SubagentReadOnly);
+    assert_eq!(err.code, ErrorCode::TopLevelRequired);
 
     // 2. Child `AdvanceCursors` enrolls its canonical `role = 'subagent'` binding and records zero
     //    top-level wake contact.
@@ -1208,6 +1215,7 @@ fn daemon_classified_child_calls_do_not_record_wake_contact() {
                 seat_alerts: false,
                 pushed: true,
                 thread: None,
+                include_seat_mail: false,
             }),
             peer(),
             &budget(),

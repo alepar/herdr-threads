@@ -165,6 +165,9 @@ impl Node {
             target: HostTargetId::new(format!("p-{}", seat.as_str())),
             agent_id: None,
             liveness: Some(LivenessFingerprint::TEST),
+            expected_binding: None,
+            child_hint: false,
+            child_label: None,
         }
     }
 

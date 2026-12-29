@@ -353,6 +353,7 @@ pub(crate) fn prepare_service_send_step(
         ack: &explicit,
         priority: crate::protocol::priority::DeliveryPriority::p0(),
         exclude: None,
+        sender_sibling_wake_eligible: false,
         duration,
     };
     let end = messages::walk_audience(

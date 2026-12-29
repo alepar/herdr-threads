@@ -318,7 +318,10 @@ fn agent_write(
     }
     let claim = claim.ok_or_else(|| refuse("agent seat config write needs a caller claim"))?;
     if claim.role == CallerRole::Subagent {
-        return Err(refuse("declared subagents cannot write seat config"));
+        return Err(api_error(
+            ErrorCode::TopLevelRequired,
+            "declared subagents cannot write seat config",
+        ));
     }
     if seat.is_some_and(|seat| *seat != claim.seat) {
         return Err(refuse(

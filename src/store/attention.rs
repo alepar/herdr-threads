@@ -801,19 +801,49 @@ fn digest_for(
         .optional()
         .map_err(store_error)?
         .ok_or_else(|| api_error(ErrorCode::NotFound, "seat not found"))?;
-    let invitations = pending_invitations(db, seat_id, None, decision_seq)?;
-    check_budget()?;
-    let receipts = pending_receipts(db, seat_id, None)?;
-    check_budget()?;
-    let warnings = match subject {
+    let bound_subagent: Option<&BindingId> = match subject {
         Subject::Bound(binding, _) => {
-            let frontier = binding_notice_frontier(db, binding.as_str())?;
-            seat_pending_warnings_above(db, seat_id, frontier, check_budget)?
+            let role: Option<String> = db
+                .query_row(
+                    "SELECT role FROM occupant_bindings WHERE binding_id=?1",
+                    [binding.as_str()],
+                    |r| r.get(0),
+                )
+                .optional()
+                .map_err(store_error)?;
+            (role.as_deref() == Some("subagent")).then_some(binding)
         }
-        Subject::Prospective(_, frontier) => {
-            seat_pending_warnings_above(db, seat_id, frontier, check_budget)?
+        _ => None,
+    };
+    let invitations = if bound_subagent.is_some() {
+        PendingSet::default()
+    } else {
+        pending_invitations(db, seat_id, None, decision_seq)?
+    };
+    check_budget()?;
+    let receipts = pending_receipts_for_binding(
+        db,
+        seat_id,
+        None,
+        match subject {
+            Subject::Bound(binding, _) => Some(binding),
+            _ => None,
+        },
+    )?;
+    check_budget()?;
+    let warnings = if bound_subagent.is_some() {
+        PendingSet::default()
+    } else {
+        match subject {
+            Subject::Bound(binding, _) => {
+                let frontier = binding_notice_frontier(db, binding.as_str())?;
+                seat_pending_warnings_above(db, seat_id, frontier, check_budget)?
+            }
+            Subject::Prospective(_, frontier) => {
+                seat_pending_warnings_above(db, seat_id, frontier, check_budget)?
+            }
+            Subject::Seat => seat_pending_warnings(db, seat_id, check_budget)?,
         }
-        Subject::Seat => seat_pending_warnings(db, seat_id, check_budget)?,
     };
     check_budget()?;
     let mail = match subject {
@@ -828,7 +858,11 @@ fn digest_for(
     let (invitation_class, receipt_thread_steps) =
         invitation_class(db, seat_id, decision_seq, &invitations, &receipt_class)?;
     check_budget()?;
-    let (alerts, alert_key) = seat_alerts(db, seat_id)?;
+    let (alerts, alert_key) = if bound_subagent.is_some() {
+        (0, None)
+    } else {
+        seat_alerts(db, seat_id)?
+    };
     let mut warning_class = class(&warnings)?;
     // The seat-addressed handoff alert has no thread, so it is counted but never listed.
     warning_class.count += alerts;
@@ -902,10 +936,26 @@ pub fn binding_mail(
     through: i64,
 ) -> Result<PendingSet, ApiError> {
     use super::read_cursors::{RECEIVABLE_WHERE, UNREAD_EXTRA};
+    let is_subagent: bool = db
+        .query_row(
+            "SELECT role='subagent' FROM occupant_bindings WHERE binding_id=?1",
+            [binding.as_str()],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(store_error)?
+        .unwrap_or(false);
+    // D-2: a subagent's unsolicited mail digest includes only its own session-targeted
+    // receipts and its own ds<10> threads, never general seat mail.
+    let subagent_filter = if is_subagent {
+        " AND (pr.target_binding_id=?2 OR EXISTS(SELECT 1 FROM direct_session_threads ds WHERE ds.thread_id=m.thread_id AND ((ds.seat_a=?1 AND ds.binding_a=?2) OR (ds.seat_b=?1 AND ds.binding_b=?2))))"
+    } else {
+        ""
+    };
     let window = rows(
         db,
         &format!(
-            "SELECT m.id,m.thread_id,sm.decision_seq,pr.ordinal,m.sequence FROM (SELECT ordinal,preparation_id,seat_id FROM prepared_recipients INDEXED BY prepared_recipients_seat_ordinal WHERE seat_id=?1 ORDER BY ordinal DESC LIMIT ?3) pr JOIN send_manifests sm ON sm.preparation_id=pr.preparation_id JOIN messages m ON m.id=sm.message_id WHERE {RECEIVABLE_WHERE} {UNREAD_EXTRA} AND sm.instance_id=?4 AND sm.decision_seq<=?5 ORDER BY pr.ordinal DESC LIMIT ?6"
+            "SELECT m.id,m.thread_id,sm.decision_seq,pr.ordinal,m.sequence FROM (SELECT ordinal,preparation_id,seat_id,target_binding_id FROM prepared_recipients INDEXED BY prepared_recipients_seat_ordinal WHERE seat_id=?1 ORDER BY ordinal DESC LIMIT ?3) pr JOIN send_manifests sm ON sm.preparation_id=pr.preparation_id JOIN messages m ON m.id=sm.message_id WHERE {RECEIVABLE_WHERE} {UNREAD_EXTRA}{subagent_filter} AND sm.instance_id=?4 AND sm.decision_seq<=?5 ORDER BY pr.ordinal DESC LIMIT ?6"
         ),
         params![
             seat_id,
@@ -1149,12 +1199,38 @@ pub fn pending_receipts(
     seat_id: &str,
     thread: Option<&str>,
 ) -> Result<PendingSet, ApiError> {
-    const MATERIALIZED: &str = "SELECT sm.message_id FROM (SELECT preparation_id FROM digest_pending_manifest_receipts INDEXED BY digest_pending_manifest_receipts_seat WHERE seat_id=?1 AND decision_seq>0 ORDER BY decision_seq DESC,ordinal DESC LIMIT ?2) w LEFT JOIN send_manifests sm ON sm.preparation_id=w.preparation_id";
-    const MATERIALIZED_THREAD: &str = "SELECT sm.message_id FROM (SELECT preparation_id FROM digest_pending_manifest_receipts INDEXED BY digest_pending_manifest_receipts_seat_thread WHERE seat_id=?1 AND thread_id=?3 AND decision_seq>0 ORDER BY decision_seq DESC,ordinal DESC LIMIT ?2) w LEFT JOIN send_manifests sm ON sm.preparation_id=w.preparation_id";
-    const STAGED: &str = "SELECT sm.message_id FROM (SELECT preparation_id FROM digest_pending_manifest_receipts INDEXED BY digest_pending_manifest_receipts_seat WHERE seat_id=?1 AND decision_seq IS NULL ORDER BY ordinal DESC LIMIT ?2) w LEFT JOIN send_manifests sm ON sm.preparation_id=w.preparation_id";
-    const STAGED_THREAD: &str = "SELECT sm.message_id FROM (SELECT preparation_id FROM digest_pending_manifest_receipts INDEXED BY digest_pending_manifest_receipts_seat_thread WHERE seat_id=?1 AND thread_id=?3 AND decision_seq IS NULL ORDER BY ordinal DESC LIMIT ?2) w LEFT JOIN send_manifests sm ON sm.preparation_id=w.preparation_id";
-    const PHYSICAL: &str = "SELECT message_id FROM receipts INDEXED BY receipts_required_seat_pending WHERE seat_id=?1 AND state='pending' AND ack_required=1 ORDER BY ordinal DESC LIMIT ?2";
-    const PHYSICAL_THREAD: &str = "SELECT message_id FROM receipts INDEXED BY receipts_required_thread_pending WHERE seat_id=?1 AND thread_id=?3 AND state='pending' AND ack_required=1 ORDER BY ordinal DESC LIMIT ?2";
+    pending_receipts_for_binding(db, seat_id, thread, None)
+}
+
+/// Seat-level (when `binding == None` or a top-level binding) or binding-exact (when `binding` is
+/// a subagent) pending receipts. Child-only `Session(B_child)` and auxiliary receipts are excluded
+/// from seat-level wake/attention so they never wake the parent seat.
+pub fn pending_receipts_for_binding(
+    db: &Connection,
+    seat_id: &str,
+    thread: Option<&str>,
+    binding: Option<&BindingId>,
+) -> Result<PendingSet, ApiError> {
+    let subagent_target: Option<&str> = match binding {
+        Some(b) => {
+            let role: Option<String> = db
+                .query_row(
+                    "SELECT role FROM occupant_bindings WHERE binding_id=?1",
+                    [b.as_str()],
+                    |r| r.get(0),
+                )
+                .optional()
+                .map_err(store_error)?;
+            (role.as_deref() == Some("subagent")).then_some(b.as_str())
+        }
+        None => None,
+    };
+    const MATERIALIZED: &str = "SELECT sm.message_id,w.target_binding_id FROM (SELECT preparation_id,target_binding_id FROM digest_pending_manifest_receipts INDEXED BY digest_pending_manifest_receipts_seat WHERE seat_id=?1 AND decision_seq>0 ORDER BY decision_seq DESC,ordinal DESC LIMIT ?2) w LEFT JOIN send_manifests sm ON sm.preparation_id=w.preparation_id";
+    const MATERIALIZED_THREAD: &str = "SELECT sm.message_id,w.target_binding_id FROM (SELECT preparation_id,target_binding_id FROM digest_pending_manifest_receipts INDEXED BY digest_pending_manifest_receipts_seat_thread WHERE seat_id=?1 AND thread_id=?3 AND decision_seq>0 ORDER BY decision_seq DESC,ordinal DESC LIMIT ?2) w LEFT JOIN send_manifests sm ON sm.preparation_id=w.preparation_id";
+    const STAGED: &str = "SELECT sm.message_id,w.target_binding_id FROM (SELECT preparation_id,target_binding_id FROM digest_pending_manifest_receipts INDEXED BY digest_pending_manifest_receipts_seat WHERE seat_id=?1 AND decision_seq IS NULL ORDER BY ordinal DESC LIMIT ?2) w LEFT JOIN send_manifests sm ON sm.preparation_id=w.preparation_id";
+    const STAGED_THREAD: &str = "SELECT sm.message_id,w.target_binding_id FROM (SELECT preparation_id,target_binding_id FROM digest_pending_manifest_receipts INDEXED BY digest_pending_manifest_receipts_seat_thread WHERE seat_id=?1 AND thread_id=?3 AND decision_seq IS NULL ORDER BY ordinal DESC LIMIT ?2) w LEFT JOIN send_manifests sm ON sm.preparation_id=w.preparation_id";
+    const PHYSICAL: &str = "SELECT message_id,'' FROM receipts INDEXED BY receipts_required_seat_pending WHERE seat_id=?1 AND state='pending' AND ack_required=1 ORDER BY ordinal DESC LIMIT ?2";
+    const PHYSICAL_THREAD: &str = "SELECT message_id,'' FROM receipts INDEXED BY receipts_required_thread_pending WHERE seat_id=?1 AND thread_id=?3 AND state='pending' AND ack_required=1 ORDER BY ordinal DESC LIMIT ?2";
     let mut gather = Gather::default();
     let mut hold = catch_up::HoldCache::new(seat_id);
     for (source, seat_sql, thread_sql) in [
@@ -1162,15 +1238,40 @@ pub fn pending_receipts(
         (ReceiptSource::Manifest, STAGED, STAGED_THREAD),
         (ReceiptSource::Physical, PHYSICAL, PHYSICAL_THREAD),
     ] {
-        let map = |r: &rusqlite::Row<'_>| r.get::<_, Option<String>>(0);
+        if subagent_target.is_some() && source == ReceiptSource::Physical {
+            continue;
+        }
+        let map =
+            |r: &rusqlite::Row<'_>| Ok((r.get::<_, Option<String>>(0)?, r.get::<_, String>(1)?));
         let window = match thread {
             None => rows(db, seat_sql, params![seat_id, WINDOW_SQL], map)?,
             Some(thread) => rows(db, thread_sql, params![seat_id, WINDOW_SQL, thread], map)?,
         };
         gather.window(window.len());
-        for message in window.into_iter().flatten() {
+        for (message, target_binding) in window {
+            let Some(message) = message else {
+                continue;
+            };
+            if let Some(sub_id) = subagent_target {
+                if target_binding != sub_id {
+                    continue;
+                }
+            } else if !target_binding.is_empty() {
+                let wakes_parent: bool = db
+                    .query_row(
+                        "SELECT EXISTS(SELECT 1 FROM occupant_bindings WHERE binding_id=?1 AND role='top_level' AND auxiliary_session=0)",
+                        [target_binding.as_str()],
+                        |r| r.get(0),
+                    )
+                    .map_err(store_error)?;
+                if !wakes_parent {
+                    continue;
+                }
+            }
             gather.steps += 1;
-            let Some(receipt) = effective::effective_receipt(db, &message, seat_id)? else {
+            let Some(receipt) =
+                effective::effective_receipt_for_target(db, &message, seat_id, &target_binding)?
+            else {
                 continue;
             };
             if receipt.source != source || receipt.state != EffectiveReceiptState::Pending {
@@ -2083,7 +2184,7 @@ pub const WAKE_PROBES: [WakeProbe; 9] = [
     },
     WakeProbe {
         index: "digest_pending_manifest_receipts_seat",
-        sql: "SELECT EXISTS(SELECT 1 FROM digest_pending_manifest_receipts INDEXED BY digest_pending_manifest_receipts_seat WHERE seat_id=?1)",
+        sql: "SELECT EXISTS(SELECT 1 FROM digest_pending_manifest_receipts INDEXED BY digest_pending_manifest_receipts_seat WHERE seat_id=?1 AND (target_binding_id='' OR EXISTS(SELECT 1 FROM occupant_bindings ob WHERE ob.binding_id=target_binding_id AND ob.role='top_level' AND ob.auxiliary_session=0)))",
     },
     WakeProbe {
         index: "receipts_required_seat_pending",
@@ -2103,7 +2204,7 @@ pub const WAKE_PROBES: [WakeProbe; 9] = [
     },
     WakeProbe {
         index: "receipt_warning_origins_seat",
-        sql: "SELECT EXISTS(SELECT 1 FROM receipt_warning_origins INDEXED BY receipt_warning_origins_seat WHERE instance_id=(SELECT instance_id FROM seats WHERE id=?1) AND seat_id=?1)",
+        sql: "SELECT EXISTS(SELECT 1 FROM receipt_warning_origins INDEXED BY receipt_warning_origins_seat WHERE instance_id=(SELECT instance_id FROM seats WHERE id=?1) AND seat_id=?1 AND NOT EXISTS(SELECT 1 FROM occupant_bindings ob WHERE ob.binding_id=receipt_warning_origins.origin_binding_id AND ob.role='subagent'))",
     },
     WakeProbe {
         index: "warning_conditions_invitation_origin",
@@ -2167,7 +2268,7 @@ pub fn warning_wakes_seat(
     if effective::is_invitation_rejection_notice(db, warning_id)? {
         return Ok(false);
     }
-    let receipt_origin:bool=db.query_row("SELECT EXISTS(SELECT 1 FROM receipt_warning_origins INDEXED BY receipt_warning_origins_exact WHERE instance_id=(SELECT instance_id FROM seats WHERE id=?1) AND seat_id=?1 AND warning_id=?2)",params![seat_id,warning_id],|r|r.get(0)).map_err(store_error)?;
+    let receipt_origin:bool=db.query_row("SELECT EXISTS(SELECT 1 FROM receipt_warning_origins INDEXED BY receipt_warning_origins_exact WHERE instance_id=(SELECT instance_id FROM seats WHERE id=?1) AND seat_id=?1 AND warning_id=?2 AND NOT EXISTS(SELECT 1 FROM occupant_bindings ob WHERE ob.binding_id=receipt_warning_origins.origin_binding_id AND ob.role='subagent'))",params![seat_id,warning_id],|r|r.get(0)).map_err(store_error)?;
     if receipt_origin {
         return Ok(true);
     }
@@ -2230,7 +2331,7 @@ pub fn open_receipt_origin_warnings(
 ) -> Result<PendingSet, ApiError> {
     let window: Vec<PendingItem> = rows(
         db,
-        "SELECT o.warning_id,m.thread_id,m.decision_seq,m.event_offset FROM (SELECT warning_id FROM receipt_warning_origins INDEXED BY receipt_warning_origins_seat WHERE instance_id=(SELECT instance_id FROM seats WHERE id=?1 AND state!='retired') AND seat_id=?1 AND ordinal<=(SELECT COALESCE(MAX(ordinal),0) FROM receipt_warning_origins INDEXED BY receipt_warning_origins_seat WHERE instance_id=(SELECT instance_id FROM seats WHERE id=?1) AND seat_id=?1) ORDER BY ordinal DESC LIMIT ?2) o JOIN messages m ON m.id=o.warning_id",
+        "SELECT o.warning_id,m.thread_id,m.decision_seq,m.event_offset FROM (SELECT warning_id,origin_binding_id FROM receipt_warning_origins INDEXED BY receipt_warning_origins_seat WHERE instance_id=(SELECT instance_id FROM seats WHERE id=?1 AND state!='retired') AND seat_id=?1 AND ordinal<=(SELECT COALESCE(MAX(ordinal),0) FROM receipt_warning_origins INDEXED BY receipt_warning_origins_seat WHERE instance_id=(SELECT instance_id FROM seats WHERE id=?1) AND seat_id=?1) ORDER BY ordinal DESC LIMIT ?2) o JOIN messages m ON m.id=o.warning_id WHERE NOT EXISTS(SELECT 1 FROM occupant_bindings ob WHERE ob.binding_id=o.origin_binding_id AND ob.role='subagent')",
         params![seat_id, WINDOW_SQL],
         |r| {
             Ok(PendingItem {

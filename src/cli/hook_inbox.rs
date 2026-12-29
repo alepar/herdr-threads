@@ -111,17 +111,19 @@ pub fn read_page<C: LocalClient + ?Sized>(
 }
 
 /// Read a bounded inbox page for a native subagent or daemon-classified child harness.
-/// Delivers incoming messages in real time on this binding's own cursor with `no_ack = true`:
-/// never settles receipts, never completes seat-level lazy rows, and never moves the parent's
-/// cursor.
+/// Delivers incoming own-session receipts and own `ds<10>` messages on this binding's own cursor:
+/// never completes seat-level lazy rows, never moves the parent's cursor, and settles ONLY the
+/// subagent's own `Session(self)` receipts when `receipt_completion` is true (harnesses whose hook
+/// stdout directly injects into model context).
 pub fn read_subagent_page<C: LocalClient + ?Sized>(
     client: &C,
     claim: CallerClaim,
     budget: &CallBudget,
+    receipt_completion: bool,
 ) -> Result<Option<InboxOffer>, String> {
     let page = read_v2_page(client, &claim, budget)?;
     Ok(Some(InboxOffer {
-        receipt_completion: false,
+        receipt_completion,
         no_ack: true,
         page,
         claim,
@@ -150,6 +152,7 @@ fn read_v2_page<C: LocalClient + ?Sized>(
         },
         pushed: true,
         seat_alerts: false,
+        include_seat_mail: false,
     };
     let fmt_err = |error: ApiError| format!("{:?}: {}", error.code, error.detail);
     let mut page = call_inbox_v2(client, &query, &output, budget).map_err(fmt_err)?;
@@ -361,7 +364,7 @@ pub fn render(
                     ..
                 } => {
                     result.displayed.push(message.clone());
-                    if !offer.no_ack {
+                    if offer.receipt_completion {
                         result.receipts.extend(ack_candidate.iter().cloned());
                     }
                 }

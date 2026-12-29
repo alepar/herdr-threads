@@ -176,7 +176,11 @@ fn an_occupied_unnamed_pane_classifies_second_live_process_as_child() {
         )
         .unwrap();
     let err = enroll(&f, 2, 40).unwrap_err();
-    assert_eq!(err.code, ErrorCode::SubagentReadOnly);
+    assert_eq!(err.code, ErrorCode::TopLevelRequired);
+    assert_eq!(
+        err.detail,
+        crate::protocol::authority::TOP_LEVEL_REQUIRED_DETAIL
+    );
     assert_eq!(open_bindings(&f.conn), 1, "refused child enrolls nothing");
     {
         let tx = f.conn.unchecked_transaction().unwrap();
@@ -231,8 +235,8 @@ fn same_process_and_ancestor_admitted_while_descendant_is_child() {
     enroll(&f, 2, 20).unwrap(); // same process, new session
     assert_eq!(
         enroll(&f, 3, 30).unwrap_err().code,
-        ErrorCode::SubagentReadOnly,
-        "descendant child on occupied named seat must be read-only subagent"
+        ErrorCode::TopLevelRequired,
+        "descendant child on occupied named seat must require top-level for CheckIn"
     );
     enroll(&f, 4, 10).unwrap(); // ancestor of the holder
     assert_eq!(open_bindings(&f.conn), 3);
@@ -370,7 +374,7 @@ fn option_c_rules_outer_harness_non_interactive_hermes_and_trap1() {
         .set_argv(30, 20, 100, argv(&["/usr/local/bin/codex"]));
     assert_eq!(
         enroll(&f, 1, 30).unwrap_err().code,
-        ErrorCode::SubagentReadOnly
+        ErrorCode::TopLevelRequired
     );
 
     // 2. npm wrapper (`herdr -> bash -> node .../codex.js -> codex`) => TopLevel (wrapper skipped).

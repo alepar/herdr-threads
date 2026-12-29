@@ -48,7 +48,15 @@ macro_rules! binding_lazy_scope_sql {
             "WHERE ld.thread_id=", $thread, " AND ld.instance_id=", $instance,
             " AND (ls.id=ld.seat_a OR ls.id=ld.seat_b) AND ls.instance_id=", $instance,
             " AND ls.state<>'retired' AND ls.retired_at IS NULL AND li.state='pending' AND ", $publication,
-            ">li.created_decision_seq)))))"
+            ">li.created_decision_seq)))) OR EXISTS(SELECT 1 FROM direct_session_threads lds WHERE lds.thread_id=", $thread,
+            " AND lds.instance_id=", $instance,
+            " AND ((lds.seat_a=", $seat,
+            " AND (lds.binding_a=", $binding,
+            " OR (lds.binding_a='' AND EXISTS(SELECT 1 FROM occupant_bindings lob WHERE lob.binding_id=", $binding,
+            " AND lob.role='top_level')))) OR (lds.seat_b=", $seat,
+            " AND (lds.binding_b=", $binding,
+            " OR (lds.binding_b='' AND EXISTS(SELECT 1 FROM occupant_bindings lob WHERE lob.binding_id=", $binding,
+            " AND lob.role='top_level')))))))"
         )
     };
 }
@@ -174,7 +182,7 @@ macro_rules! view_held_sql {
 macro_rules! seed_view_sql {
     ($filter:literal) => {
         concat!(
-            "INSERT OR IGNORE INTO binding_pending(binding_id,ordinal,thread_id,priority,decision_seq) SELECT b.binding_id,r.ordinal,r.thread_id,r.priority,r.decision_seq FROM occupant_bindings b JOIN lazy_recipients r ON r.seat_id=b.seat_id JOIN messages m ON m.id=r.message_id WHERE ",
+            "INSERT OR IGNORE INTO binding_pending(binding_id,ordinal,thread_id,priority,decision_seq,wake_eligible) SELECT b.binding_id,r.ordinal,r.thread_id,r.priority,r.decision_seq,r.wake_eligible FROM occupant_bindings b JOIN lazy_recipients r ON r.seat_id=b.seat_id JOIN messages m ON m.id=r.message_id WHERE ",
             $filter,
             " AND ",
             view_held_sql!("b"),
@@ -198,8 +206,10 @@ pub(crate) const SEED_BINDING_VIEW_SQL: &str = concat!(
     "WITH cand(ordinal) AS (",
     "SELECT lr.ordinal FROM binding_cursors c CROSS JOIN messages cm INDEXED BY messages_thread_sequence ON cm.thread_id=c.thread_id AND cm.sequence>c.seq CROSS JOIN lazy_recipients lr ON lr.message_id=cm.id AND lr.seat_id=?2 WHERE c.binding_id=?1 ",
     "UNION SELECT lr.ordinal FROM memberships mb INDEXED BY memberships_seat_ordinal CROSS JOIN messages mm INDEXED BY messages_thread_sequence ON mm.thread_id=mb.thread_id CROSS JOIN lazy_recipients lr ON lr.message_id=mm.id AND lr.seat_id=?2 WHERE mb.seat_id=?2 AND mb.state='invited' AND COALESCE(mb.voluntary_state,mb.state)='invited' AND EXISTS(SELECT 1 FROM direct_threads nd JOIN invitations ni ON ni.thread_id=nd.thread_id AND ni.seat_id=mb.seat_id AND ni.episode=mb.episode WHERE nd.thread_id=mb.thread_id AND ni.state='pending') AND NOT EXISTS(SELECT 1 FROM binding_cursors nc WHERE nc.binding_id=?1 AND nc.thread_id=mb.thread_id) ",
+    "UNION SELECT lr.ordinal FROM direct_session_threads ds INDEXED BY direct_session_threads_a CROSS JOIN messages dm INDEXED BY messages_thread_sequence ON dm.thread_id=ds.thread_id CROSS JOIN lazy_recipients lr ON lr.message_id=dm.id AND lr.seat_id=?2 WHERE ds.seat_a=?2 AND ds.binding_a IN (?1,'') AND NOT EXISTS(SELECT 1 FROM binding_cursors dc WHERE dc.binding_id=?1 AND dc.thread_id=ds.thread_id) ",
+    "UNION SELECT lr.ordinal FROM direct_session_threads ds INDEXED BY direct_session_threads_b CROSS JOIN messages dm INDEXED BY messages_thread_sequence ON dm.thread_id=ds.thread_id CROSS JOIN lazy_recipients lr ON lr.message_id=dm.id AND lr.seat_id=?2 WHERE ds.seat_b=?2 AND ds.binding_b IN (?1,'') AND NOT EXISTS(SELECT 1 FROM binding_cursors dc WHERE dc.binding_id=?1 AND dc.thread_id=ds.thread_id) ",
     "UNION SELECT lg.ordinal FROM lazy_recipients lg INDEXED BY lazy_recipients_legacy WHERE lg.seat_id=?2 AND lg.legacy_pending=1) ",
-    "INSERT OR IGNORE INTO binding_pending(binding_id,ordinal,thread_id,priority,decision_seq) SELECT b.binding_id,r.ordinal,r.thread_id,r.priority,r.decision_seq FROM occupant_bindings b JOIN lazy_recipients r ON r.ordinal IN (SELECT ordinal FROM cand) JOIN messages m ON m.id=r.message_id WHERE b.binding_id=?1 AND ",
+    "INSERT OR IGNORE INTO binding_pending(binding_id,ordinal,thread_id,priority,decision_seq,wake_eligible) SELECT b.binding_id,r.ordinal,r.thread_id,r.priority,r.decision_seq,r.wake_eligible FROM occupant_bindings b JOIN lazy_recipients r ON r.ordinal IN (SELECT ordinal FROM cand) JOIN messages m ON m.id=r.message_id WHERE b.binding_id=?1 AND ",
     view_held_sql!("b"),
     " AND r.decision_seq IS NOT NULL AND ",
     binding_lazy_unread_sql!()

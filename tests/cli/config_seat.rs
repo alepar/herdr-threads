@@ -631,7 +631,7 @@ fn a_subagent_cannot_write_and_sends_nothing() {
             matches!(
                 &result,
                 Err(crate::cli::RunError::Api(error))
-                    if error.code == crate::protocol::results::ErrorCode::SubagentReadOnly
+                    if error.code == crate::protocol::results::ErrorCode::TopLevelRequired
                         && error.detail == SUBAGENT_REFUSAL
             ),
             "{result:?}"

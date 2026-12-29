@@ -380,6 +380,9 @@ fn registration_request_binds_operation_and_selected_offer_context() {
                 target: HostTargetId::new("p"),
                 agent_id: None,
                 liveness: None,
+                expected_binding: None,
+                child_hint: false,
+                child_label: None,
             },
             operation: OperationId::new("op"),
             continuity_key: None,
@@ -664,6 +667,7 @@ fn pending_receipt_from_a_service_author_has_no_seat_sender() {
         overdue: false,
         effective_deadline: None,
         deferred_until: None,
+        target_binding: None,
     };
     assert_eq!(
         serde_json::to_value(native).unwrap(),
@@ -1772,6 +1776,9 @@ fn operator_boundary_only_accepts_three_administrative_commands() {
             target: HostTargetId::new("p1"),
             agent_id: None,
             liveness: None,
+            expected_binding: None,
+            child_hint: false,
+            child_label: None,
         },
     });
     assert!(OperatorCommand::try_from(native).is_err());
@@ -2813,6 +2820,7 @@ fn refit_read_floor_applies_only_to_history_search_and_body() {
         thread: None,
         pushed: false,
         seat_alerts: false,
+        include_seat_mail: false,
     });
     let directory = Command::Directory(DirectoryQuery {
         recent: false,
@@ -2820,6 +2828,7 @@ fn refit_read_floor_applies_only_to_history_search_and_body() {
         membership_filter: DirectoryMembership::default(),
         topic_contains: None,
         page: page(255),
+        include_session_threads: false,
     });
     assert!(inbox.validate().is_err());
     assert!(directory.validate().is_err());

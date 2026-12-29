@@ -129,6 +129,7 @@ fn scoped_page<C: LocalClient + ?Sized>(
             claim: Some(request.claim.clone()),
             thread: Some(request.thread.clone()),
             seat_alerts: false,
+            include_seat_mail: false,
         }),
         request.output,
         &budget(),

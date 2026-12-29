@@ -327,6 +327,7 @@ impl AutomaticDeliveryMutation {
             body: self.plan().payload.body.clone(),
             direct_recipient: Some(self.plan().recipient.clone()),
             invited_recipients: vec![self.plan().recipient.clone()],
+            receipt_targets: Vec::new(),
             deadline_millis: self
                 .plan()
                 .payload

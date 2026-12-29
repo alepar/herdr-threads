@@ -109,9 +109,7 @@ pub fn write_page<W: Write>(
                 if !candidates.displayed.contains(message) {
                     candidates.displayed.push(message.clone());
                 }
-                if top_level
-                    && ack_candidate.as_ref() == Some(message)
-                    && !candidates.ordinary.contains(message)
+                if ack_candidate.as_ref() == Some(message) && !candidates.ordinary.contains(message)
                 {
                     candidates.ordinary.push(message.clone());
                 }
@@ -195,7 +193,11 @@ where
             // cursor was already advanced above, it cannot settle receipts or seat-wide lazy rows,
             // and the local settlement intent must not remain stuck in `pending-ops`.
             Err(retry::RetryFailure::Submit(ref error))
-                if error.code == crate::protocol::results::ErrorCode::SubagentReadOnly =>
+                if matches!(
+                    error.code,
+                    crate::protocol::results::ErrorCode::SubagentReadOnly
+                        | crate::protocol::results::ErrorCode::TopLevelRequired
+                ) =>
             {
                 let _ = journal.complete(&reference);
             }

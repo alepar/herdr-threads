@@ -321,6 +321,71 @@ impl DomainService {
     }
     /// The operator and status commands for cross-node sync (ht-5fr.8); a
     /// daemon without a sync runtime answers them `Unsupported`.
+    /// Strict destination capability & remote-session liveness gate for cross-node session
+    /// messaging (`EnsureSessionDirectThread` and `SendMessage` with remote `ds<10>` or remote
+    /// `Session(B)` receipt targets). Pane-level `TopLevelOfSeat` sends bypass this gate so `v5`
+    /// and offline remote seats continue working via `d<10>` / `message.sent` v1.
+    fn gate_remote_session_mutation(
+        &self,
+        mutation: &PermitMutation,
+        read: &ReadContext,
+        budget: &CallBudget,
+    ) -> Result<(), ApiError> {
+        let (caller_seat, thread_for_ds, explicit_targets) = match mutation {
+            PermitMutation::EnsureSessionDirectThread(cmd) => (
+                &cmd.claim.seat,
+                None,
+                vec![(cmd.peer.seat.clone(), cmd.peer.binding.clone())],
+            ),
+            PermitMutation::SendMessage(cmd) => {
+                let session_targets: Vec<_> = cmd
+                    .effective_receipt_targets()
+                    .into_iter()
+                    .filter(|t| t.binding.is_some())
+                    .map(|t| (t.seat, t.binding))
+                    .collect();
+                let check_ds = cmd
+                    .thread
+                    .as_str()
+                    .starts_with(crate::protocol::ids::DIRECT_SESSION_THREAD_PREFIX)
+                    .then_some(&cmd.thread);
+                if check_ds.is_none() && session_targets.is_empty() {
+                    return Ok(());
+                }
+                (&cmd.claim.seat, check_ds, session_targets)
+            }
+            _ => return Ok(()),
+        };
+        if let Some(admin) = &self.sync_admin {
+            return admin.verify_remote_session_targets(
+                thread_for_ds,
+                caller_seat,
+                &explicit_targets,
+                budget,
+            );
+        }
+        // No sync coordinator attached (offline/standalone daemon): refuse any remote seat target
+        // for cross-node session messaging fast rather than silently parking.
+        for (seat, _) in &explicit_targets {
+            if let Ok(CommandResult::SeatInspect(inspection)) = self.store.query(
+                &Command::SeatInspect(crate::protocol::commands::SeatInspectQuery {
+                    seat: seat.clone(),
+                    page: crate::protocol::pagination::PageRequest::default(),
+                }),
+                read,
+                budget,
+            ) && inspection.summary.continuity
+                == crate::protocol::results::ContinuityStatus::Remote
+            {
+                return Err(error(
+                    ErrorCode::Unsupported,
+                    "cross-node session messaging requires an active sync link advertising session.msg.v1",
+                ));
+            }
+        }
+        Ok(())
+    }
+
     pub fn with_sync_admin(mut self, admin: Arc<super::sync_admin::SyncAdmin>) -> Self {
         self.sync_admin = Some(admin);
         self
@@ -1707,12 +1772,25 @@ impl DomainService {
                 "caller instance does not match service",
             ));
         }
-        if request.claim.role != CallerRole::TopLevel {
+        let allows_subagent = matches!(
+            &mutation,
+            PermitMutation::SendMessage(s) if !s.relays_user
+        ) || matches!(
+            &mutation,
+            PermitMutation::Ack(_)
+                | PermitMutation::AckDisplayed(_)
+                | PermitMutation::CompleteInboxDelivery(_)
+                | PermitMutation::DeliveryConfirm(_)
+                | PermitMutation::EnsureSessionDirectThread(_)
+                | PermitMutation::Reopen(_)
+        );
+        if request.claim.role != CallerRole::TopLevel && !allows_subagent {
             return Err(error(
-                ErrorCode::CallerUnverified,
-                "declared subagent cannot mutate",
+                ErrorCode::TopLevelRequired,
+                crate::protocol::authority::TOP_LEVEL_REQUIRED_DETAIL,
             ));
         }
+        self.gate_remote_session_mutation(&mutation, &read, budget)?;
         // The guarded runtime of the claim's Herdr server, for the mutations
         // that carry a bootstrap child.
         let runtime = if matches!(
@@ -1887,6 +1965,9 @@ impl DomainService {
                     target: binding.target.clone(),
                     agent_id: None,
                     liveness: None,
+                    expected_binding: None,
+                    child_hint: false,
+                    child_label: None,
                 },
                 ..request.clone()
             }
@@ -2165,29 +2246,18 @@ impl LocalService for DomainService {
         output: &OutputSpec,
     ) -> Result<CommandResult, ApiError> {
         // Record top-level wake receipt contact only after dispatch succeeds (Trap #3), never on
-        // a refused call or a daemon-classified subagent binding read/cursor advance.
+        // a refused call or a subagent binding call (so a child sharing its parent's native
+        // session id cannot falsely settle a submitted root wake).
         let contact = contact_claim(&command)
             .filter(|claim| !claim.is_subagent())
-            .map(|claim| {
-                let may_be_subagent = matches!(
-                    &command,
-                    Command::Inbox(_)
-                        | Command::InboxBatchV2(_)
-                        | Command::AttentionDigest(_)
-                        | Command::AttentionDigestDelivery(_)
-                        | Command::AdvanceCursors(_)
-                        | Command::BindingEvent(_)
-                );
-                (claim.clone(), may_be_subagent)
-            });
+            .cloned();
         let result = self.dispatch_with_output(command, peer, budget, output);
         if result.is_ok()
-            && let Some((claim, may_be_subagent)) = contact
-            && (!may_be_subagent
-                || !self
-                    .store
-                    .binding_is_subagent(&claim, budget)
-                    .unwrap_or(false))
+            && let Some(claim) = contact
+            && !self
+                .store
+                .binding_is_subagent(&claim, budget)
+                .unwrap_or(false)
         {
             self.delivery_pull.record_contact(
                 &claim.seat,
@@ -2212,16 +2282,17 @@ impl DomainService {
             output: output.clone(),
             operation_scope: None,
         };
-        // Subagent bindings are read-only (ht-54r.20). This claim-shape check is only the cheap
-        // early refusal (stable code before `validate()`); the authority is the role on the
-        // binding row the store resolves (`control::require_top_level_binding`, TRUST-POLICY A2).
+        // Seat-wide governance commands require a top-level session; session-scoped writes
+        // (`send`, `ack`, `ensure_session_direct_thread`, own `ds` `reopen`) are permitted for
+        // subagents and checked canonically against A2 in the store.
         if command
             .accountable_claim()
             .is_some_and(crate::protocol::authority::CallerClaim::is_subagent)
+            && !command.subagent_allowed()
         {
             return Err(error(
-                ErrorCode::SubagentReadOnly,
-                crate::protocol::authority::SUBAGENT_READ_ONLY_DETAIL,
+                ErrorCode::TopLevelRequired,
+                crate::protocol::authority::TOP_LEVEL_REQUIRED_DETAIL,
             ));
         }
         // The Herdr server the command names attaches here, lazily and within
@@ -2292,6 +2363,7 @@ impl DomainService {
             | Command::SeatInspect(_)
             | Command::SeatInspectBindings(_)
             | Command::SeatInspectV2(_)
+            | Command::SeatSessions(_)
             | Command::Inbox(_)
             | Command::InboxBatchV2(_)
             | Command::MessageDeliveryModes(_)
@@ -2363,6 +2435,7 @@ impl DomainService {
             | Command::CheckIn(_)
             | Command::CreateThread(_)
             | Command::EnsureDirectThread(_)
+            | Command::EnsureSessionDirectThread(_)
             | Command::Invite(_)
             | Command::Join(_)
             | Command::Accept(_)
@@ -3086,6 +3159,9 @@ mod operator_tests {
             target: HostTargetId::new("t"),
             agent_id: None,
             liveness: None,
+            expected_binding: None,
+            child_hint: false,
+            child_label: None,
         };
         let inbox = |claim: Option<CallerClaim>| InboxQuery {
             pushed: false,
@@ -3098,6 +3174,7 @@ mod operator_tests {
             claim,
             thread: None,
             seat_alerts: false,
+            include_seat_mail: false,
         };
         let digest = AttentionDigestQuery {
             seat: SeatId::new("seat"),
@@ -3300,6 +3377,9 @@ mod operator_tests {
             target: HostTargetId::new("p"),
             agent_id: None,
             liveness: None,
+            expected_binding: None,
+            child_hint: false,
+            child_label: None,
         };
         let budget = || CallBudget {
             deadline: MonoInstant(clock.monotonic_now().0 + 5000),
@@ -3388,6 +3468,9 @@ mod operator_tests {
                         target: HostTargetId::new("p"),
                         agent_id: None,
                         liveness: None,
+                        expected_binding: None,
+                        child_hint: false,
+                        child_label: None,
                     },
                 }),
                 PeerIdentity::from_kernel(501),

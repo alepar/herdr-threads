@@ -336,7 +336,11 @@ fn registered_service_and_native_caller_complete_required_flow_with_exact_replay
             role: CallerRole::TopLevel, harness: Harness::Codex,
             native_session: NativeSessionId::new("session-pending"),
             execution: ExecutionId::new("00000000-0000-4000-8000-000000000111"),
-            target: HostTargetId::new("pane-pending"), agent_id: None, liveness: Some(herdr_threads::test_support::isolation::stand_in_fingerprint("codex", "session-pending")), };
+            target: HostTargetId::new("pane-pending"), agent_id: None, liveness: Some(herdr_threads::test_support::isolation::stand_in_fingerprint("codex", "session-pending")),
+            expected_binding: None,
+            child_hint: false,
+            child_label: None,
+ };
         let checked = std::thread::scope(|scope| scope.spawn(|| ordinary.call(Command::CheckIn(CheckIn { readonly: false,
             lineage_parent: None,
             mode: CheckInMode::Lifecycle { expected_binding_generation: 0 },
@@ -355,6 +359,8 @@ continuity_key: None,
                 direct_recipient: None,
                 thread: thread.clone(), body: "forged authority".into(), invited_recipients: vec![],
                 deadline_millis: None, operation: OperationId::new(key), claim, relays_user: false, user_intent: None,
+        receipt_targets: Vec::new(),
+
             }), &budget())).join().unwrap()).unwrap_err();
             assert_eq!(denied.code, ErrorCode::CallerUnverified, "{key}: {}", denied.detail);
             let staged: i64 = db.query_row("SELECT count(*) FROM operations WHERE operation_key=?1", [key], |row| row.get(0)).unwrap();
@@ -394,7 +400,7 @@ continuity_key: None,
         }
         let (_, upgraded) = client.submit(ServiceOperation::Invite(ServiceInvite { thread: thread.clone(), seat: SeatId::new("member-0"), constraint: InvitationConstraint::Required, deadline_millis: Some(300_000), operation: OperationId::new("upgrade-joined") }), &budget()).await.unwrap();
         let ServiceResult::Invitation(upgraded) = upgraded else { panic!("missing joined upgrade"); };
-        let response = std::thread::scope(|scope| scope.spawn(|| ordinary.call(Command::Inbox(InboxQuery { pushed: false, thread: None, claim: None, seat: Some(SeatId::new("member-0")), page: PageRequest::default(), seat_alerts: false }), &budget())).join().unwrap()).unwrap();
+        let response = std::thread::scope(|scope| scope.spawn(|| ordinary.call(Command::Inbox(InboxQuery { pushed: false, thread: None, claim: None, seat: Some(SeatId::new("member-0")), page: PageRequest::default(), seat_alerts: false , include_seat_mail: false }), &budget())).join().unwrap()).unwrap();
         let CommandResult::Inbox(inbox) = response else { panic!("missing native inbox"); };
         let row = inbox.items.iter().find(|item| item.thread == thread).expect("joined member pending requirement absent from inbox");
         let pending = row.pending_requirement.as_ref().expect("joined member pending requirement lacks revision");
@@ -420,7 +426,11 @@ continuity_key: None,
             role: CallerRole::TopLevel, harness: Harness::Codex,
             native_session: NativeSessionId::new("session-member-1"),
             execution: ExecutionId::new("00000000-0000-4000-8000-000000000112"),
-            target: HostTargetId::new("pane-member-1"), agent_id: None, liveness: Some(herdr_threads::test_support::isolation::stand_in_fingerprint("codex", "session-member-1")), };
+            target: HostTargetId::new("pane-member-1"), agent_id: None, liveness: Some(herdr_threads::test_support::isolation::stand_in_fingerprint("codex", "session-member-1")),
+            expected_binding: None,
+            child_hint: false,
+            child_label: None,
+ };
         let checked_recipient = std::thread::scope(|scope| scope.spawn(|| ordinary.call(Command::CheckIn(CheckIn { readonly: false,
             lineage_parent: None,
             mode: CheckInMode::Lifecycle { expected_binding_generation: 1 },
@@ -438,6 +448,8 @@ continuity_key: None,
             direct_recipient: None,
             thread: thread.clone(), body: "native system mail".into(), invited_recipients: (0..20).map(|index| SeatId::new(format!("member-{index}"))).collect(),
             deadline_millis: None, operation: OperationId::new("native-system-send"), claim: native.clone(), relays_user: false, user_intent: None,
+        receipt_targets: Vec::new(),
+
             }), &budget()));
             let paused = pause.wait_fired(1, Duration::from_secs(3));
             let checked = liveness_store.liveness_candidates(None, &budget()).and_then(|candidates| {

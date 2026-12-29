@@ -145,7 +145,29 @@ pub fn unread_backlog_bytes(db: &Connection, binding: &BindingId) -> Result<u64,
     if total > ORDINARY_PAGE_BYTES {
         return Ok(total);
     }
+    let is_subagent: bool = db
+        .query_row(
+            "SELECT role='subagent' FROM occupant_bindings WHERE binding_id=?1",
+            [binding.as_str()],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(store_error)?
+        .unwrap_or(false);
     for lazy in lazy_delivery::binding_lazy_unread(db, binding, LAZY_PROBE)? {
+        if is_subagent {
+            let own_ds: bool = db
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM direct_session_threads ds WHERE ds.thread_id=?1 \
+                     AND ((ds.seat_a=?2 AND ds.binding_a=?3) OR (ds.seat_b=?2 AND ds.binding_b=?3)))",
+                    params![lazy.thread.as_str(), seat.as_str(), binding.as_str()],
+                    |r| r.get(0),
+                )
+                .map_err(store_error)?;
+            if !own_ds {
+                continue;
+            }
+        }
         let length: Option<i64> = db
             .query_row(
                 "SELECT LENGTH(body) FROM messages WHERE id=?1",

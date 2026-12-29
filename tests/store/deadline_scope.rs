@@ -118,6 +118,7 @@ fn receipt_of(message: &str) -> ObligationRef {
     ObligationRef::Receipt {
         message: MessageId::new(message),
         seat: SeatId::new("rcpt"),
+        target_binding: None,
     }
 }
 

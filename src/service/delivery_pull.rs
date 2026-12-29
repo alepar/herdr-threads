@@ -247,6 +247,10 @@ impl DomainService {
         if binding.holds_channel() {
             return Ok((view, binding));
         }
+        // Admitted connected subagent binding for HookPull (e.g., agy child pull/confirm).
+        if !binding.top_level && binding.connected && binding.ended_at.is_none() {
+            return Ok((view, binding));
+        }
         if binding.disconnect_reason.as_deref() == Some(DisconnectReason::Superseded.as_str()) {
             return Err(Refusal::SessionMismatch);
         }
@@ -284,8 +288,8 @@ impl DomainService {
         mechanism: DeliveryMechanism,
     ) -> Result<(ModSeatView, ModBindingView), DeliveryRefusalReason> {
         use DeliveryRefusalReason as Refusal;
-        if claim.role != CallerRole::TopLevel
-            || claim.is_subagent()
+        let allow_subagent = mechanism == DeliveryMechanism::HookPull;
+        if (!allow_subagent && (claim.role != CallerRole::TopLevel || claim.is_subagent()))
             || claim.instance != self.instance
         {
             return Err(Refusal::SessionMismatch);
@@ -401,20 +405,32 @@ impl DomainService {
                     Some(DeliveryConfirmReason::NoHookPull),
                 );
             };
-            // Decided against the canonical binding, never the client's hint.
+            // Decided against the canonical binding, preserving subagent role and agent_id for
+            // child HookPull confirmations (never rewriting a child into a top-level claim).
             let effective = DeliveryConfirm {
                 claim: CallerClaim {
                     auxiliary_session: false,
+                    expected_binding: Some(binding.binding_id.clone()),
+                    child_hint: confirm.claim.child_hint,
+                    child_label: confirm.claim.child_label.clone(),
                     instance: self.instance.clone(),
                     host: confirm.claim.host.clone(),
                     seat: seat.clone(),
                     binding_generation: binding.generation,
-                    role: CallerRole::TopLevel,
+                    role: if binding.top_level {
+                        CallerRole::TopLevel
+                    } else {
+                        CallerRole::Subagent
+                    },
                     harness: Harness::Agent(agent),
                     native_session: confirm.claim.native_session.clone(),
                     execution: confirm.claim.execution.clone(),
                     target: confirm.claim.target.clone(),
-                    agent_id: None,
+                    agent_id: if binding.top_level {
+                        None
+                    } else {
+                        confirm.claim.agent_id.clone()
+                    },
                     liveness: confirm.claim.liveness,
                 },
                 ids: forwarded,

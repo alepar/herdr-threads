@@ -91,9 +91,13 @@ fn request_for(seat: &str, op: &str, session: &str, target: &str, exec: &str) ->
             target: HostTargetId::new(target),
             agent_id: None,
             liveness: Some(herdr_threads::protocol::authority::LivenessFingerprint::TEST),
+            expected_binding: None,
+            child_hint: false,
+            child_label: None,
         },
         relays_user: false,
         user_intent: None,
+        receipt_targets: Vec::new(),
     }
 }
 

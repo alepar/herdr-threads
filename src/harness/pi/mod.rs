@@ -243,6 +243,9 @@ impl HarnessAdapter for PiAdapter {
     fn binding_turn_delivery(&self, _: Option<&str>) -> bool {
         false
     }
+    fn subagent_hook_stdout_acks(&self) -> bool {
+        false
+    }
 }
 
 #[cfg(test)]

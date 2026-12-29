@@ -463,6 +463,9 @@ fn delayed_empty_named_capture_preserves_newer_current_mapping_for_admission() {
         target: HostTargetId::new("new-owner"),
         agent_id: None,
         liveness: Some(crate::protocol::authority::LivenessFingerprint::TEST),
+        expected_binding: None,
+        child_hint: false,
+        child_label: None,
     };
     let effective =
         crate::store::effective::effective_observation(&f.conn, f.host, "new-owner").unwrap();
@@ -1072,9 +1075,13 @@ fn request(operation: &str, priority: Option<u8>, ack: &[&SeatId]) -> SendMessag
             target: HostTargetId::new("pa"),
             agent_id: None,
             liveness: Some(crate::protocol::authority::LivenessFingerprint::TEST),
+            expected_binding: None,
+            child_hint: false,
+            child_label: None,
         },
         relays_user: false,
         user_intent: None,
+        receipt_targets: Vec::new(),
     }
 }
 

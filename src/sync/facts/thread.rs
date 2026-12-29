@@ -18,7 +18,10 @@ use serde::{Deserialize, Serialize};
 use super::membership::MembershipJoined;
 use super::payload::{ReferencedSeats, RegisterField, seat_key, thread_key};
 use super::{ApplyContext, FactError, FactKind, with_input};
-use crate::protocol::ids::{SeatId, ThreadId, direct_thread_id};
+use crate::protocol::ids::{
+    BindingId, SeatId, SessionEndpoint, ThreadId, direct_session_thread_id, direct_thread_id,
+    order_session_endpoints,
+};
 use crate::protocol::results::{ApiError, ErrorCode};
 use crate::store::control;
 use crate::store::materialize::{AuthorRule, require_author};
@@ -223,6 +226,126 @@ impl FactKind for ThreadDirect {
                 })?;
             }
             Ok(())
+        })
+    }
+}
+
+/// The `thread.direct_session` v1 payload (`ds<10>` cross-seat session-pair thread).
+///
+/// Endpoints are canonically ordered `(seat_a, binding_a) < (seat_b, binding_b)`, with
+/// `seat_a != seat_b` (same-seat pairs stay local-only) and at least one concrete session
+/// binding (`!binding_a.is_empty() || !binding_b.is_empty()`). Creates zero `memberships` rows.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ThreadDirectSessionPayload {
+    pub thread: ThreadId,
+    pub seat_a: SeatId,
+    #[serde(default)]
+    pub binding_a: String,
+    pub seat_b: SeatId,
+    #[serde(default)]
+    pub binding_b: String,
+    pub creator_seat: SeatId,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub creator_binding: Option<BindingId>,
+}
+
+impl ReferencedSeats for ThreadDirectSessionPayload {
+    fn referenced_seats(&self) -> Vec<SeatId> {
+        vec![self.seat_a.clone(), self.seat_b.clone()]
+    }
+}
+
+impl ThreadDirectSessionPayload {
+    pub fn endpoints(&self) -> Result<(SessionEndpoint, SessionEndpoint), ApiError> {
+        let parse_ep = |seat: &SeatId, binding: &str| -> Result<SessionEndpoint, ApiError> {
+            if binding.is_empty() {
+                Ok(SessionEndpoint::top_level(seat.clone()))
+            } else {
+                let id = BindingId::parse(binding).map_err(|e| {
+                    ApiError::new(
+                        ErrorCode::InvalidRequest,
+                        format!("thread.direct_session invalid binding: {e}"),
+                    )
+                })?;
+                Ok(SessionEndpoint::session(seat.clone(), id))
+            }
+        };
+        Ok((
+            parse_ep(&self.seat_a, &self.binding_a)?,
+            parse_ep(&self.seat_b, &self.binding_b)?,
+        ))
+    }
+
+    pub fn check_id(&self) -> Result<(), ApiError> {
+        if self.seat_a == self.seat_b {
+            return Err(ApiError::new(
+                ErrorCode::InvalidRequest,
+                "thread.direct_session requires distinct seats",
+            ));
+        }
+        if self.binding_a.is_empty() && self.binding_b.is_empty() {
+            return Err(ApiError::new(
+                ErrorCode::InvalidRequest,
+                "thread.direct_session requires at least one concrete session endpoint",
+            ));
+        }
+        let (ep_a, ep_b) = self.endpoints()?;
+        let (ord_a, ord_b) = order_session_endpoints(&ep_a, &ep_b).map_err(|e| {
+            ApiError::new(
+                ErrorCode::InvalidRequest,
+                format!("thread.direct_session invalid endpoints: {e}"),
+            )
+        })?;
+        let expected = direct_session_thread_id(ord_a, ord_b).ok();
+        if ord_a != &ep_a || ord_b != &ep_b || expected.as_ref() != Some(&self.thread) {
+            return Err(ApiError::new(
+                ErrorCode::InvalidRequest,
+                "thread.direct_session id does not match its ordered endpoint pair",
+            ));
+        }
+        if self.creator_seat != self.seat_a && self.creator_seat != self.seat_b {
+            return Err(ApiError::new(
+                ErrorCode::InvalidRequest,
+                "thread.direct_session creator must be one of the pair seats",
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// The `thread.direct_session` v1 kind.
+pub struct ThreadDirectSession;
+
+impl FactKind for ThreadDirectSession {
+    const NAME: &'static str = "thread.direct_session";
+    const MAJOR: u32 = 1;
+    type Payload = ThreadDirectSessionPayload;
+
+    fn creates(payload: &ThreadDirectSessionPayload) -> Option<EntityKey> {
+        thread_key(&payload.thread).ok()
+    }
+
+    fn needs(payload: &ThreadDirectSessionPayload) -> Vec<EntityKey> {
+        [&payload.seat_a, &payload.seat_b]
+            .into_iter()
+            .filter_map(|seat| seat_key(seat).ok())
+            .collect()
+    }
+
+    fn apply(
+        tx: &Transaction<'_>,
+        cx: &mut ApplyContext<'_>,
+        payload: ThreadDirectSessionPayload,
+    ) -> Result<(), FactError> {
+        with_input(cx, |m| {
+            payload.check_id()?;
+            require_author(
+                tx,
+                m,
+                Self::NAME,
+                &AuthorRule::EitherSeatHome(payload.seat_a.clone(), payload.seat_b.clone()),
+            )?;
+            control::direct_session::materialize_thread_direct_session(tx, m, &payload)
         })
     }
 }

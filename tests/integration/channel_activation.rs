@@ -364,6 +364,7 @@ fn channel_activation_cli_complete_removal_failure_archived_binding_retry_is_cle
             deadline_millis: None,
             relays_user: false,
             user_intent: None,
+            receipt_targets: Vec::new(),
         }
         .to_command(plan.send_key.clone(), Some(claim.clone()))
         .unwrap(),

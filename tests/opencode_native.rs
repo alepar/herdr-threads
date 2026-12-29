@@ -966,12 +966,13 @@ fn opencode_native_gate() {
     }
     println!("evidence: {AGENT} kept on the mid-turn step and the wake turn");
 
-    // 6. A subagent (task tool): its shell call claims a read-only child, its write is refused.
+    // 6. A subagent (task tool): its shell call claims a child session; 1:1 send routes via
+    //    ds<10>, while seat governance (`thread create`) is refused with `top_level_required`.
     let calls = model.agent_requests().len();
     opencode.prompt(
         &session,
         &format!(
-            "RUNTASK: env | grep '^HERDR_THREADS_OPENCODE_PARENT'; herdr-threads send --seat {alice} --body CHILD-WRITE"
+            "RUNTASK: env | grep '^HERDR_THREADS_OPENCODE_PARENT'; herdr-threads send --seat {alice} --body CHILD-WRITE; herdr-threads thread create --topic CHILD-GOV"
         ),
     );
     let child_requests: Vec<Value> = model.agent_requests().into_iter().skip(calls).collect();
@@ -991,15 +992,14 @@ fn opencode_native_gate() {
         .expect("the child's bash tool result");
     println!("evidence: child bash result:\n{child_tool}");
     assert!(child_tool.contains(&format!("HERDR_THREADS_OPENCODE_PARENT={session}")));
-    // Both the CLI early refusal and daemon refusal report `subagent_read_only`; nothing is sent.
-    assert!(child_tool.contains("subagent_read_only"), "{child_tool}");
+    assert!(child_tool.contains("top_level_required"), "{child_tool}");
     assert!(
-        last_text(child_first).contains("Subagents may discover"),
-        "the child's first message carries the child restriction"
+        last_text(child_first).contains("Subagent session <b_id>:"),
+        "the child's first message carries the child guidance"
     );
     let alice_inbox = rig.agent("alice", "s-alice", &["inbox", "--machine"]);
     assert!(
-        !alice_inbox.stdout.contains("CHILD-WRITE"),
+        alice_inbox.stdout.contains("CHILD-WRITE"),
         "{alice_inbox:?}"
     );
 

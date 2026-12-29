@@ -353,9 +353,94 @@ fn encode_prefixes_a_lifecycle_that_a_turn_start_carried() {
             .unwrap()
             .contains("subagent notice")
     );
+    // A daemon-demoted child (or unrefined role) on its first PreInvocation must never receive
+    // the top-level prefix, even when normalized as a lifecycle Startup.
+    for (label, role) in [
+        ("demoted subagent", EventRole::Subagent),
+        ("unknown role", EventRole::Unknown),
+    ] {
+        let mut child_turn = decode_fixture("pre-invocation-inv0-resume", "PreInvocation");
+        child_turn.role = role;
+        child_turn.intent = EventIntent::Lifecycle(EventKind::Startup);
+        child_turn.delivery = DeliveryEligibility::Context;
+        let (bearing, bytes) = out(AgyAdapter
+            .encode(
+                &admitted(),
+                &child_turn,
+                &offer("Subagent session <b_id>: ok"),
+            )
+            .unwrap());
+        assert!(!bearing, "{label} must stay observer-only");
+        let parsed: Value = serde_json::from_slice(&bytes).unwrap();
+        let injected = parsed["injectSteps"][0]["systemMessage"]["systemMessage"]
+            .as_str()
+            .unwrap();
+        assert_eq!(injected, "Subagent session <b_id>: ok", "{label}");
+        assert!(
+            !injected.contains("pane's top-level session"),
+            "{label} must not be told it is top-level: {injected:?}"
+        );
+    }
     // An empty offer stays empty even for a prefixed lifecycle.
     let (_, none) = out(AgyAdapter.encode(&admitted(), &event, &offer("")).unwrap());
     assert!(none.is_empty());
+}
+
+#[test]
+fn encode_prepared_result_preserves_top_level_prefix_and_omits_it_for_demoted_first_pre_invocation()
+{
+    let agy_id = builtins().agent("agy").unwrap();
+    let registration = builtins().by_id(agy_id).unwrap();
+    let admitted_handle = registration
+        .admit(
+            &AdmissionRequest {
+                installed: InstallObservation::NotRequested,
+                input: None,
+                runtime_candidate: None,
+                admitted_at: None,
+            },
+            &budget(),
+        )
+        .unwrap();
+
+    // Real top-level first PreInvocation normalized as Startup retains PRE_INVOCATION_LIFECYCLE_PREFIX.
+    let mut top = decode_fixture("pre-invocation-inv0-fresh", "PreInvocation");
+    top.role = EventRole::TopLevel;
+    top.delivery = DeliveryEligibility::Context;
+    let (top_bytes, top_consumes, top_diag) = crate::cli::hook::encode_prepared_result(
+        registration,
+        &admitted_handle,
+        &top,
+        Some(EventKind::Startup),
+        "top-level context".into(),
+    );
+    assert!(top_consumes);
+    assert!(top_diag.is_none());
+    let top_parsed: Value = serde_json::from_slice(&top_bytes).unwrap();
+    assert_eq!(
+        top_parsed["injectSteps"][0]["systemMessage"]["systemMessage"],
+        format!("{PRE_INVOCATION_LIFECYCLE_PREFIX}top-level context")
+    );
+
+    // Daemon-demoted first PreInvocation (`effective_role == Some(Role::Subagent)` -> EventRole::Subagent)
+    // normalized as Startup omits PRE_INVOCATION_LIFECYCLE_PREFIX and stays observer-only.
+    let mut demoted = decode_fixture("pre-invocation-inv0-fresh", "PreInvocation");
+    demoted.role = EventRole::Subagent;
+    demoted.delivery = DeliveryEligibility::Context;
+    let (child_bytes, child_consumes, child_diag) = crate::cli::hook::encode_prepared_result(
+        registration,
+        &admitted_handle,
+        &demoted,
+        Some(EventKind::Startup),
+        "Subagent session <b_id>: child context".into(),
+    );
+    assert!(!child_consumes);
+    assert!(child_diag.is_none());
+    let child_parsed: Value = serde_json::from_slice(&child_bytes).unwrap();
+    assert_eq!(
+        child_parsed["injectSteps"][0]["systemMessage"]["systemMessage"],
+        "Subagent session <b_id>: child context"
+    );
 }
 
 #[test]

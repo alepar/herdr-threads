@@ -81,9 +81,13 @@ fn send_request() -> SendMessage {
             target: HostTargetId::new("pa"),
             agent_id: None,
             liveness: Some(herdr_threads::protocol::authority::LivenessFingerprint::TEST),
+            expected_binding: None,
+            child_hint: false,
+            child_label: None,
         },
         relays_user: false,
         user_intent: None,
+        receipt_targets: Vec::new(),
     }
 }
 
@@ -200,6 +204,7 @@ fn query(
             seat: Some(SeatId::new("b")),
             page: request,
             seat_alerts: false,
+            include_seat_mail: false,
         }),
         spec,
         &budget(),
@@ -863,6 +868,7 @@ fn lazy_inbox_addressed_leave_retire_archive() {
             seat: Some(SeatId::new("b")),
             page: PageRequest::default(),
             seat_alerts: false,
+            include_seat_mail: false,
         }),
         &budget(),
     )
@@ -909,6 +915,7 @@ fn lazy_inbox_v2_rejects_changed_binding_foreign_and_bad_body_cursor() {
                     max_bytes: 2048,
                 },
                 seat_alerts: false,
+                include_seat_mail: false,
             }),
             &budget(),
         )
@@ -1083,6 +1090,7 @@ fn lazy_inbox_v2_small_budget_and_read_only_queries() {
                     ..Default::default()
                 },
                 seat_alerts: false,
+                include_seat_mail: false,
             }),
             &spec,
             &budget(),
@@ -1570,6 +1578,7 @@ fn invitation_confirmation_inbox_metadata_distinguishes_lazy_timed_and_legacy() 
         page: PageRequest::default(),
         claim: Some(claim()),
         seat_alerts: false,
+        include_seat_mail: false,
     });
     let result = herdr_threads::store::queries::query_with_output(
         &context,
@@ -2089,6 +2098,7 @@ fn work_limited_pages_resume_without_skips() {
                     max_bytes: 65536,
                 },
                 seat_alerts: false,
+                include_seat_mail: false,
             }),
             &OutputSpec::default(),
             &budget(),
@@ -2190,6 +2200,7 @@ fn v1_cursor_is_invalid_cursor_with_the_older_daemon_detail() {
                 ..Default::default()
             },
             seat_alerts: false,
+            include_seat_mail: false,
         }),
         &budget(),
     )
@@ -2677,6 +2688,7 @@ fn seat_scoped_warnings_cover_all_sources_in_order_despite_global_backlog() {
             seat: Some(SeatId::new("b")),
             page: PageRequest::default(),
             seat_alerts: false,
+            include_seat_mail: false,
         }),
         &OutputSpec::default(),
         &budget(),
@@ -2720,6 +2732,7 @@ fn seat_scoped_warnings_cover_all_sources_in_order_despite_global_backlog() {
                 cursor: None,
             },
             seat_alerts: false,
+            include_seat_mail: false,
         }),
         &OutputSpec::default(),
         &budget(),
@@ -2762,6 +2775,7 @@ fn seat_scoped_warnings_cover_all_sources_in_order_despite_global_backlog() {
                     cursor: None,
                 },
                 seat_alerts: false,
+                include_seat_mail: false,
             }),
             &OutputSpec::default(),
             &budget(),

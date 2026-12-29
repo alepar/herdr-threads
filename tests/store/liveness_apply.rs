@@ -21,6 +21,7 @@ fn enroll_plain(db: &Connection, session: &str, observed_at: i64) -> BindingRow 
         fingerprint: Some(FP),
         placement: &p,
         trigger: EnrollTrigger::Lifecycle,
+        label: None,
     };
     match enroll_with_hooks(db, &request, UtcMillis(observed_at), &[]).unwrap() {
         EnrollOutcome::Enrolled { binding, .. } => binding,

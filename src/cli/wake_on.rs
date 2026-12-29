@@ -96,7 +96,11 @@ pub(super) fn current_claim<C: LocalClient + ?Sized>(
             "local context differs from current service mapping",
         ));
     }
-    contexts.claim(&context).map_err(super::context_run_error)
+    let mut claim = contexts.claim(&context).map_err(super::context_run_error)?;
+    let env = super::caller_location::CallerEnv::from_process();
+    claim.child_hint = env.child_hint();
+    claim.child_label = env.child_label();
+    Ok(claim)
 }
 
 #[cfg(test)]

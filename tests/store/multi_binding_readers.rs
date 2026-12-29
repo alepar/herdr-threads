@@ -101,6 +101,9 @@ fn claim(session: &str) -> CallerClaim {
         target: HostTargetId::new("p"),
         agent_id: None,
         liveness: Some(fingerprint(session)),
+        expected_binding: None,
+        child_hint: false,
+        child_label: None,
     }
 }
 

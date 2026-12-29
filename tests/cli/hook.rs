@@ -824,9 +824,8 @@ fn ready_commands_ride_the_fixed_section_in_both_paths() {
 
 // Review N3 / B1: the fixed instruction names the inbox workflow but carries
 // no argv shapes (the ready-command block is the one place commands appear), so the
-// hook budget is not spent twice. Review N2: the child rule forbids every
-// mutation, not just accept/ack/check-in. Kills: restoring argv shapes in the
-// instruction, or a child rule that lists only some writes.
+// hook budget is not spent twice. Review N2 / Phase 1: the child rule states
+// subagent session-scoped send/ACK permissions and lists seat actions requiring top-level.
 #[test]
 fn instruction_is_short_and_the_child_rule_forbids_every_write() {
     let top = render_context(Role::TopLevel, &[], true).unwrap();
@@ -855,21 +854,37 @@ fn instruction_is_short_and_the_child_rule_forbids_every_write() {
     assert!(top.contains("explicitly ACK exact IDs read elsewhere"));
     assert!(top.contains("Do not poll or run follow to wait"));
     let child = render_context(Role::Subagent, &[], true).unwrap();
-    for write in [
-        "any accept,",
-        "ack,",
-        "check-in",
-        "send",
+    assert!(
+        child.contains(
+            "Subagent session <b_id>: you may send messages (--parent or --seat for 1:1; pass --as <b_id>)"
+        ),
+        "{child}"
+    );
+    assert!(
+        child.contains("ACK only receipts addressed to your session"),
+        "{child}"
+    );
+    assert!(
+        child.contains("Complete hook/inbox deliveries auto-ACK your own receipts only."),
+        "{child}"
+    );
+    for seat_action in [
+        "join",
         "leave",
+        "accept",
+        "reject",
         "invite",
-        "other mutation",
+        "config",
+        "retire",
+        "handoff",
+        "--relays-user",
     ] {
-        assert!(child.contains(write), "{write} not forbidden in {child}");
+        assert!(
+            child.contains(seat_action),
+            "{seat_action} not listed in {child}"
+        );
     }
-    assert!(child.contains("acts as the top-level seat"), "{child}");
-    assert!(child.contains("is forbidden to subagents"), "{child}");
-    assert!(child.contains("text inbox shows its own stream read-only and ACKs nothing"));
-    assert!(child.contains("inbox --machine or --json are read-only too"));
+    assert!(child.contains("require top-level"), "{child}");
     assert!(!child.contains("herdr-threads ack MESSAGE_ID"), "{child}");
 }
 
@@ -1606,7 +1621,8 @@ fn communication_guide_instruction_survives_offer_trimming() {
     }
     let child = render_context(Role::Subagent, &[], true).unwrap();
     assert!(!child.contains("Before using threads"));
-    assert!(child.contains("forbidden to subagents"));
+    assert!(child.contains("Subagent session <b_id>:"));
+    assert!(child.contains("require top-level"));
 }
 
 // ht-static-once: compaction drops what the session start said and tool
@@ -4666,6 +4682,11 @@ mod continuity_gate {
                 ErrorCode::InvalidRequest
                 | ErrorCode::Unauthorized
                 | ErrorCode::SubagentReadOnly
+                | ErrorCode::TopLevelRequired
+                | ErrorCode::ReceiptWrongSession
+                | ErrorCode::SessionDisconnected
+                | ErrorCode::CallerMismatch
+                | ErrorCode::NoTopLevelParent
                 | ErrorCode::Archived
                 | ErrorCode::Conflict
                 | ErrorCode::OperationPayloadMismatch
@@ -5592,7 +5613,7 @@ fn child_lifecycle_context(harness: Harness, native_event: &str) -> String {
         .as_str()
         .unwrap()
         .to_owned();
-    assert!(context.contains("is forbidden to subagents"), "{context}");
+    assert!(context.contains("Subagent session <b_id>:"), "{context}");
     assert!(context.len() <= MAX_CONTEXT);
     drop(listener);
     drop(lock);
@@ -6006,11 +6027,11 @@ fn routing_metadata_yields_to_escaped_main_thread_commands() {
     let (offer, overview, digest, _) =
         startup_offer_with_topic(&instruction, &threads, Some(&"\"".repeat(120)));
     // The pinned commands fit up to a harness-specific state-dir depth (the
-    // fitting boundary; inside 0..480 for both harnesses under either temp
+    // fitting boundary; inside 0..560 for both harnesses under either temp
     // root, /private/tmp or /tmp). Routing can only evict there, so every
     // depth in a window just below the boundary is compared, and depths
     // further below are sampled.
-    const DEPTHS: usize = 480;
+    const DEPTHS: usize = 560;
     const BOUNDARY_WINDOW: usize = 48;
     const SAMPLE_STRIDE: usize = 16;
     for harness in [Harness::Claude, Harness::Codex] {
@@ -6154,6 +6175,10 @@ mod mod_channel_live {
             match command {
                 Command::AttentionDigest(query) | Command::AttentionDigestDelivery(query) => {
                     self.calls.lock().unwrap().push("digest");
+                    let is_subagent = query
+                        .claim
+                        .as_ref()
+                        .is_some_and(crate::protocol::authority::CallerClaim::is_subagent);
                     let digest = AttentionDigest {
                         lazy: None,
                         mail: None,
@@ -6161,20 +6186,24 @@ mod mod_channel_live {
                         seat: query.seat,
                         token: AttentionToken {
                             lazy: None,
-                            receipt: Some((11, 0)),
+                            receipt: (!is_subagent).then_some((11, 0)),
                             unavailability_episode: 1,
                             ..Default::default()
                         },
                         invitations: AttentionClass::default(),
-                        receipts: AttentionClass {
-                            count: 1,
-                            items: vec![AttentionRef {
-                                id: "A".into(),
-                                thread: ThreadId::new("t1"),
-                                requirement: None,
-                            }],
-                            has_more: false,
-                            count_has_more: false,
+                        receipts: if is_subagent {
+                            AttentionClass::default()
+                        } else {
+                            AttentionClass {
+                                count: 1,
+                                items: vec![AttentionRef {
+                                    id: "A".into(),
+                                    thread: ThreadId::new("t1"),
+                                    requirement: None,
+                                }],
+                                has_more: false,
+                                count_has_more: false,
+                            }
                         },
                         warnings: AttentionClass::default(),
                         unavailability_open: false,
@@ -6886,7 +6915,7 @@ mod mod_channel_live {
 
     // Kills: a subagent whose tool call stays silent (it gets no notice for its own stream), one
     // that checks in for the seat to get it, one that moves its parent's mark, and a notice
-    // without the read-only wording.
+    // without the subagent session-mail wording.
     #[test]
     fn subagent_tool_call_shows_read_only_notice_wording() {
         let pane = Pane::new();
@@ -6916,7 +6945,7 @@ mod mod_channel_live {
         assert!(summary.contains("mail=1 [m1@t1]"), "{summary}");
         assert!(
             summary.contains(
-                "new mail (read-only: you may read and summarize; your parent session ACKs and replies)"
+                "new mail (session mail: you may reply and ACK receipts addressed to your session; seat actions stay top-level)"
             ),
             "{summary}"
         );
@@ -6927,7 +6956,8 @@ mod mod_channel_live {
         // It reached the model through the hook output, and no check-in was made for the seat.
         let context = stdout(&ev, &done);
         assert!(
-            context.contains("read-only: you may read and summarize"),
+            context
+                .contains("session mail: you may reply and ACK receipts addressed to your session"),
             "{context}"
         );
         assert_eq!(*daemon.check_ins.lock().unwrap(), 0);
@@ -6966,7 +6996,7 @@ mod mod_channel_live {
         assert!(
             parent_shown
                 .as_deref()
-                .is_some_and(|s| s.contains("mail=1 [m1@t1]") && !s.contains("read-only")),
+                .is_some_and(|s| s.contains("mail=1 [m1@t1]") && !s.contains("session mail:")),
             "{parent_shown:?}"
         );
         // A newer message reaches the subagent again.
@@ -9793,7 +9823,7 @@ mod registered_resume {
                 let v: serde_json::Value = serde_json::from_slice(&outcome.stdout).unwrap();
                 if role == "child" {
                     let text = v["synthetic_context"].as_str().unwrap();
-                    assert!(text.contains("forbidden to subagents"));
+                    assert!(text.contains("Subagent session <b_id>:"));
                     assert!(!text.contains("Before using threads"));
                 } else {
                     assert!(v["synthetic_context"].is_null());
@@ -11753,13 +11783,18 @@ fn claude_subagent_pre_tool_use_rewrites_herdr_commands() {
 }
 
 // Kills: rewriting a main-session call (no agent_id), any non-Bash tool, a command that does not
-// run herdr-threads/ht, a non-Claude harness, and any output byte change in those cases.
+// run herdr-threads/ht, a non-Claude harness, and any output byte change in those cases; while an
+// unrewritable subagent CLI reference (`eval 'ht x'`) fails closed with `permissionDecision: "deny"`.
 #[test]
 fn claude_main_session_non_bash_and_non_herdr_commands_are_untouched() {
     let context =
         br#"{"hookSpecificOutput":{"hookEventName":"PreToolUse","additionalContext":"ctx"}}"#;
     for (name, input) in [
         ("main session", subagent_bash(None, "Bash", "ht inbox")),
+        (
+            "main session eval",
+            subagent_bash(None, "Bash", "eval 'ht x'"),
+        ),
         (
             "non-Bash tool",
             subagent_bash(Some("a-1"), "Read", "ht inbox"),
@@ -11768,7 +11803,6 @@ fn claude_main_session_non_bash_and_non_herdr_commands_are_untouched() {
             "non-herdr command",
             subagent_bash(Some("a-1"), "Bash", "git log; echo ht"),
         ),
-        ("eval", subagent_bash(Some("a-1"), "Bash", "eval 'ht x'")),
         (
             "empty agent id",
             subagent_bash(Some(""), "Bash", "ht inbox"),
@@ -11779,6 +11813,25 @@ fn claude_main_session_non_bash_and_non_herdr_commands_are_untouched() {
             let out = with_subagent_rewrite(&claude_args(), &input, outcome_with(existing));
             assert_eq!(out.stdout, existing, "{name}");
         }
+    }
+    let eval_input = subagent_bash(Some("a-1"), "Bash", "eval 'ht x'");
+    for existing in [&b""[..], &context[..]] {
+        let out = with_subagent_rewrite(&claude_args(), &eval_input, outcome_with(existing));
+        let value: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+        let specific = &value["hookSpecificOutput"];
+        assert_eq!(specific["hookEventName"], "PreToolUse");
+        assert_eq!(specific["permissionDecision"], "deny");
+        assert!(
+            specific["permissionDecisionReason"]
+                .as_str()
+                .is_some_and(|r| r.contains("direct simple command")),
+            "{specific}"
+        );
+        assert!(specific.get("updatedInput").is_none(), "{specific}");
+        assert_eq!(
+            specific.get("additionalContext").and_then(|c| c.as_str()),
+            (!existing.is_empty()).then_some("ctx")
+        );
     }
     let mut codex = claude_args();
     codex.harness = Harness::Codex;

@@ -261,11 +261,15 @@ fn encode<T: Serialize>(value: &T) -> Result<String, ApiError> {
 }
 /// Resolve the cooperative claim's exact canonical binding. Hints and wire
 /// generations never choose a sibling's presentation slot.
+/// For `PresentationConsumer::Hook`, connected `subagent` bindings are admitted
+/// so child hook-pull harnesses can pull their own `Session(self)` receipts and `ds<10>` threads.
 pub(super) fn binding_scope(
     db: &Connection,
     claim: &CallerClaim,
+    consumer: PresentationConsumer,
 ) -> Result<Option<BindingId>, ApiError> {
-    if claim.role != CallerRole::TopLevel || claim.is_subagent() {
+    let allow_subagent = consumer == PresentationConsumer::Hook;
+    if !allow_subagent && (claim.role != CallerRole::TopLevel || claim.is_subagent()) {
         return Ok(None);
     }
     let Some(binding) =
@@ -273,16 +277,28 @@ pub(super) fn binding_scope(
     else {
         return Ok(None);
     };
-    if binding.role != super::bindings::BindingRole::TopLevel
+    let expected_role = if claim.is_subagent() {
+        super::bindings::BindingRole::Subagent
+    } else {
+        super::bindings::BindingRole::TopLevel
+    };
+    if binding.role != expected_role
         || binding.liveness != super::bindings::Liveness::Connected
         || binding.ended_at.is_some()
+    {
+        return Ok(None);
+    }
+    if claim
+        .expected_binding
+        .as_ref()
+        .is_some_and(|expected| *expected != binding.binding_id)
     {
         return Ok(None);
     }
     let Ok(generation) = i64::try_from(claim.binding_generation) else {
         return Ok(None);
     };
-    let valid: bool = db.query_row("SELECT EXISTS(SELECT 1 FROM occupant_bindings b JOIN seats s ON s.id=b.seat_id WHERE b.binding_id=?1 AND s.id=?2 AND s.instance_id=?3 AND s.state='resolved' AND b.generation=?4 AND b.execution_id=?5 AND s.target_id=?6 AND b.target_id=s.target_id AND b.target_generation=s.target_generation AND b.ended_at IS NULL AND b.role='top_level' AND b.liveness='connected' AND NOT EXISTS(SELECT 1 FROM recovery_holds h WHERE h.host_id=s.host_id AND h.target_id=s.target_id AND h.released_at IS NULL))",params![binding.binding_id.as_str(),claim.seat.as_str(),claim.instance,generation,claim.execution.as_str(),claim.target.as_str()],|r|r.get(0)).map_err(store_error)?;
+    let valid: bool = db.query_row("SELECT EXISTS(SELECT 1 FROM occupant_bindings b JOIN seats s ON s.id=b.seat_id WHERE b.binding_id=?1 AND s.id=?2 AND s.instance_id=?3 AND s.state='resolved' AND b.generation=?4 AND b.execution_id=?5 AND s.target_id=?6 AND b.target_id=s.target_id AND b.target_generation=s.target_generation AND b.ended_at IS NULL AND b.role=?7 AND b.liveness='connected' AND NOT EXISTS(SELECT 1 FROM recovery_holds h WHERE h.host_id=s.host_id AND h.target_id=s.target_id AND h.released_at IS NULL))",params![binding.binding_id.as_str(),claim.seat.as_str(),claim.instance,generation,claim.execution.as_str(),claim.target.as_str(),expected_role.as_str()],|r|r.get(0)).map_err(store_error)?;
     Ok(valid.then_some(binding.binding_id))
 }
 
@@ -607,7 +623,7 @@ pub(super) fn render_selection(
     claim: &CallerClaim,
     consumer: PresentationConsumer,
 ) -> Result<Option<crate::delivery::presentation::FrozenRenderIdentity>, ApiError> {
-    let Some(binding) = binding_scope(db, claim)? else {
+    let Some(binding) = binding_scope(db, claim, consumer)? else {
         return Ok(None);
     };
     let state = load_raw(db, claim, &binding, consumer)?;
@@ -894,7 +910,7 @@ pub(super) fn confirm(
 ) -> Result<crate::protocol::delivery::DeliveryPresentationConfirmationReplyV2, ApiError> {
     use crate::protocol::delivery::DeliveryPresentationConfirmationReplyV2 as Reply;
     request.validate().map_err(ApiError::invalid_request)?;
-    let Some(binding) = binding_scope(db, &request.claim)? else {
+    let Some(binding) = binding_scope(db, &request.claim, request.consumer)? else {
         return Ok(Reply::empty(Confirmation::StaleBinding));
     };
     let mut state = load(db, &request.claim, &binding, request.consumer)?;
@@ -2035,23 +2051,59 @@ fn reclaim_terminal_offers(
                 // Logical addressed authority wins even when its sparse state
                 // is absent. Charge all three unique lookups including misses.
                 work.offer_reconciliation_probes += 3;
-                let logical: Option<(String, bool)> = db.query_row(
-                    "SELECT COALESCE(rs.state,'pending'),MIN(pr.ack_required,COALESCE(rs.ack_required,1))=0 FROM send_manifests sm JOIN prepared_recipients pr ON pr.preparation_id=sm.preparation_id AND pr.seat_id=?2 LEFT JOIN receipt_state rs ON rs.message_id=sm.message_id AND rs.seat_id=pr.seat_id WHERE sm.message_id=?1 AND sm.instance_id=?3",
-                    params![id.as_str(), claim.seat.as_str(), claim.instance], |r| Ok((r.get(0)?,r.get(1)?)),
-                ).optional().map_err(store_error)?;
-                let state = if logical.is_some() {
-                    logical
+                let binding_row = super::bindings::get(db, &input.binding_id)?;
+                let mut rows_stmt = db
+                    .prepare_cached(
+                        "SELECT pr.target_binding_id, COALESCE(rs.state,'pending'), MIN(pr.ack_required,COALESCE(rs.ack_required,1))=0 \
+                         FROM send_manifests sm \
+                         JOIN prepared_recipients pr ON pr.preparation_id=sm.preparation_id AND pr.seat_id=?2 \
+                         LEFT JOIN receipt_state rs ON rs.message_id=sm.message_id AND rs.seat_id=pr.seat_id AND rs.target_binding_id=pr.target_binding_id \
+                         WHERE sm.message_id=?1 AND sm.instance_id=?3",
+                    )
+                    .map_err(store_error)?;
+                let manifest_rows: Vec<(String, String, bool)> = rows_stmt
+                    .query_map(
+                        params![id.as_str(), claim.seat.as_str(), claim.instance],
+                        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                    )
+                    .map_err(store_error)?
+                    .collect::<Result<_, _>>()
+                    .map_err(store_error)?;
+                let mut owned_manifest = Vec::new();
+                for (tb, st, nr) in manifest_rows {
+                    if let Some(b) = binding_row.as_ref()
+                        && super::effective::binding_owns_receipt(db, b, &tb)?
+                    {
+                        owned_manifest.push((st, nr));
+                    }
+                }
+                let seat_terminal = if !owned_manifest.is_empty() {
+                    owned_manifest.iter().all(|(state, not_required)| {
+                        matches!(state.as_str(), "acked" | "recipient_retired")
+                            || (state == "pending" && *not_required)
+                    })
                 } else {
-                    work.offer_reconciliation_probes += 1;
-                    db.query_row(
-                        "SELECT state,ack_required=0 FROM receipts WHERE message_id=?1 AND seat_id=?2",
-                        params![id.as_str(), claim.seat.as_str()], |r| Ok((r.get(0)?,r.get(1)?)),
-                    ).optional().map_err(store_error)?
+                    let is_subagent = binding_row
+                        .as_ref()
+                        .is_some_and(|b| b.role == super::bindings::BindingRole::Subagent);
+                    if is_subagent {
+                        true
+                    } else {
+                        work.offer_reconciliation_probes += 1;
+                        let phys: Option<(String, bool)> = db
+                            .query_row(
+                                "SELECT state,ack_required=0 FROM receipts WHERE message_id=?1 AND seat_id=?2",
+                                params![id.as_str(), claim.seat.as_str()],
+                                |r| Ok((r.get(0)?, r.get(1)?)),
+                            )
+                            .optional()
+                            .map_err(store_error)?;
+                        phys.is_some_and(|(state, not_required)| {
+                            matches!(state.as_str(), "acked" | "recipient_retired")
+                                || (state == "pending" && not_required)
+                        })
+                    }
                 };
-                let seat_terminal = state.is_some_and(|(state, not_required)| {
-                    matches!(state.as_str(), "acked" | "recipient_retired")
-                        || (state == "pending" && not_required)
-                });
                 if seat_terminal {
                     use super::read_cursors::{RECEIVABLE_FROM, RECEIVABLE_WHERE, UNREAD_EXTRA};
                     // Published recipient, manifest, message, membership, cursor.
@@ -2310,7 +2362,8 @@ pub(super) fn pull(
     }
     let claim = &input.pull.claim;
     let consumer = input.pull.consumer;
-    let binding = binding_scope(db, claim)?;
+    let is_subagent = claim.is_subagent();
+    let binding = binding_scope(db, claim, consumer)?;
     if binding.as_ref() != Some(&input.binding_id) {
         return Ok(PresentationOutput {
             reply: DeliveryPullReplyV2::Refused {
@@ -2407,10 +2460,16 @@ pub(super) fn pull(
     work.relevance_witness_probes = usize::from(proof.work.witness_probes);
     let mut controls: Controls = decode(&state.control_state)?;
     controls.checked()?;
-    match proof.relevance {
-        super::presentation_relevance::Relevance::Open => controls.open(input.attention_version)?,
-        super::presentation_relevance::Relevance::Absent => controls.absent(),
-        super::presentation_relevance::Relevance::Unknown => {}
+    if is_subagent {
+        controls.absent();
+    } else {
+        match proof.relevance {
+            super::presentation_relevance::Relevance::Open => {
+                controls.open(input.attention_version)?
+            }
+            super::presentation_relevance::Relevance::Absent => controls.absent(),
+            super::presentation_relevance::Relevance::Unknown => {}
+        }
     }
     state.control_state = encode(&controls)?;
     let render_key = input.render_profile.render_key(&input.pull.marker_prefix);
@@ -2443,6 +2502,7 @@ pub(super) fn pull(
         );
     }
     let alert_reopen = !readonly
+        && !is_subagent
         && (consumer == PresentationConsumer::Hook
             || (consumer == PresentationConsumer::Watch
                 && input.pull.defer_notice_settlement
@@ -2475,19 +2535,19 @@ pub(super) fn pull(
     });
     let control_only = controls.fresh_since_control && pending_control.is_some();
     let standalone = 65536;
-    let initial = if control_only {
+    let initial = if control_only || is_subagent {
         Vec::new()
     } else {
         initial_candidates(db, claim, &mut state, 40)?
     };
     work.initial = initial.len();
-    let (changed, visited) = if control_only {
+    let (changed, visited) = if control_only || is_subagent {
         (Vec::new(), 0)
     } else {
         context_candidates(db, claim, &mut state, 40 + (40 - work.initial))?
     };
     work.context = visited;
-    let (revisited, visited) = if control_only {
+    let (revisited, visited) = if control_only || is_subagent {
         (Vec::new(), 0)
     } else {
         revisit_candidates(
@@ -3233,6 +3293,9 @@ pub(super) fn refresh(
     };
     let claim = CallerClaim {
         auxiliary_session: false,
+        expected_binding: None,
+        child_hint: false,
+        child_label: None,
         instance: instance.into(),
         host: super::hosts::seat_claim_host(db, seat.as_str()),
         seat: seat.clone(),
@@ -3246,7 +3309,7 @@ pub(super) fn refresh(
         agent_id: None,
         liveness: None,
     };
-    if binding_scope(db, &claim)?.as_ref() != Some(binding_id) {
+    if binding_scope(db, &claim, PresentationConsumer::Watch)?.as_ref() != Some(binding_id) {
         return Ok(None);
     }
     let consumer = PresentationConsumer::Watch;

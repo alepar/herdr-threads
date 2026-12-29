@@ -34,7 +34,7 @@ use super::recipe::{
     self, Evidence, LookupError, OPTIMISTIC_LABEL, Recipe, SCHEMA_MATCHED_LABEL, Version,
     VersionSet,
 };
-use super::{Capability, LifecycleEvent, declared_role, field, input};
+use super::{Capability, LifecycleEvent, field, input};
 use crate::protocol::results::CapabilityState;
 use crate::protocol::time::CallBudget;
 use crate::protocol::time::{Cancellation, external_bound};
@@ -1215,7 +1215,20 @@ fn stop_hook_active(value: &Value) -> bool {
 fn parse_shape(value: &Value, event_id: &str) -> Result<LifecycleEvent, ContextError> {
     let name = required(value, "hook_event_name")?;
     let hook_event = name.clone();
-    let role = declared_role(value)?;
+    let agent_id = field(value, "agent_id")?;
+    let agent_type = field(value, "agent_type")?;
+    if matches!(
+        name.as_str(),
+        "SessionStart" | "PreToolUse" | "UserPromptSubmit"
+    ) && agent_id.is_some() != agent_type.is_some()
+    {
+        return Err(ContextError::Invalid);
+    }
+    let role = if agent_id.is_some() || agent_type.is_some() {
+        Role::Subagent
+    } else {
+        Role::TopLevel
+    };
     let (source, kind, role) = match name.as_str() {
         "SessionStart" => {
             let source = required(value, "source")?;
@@ -1249,7 +1262,7 @@ fn parse_shape(value: &Value, event_id: &str) -> Result<LifecycleEvent, ContextE
         role,
         event_id: event_id.into(),
         capability: Capability::SourceSupported,
-        agent_id: None,
+        agent_id,
         auxiliary_session: auxiliary_session(&hook_event, value),
     })
 }

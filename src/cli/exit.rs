@@ -36,8 +36,9 @@ pub fn api_exit_code(code: &ErrorCode) -> i32 {
         | LivenessFingerprintRequired
         | ManagedDaemonRefused => EXIT_UNSUPPORTED,
         UnknownOutcome => EXIT_UNKNOWN_OUTCOME,
-        // A subagent's accountable command is refused like any other authorization failure.
-        Unauthorized | SubagentReadOnly => EXIT_FAILED,
+        // A subagent's restricted command or session refusal is a normal authorization failure.
+        Unauthorized | SubagentReadOnly | TopLevelRequired | ReceiptWrongSession
+        | SessionDisconnected | CallerMismatch | NoTopLevelParent => EXIT_FAILED,
         _ => EXIT_FAILED,
     }
 }

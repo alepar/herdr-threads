@@ -18,7 +18,8 @@ use crate::protocol::{
         ActiveWarningsQuery, Command, DeliveryInspectQuery, DiagnosticsQuery, DirectoryMembership,
         DirectoryQuery, FULL_BODY_FETCH_BYTES, HistoryRange, InboxQuery, MessageQuery,
         OperationStatusQuery, ParticipantsQuery, RecipientsQuery, RetirementJobsQuery, SearchQuery,
-        SeatInspectQuery, SeatInspectV2Query, SeatsQuery, ThreadQuery, WarningsQuery,
+        SeatInspectQuery, SeatInspectV2Query, SeatSessionsQuery, SeatsQuery, ThreadQuery,
+        WarningsQuery,
     },
     ids::{
         BindingId, ExecutionId, HostBootId, HostTargetId, MessageId, NativeSessionId,
@@ -38,8 +39,8 @@ use crate::protocol::{
         MessageContent, MessageDetails, MessageKind, MessageSummary, OpenBindingSummary,
         OperationStatus, Participant, PendingReceipt, PresenceAvailability, ReceiptStatus,
         Recipient, RepairHistory, RetirementStatus, SearchHit, SearchPage, SeatHistoryItem,
-        SeatInspection, SeatSummary, StructuredEvent, ThreadDetails, ThreadSummary,
-        WarningRecipient, WarningRef,
+        SeatInspection, SeatSessionEntry, SeatSessionsReport, SeatSummary, StructuredEvent,
+        ThreadDetails, ThreadSummary, WarningRecipient, WarningRef,
     },
     service::EventAuthor,
     time::{CallBudget, Clock, MonoInstant, UtcMillis},
@@ -452,6 +453,9 @@ fn query_inner(
         Command::SeatInspectV2(q) => {
             seat_inspect_v2(&db, instance, q, store.clock().utc_now(), output)
         }
+        Command::SeatSessions(q) => Ok(CommandResult::SeatSessions(seat_sessions(
+            &db, instance, q, budget,
+        )?)),
         Command::DeliveryInspect(q) => {
             delivery_inspect(&db, instance, q, store.clock().utc_now(), output)
         }
@@ -531,42 +535,63 @@ fn attention_digest(
                     run.digest
                 }
                 None => {
-                    // No binding yet: the digest its binding will start from. A subagent that has
-                    // not enrolled reads its parent session's notice frontier; a top-level session
-                    // starts where its enrolment will seed it (`seat_seed_notice_frontier`).
-                    let frontier = if claim.is_subagent() {
-                        let parent = super::bindings::BindingKey {
-                            agent_id: None,
-                            ..key.clone()
-                        };
-                        match super::bindings::match_claim(db, &parent)? {
-                            Some(row) => super::attention::binding_notice_frontier(
-                                db,
-                                row.binding_id.as_str(),
-                            )?,
-                            // Enrolling the subagent enrols its parent, seeded at the seat's frontier.
-                            None => {
-                                super::attention::seat_seed_notice_frontier(db, q.seat.as_str())?
-                            }
-                        }
-                    } else {
-                        super::attention::seat_seed_notice_frontier(db, q.seat.as_str())?
-                    };
                     let hash = crate::protocol::attention::binding_token_hash(
                         claim.seat.as_str(),
                         &key.harness,
                         claim.native_session.as_str(),
                         claim.agent_id.as_ref().map_or("", |a| a.as_str()),
                     );
-                    super::attention::prospective_digest(
-                        db, instance, &q.seat, hash, frontier, &check,
-                    )?
-                    .digest
+                    if claim.is_subagent() {
+                        // D-2: an unenrolled subagent has no own session receipts, no own ds<10>
+                        // threads, and does not receive general seat mail/warnings/invitations.
+                        let (episode, open): (i64, i64) = db
+                            .query_row(
+                                "SELECT unavailability_episode,unavailability_open FROM seats WHERE id=?1 AND instance_id=?2",
+                                params![q.seat.as_str(), instance],
+                                |r| Ok((r.get(0)?, r.get(1)?)),
+                            )
+                            .optional()
+                            .map_err(store_error)?
+                            .ok_or_else(|| api_error(ErrorCode::NotFound, "seat not found"))?;
+                        crate::protocol::attention::AttentionDigest {
+                            version: crate::protocol::attention::DIGEST_VERSION,
+                            seat: q.seat.clone(),
+                            token: crate::protocol::attention::AttentionToken {
+                                unavailability_episode: u64::try_from(episode).map_err(|_| {
+                                    api_error(ErrorCode::StoreCorrupt, "negative episode")
+                                })?,
+                                binding: Some(hash),
+                                ..Default::default()
+                            },
+                            invitations: Default::default(),
+                            receipts: Default::default(),
+                            warnings: Default::default(),
+                            unavailability_open: open != 0,
+                            lazy: q.lazy.then_some(Default::default()),
+                            mail: Some(Default::default()),
+                            mod_channel_live: false,
+                            no_turn_delivery: false,
+                        }
+                    } else {
+                        // No binding yet: a top-level session starts where its enrolment will
+                        // seed it (`seat_seed_notice_frontier`).
+                        let frontier =
+                            super::attention::seat_seed_notice_frontier(db, q.seat.as_str())?;
+                        super::attention::prospective_digest(
+                            db, instance, &q.seat, hash, frontier, &check,
+                        )?
+                        .digest
+                    }
                 }
             }
         }
     };
-    if q.lazy {
+    if q.lazy
+        && !q
+            .claim
+            .as_ref()
+            .is_some_and(|c| c.is_subagent() && binding.is_none())
+    {
         match &binding {
             Some(binding) => {
                 super::attention::add_binding_lazy(db, instance, binding, &mut digest)?
@@ -1590,6 +1615,7 @@ fn seat_inspect(
                         liveness: None,
                         disconnect_reason: None,
                         agent_id: None,
+                        label: None,
                         disconnected_at: None,
                     })),
                 )
@@ -1827,6 +1853,7 @@ fn seat_inspect_history_v2(
                 Option<i64>,
                 i64,
                 i64,
+                Option<String>,
             );
             let binding: Option<BindingRowV2> = db
                 .query_row(
@@ -1835,14 +1862,14 @@ fn seat_inspect_history_v2(
                      observation_provenance,locator_hint,\
                      binding_id,harness,role,liveness,disconnect_reason,agent_id,disconnected_at,\
                      CASE WHEN ended_at IS NULL AND liveness='connected' THEN 1 ELSE 0 END AS live_rank,\
-                     MAX(observed_at, COALESCE(disconnected_at, observed_at), COALESCE(registered_at, observed_at)) AS activity \
+                     last_activity_at AS activity,label \
                      FROM occupant_bindings \
                      WHERE seat_id=?1 AND ordinal<=?2 \
                        AND (?3=0 \
                          OR (CASE WHEN ended_at IS NULL AND liveness='connected' THEN 1 ELSE 0 END) < ?4 \
                          OR ((CASE WHEN ended_at IS NULL AND liveness='connected' THEN 1 ELSE 0 END) = ?4 \
-                           AND (MAX(observed_at, COALESCE(disconnected_at, observed_at), COALESCE(registered_at, observed_at)) < ?5 \
-                             OR (MAX(observed_at, COALESCE(disconnected_at, observed_at), COALESCE(registered_at, observed_at)) = ?5 \
+                           AND (last_activity_at < ?5 \
+                             OR (last_activity_at = ?5 \
                                AND (ordinal < ?6 OR (ordinal = ?6 AND 0 < ?7)))))) \
                      ORDER BY live_rank DESC, activity DESC, ordinal DESC LIMIT 1",
                     params![
@@ -1879,6 +1906,7 @@ fn seat_inspect_history_v2(
                             r.get(20)?,
                             r.get(21)?,
                             r.get(22)?,
+                            r.get(23)?,
                         ))
                     },
                 )
@@ -1967,6 +1995,7 @@ fn seat_inspect_history_v2(
                     disconnected_at,
                     live_rank,
                     activity,
+                    label,
                 ) = binding.unwrap();
                 let connected = ended.is_none() && liveness == "connected";
                 let agent_id = (role == "subagent" && !agent_id.is_empty()).then_some(agent_id);
@@ -1997,6 +2026,7 @@ fn seat_inspect_history_v2(
                         liveness: Some(liveness),
                         disconnect_reason,
                         agent_id,
+                        label,
                         disconnected_at: disconnected_at.map(UtcMillis),
                     })),
                 )
@@ -2418,16 +2448,14 @@ fn presence_with_details_counted(
     binding_details: bool,
 ) -> Result<(bool, Vec<BindingPresence>, u64), ApiError> {
     let active = super::bindings::seat_active(db, &SeatId::new(seat))?;
+    // Four indexed walks matching `occupant_bindings_presence_activity(seat_id, ended_at, liveness, role, last_activity_at DESC, ordinal DESC)`
+    // in exact priority order: connected top_level, connected subagent, disconnected top_level, disconnected subagent.
     let mut stmt = db
         .prepare_cached(
-            "SELECT harness,role,liveness,agent_id,binding_id,native_session,observation_provenance \
-             FROM occupant_bindings \
-             WHERE seat_id=?1 AND ended_at IS NULL \
-             ORDER BY \
-               (liveness='connected') DESC, \
-               (role='top_level') DESC, \
-               MAX(observed_at, COALESCE(disconnected_at, observed_at), COALESCE(registered_at, observed_at)) DESC, \
-               ordinal DESC",
+            "SELECT harness,role,liveness,agent_id,binding_id,native_session,observation_provenance,label \
+             FROM occupant_bindings INDEXED BY occupant_bindings_presence_activity \
+             WHERE seat_id=?1 AND ended_at IS NULL AND liveness=?2 AND role=?3 \
+             ORDER BY last_activity_at DESC, ordinal DESC",
         )
         .map_err(|e| db.map_error(e))?;
     let mut total: u64 = 0;
@@ -2436,68 +2464,202 @@ fn presence_with_details_counted(
     let mut used_bytes: usize = 0;
     let mut budget_full = false;
     let mut bindings = Vec::new();
+    for (liveness_key, role_key) in [
+        ("connected", "top_level"),
+        ("connected", "subagent"),
+        ("disconnected", "top_level"),
+        ("disconnected", "subagent"),
+    ] {
+        let rows = stmt
+            .query_map(params![seat, liveness_key, role_key], |r| {
+                let role: String = r.get(1)?;
+                let liveness: String = r.get(2)?;
+                let agent_id: String = r.get(3)?;
+                let label: Option<String> = r.get(7)?;
+                Ok(BindingPresence {
+                    binding_id: if binding_details {
+                        Some(BindingId::new(r.get::<_, String>(4)?))
+                    } else {
+                        None
+                    },
+                    native_session: if binding_details {
+                        Some(NativeSessionId::new(r.get::<_, String>(5)?))
+                    } else {
+                        None
+                    },
+                    provenance: if binding_details {
+                        Some(r.get(6)?)
+                    } else {
+                        None
+                    },
+                    harness: r.get(0)?,
+                    connected: liveness == "connected",
+                    agent_id: (role == "subagent" && !agent_id.is_empty()).then_some(agent_id),
+                    label,
+                    role,
+                })
+            })
+            .map_err(|e| db.map_error(e))?;
+        for row in rows {
+            let entry = row.map_err(|e| db.map_error(e))?;
+            total += 1;
+            if budget_full {
+                continue;
+            }
+            if !entry.connected {
+                if entry.role == "subagent" {
+                    if disc_sub >= PRESENCE_DISCONNECTED_SUBAGENTS {
+                        continue;
+                    }
+                } else if disc_top >= PRESENCE_DISCONNECTED_TOP_LEVEL {
+                    continue;
+                }
+            }
+            let encoded = serde_json::to_vec(&entry)
+                .map_err(|e| api_error(ErrorCode::StoreCorrupt, format!("presence encode: {e}")))?;
+            let add = encoded.len() + usize::from(!bindings.is_empty());
+            if used_bytes + add > PRESENCE_MAX_JSON_BYTES {
+                budget_full = true;
+                continue;
+            }
+            used_bytes += add;
+            if !entry.connected {
+                if entry.role == "subagent" {
+                    disc_sub += 1;
+                } else {
+                    disc_top += 1;
+                }
+            }
+            bindings.push(entry);
+        }
+    }
+    let omitted = total.saturating_sub(bindings.len() as u64);
+    Ok((active, bindings, omitted))
+}
+
+/// Compact read-only session listing for `herdr-threads seat sessions [SEAT]`, or O(1) point
+/// lookup by `q.binding` for CLI session-ID resolution.
+pub fn seat_sessions(
+    db: &QueryConnection,
+    instance: &str,
+    q: &SeatSessionsQuery,
+    _budget: &CallBudget,
+) -> Result<SeatSessionsReport, ApiError> {
+    const MAX_SEAT_SESSIONS: usize = 128;
+    if let Some(binding_id) = &q.binding {
+        let row: Option<(String, SeatSessionEntry)> = db
+            .query_row(
+                "SELECT ob.seat_id,ob.binding_id,ob.role,ob.harness,ob.liveness,ob.ended_at,ob.auxiliary_session,ob.agent_id,ob.label,ob.observed_at,ob.disconnected_at,ob.disconnect_reason,ob.observation_provenance \
+                 FROM occupant_bindings ob JOIN seats s ON s.id=ob.seat_id \
+                 WHERE ob.binding_id=?1 AND s.instance_id=?2",
+                params![binding_id.as_str(), instance],
+                |r| {
+                    let seat_id: String = r.get(0)?;
+                    let role: String = r.get(2)?;
+                    let liveness: String = r.get(4)?;
+                    let ended_at: Option<i64> = r.get(5)?;
+                    let auxiliary: i64 = r.get(6)?;
+                    let agent_id: String = r.get(7)?;
+                    Ok((
+                        seat_id,
+                        SeatSessionEntry {
+                            binding_id: BindingId::new(r.get::<_, String>(1)?),
+                            connected: ended_at.is_none() && liveness == "connected",
+                            harness: r.get(3)?,
+                            liveness,
+                            auxiliary: auxiliary != 0,
+                            agent_id: (role == "subagent" && !agent_id.is_empty())
+                                .then_some(agent_id),
+                            label: r.get(8)?,
+                            observed_at: UtcMillis(r.get(9)?),
+                            disconnected_at: r.get::<_, Option<i64>>(10)?.map(UtcMillis),
+                            disconnect_reason: r.get(11)?,
+                            provenance: r.get(12)?,
+                            role,
+                        },
+                    ))
+                },
+            )
+            .optional()
+            .map_err(|e| db.map_error(e))?;
+        let Some((seat_id, entry)) = row else {
+            return Err(api_error(ErrorCode::NotFound, "session binding not found"));
+        };
+        if let Some(expected_seat) = &q.seat
+            && expected_seat.as_str() != seat_id
+        {
+            return Err(api_error(ErrorCode::NotFound, "session binding not found"));
+        }
+        return Ok(SeatSessionsReport {
+            seat: SeatId::new(seat_id),
+            sessions: vec![entry],
+            omitted: 0,
+        });
+    }
+    let Some(seat) = &q.seat else {
+        return Err(api_error(
+            ErrorCode::InvalidRequest,
+            "seat sessions requires a seat or binding",
+        ));
+    };
+    let exists: bool = db
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM seats WHERE id=?1 AND instance_id=?2)",
+            params![seat.as_str(), instance],
+            |r| r.get(0),
+        )
+        .map_err(|e| db.map_error(e))?;
+    if !exists {
+        return Err(api_error(ErrorCode::NotFound, "seat not found"));
+    }
+    let sql = if q.include_ended {
+        "SELECT binding_id,role,harness,liveness,ended_at,auxiliary_session,agent_id,label,observed_at,disconnected_at,disconnect_reason,observation_provenance \
+         FROM occupant_bindings WHERE seat_id=?1 \
+         ORDER BY (ended_at IS NULL AND liveness='connected') DESC, (ended_at IS NULL) DESC, (role='top_level') DESC, last_activity_at DESC, ordinal DESC"
+    } else {
+        "SELECT binding_id,role,harness,liveness,ended_at,auxiliary_session,agent_id,label,observed_at,disconnected_at,disconnect_reason,observation_provenance \
+         FROM occupant_bindings WHERE seat_id=?1 AND ended_at IS NULL \
+         ORDER BY (liveness='connected') DESC, (role='top_level') DESC, last_activity_at DESC, ordinal DESC"
+    };
+    let mut stmt = db.prepare_cached(sql).map_err(|e| db.map_error(e))?;
     let rows = stmt
-        .query_map(params![seat], |r| {
+        .query_map([seat.as_str()], |r| {
             let role: String = r.get(1)?;
-            let liveness: String = r.get(2)?;
-            let agent_id: String = r.get(3)?;
-            Ok(BindingPresence {
-                binding_id: if binding_details {
-                    Some(BindingId::new(r.get::<_, String>(4)?))
-                } else {
-                    None
-                },
-                native_session: if binding_details {
-                    Some(NativeSessionId::new(r.get::<_, String>(5)?))
-                } else {
-                    None
-                },
-                provenance: if binding_details {
-                    Some(r.get(6)?)
-                } else {
-                    None
-                },
-                harness: r.get(0)?,
-                connected: liveness == "connected",
+            let liveness: String = r.get(3)?;
+            let ended_at: Option<i64> = r.get(4)?;
+            let auxiliary: i64 = r.get(5)?;
+            let agent_id: String = r.get(6)?;
+            Ok(SeatSessionEntry {
+                binding_id: BindingId::new(r.get::<_, String>(0)?),
+                connected: ended_at.is_none() && liveness == "connected",
+                harness: r.get(2)?,
+                liveness,
+                auxiliary: auxiliary != 0,
                 agent_id: (role == "subagent" && !agent_id.is_empty()).then_some(agent_id),
+                label: r.get(7)?,
+                observed_at: UtcMillis(r.get(8)?),
+                disconnected_at: r.get::<_, Option<i64>>(9)?.map(UtcMillis),
+                disconnect_reason: r.get(10)?,
+                provenance: r.get(11)?,
                 role,
             })
         })
         .map_err(|e| db.map_error(e))?;
+    let mut sessions = Vec::new();
+    let mut total: u64 = 0;
     for row in rows {
         let entry = row.map_err(|e| db.map_error(e))?;
         total += 1;
-        if budget_full {
-            continue;
+        if sessions.len() < MAX_SEAT_SESSIONS {
+            sessions.push(entry);
         }
-        if !entry.connected {
-            if entry.role == "subagent" {
-                if disc_sub >= PRESENCE_DISCONNECTED_SUBAGENTS {
-                    continue;
-                }
-            } else if disc_top >= PRESENCE_DISCONNECTED_TOP_LEVEL {
-                continue;
-            }
-        }
-        let encoded = serde_json::to_vec(&entry)
-            .map_err(|e| api_error(ErrorCode::StoreCorrupt, format!("presence encode: {e}")))?;
-        let add = encoded.len() + usize::from(!bindings.is_empty());
-        if used_bytes + add > PRESENCE_MAX_JSON_BYTES {
-            budget_full = true;
-            continue;
-        }
-        used_bytes += add;
-        if !entry.connected {
-            if entry.role == "subagent" {
-                disc_sub += 1;
-            } else {
-                disc_top += 1;
-            }
-        }
-        bindings.push(entry);
     }
-    let omitted = total.saturating_sub(bindings.len() as u64);
-    Ok((active, bindings, omitted))
+    let omitted = total.saturating_sub(sessions.len() as u64);
+    Ok(SeatSessionsReport {
+        seat: seat.clone(),
+        sessions,
+        omitted,
+    })
 }
 
 /// `Some` for the first row of a remote seat's unreachable home node; the
@@ -2967,18 +3129,39 @@ fn directory(
             let Some((ordinal, id, topic, archived, created_at, next_sequence, name)) = row else {
                 return Ok(WalkStep::Stop(StopReason::Complete));
             };
+            let is_session_pair = crate::protocol::ids::is_direct_session_thread_id(&id);
+            if is_session_pair && !q.include_session_threads {
+                *last = ordinal as u64;
+                return Ok(WalkStep::Continue {
+                    cands: Vec::new(),
+                    examined: 1,
+                    has_more: true,
+                });
+            }
             let text_match = q.topic_contains.as_ref().is_none_or(|needle| {
                 topic.contains(needle) || name.as_ref().is_some_and(|name| name.contains(needle))
             });
             let membership_match = if let Some(seat) = &q.membership {
-                let state =
-                    super::service_substrate::effective_membership(db, &ThreadId::new(&id), seat)?
-                        .native_state;
-                match q.membership_filter {
-                    DirectoryMembership::All => true,
-                    DirectoryMembership::Joined => state == Some("joined"),
-                    DirectoryMembership::Invited => state == Some("invited"),
-                    DirectoryMembership::Default => matches!(state, Some("joined" | "invited")),
+                if is_session_pair {
+                    db.query_row(
+                        "SELECT EXISTS(SELECT 1 FROM direct_session_threads WHERE thread_id=?1 AND (seat_a=?2 OR seat_b=?2))",
+                        params![id, seat.as_str()],
+                        |r| r.get::<_, bool>(0),
+                    )
+                    .map_err(|e| db.map_error(e))?
+                } else {
+                    let state = super::service_substrate::effective_membership(
+                        db,
+                        &ThreadId::new(&id),
+                        seat,
+                    )?
+                    .native_state;
+                    match q.membership_filter {
+                        DirectoryMembership::All => true,
+                        DirectoryMembership::Joined => state == Some("joined"),
+                        DirectoryMembership::Invited => state == Some("invited"),
+                        DirectoryMembership::Default => matches!(state, Some("joined" | "invited")),
+                    }
                 }
             } else {
                 true
@@ -4722,6 +4905,8 @@ fn recipient_item(
     };
     Ok(Recipient {
         seat: SeatId::new(&receipt.seat_id),
+        target_binding: (!receipt.target_binding_id.is_empty())
+            .then(|| BindingId::new(&receipt.target_binding_id)),
         status: effective_status.clone(),
         physical_status,
         effective_status,
@@ -6607,6 +6792,9 @@ fn pending_receipts(
                     || q.thread
                         .as_ref()
                         .is_some_and(|t| t.as_str() != receipt.thread_id)
+                    || q.binding
+                        .as_ref()
+                        .is_some_and(|b| b.as_str() != receipt.target_binding_id)
                 {
                     continue;
                 }
@@ -6625,6 +6813,8 @@ fn pending_receipts(
                     message: MessageId::new(&receipt.message_id),
                     thread: ThreadId::new(&receipt.thread_id),
                     seat: SeatId::new(&receipt.seat_id),
+                    target_binding: (!receipt.target_binding_id.is_empty())
+                        .then(|| BindingId::new(&receipt.target_binding_id)),
                     sequence: receipt.sequence as u64,
                     sender,
                     sender_author,
@@ -7084,6 +7274,7 @@ pub(super) fn ordinary_presentation_page(
             max_bytes: 65536,
         },
         seat_alerts: false,
+        include_seat_mail: false,
     };
     let result = inbox_v2::query_mode(
         db,
@@ -7172,14 +7363,40 @@ pub(super) fn ordinary_presentation_message_by_id(
         false => {
             work.ordinary_due_key_probes += 10;
             work.ordinary_due_seeks += 1;
-            let receipt = super::effective::effective_receipt(db, id.as_str(), seat.as_str())?;
-            let pending = receipt.is_some_and(|r| {
-                r.state == super::effective::EffectiveReceiptState::Pending
+            let binding_row = super::bindings::get(db, binding)?;
+            let receipts =
+                super::effective::effective_receipts_for_seat(db, id.as_str(), seat.as_str())?;
+            let mut owned_pending = false;
+            for r in &receipts {
+                if r.state == super::effective::EffectiveReceiptState::Pending
                     && r.decision_seq.unwrap_or(0) <= head
                     && r.thread_id == thread
-            });
-            ack_candidate = current_agent && pending;
-            if !pending {
+                    && let Some(b) = binding_row.as_ref()
+                    && super::effective::binding_owns_receipt(db, b, &r.target_binding_id)?
+                {
+                    owned_pending = true;
+                    break;
+                }
+            }
+            ack_candidate = current_agent && owned_pending;
+            if !owned_pending {
+                // Subagent default hook pull never surfaces seat-level mail outside its own ds<10> threads.
+                if binding_row
+                    .as_ref()
+                    .is_some_and(|b| b.role == super::bindings::BindingRole::Subagent)
+                {
+                    let own_ds: bool = db
+                        .query_row(
+                            "SELECT EXISTS(SELECT 1 FROM direct_session_threads ds WHERE ds.thread_id=?1 \
+                             AND ((ds.seat_a=?2 AND ds.binding_a=?3) OR (ds.seat_b=?2 AND ds.binding_b=?3)))",
+                            params![thread, seat.as_str(), binding.as_str()],
+                            |r| r.get(0),
+                        )
+                        .map_err(store_error)?;
+                    if !own_ds {
+                        return Ok(None);
+                    }
+                }
                 // A sibling's settled receipt does not advance this binding's cursor.
                 work.ordinary_due_key_probes += 5;
                 if inbox_v2::unread_ordinal(db, seat, binding, id.as_str(), head as u64)?.is_none()
@@ -7191,7 +7408,15 @@ pub(super) fn ordinary_presentation_message_by_id(
         }
     };
     work.ordinary_due_key_probes += if lazy { 3 } else { 2 };
-    let item = inbox_v2::hydrate_message(db, id.as_str(), lazy, ack_candidate, seat, None)?;
+    let item = inbox_v2::hydrate_message(
+        db,
+        id.as_str(),
+        lazy,
+        ack_candidate,
+        seat,
+        Some(binding),
+        None,
+    )?;
     // Hydration and canonical eligibility must describe the same thread.
     Ok(item.filter(|item| match item {
         InboxBatchV2Item::Message { thread: actual, .. }

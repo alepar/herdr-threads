@@ -878,7 +878,7 @@ pub fn self_retire(
     let claim = &command.claim;
     if claim.role == CallerRole::Subagent {
         return Err(api_error(
-            ErrorCode::InvalidRequest,
+            ErrorCode::TopLevelRequired,
             "declared subagents cannot retire a seat",
         ));
     }

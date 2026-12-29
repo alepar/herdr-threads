@@ -213,7 +213,7 @@ impl Fixture {
                 seat: SeatId::new("seat"),
                 target: HostTargetId::new("pane"),
                 harness: crate::harness::context::Harness::Codex,
-                role: Role::TopLevel,
+                role: crate::harness::context::Role::TopLevel,
             },
             client: Client {
                 calls: Default::default(),

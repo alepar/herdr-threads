@@ -53,6 +53,7 @@ fn publish_mixed(f: &Fixture, recipient: &CallerClaim) -> Mixed {
                     operation: OperationId::new(op),
                     claim: sender.clone(),
                     relays_user: false,
+                    receipt_targets: Vec::new(),
                 }),
                 peer(),
                 &budget(),

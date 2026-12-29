@@ -22,6 +22,9 @@ fn claim(role: CallerRole) -> CallerClaim {
         target: HostTargetId::new("p1"),
         agent_id: None,
         liveness: Some(crate::protocol::authority::LivenessFingerprint::TEST),
+        expected_binding: None,
+        child_hint: false,
+        child_label: None,
     }
 }
 
@@ -155,9 +158,24 @@ fn confirm_validation_bounds_ids() {
 fn declared_subagent_claims_are_refused_by_the_claim_arm() {
     let mut subagent_pull = pull_v2();
     subagent_pull.claim = claim(CallerRole::Subagent);
+    assert!(
+        Command::DeliveryPullV2(subagent_pull.clone())
+            .validate()
+            .is_ok()
+    );
+    subagent_pull.claim.liveness =
+        Some(crate::protocol::authority::LivenessFingerprint { pid: 0, start: 1 });
     assert!(Command::DeliveryPullV2(subagent_pull).validate().is_err());
+
     let mut subagent_confirm = confirm(1);
     subagent_confirm.claim = claim(CallerRole::Subagent);
+    assert!(
+        Command::DeliveryConfirm(subagent_confirm.clone())
+            .validate()
+            .is_ok()
+    );
+    subagent_confirm.claim.liveness =
+        Some(crate::protocol::authority::LivenessFingerprint { pid: 0, start: 1 });
     assert!(
         Command::DeliveryConfirm(subagent_confirm)
             .validate()

@@ -61,9 +61,11 @@ static TEXT: AdapterText = AdapterText {
     ..AdapterText::NONE
 };
 
-/// Non-interactive agy invocations (`-p`/`--print`/`--prompt` or subcommand `acp`) before `--`.
-/// `--no-server` starts an interactive session with an embedded language server and is not
-/// non-interactive.
+/// Non-interactive agy invocations (`-p`/`--print`/`--prompt`, print-only `--output-format` /
+/// `--input-format` / `--json-schema` / `--print-timeout`, or subcommand `acp`) before `--`.
+/// `--no-server` alone starts an interactive session with an embedded language server and is not
+/// non-interactive; `agy --help` documents `--output-format` and `--input-format` as print-mode
+/// only, and interactive `agy` launch refuses them.
 fn is_non_interactive(record: &crate::ports::ProcessRecord) -> bool {
     let args = record.argv.get(1..).unwrap_or(&[]);
     let mut i = 0;
@@ -73,10 +75,21 @@ fn is_non_interactive(record: &crate::ports::ProcessRecord) -> bool {
         if arg == "--" {
             break;
         }
-        if matches!(arg, "-p" | "--print" | "--prompt")
-            || arg.starts_with("-p=")
+        if matches!(
+            arg,
+            "-p" | "--print"
+                | "--prompt"
+                | "--output-format"
+                | "--input-format"
+                | "--json-schema"
+                | "--print-timeout"
+        ) || arg.starts_with("-p=")
             || arg.starts_with("--print=")
             || arg.starts_with("--prompt=")
+            || arg.starts_with("--output-format=")
+            || arg.starts_with("--input-format=")
+            || arg.starts_with("--json-schema=")
+            || arg.starts_with("--print-timeout=")
         {
             return true;
         }
@@ -91,13 +104,9 @@ fn is_non_interactive(record: &crate::ports::ProcessRecord) -> bool {
                 | "--hub-port"
                 | "-i"
                 | "--prompt-interactive"
-                | "--input-format"
-                | "--json-schema"
                 | "--log-file"
                 | "--mode"
                 | "--model"
-                | "--output-format"
-                | "--print-timeout"
                 | "--project"
                 | "--settings"
         ) {
@@ -317,6 +326,9 @@ impl HarnessAdapter for AgyAdapter {
     }
     fn delivery_policy(&self) -> Option<&dyn DeliveryPolicy> {
         Some(&delivery::AgyDelivery)
+    }
+    fn subagent_hook_stdout_acks(&self) -> bool {
+        false
     }
     fn text(&self) -> &'static AdapterText {
         &TEXT

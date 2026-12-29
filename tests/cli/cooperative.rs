@@ -728,6 +728,9 @@ fn claim() -> CallerClaim {
         target: HostTargetId::new("pane"),
         agent_id: None,
         liveness: None,
+        expected_binding: None,
+        child_hint: false,
+        child_label: None,
     }
 }
 #[test]
@@ -868,10 +871,20 @@ fn cooperative_scope_rejects_child_operator_and_wrong_instance() {
     let j = Journal::open(&dir).unwrap();
     let mut c = claim();
     c.role = CallerRole::Subagent;
+    // Subagents may freeze session-scoped writes (e.g. Ack), but seat governance stays top-level.
     assert!(
         SemanticMutation::freeze(
             SemanticMutation::Ack {
                 messages: vec![MessageId::new("m")]
+            },
+            c.clone()
+        )
+        .is_ok()
+    );
+    assert!(
+        SemanticMutation::freeze(
+            SemanticMutation::Accept {
+                thread: ThreadId::new("t")
             },
             c
         )
@@ -2447,13 +2460,15 @@ mod scoped_runtime {
                                 .collect(),
                             ..empty()
                         })),
-                        Command::SeatInspect(query) => daemon_seats
-                            .lock()
-                            .unwrap()
-                            .iter()
-                            .find(|seat| seat.id == query.seat.as_str())
-                            .map(|seat| CommandResult::SeatInspect(seat.inspection()))
-                            .ok_or_else(|| ApiError::not_found("seat not found")),
+                        Command::SeatInspect(query) | Command::SeatInspectBindings(query) => {
+                            daemon_seats
+                                .lock()
+                                .unwrap()
+                                .iter()
+                                .find(|seat| seat.id == query.seat.as_str())
+                                .map(|seat| CommandResult::SeatInspect(seat.inspection()))
+                                .ok_or_else(|| ApiError::not_found("seat not found"))
+                        }
                         Command::Sync(
                             crate::protocol::sync_admin::SyncCommand::ResolveAddress { .. },
                         ) => daemon_address
@@ -5516,6 +5531,9 @@ fn actor_current_ack_fixture(human_route: bool, human_current: bool) {
         target: HostTargetId::new("current-pane"),
         agent_id: None,
         liveness: None,
+        expected_binding: None,
+        child_hint: false,
+        child_label: None,
     };
     struct Client<'a> {
         journal: &'a Journal,
@@ -6228,6 +6246,7 @@ fn inbox_empty_work_selection_preserves_bounds_and_continuations() {
                     max_bytes: 1024,
                 },
                 seat_alerts: false,
+                include_seat_mail: false,
             };
             let result = super::select_display_inbox_page(
                 Command::InboxBatchV2(request),
@@ -6351,6 +6370,7 @@ fn inbox_drained_page_refit_retains_selected_cursor_and_body_offset() {
             max_bytes: 1024,
         },
         seat_alerts: false,
+        include_seat_mail: false,
     });
     let clock = crate::app::SystemClock::new();
     let spec = OutputSpec::default();
@@ -7572,7 +7592,9 @@ fn subagent_own_inbox_displays_advances_only_its_cursor_and_machine_read_carries
                         body_start: 0,
                         body_end: 5,
                         body_len: 5,
-                        ack_candidate: Some(MessageId::new("message-1")),
+                        // Real daemon returns `ack_candidate: None` for seat-level receipts read by
+                        // a subagent (`binding_owns_receipt == false`), so nothing is settled.
+                        ack_candidate: None,
                         deadline_at: None,
                     }],
                     next_cursor: None,

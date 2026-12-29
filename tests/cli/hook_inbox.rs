@@ -19,6 +19,9 @@ fn claim() -> CallerClaim {
         target: HostTargetId::new("w1:p1"),
         agent_id: None,
         liveness: None,
+        expected_binding: None,
+        child_hint: false,
+        child_label: None,
     }
 }
 fn lazy(id: &str, body: &str) -> InboxBatchV2Item {
@@ -603,13 +606,52 @@ fn subagent_inbox_never_sends_ack_displayed() {
     let mut child = claim();
     child.role = CallerRole::Subagent;
     child.agent_id = Some(crate::protocol::ids::AgentId::new("ag"));
+    // Under Phase 1, the daemon sets `ack_candidate` on a subagent page strictly for its own
+    // `Session(self)` receipts (`binding_owns_receipt`); seat-scoped receipts arrive with
+    // `ack_candidate = None`, and lazy seat rows are never settled by a subagent.
     let (displayed, sent) = run(&child);
     assert_eq!(
         displayed,
         vec![MessageId::new("m1"), MessageId::new("m2")],
         "the subagent displayed both"
     );
-    assert!(sent.is_empty(), "no settlement from a subagent: {sent:?}");
+    assert!(
+        matches!(sent.as_slice(), [Command::AckDisplayed(ack)] if ack.messages == vec![MessageId::new("m1")]),
+        "subagent settles only ack_candidate ordinary receipt, never lazy seat rows: {sent:?}"
+    );
+    let seat_scoped = CommandResult::InboxBatchV2(
+        page_offer(
+            vec![ordinary("m1", "seat receipt", false), lazy("m2", "quiet")],
+            false,
+        )
+        .page,
+    );
+    let seat_candidates = write_page(
+        &seat_scoped,
+        &spec,
+        10_000,
+        &mut Vec::new(),
+        &journal,
+        &child,
+        DisplaySelection::OwnDefaultText,
+    )
+    .unwrap();
+    let seat_sent = std::sync::Mutex::new(Vec::new());
+    settle(
+        seat_candidates,
+        &journal,
+        1,
+        |command| {
+            seat_sent.lock().unwrap().push(command);
+            Ok(CommandResult::InboxDeliveryCompleted(vec![]))
+        },
+        &spec,
+    )
+    .ok();
+    assert!(
+        seat_sent.into_inner().unwrap().is_empty(),
+        "subagent never settles seat-scoped receipts or lazy rows"
+    );
     // The same page for the top-level parent still settles.
     let (_, sent) = run(&claim());
     assert!(
@@ -734,6 +776,7 @@ fn cli_inbox_prints_first_contact_once() {
         page: PageRequest::default(),
         claim: None,
         seat_alerts: false,
+        include_seat_mail: false,
     };
     let daemon = Unenrolled {
         enrolled: Default::default(),
@@ -745,6 +788,7 @@ fn cli_inbox_prints_first_contact_once() {
             &query,
             spec,
             &crate::cli::CooperativeContext::top_level(&journal, &contexts),
+            None,
             daemon,
             &StepClock,
             &mut out,

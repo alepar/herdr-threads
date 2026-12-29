@@ -78,10 +78,13 @@ pub(super) enum PageSubset<'a> {
     /// A hook's inbox check-in page: every class, with the catch-up hold applied to the deadline
     /// class' ordinary messages as in the attention digest.
     Pushed,
-    /// A subagent or child-harness hook's realtime delivery page: unread ordinary messages
-    /// (`Source::Unread`) and unread delivery rows (`Source::Lazy`) on this binding's own cursor,
-    /// omitting seat-level invitations, unsettled seat warnings, and already-read pending receipts
-    /// so a subagent never re-receives seat-level obligations it cannot settle.
+    /// A subagent's default inbox or hook push (D-2): only its own `Session(self)` receipts
+    /// (`Source::Unread` and manifest `Source::Receipts` filtered to `self`) and its own `ds<10>`
+    /// session-pair threads (`RowFilter::SessionPairBinding`), omitting general seat mail,
+    /// invitations, warnings, and legacy physical receipts.
+    SubagentOwned,
+    /// A subagent's opt-in `--include-seat-mail` pushed page: includes seat-scoped unread rows on
+    /// its own cursor while omitting seat invitations, warnings, and seat receipts.
     SubagentPushed,
 }
 
@@ -90,6 +93,22 @@ impl PageSubset<'_> {
     pub(super) fn apply(&self, state: &mut State, reader: &Reader) {
         match self {
             Self::All | Self::Pushed => {}
+            Self::SubagentOwned => {
+                state.warnings.done = true;
+                let invitations = state.deadline.high.invitation;
+                state.deadline.window_start.invitation_after = invitations;
+                state.deadline.window_start.physical_after = state.deadline.high.physical;
+                if let Some(end) = &mut state.deadline.window_end {
+                    end.invitation_after = invitations;
+                    end.physical_after = state.deadline.high.physical;
+                }
+                // An unenrolled subagent has no binding yet, so zero own Session(self) receipts
+                // and zero own ds<10> threads; never fall back to seat-wide streams (D-2).
+                if matches!(reader, Reader::Unknown) {
+                    state.rows.done = true;
+                    state.deadline.done = true;
+                }
+            }
             Self::SubagentPushed => {
                 state.warnings.done = true;
                 let invitations = state.deadline.high.invitation;
@@ -127,7 +146,10 @@ impl PageSubset<'_> {
     }
 
     fn pushed(&self) -> bool {
-        matches!(self, Self::Pushed | Self::SubagentPushed)
+        matches!(
+            self,
+            Self::Pushed | Self::SubagentPushed | Self::SubagentOwned
+        )
     }
 }
 
@@ -182,6 +204,9 @@ pub(super) fn row_filter<'a>(
             }
         }
         (PageSubset::ThreadScoped(thread), _) => RowFilter::Thread(thread),
+        (PageSubset::SubagentOwned, Reader::Bound(binding, _)) => {
+            RowFilter::SessionPairBinding(binding)
+        }
         (_, Reader::Bound(binding, _)) => RowFilter::Binding(binding),
         _ => RowFilter::Seat,
     })
@@ -306,11 +331,13 @@ impl<'a> Merge<'a> {
             if CANDIDATE_LIMIT.saturating_sub(self.visited) < WINDOW_VISITS + WINDOW_SLACK {
                 return Ok(false);
             }
+            let include_seat_mail = !matches!(self.filter, RowFilter::SessionPairBinding(_));
             self.window = Some(DeadlineWindow::collect(
                 self.db,
                 self.seat,
                 self.reading,
                 self.current_agent,
+                include_seat_mail,
                 &state.deadline,
                 state.publication_decision_high_water,
                 &mut self.visited,
@@ -451,6 +478,7 @@ impl<'a> Merge<'a> {
             false,
             ack,
             self.seat,
+            self.reading,
             Some(position),
         )
     }
@@ -477,7 +505,7 @@ impl<'a> Merge<'a> {
                     (None, Some(body)) => body.message.as_str(),
                     (None, None) => unreachable!("delivery row head or resumed body"),
                 };
-                hydrate_message(self.db, message, true, false, seat, position)?
+                hydrate_message(self.db, message, true, false, seat, self.reading, position)?
                     .map(|item| (item, Source::Lazy))
             }
             OrderClass::Warnings => self
@@ -501,14 +529,26 @@ impl<'a> Merge<'a> {
                             None => None,
                         }
                     }
-                    DeadlineRef::Unread { message, ack, .. } => {
-                        hydrate_message(self.db, message.as_str(), false, *ack, seat, position)?
-                            .map(|item| (item, Source::Unread))
-                    }
-                    DeadlineRef::Receipt { message, ack, .. } => {
-                        hydrate_message(self.db, message.as_str(), false, *ack, seat, position)?
-                            .map(|item| (item, Source::Receipts))
-                    }
+                    DeadlineRef::Unread { message, ack, .. } => hydrate_message(
+                        self.db,
+                        message.as_str(),
+                        false,
+                        *ack,
+                        seat,
+                        self.reading,
+                        position,
+                    )?
+                    .map(|item| (item, Source::Unread)),
+                    DeadlineRef::Receipt { message, ack, .. } => hydrate_message(
+                        self.db,
+                        message.as_str(),
+                        false,
+                        *ack,
+                        seat,
+                        self.reading,
+                        position,
+                    )?
+                    .map(|item| (item, Source::Receipts)),
                 }
             }
         })

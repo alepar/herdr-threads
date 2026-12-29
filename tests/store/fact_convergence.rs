@@ -83,6 +83,9 @@ impl Node {
             target: HostTargetId::new(format!("p-{}", seat.as_str())),
             agent_id: None,
             liveness: Some(LivenessFingerprint::TEST),
+            expected_binding: None,
+            child_hint: false,
+            child_label: None,
         }
     }
 
@@ -418,6 +421,7 @@ impl Node {
             operation: OperationId::new(operation),
             claim: self.claim_of(seat),
             relays_user: false,
+            receipt_targets: Vec::new(),
         }
     }
 
@@ -1031,6 +1035,7 @@ fn remote_seat_not_occupiable_on_a() {
         operation: OperationId::new("op-send-remote"),
         claim: claim.clone(),
         relays_user: false,
+        receipt_targets: Vec::new(),
     };
     refused(
         permit(

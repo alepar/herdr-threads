@@ -599,6 +599,7 @@ fn reads_render_remote_state_and_null_panes() {
             membership_filter: DirectoryMembership::Joined,
             topic_contains: None,
             page: page(),
+            include_session_threads: false,
         }),
     ) else {
         panic!("wrong result")

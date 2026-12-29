@@ -50,6 +50,11 @@ pub const OPERATOR_OPERATION_STATUS_V1: &str = "operator.operation_status_v1";
 /// by most-recent activity first (`Command::SeatInspectV2`).
 pub const SEAT_INSPECT_V2: &str = "seat.inspect_v2";
 
+/// Local daemon supports session-scoped receipts, writable subagent bindings, `ds<10>` 1:1
+/// session-pair channels, and `cooperative_env_child` (`HERDR_THREADS_CHILD=1`) attribution.
+/// Upstream workflow engines gate pane-child placement on this capability rather than version.
+pub const SESSION_MESSAGING_V1: &str = "session.messaging_v1";
+
 /// Static capability entries whose runtime availability `ControlService` filters per call.
 /// Guarded handoff capabilities are appended separately from `DomainService::guarded_answers()`.
 pub const ADVERTISED: &[&str] = &[
@@ -61,6 +66,7 @@ pub const ADVERTISED: &[&str] = &[
     PEER_MODELS_V1,
     OPERATOR_OPERATION_STATUS_V1,
     SEAT_INSPECT_V2,
+    SESSION_MESSAGING_V1,
 ];
 
 /// The capability set a daemon advertised to this client session.

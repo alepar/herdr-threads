@@ -358,6 +358,11 @@ fn is_cooperative_first_submission_rejection(code: &ErrorCode) -> bool {
         ErrorCode::InvalidRequest
         | ErrorCode::Unauthorized
         | ErrorCode::SubagentReadOnly
+        | ErrorCode::TopLevelRequired
+        | ErrorCode::ReceiptWrongSession
+        | ErrorCode::SessionDisconnected
+        | ErrorCode::CallerMismatch
+        | ErrorCode::NoTopLevelParent
         | ErrorCode::Archived
         | ErrorCode::Conflict
         | ErrorCode::OperationPayloadMismatch
@@ -411,6 +416,11 @@ fn is_operator_first_submission_rejection(code: &ErrorCode) -> bool {
         ErrorCode::InvalidRequest
         | ErrorCode::Unauthorized
         | ErrorCode::SubagentReadOnly
+        | ErrorCode::TopLevelRequired
+        | ErrorCode::ReceiptWrongSession
+        | ErrorCode::SessionDisconnected
+        | ErrorCode::CallerMismatch
+        | ErrorCode::NoTopLevelParent
         | ErrorCode::Archived
         | ErrorCode::Conflict
         | ErrorCode::OperationPayloadMismatch
@@ -506,6 +516,11 @@ fn is_service_allocation_first_submission_rejection(code: &ErrorCode) -> bool {
         | ErrorCode::SessionClaimRequired
         | ErrorCode::LivenessFingerprintRequired
         | ErrorCode::SubagentReadOnly
+        | ErrorCode::TopLevelRequired
+        | ErrorCode::ReceiptWrongSession
+        | ErrorCode::SessionDisconnected
+        | ErrorCode::CallerMismatch
+        | ErrorCode::NoTopLevelParent
         | ErrorCode::ManagedDaemonRefused
         | ErrorCode::SeatNameInUse
         | ErrorCode::InheritedSeatName => true,
@@ -524,6 +539,11 @@ pub(crate) fn is_continuity_refusal(code: &ErrorCode) -> bool {
         ErrorCode::InvalidRequest
         | ErrorCode::Unauthorized
         | ErrorCode::SubagentReadOnly
+        | ErrorCode::TopLevelRequired
+        | ErrorCode::ReceiptWrongSession
+        | ErrorCode::SessionDisconnected
+        | ErrorCode::CallerMismatch
+        | ErrorCode::NoTopLevelParent
         | ErrorCode::Archived
         | ErrorCode::Conflict
         | ErrorCode::OperationPayloadMismatch

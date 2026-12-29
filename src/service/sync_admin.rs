@@ -790,7 +790,7 @@ impl SyncAdmin {
             }
             Some(RemoteAnswer::NoCap { cap, version }) => RemoteAddress::NoCap { version, cap },
             Some(RemoteAnswer::Answered(outcome)) => match &outcome {
-                AddrOutcome::Seat { seat, .. }
+                AddrOutcome::Seat { seat, .. } | AddrOutcome::Session { seat, .. }
                     if !self.wait_replicated(seat, &uuid, REPLICA_WAIT_MS, budget)? =>
                 {
                     RemoteAddress::NotReplicated { seat: seat.clone() }
@@ -817,6 +817,197 @@ impl SyncAdmin {
             _ => answer,
         };
         Ok(SyncReply::Address(AddressReply::Remote { node, answer }))
+    }
+
+    /// Strict destination capability and live remote-session gating (design §7.4).
+    ///
+    /// Before creating a cross-node `ds<10>` thread or staging a remote `Session(B)` receipt,
+    /// verifies that each remote target seat's home node has an active direct link advertising
+    /// `session.msg.v1` (`SESSION_MESSAGING_CAP`). When a concrete remote `BindingId` is named,
+    /// also verifies its live existence, seat ownership, and liveness via `AddrTarget::Session`
+    /// (`addr.session.v1`), refusing disconnected/ended children fast with `SessionDisconnected`.
+    pub(crate) fn verify_remote_session_targets(
+        &self,
+        thread_for_session_pair: Option<&crate::protocol::ids::ThreadId>,
+        caller_seat: &crate::protocol::ids::SeatId,
+        explicit_targets: &[(
+            crate::protocol::ids::SeatId,
+            Option<crate::protocol::ids::BindingId>,
+        )],
+        budget: &CallBudget,
+    ) -> Result<(), ApiError> {
+        use crate::protocol::ids::{BindingId, SeatId};
+        use crate::sync::coordinator::PeerCapStatus;
+        use crate::sync::coordinator::remote_addr::RemoteAnswer;
+        use crate::sync::frame::{
+            ADDR_SESSION_CAP, AddrOutcome, AddrTarget, SESSION_MESSAGING_CAP,
+        };
+        use rusqlite::OptionalExtension;
+
+        let remote_checks: Vec<(String, SeatId, Option<BindingId>)> =
+            self.store.sync_read(budget, |conn, _| {
+                let mut candidates: Vec<(SeatId, Option<BindingId>)> = explicit_targets.to_vec();
+                if let Some(thread) = thread_for_session_pair
+                    && let Some((ep_a, ep_b)) =
+                        crate::store::control::direct_session::direct_session_pair(conn, thread)?
+                {
+                    for ep in [ep_a, ep_b] {
+                        if ep.seat != *caller_seat {
+                            candidates.push((ep.seat, ep.binding));
+                        }
+                    }
+                }
+                let mut out = Vec::new();
+                let mut seen = std::collections::BTreeSet::new();
+                for (seat, binding) in candidates {
+                    let key = (
+                        seat.as_str().to_owned(),
+                        binding
+                            .as_ref()
+                            .map_or_else(String::new, |b| b.as_str().to_owned()),
+                    );
+                    if !seen.insert(key) {
+                        continue;
+                    }
+                    let row: Option<(bool, Option<String>)> = conn
+                        .query_row(
+                            "SELECT is_local=1, home_node FROM seats WHERE id=?1",
+                            [seat.as_str()],
+                            |r| Ok((r.get(0)?, r.get(1)?)),
+                        )
+                        .optional()
+                        .map_err(crate::store::connection::store_error)?;
+                    if let Some((false, Some(home_node))) = row {
+                        out.push((home_node, seat, binding));
+                    }
+                }
+                Ok(out)
+            })?;
+
+        if remote_checks.is_empty() {
+            return Ok(());
+        }
+        let remaining = budget
+            .deadline
+            .0
+            .saturating_sub(self.clock.monotonic_now().0);
+        let wait = std::time::Duration::from_millis(remaining.min(REMOTE_RESOLVE_WAIT_MS));
+
+        for (home_node, seat, target_binding) in remote_checks {
+            let uuid: crate::node::NodeUuid = home_node.parse().map_err(|_| {
+                ApiError::new(ErrorCode::StoreCorrupt, "malformed seat home_node uuid")
+            })?;
+            match self.runtime.block_on(self.sync.check_peer_cap(
+                uuid,
+                SESSION_MESSAGING_CAP,
+                wait,
+                &budget.cancellation,
+            )) {
+                Some(PeerCapStatus::Supported) => {}
+                Some(PeerCapStatus::MissingCap { version }) => {
+                    return Err(ApiError::new(
+                        ErrorCode::Unsupported,
+                        format!(
+                            "remote home node {home_node} ({}) does not advertise {SESSION_MESSAGING_CAP}; upgrade the peer before targeting remote sessions",
+                            version.as_deref().unwrap_or("older release")
+                        ),
+                    ));
+                }
+                Some(PeerCapStatus::NotLinked) | None => {
+                    return Err(ApiError::new(
+                        ErrorCode::ServiceBusy,
+                        format!(
+                            "remote home node {home_node} is unreachable or not directly linked; cross-node session messaging requires a live direct link advertising {SESSION_MESSAGING_CAP}"
+                        ),
+                    ));
+                }
+            }
+            if let Some(binding) = target_binding {
+                match self.runtime.block_on(self.sync.resolve_remote(
+                    uuid,
+                    AddrTarget::Session {
+                        location: binding.as_str().to_owned(),
+                    },
+                    wait,
+                    &budget.cancellation,
+                )) {
+                    Some(RemoteAnswer::NoCap { cap, version }) => {
+                        return Err(ApiError::new(
+                            ErrorCode::Unsupported,
+                            format!(
+                                "remote home node {home_node} ({}) does not advertise {cap} (requires {ADDR_SESSION_CAP})",
+                                version.as_deref().unwrap_or("older release")
+                            ),
+                        ));
+                    }
+                    Some(RemoteAnswer::NotLinked | RemoteAnswer::LinkLost) | None => {
+                        return Err(ApiError::new(
+                            ErrorCode::ServiceBusy,
+                            format!(
+                                "remote home node {home_node} became unreachable while verifying session {}",
+                                binding.as_str()
+                            ),
+                        ));
+                    }
+                    Some(RemoteAnswer::Answered(AddrOutcome::Session {
+                        seat: resolved_seat,
+                        role,
+                        liveness,
+                        ..
+                    })) => {
+                        if resolved_seat != seat.as_str() {
+                            return Err(ApiError::invalid_request(format!(
+                                "session {} does not belong to seat {}",
+                                binding.as_str(),
+                                seat.as_str()
+                            )));
+                        }
+                        if liveness == "ended" {
+                            return Err(ApiError::new(
+                                ErrorCode::SessionDisconnected,
+                                format!(
+                                    "session {} has ended; target parent seat {} instead",
+                                    binding.as_str(),
+                                    seat.as_str()
+                                ),
+                            ));
+                        }
+                        if role == "subagent" && liveness != "connected" {
+                            return Err(ApiError::new(
+                                ErrorCode::SessionDisconnected,
+                                format!(
+                                    "subagent session {} is disconnected; target parent seat {} instead",
+                                    binding.as_str(),
+                                    seat.as_str()
+                                ),
+                            ));
+                        }
+                    }
+                    Some(RemoteAnswer::Answered(AddrOutcome::NoMatch)) => {
+                        return Err(ApiError::not_found(format!(
+                            "unknown remote session {}",
+                            binding.as_str()
+                        )));
+                    }
+                    Some(RemoteAnswer::Answered(AddrOutcome::Ineligible { reason })) => {
+                        return Err(ApiError::new(ErrorCode::Conflict, reason));
+                    }
+                    Some(RemoteAnswer::Answered(AddrOutcome::Refused { detail })) => {
+                        return Err(ApiError::invalid_request(detail));
+                    }
+                    Some(RemoteAnswer::Answered(AddrOutcome::Unavailable { reason })) => {
+                        return Err(ApiError::new(ErrorCode::ServiceBusy, reason));
+                    }
+                    Some(RemoteAnswer::Answered(_)) => {
+                        return Err(ApiError::new(
+                            ErrorCode::Unsupported,
+                            "remote home node returned an unexpected session resolution outcome",
+                        ));
+                    }
+                }
+            }
+        }
+        Ok(())
     }
 
     /// Whether this node holds `seat` as `home`'s nonretired remote seat.

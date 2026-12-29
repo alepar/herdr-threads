@@ -744,9 +744,13 @@ fn send_request() -> SendMessage {
             target: HostTargetId::new("pa"),
             agent_id: None,
             liveness: Some(crate::protocol::authority::LivenessFingerprint::TEST),
+            expected_binding: None,
+            child_hint: false,
+            child_label: None,
         },
         relays_user: false,
         user_intent: None,
+        receipt_targets: Vec::new(),
     }
 }
 

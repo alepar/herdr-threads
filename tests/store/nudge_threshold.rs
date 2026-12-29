@@ -106,9 +106,13 @@ fn request(priority: Option<u8>, operation: &str) -> SendMessage {
             target: HostTargetId::new("pa"),
             agent_id: None,
             liveness: Some(crate::protocol::authority::LivenessFingerprint::TEST),
+            expected_binding: None,
+            child_hint: false,
+            child_label: None,
         },
         relays_user: false,
         user_intent: None,
+        receipt_targets: Vec::new(),
     }
 }
 
@@ -596,6 +600,7 @@ fn hydrate_wakes_follow_current_threshold() {
             claim: None,
             thread: None,
             seat_alerts: false,
+            include_seat_mail: false,
         };
         let result = crate::store::queries::query_with_output(
             &store.context,

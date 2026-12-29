@@ -787,7 +787,7 @@ function createCore(io) {
   }
 
   function inject(sid, output, text) {
-    if (!text || !output || !Array.isArray(output.parts)) return
+    if (!text || !output || !Array.isArray(output.parts)) return false
     output.parts.push({
       id: partId(),
       sessionID: sid,
@@ -796,6 +796,34 @@ function createCore(io) {
       text,
       synthetic: true,
     })
+    return true
+  }
+
+  /** Extract exact own-session receipt IDs shown as needing ACK in child hook text. */
+  function childAckIds(text) {
+    if (!text) return []
+    const ids = new Set()
+    for (const match of text.matchAll(/\b(?:herdr-threads|ht)\s+ack\s+([A-Za-z0-9_-]{8,128})\b/g)) {
+      ids.add(match[1])
+    }
+    return [...ids]
+  }
+
+  /** Settle child Session(self) receipts ONLY after confirmed non-disposed injection. */
+  function confirmChildAck(sid, root, text) {
+    if (S.disposed || !root) return
+    const ids = childAckIds(text)
+    if (!ids.length) return
+    const job = S.hookChain.then(async () => {
+      if (S.disposed) return
+      try {
+        await io.run(cmd('ack', ...ids), {
+          env: childEnv(sid, root),
+          timeoutMs: HOOK_TIMEOUT_MS,
+        })
+      } catch {}
+    })
+    S.hookChain = job.catch(() => {})
   }
 
   // ---- hook commands -------------------------------------------------------------------------
@@ -845,11 +873,11 @@ function createCore(io) {
         const r = await hook('SubagentStart', { event: 'SubagentStart', session_id: sid, parent_session_id: root, cwd: io.directory }, sid, root)
         if (S.disposed) return
         if (r.text) S.children.add(sid)
-        inject(sid, output, r.text)
+        if (inject(sid, output, r.text)) confirmChildAck(sid, root, r.text)
         return
       }
       const r = await hook('UserPromptSubmit', { event: 'UserPromptSubmit', session_id: sid, parent_session_id: root, cwd: io.directory }, sid, root)
-      if (!S.disposed) inject(sid, output, r.text)
+      if (!S.disposed && inject(sid, output, r.text)) confirmChildAck(sid, root, r.text)
       return
     }
     // The plugin's own wake carries the recorded fields already: it never replaces them.
@@ -882,6 +910,7 @@ function createCore(io) {
     if (S.disposed || !r.text) return
     if (output && typeof output.output === 'string') {
       output.output = output.output ? `${output.output}\n${r.text}` : r.text
+      if (root !== '') confirmChildAck(sid, root, r.text)
     }
   }
 

@@ -322,6 +322,53 @@ pub(super) fn render(result: &CommandResult, spec: &OutputSpec) -> Option<String
         CommandResult::Sync(reply) => sync_reply(reply, spec, &mut out),
         CommandResult::WakeIntents(reply) => wake_intents(reply, &mut out),
         CommandResult::WakeQuarantineCleared(reply) => wake_quarantine_clear(reply, spec, &mut out),
+        CommandResult::SeatSessions(report) => {
+            out.push_str(&format!("sessions {}\n", report.seat.as_str()));
+            if report.sessions.is_empty() {
+                out.push_str("none\n");
+            }
+            for s in &report.sessions {
+                out.push_str(&format!(
+                    "{} {} {} {}",
+                    s.binding_id.as_str(),
+                    s.role,
+                    s.harness,
+                    if s.connected {
+                        "connected"
+                    } else {
+                        &s.liveness
+                    }
+                ));
+                if s.auxiliary {
+                    out.push_str(" auxiliary");
+                }
+                if let Some(label) = &s.label {
+                    out.push_str(&format!(" label={label}"));
+                }
+                if let Some(agent_id) = &s.agent_id {
+                    out.push_str(&format!(" agent={agent_id}"));
+                }
+                if let Some(reason) = &s.disconnect_reason {
+                    out.push_str(&format!(" reason={reason}"));
+                }
+                out.push('\n');
+            }
+            if report.omitted > 0 {
+                out.push_str(&format!("+{} omitted\n", report.omitted));
+            }
+        }
+        CommandResult::DirectSessionThreadEnsured(ensured) => {
+            let fmt_ep = |ep: &crate::protocol::ids::SessionEndpoint| match &ep.binding {
+                Some(b) => format!("{}/{}", ep.seat.as_str(), b.as_str()),
+                None => ep.seat.as_str().to_owned(),
+            };
+            out.push_str(&format!(
+                "direct_session {} {} <-> {}\n",
+                ensured.thread.as_str(),
+                fmt_ep(&ensured.caller),
+                fmt_ep(&ensured.peer)
+            ));
+        }
         CommandResult::HostList(reply) => host_list(reply, &mut out),
         CommandResult::HostPruned(reply) => host_prune(reply, spec, &mut out),
         _ => return None,
@@ -654,6 +701,9 @@ fn pending_receipts(page: &Page<PendingReceipt>, out: &mut String) {
         ));
         if shared.is_none() {
             out.push_str(&format!(" to {}", item.seat.as_str()));
+        }
+        if let Some(binding) = &item.target_binding {
+            out.push_str(&format!(" [session {}]", binding.as_str()));
         }
         if let Some(deadline) = item.deadline {
             out.push_str(&format!(" due {}", clock(deadline)));

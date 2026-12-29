@@ -14,6 +14,7 @@ fn open(db: &Connection, session: &str) -> BindingId {
         fingerprint: None,
         placement: &p,
         trigger: EnrollTrigger::Lifecycle,
+        label: None,
     };
     match enroll(db, &req, UtcMillis(10)).unwrap() {
         EnrollOutcome::Enrolled { binding, .. } => binding.binding_id,

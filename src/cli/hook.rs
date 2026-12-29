@@ -387,7 +387,10 @@ fn api_failure(stage: &str, error: &ApiError) -> Failure {
     // and named-seat live-holder refusals stay silent on stdout as well (Trap #5).
     if matches!(
         error.code,
-        ErrorCode::ContinuityKeyPending | ErrorCode::SubagentReadOnly | ErrorCode::SeatNameInUse
+        ErrorCode::ContinuityKeyPending
+            | ErrorCode::SubagentReadOnly
+            | ErrorCode::TopLevelRequired
+            | ErrorCode::SeatNameInUse
     ) || error.detail.starts_with(KEY_CONFLICT_CAUSE)
     {
         return Failure::Quiet(format!("{stage}: {}", error.detail));
@@ -2662,7 +2665,7 @@ impl PaneCall<'_> {
         event: &LifecycleEvent,
         pane_resolved: bool,
     ) -> Result<Installed, Reattach> {
-        if event.role != Role::TopLevel || event.agent_id.is_some() {
+        if event.role != Role::TopLevel || event.agent_id.is_some() || self.caller.child_hint() {
             return Err(Reattach::Declined);
         }
         if pane_resolved && !self.probes_resolved_pane(event) {
@@ -2937,7 +2940,7 @@ impl PaneCall<'_> {
             ) {
                 Ok(boundary) => boundary,
                 Err(bridge::BridgeError::Api(ApiError {
-                    code: ErrorCode::SubagentReadOnly,
+                    code: ErrorCode::SubagentReadOnly | ErrorCode::TopLevelRequired,
                     ..
                 })) => {
                     return self.child_subagent_delivery(contexts, &fallback, false, false);
@@ -3097,9 +3100,12 @@ impl PaneCall<'_> {
         };
         let mut claim = bridge::caller_claim(&current, contexts.claim_host().ok()?.clone()).ok()?;
         claim.liveness = hook_fingerprint(event.harness).ok();
+        claim.child_hint = self.caller.child_hint();
         if let Some(agent) = agent {
             claim.role = crate::protocol::authority::CallerRole::Subagent;
             claim.agent_id = Some(crate::protocol::ids::AgentId::parse(agent).ok()?);
+        } else {
+            claim.child_label = self.caller.child_label();
         }
         let mark_key = crate::harness::context::attention_mark_key(
             claim.harness.as_str(),
@@ -3136,6 +3142,7 @@ impl PaneCall<'_> {
                 self.client,
                 claim,
                 &budget(capped, self.clock.as_ref()),
+                builtins().subagent_hook_stdout_acks(event.harness.as_str()),
             )
             .ok()
             .flatten()
@@ -3217,6 +3224,7 @@ impl PaneCall<'_> {
             self.client,
             claim.clone(),
             &budget(capped, self.clock.as_ref()),
+            builtins().subagent_hook_stdout_acks(claim.harness.as_str()),
         )
         .ok()
         .flatten()
@@ -3340,6 +3348,7 @@ impl PaneCall<'_> {
         };
         contexts
             .with_continuity_key(self.key(event))
+            .with_child_env(self.caller.child_hint(), self.caller.child_label())
             .with_agent_caller(current, liveness)
             .map_err(|e| Failure::Unavailable(format!("seat context: {e:?}")))
     }
@@ -3478,6 +3487,7 @@ fn definitive(error: &bridge::BridgeError) -> bool {
                 | ErrorCode::CallerUnverified
                 | ErrorCode::OperationPayloadMismatch
                 | ErrorCode::SubagentReadOnly
+                | ErrorCode::TopLevelRequired
                 | ErrorCode::SeatNameInUse,
             ..
         })
@@ -3716,7 +3726,7 @@ impl PaneCall<'_> {
                 if matches!(
                     error,
                     bridge::BridgeError::Api(ApiError {
-                        code: ErrorCode::SubagentReadOnly,
+                        code: ErrorCode::SubagentReadOnly | ErrorCode::TopLevelRequired,
                         ..
                     })
                 ) {
@@ -4075,7 +4085,7 @@ fn run_hook_step(
     decoded: &DecodedEvent,
     input: &HookInput,
     call: HookCall<'_>,
-) -> HookOutcome {
+) -> (HookOutcome, bool) {
     let HookCall {
         args,
         env,
@@ -4087,10 +4097,11 @@ fn run_hook_step(
     let harness: Harness = crate::harness::registry::OccupantHarness::Agent(decoded.harness).into();
     let claim = pane_context_snapshot(args, env, harness, deadline, clock)
         .filter(|context| {
-            matches!(
-                (&context.session, &decoded.native_session),
-                (SessionReference::Native(session), Some(native)) if session == native
-            )
+            matches!(decoded.role, EventRole::TopLevel)
+                && matches!(
+                    (&context.session, &decoded.native_session),
+                    (SessionReference::Native(session), Some(native)) if session == native
+                )
         })
         .and_then(|context| {
             let host = hook_runtime_context(args, &env.caller)
@@ -4099,10 +4110,146 @@ fn run_hook_step(
                 .ok()?;
             bridge::caller_claim(&context, host).ok()
         })
+        .or_else(|| {
+            // Subagent or daemon-classified child HookStep: construct child claim preserving
+            // the child's own session, agent_id, and role so DeliveryPullV2 / DeliveryConfirm
+            // verify the child's own transcript and binding.
+            let native = decoded.native_session.as_deref()?;
+            let Connected {
+                context: runtime,
+                instance,
+                mut target,
+                client,
+                ..
+            } = connect_pane(args, env, deadline, call.clock, None).ok()?;
+            let PaneSeat::Resolved(seat, generation) = locate_seat_for(
+                args.harness,
+                &client,
+                env,
+                &runtime,
+                &mut target,
+                deadline,
+                call.clock,
+            )
+            .ok()?
+            else {
+                return None;
+            };
+            let host = runtime.claim_host().ok()?;
+            let (session_id, agent_id, role) = if matches!(decoded.role, EventRole::Subagent) {
+                let lookup = |name: &str| std::env::var(name).ok();
+                match registration
+                    .caller_env()
+                    .and_then(|shape| shape.role)
+                    .map(|witness| witness(native, &lookup))
+                {
+                    Some(crate::harness::adapter::CallerSession::Subagent { parent }) => (
+                        parent,
+                        Some(native.to_owned()),
+                        crate::protocol::authority::CallerRole::Subagent,
+                    ),
+                    Some(crate::harness::adapter::CallerSession::Marked { agent }) => (
+                        native.to_owned(),
+                        Some(agent),
+                        crate::protocol::authority::CallerRole::Subagent,
+                    ),
+                    _ => (
+                        native.to_owned(),
+                        decoded.metadata.agent_id.clone(),
+                        crate::protocol::authority::CallerRole::Subagent,
+                    ),
+                }
+            } else {
+                // Only admit a non-matching TopLevel observer as a child HookStep when the
+                // daemon already holds an open subagent binding for it.
+                let inspect_budget = budget(deadline, clock);
+                let page = PageRequest {
+                    cursor: None,
+                    limit: 1,
+                    max_bytes: crate::protocol::pagination::MAX_PAGE_BYTES,
+                };
+                let inspect_cmd = if client.supports_capability(
+                    crate::protocol::capabilities::SEAT_INSPECT_V2,
+                    &inspect_budget,
+                ) {
+                    Command::SeatInspectV2(crate::protocol::commands::SeatInspectV2Query {
+                        seat: seat.clone(),
+                        page,
+                        binding_details: true,
+                    })
+                } else {
+                    Command::SeatInspectBindings(crate::protocol::commands::SeatInspectQuery {
+                        seat: seat.clone(),
+                        page,
+                    })
+                };
+                let is_subagent = matches!(
+                    client.call(inspect_cmd, &inspect_budget),
+                    Ok(CommandResult::SeatInspect(insp))
+                        if insp.summary.bindings.iter().any(|b| {
+                            b.role == "subagent"
+                                && b.harness == harness.as_str()
+                                && b.native_session.as_ref().map(|s| s.as_str()) == Some(native)
+                        })
+                );
+                if !is_subagent {
+                    return None;
+                }
+                (
+                    native.to_owned(),
+                    None,
+                    crate::protocol::authority::CallerRole::Subagent,
+                )
+            };
+            let context = OccupantContext {
+                format_version: 1,
+                instance,
+                seat: seat.as_str().into(),
+                target: target.as_str().into(),
+                harness,
+                binding_generation: generation,
+                execution: crate::harness::context::session_execution(
+                    instance,
+                    harness,
+                    &session_id,
+                    agent_id.as_deref(),
+                ),
+                session: SessionReference::Native(session_id),
+                role: Role::TopLevel,
+            };
+            let mut claim = bridge::caller_claim(&context, host).ok()?;
+            claim.role = role;
+            claim.agent_id = agent_id.and_then(|id| crate::protocol::ids::AgentId::parse(id).ok());
+            claim.liveness = hook_fingerprint(harness).ok();
+            claim.child_hint = env.caller.child_hint();
+            if !claim.is_subagent() {
+                claim.child_label = env.caller.child_label();
+            }
+            // Enroll/touch the subagent binding before DeliveryPullV2 runs so first-contact
+            // observer events create the subagent binding immediately.
+            if matches!(decoded.role, EventRole::Subagent) && claim.liveness.is_some() {
+                let _ = client.call(
+                    Command::AdvanceCursors(crate::protocol::commands::AdvanceCursors {
+                        claim: claim.clone(),
+                        operation: OperationId::new(uuid::Uuid::new_v4().to_string()),
+                        displayed: Vec::new(),
+                        in_turn: false,
+                        invitations: Vec::new(),
+                        alerts: Vec::new(),
+                    }),
+                    &budget(deadline, clock),
+                );
+            }
+            Some(claim)
+        })
         .map(|mut claim| {
             // The honest current process, as a CLI call of this session sends; only a re-adopting
             // pull needs it, so a failure leaves it unset.
             claim.liveness = hook_fingerprint(harness).ok();
+            claim.child_hint = env.caller.child_hint();
+            if !claim.is_subagent() {
+                claim.child_label = env.caller.child_label();
+            }
             claim
         });
     let connected = hook_runtime_context(args, &env.caller)
@@ -4123,6 +4270,7 @@ fn run_hook_step(
         args.host_endpoint.as_deref(),
     );
     let state_dir = adapter_state_dir(args, registration, true);
+    let resolved_claim = claim.is_some();
     let prepared = step.run_with_completion(&HookStepContext {
         input,
         decoded,
@@ -4141,13 +4289,16 @@ fn run_hook_step(
             deadline,
         })
     });
-    HookOutcome {
-        stdout: prepared.stdout,
-        diagnostic: prepared.diagnostic,
-        attention: None,
-        lazy: None,
-        step_completion,
-    }
+    (
+        HookOutcome {
+            stdout: prepared.stdout,
+            diagnostic: prepared.diagnostic,
+            attention: None,
+            lazy: None,
+            step_completion,
+        },
+        resolved_claim,
+    )
 }
 fn decode_failure_detail(registration: &Registration, error: &DecodeFailure) -> String {
     match error {
@@ -4378,6 +4529,7 @@ fn report_binding_event(
     };
     let host = runtime.claim_host().map_err(|_| invalid("host"))?;
     let mut claim = bridge::caller_claim(&context, host).map_err(|_| invalid("session"))?;
+    claim.child_hint = env.caller.child_hint();
     claim.liveness = match hook_fingerprint(args.harness) {
         Ok(fingerprint) => Some(fingerprint),
         Err(failure) if event.kind == BindingEventKind::SubagentStart => return Err(failure),
@@ -4388,6 +4540,8 @@ fn report_binding_event(
         claim.agent_id = Some(
             crate::protocol::ids::AgentId::parse(agent.clone()).map_err(|_| invalid("agent id"))?,
         );
+    } else {
+        claim.child_label = env.caller.child_label();
     }
     let child_session = event
         .child_session
@@ -4626,6 +4780,8 @@ fn report_turn_edge_on(
     };
     let host = runtime.claim_host().map_err(|_| invalid("host"))?;
     let mut claim = bridge::caller_claim(&context, host).map_err(|_| invalid("session"))?;
+    claim.child_hint = env.caller.child_hint();
+    claim.child_label = env.caller.child_label();
     // The harness process, not this short-lived hook, is what the tmux hint is verified for.
     claim.liveness = hook_fingerprint(args.harness).ok();
     let tmux_hint = env.caller.tmux_hint();
@@ -4829,6 +4985,10 @@ fn run_subagent_observer_delivery(
     };
     claim.role = role;
     claim.agent_id = agent_id.and_then(|id| crate::protocol::ids::AgentId::parse(id).ok());
+    claim.child_hint = env.caller.child_hint();
+    if !claim.is_subagent() {
+        claim.child_label = env.caller.child_label();
+    }
     claim.liveness = hook_fingerprint(harness).ok();
     if claim.liveness.is_some() {
         let _ = client.call(
@@ -4845,9 +5005,12 @@ fn run_subagent_observer_delivery(
     }
     let capped = deadline
         .min(clock.instant_now() + crate::protocol::time::external_bound(INBOX_READ_BUDGET));
-    let Ok(Some(offer)) =
-        super::hook_inbox::read_subagent_page(&client, claim, &budget(capped, clock.as_ref()))
-    else {
+    let Ok(Some(offer)) = super::hook_inbox::read_subagent_page(
+        &client,
+        claim,
+        &budget(capped, clock.as_ref()),
+        false,
+    ) else {
         return HookOutcome::default();
     };
     if offer.page.items.is_empty() && !offer.page.has_more {
@@ -4973,8 +5136,9 @@ fn admitted_hook_outcome(
         (&decoded.intent, registration.hook_step(), input)
     {
         if matches!(decoded.role, EventRole::TopLevel) {
-            let outcome = run_hook_step(step, registration, decoded, input, call);
-            if step.supports_subagent_observer_delivery(decoded)
+            let (outcome, resolved_claim) = run_hook_step(step, registration, decoded, input, call);
+            if !resolved_claim
+                && step.supports_subagent_observer_delivery(decoded)
                 && outcome.stdout.is_empty()
                 && outcome.step_completion.is_none()
             {
@@ -5000,6 +5164,10 @@ fn admitted_hook_outcome(
         if matches!(decoded.role, EventRole::Subagent)
             && step.supports_subagent_observer_delivery(decoded)
         {
+            let (outcome, resolved_claim) = run_hook_step(step, registration, decoded, input, call);
+            if resolved_claim || !outcome.stdout.is_empty() || outcome.step_completion.is_some() {
+                return (outcome, true);
+            }
             return (
                 run_subagent_observer_delivery(registration, admitted, decoded, call),
                 true,

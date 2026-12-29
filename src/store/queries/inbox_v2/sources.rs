@@ -98,10 +98,18 @@ pub(super) fn next_unread(
     after: i64,
     high: i64,
     decision: u64,
+    include_seat_mail: bool,
 ) -> Result<Option<(i64, String, i64)>, ApiError> {
-    use crate::store::read_cursors::{RECEIVABLE_FROM, RECEIVABLE_WHERE, UNREAD_EXTRA};
+    use crate::store::read_cursors::{
+        RECEIVABLE_FROM, RECEIVABLE_WHERE, UNREAD_EXTRA, UNREAD_EXTRA_ALL,
+    };
+    let unread_extra = if include_seat_mail {
+        UNREAD_EXTRA_ALL
+    } else {
+        UNREAD_EXTRA
+    };
     db.query_row(
-        &format!("SELECT pr.ordinal,m.id,sm.decision_seq FROM {RECEIVABLE_FROM} WHERE {RECEIVABLE_WHERE} {UNREAD_EXTRA} AND pr.ordinal>?3 AND pr.ordinal<=?4 AND sm.decision_seq<=?5 ORDER BY pr.ordinal LIMIT 1"),
+        &format!("SELECT pr.ordinal,m.id,sm.decision_seq FROM {RECEIVABLE_FROM} WHERE {RECEIVABLE_WHERE} {unread_extra} AND pr.ordinal>?3 AND pr.ordinal<=?4 AND sm.decision_seq<=?5 ORDER BY pr.ordinal LIMIT 1"),
         params![seat.as_str(), binding.as_str(), after, high, decision as i64],
         |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
     )
@@ -208,10 +216,16 @@ pub(super) fn next_receipt(
     let mut pending = slice.items.into_iter().next().filter(|r| {
         r.state == EffectiveReceiptState::Pending && r.decision_seq.unwrap_or(0) <= decision as i64
     });
-    if let (Some(receipt), Some(binding)) = (&pending, reading)
-        && unread_ordinal(db, seat, binding, &receipt.message_id, decision)?.is_some()
-    {
-        pending = None;
+    if let (Some(receipt), Some(binding)) = (&pending, reading) {
+        let owned = crate::store::bindings::get(db, binding)?
+            .map(|row| {
+                crate::store::effective::binding_owns_receipt(db, &row, &receipt.target_binding_id)
+            })
+            .transpose()?
+            .unwrap_or(false);
+        if !owned || unread_ordinal(db, seat, binding, &receipt.message_id, decision)?.is_some() {
+            pending = None;
+        }
     }
     Ok(ReceiptStep {
         receipt: pending,

@@ -135,6 +135,7 @@ fn read_directory<R: ViewReader>(
             membership: None,
             membership_filter: DirectoryMembership::All,
             topic_contains: None,
+            include_session_threads: false,
             page: page.clone(),
         }),
         spec,

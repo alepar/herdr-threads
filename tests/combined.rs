@@ -57,6 +57,8 @@ mod facts_receipt;
 mod facts_seat;
 #[path = "sync/facts_seat_reversible.rs"]
 mod facts_seat_reversible;
+#[path = "sync/facts_session.rs"]
+mod facts_session;
 #[path = "sync/facts_thread.rs"]
 mod facts_thread;
 #[path = "sync/forward_compat.rs"]
@@ -262,3 +264,6 @@ mod wake_queue_selection;
 
 #[path = "notification/queue_runtime.rs"]
 mod queue_runtime;
+
+#[path = "session_messaging.rs"]
+mod session_messaging;

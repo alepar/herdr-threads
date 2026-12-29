@@ -1104,6 +1104,9 @@ fn receipt_discovery_original_senders_use_actual_native_guard_and_recovery_path(
                 target: HostTargetId::new("recipient-pane"),
                 agent_id: None,
                 liveness: Some(crate::protocol::authority::LivenessFingerprint::TEST),
+                expected_binding: None,
+                child_hint: false,
+                child_label: None,
             },
         };
         let mut permit = crate::protocol::authority::MutationPermit::cooperative(

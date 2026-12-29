@@ -11,10 +11,11 @@ use rusqlite::Transaction;
 use serde::{Deserialize, Serialize};
 
 use super::payload::{
-    ReceiptObligation, RecipientSpec, ReferencedSeats, message_key, seat_key, thread_key,
+    ReceiptObligation, RecipientSpec, ReferencedSeats, SessionRecipientSpec, message_key, seat_key,
+    thread_key,
 };
 use super::{ApplyContext, FactError, FactKind, with_input};
-use crate::protocol::ids::{MessageId, SeatId, ThreadId};
+use crate::protocol::ids::{BindingId, MessageId, SeatId, ThreadId};
 use crate::protocol::priority::DeliveryPriority;
 use crate::protocol::results::{ApiError, ErrorCode};
 use crate::protocol::summary::{AuthorRole, UserIntent};
@@ -50,6 +51,9 @@ pub struct MessageSentPayload {
     pub message: MessageId,
     pub thread: ThreadId,
     pub author: SeatId,
+    /// Optional sender session binding ID. Additive and ignored by v5.0.0 peers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sender_binding: Option<BindingId>,
     pub body: String,
     /// Send-time claim, frozen on the authoring node. Absent on v2.0.0 facts.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -200,6 +204,200 @@ impl FactKind for MessageSent {
         with_input(cx, |m| {
             require_author(tx, m, Self::NAME, &rule)?;
             messages::materialize_message(tx, m, &payload)
+        })
+    }
+}
+
+/// Maximum number of concrete session receipt targets carried by one `message.sent_session`.
+pub const MAX_SESSION_RECEIPT_TARGETS: usize = 256;
+
+/// The `message.sent_session` v1 payload.
+///
+/// Authored whenever a replicated send carries any concrete `Session(B)` receipt target or lives
+/// on a `ds<10>` session-pair thread. `v5.0.0` peers park this entire fact as `parked_unknown`
+/// (zero partial application, zero spurious p0 lazy rows) and converge cleanly upon upgrade.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MessageSentSessionPayload {
+    pub message: MessageId,
+    pub thread: ThreadId,
+    pub author: SeatId,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sender_binding: Option<BindingId>,
+    pub body: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub author_role: Option<AuthorRole>,
+    pub priority: u8,
+    #[serde(default)]
+    pub require_ack: bool,
+    #[serde(default)]
+    pub relays_user: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub user_intent: Option<UserIntent>,
+    pub sent_at: i64,
+    #[serde(default)]
+    pub duration_ms: i64,
+    #[serde(default)]
+    pub seat_recipients: Vec<RecipientSpec>,
+    #[serde(default)]
+    pub session_receipts: Vec<SessionRecipientSpec>,
+}
+
+impl ReferencedSeats for MessageSentSessionPayload {
+    fn referenced_seats(&self) -> Vec<SeatId> {
+        let mut seen = std::collections::BTreeSet::new();
+        let mut out = Vec::new();
+        for seat in std::iter::once(&self.author)
+            .chain(self.seat_recipients.iter().map(|r| &r.seat))
+            .chain(self.session_receipts.iter().map(|r| &r.seat))
+        {
+            if seen.insert(seat.as_str()) {
+                out.push(seat.clone());
+            }
+        }
+        out
+    }
+}
+
+impl MessageSentSessionPayload {
+    pub fn check(&self) -> Result<(), ApiError> {
+        let invalid = |detail: &str| Err(ApiError::new(ErrorCode::InvalidRequest, detail));
+        if self.priority > 9 {
+            return invalid("message.sent_session priority out of range");
+        }
+        if self.require_ack && self.priority != 0 {
+            return invalid("message.sent_session require_ack needs priority 0");
+        }
+        if self.session_receipts.len() > MAX_SESSION_RECEIPT_TARGETS {
+            return invalid("message.sent_session exceeds maximum session receipt targets");
+        }
+        if self
+            .seat_recipients
+            .windows(2)
+            .any(|w| w[0].seat >= w[1].seat)
+        {
+            return invalid("message.sent_session seat_recipients must be strictly sorted");
+        }
+        for recipient in &self.seat_recipients {
+            match recipient.receipt {
+                ReceiptObligation::Ack if !self.require_ack => {
+                    return invalid("message.sent_session seat ack recipient without require_ack");
+                }
+                ReceiptObligation::None if recipient.deadline_at.is_some() => {
+                    return invalid(
+                        "message.sent_session deadline on a seat recipient that owes no receipt",
+                    );
+                }
+                _ => {}
+            }
+        }
+        if self.session_receipts.windows(2).any(|w| {
+            (w[0].seat.as_str(), w[0].target_binding.as_str())
+                >= (w[1].seat.as_str(), w[1].target_binding.as_str())
+        }) {
+            return invalid("message.sent_session session_receipts must be strictly sorted");
+        }
+        for recipient in &self.session_receipts {
+            if recipient.target_binding.as_str().is_empty() {
+                return invalid("message.sent_session session_receipts requires concrete binding");
+            }
+            match recipient.receipt {
+                ReceiptObligation::Ack if !self.require_ack => {
+                    return invalid("message.sent_session session ack without require_ack");
+                }
+                ReceiptObligation::None if recipient.deadline_at.is_some() => {
+                    return invalid(
+                        "message.sent_session deadline on a session recipient that owes no receipt",
+                    );
+                }
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+
+    pub fn delivery_priority(&self) -> Result<DeliveryPriority, ApiError> {
+        DeliveryPriority::new(self.priority)
+            .map_err(|detail| ApiError::new(ErrorCode::InvalidRequest, detail))
+    }
+
+    pub fn recorded_mode(&self) -> &'static str {
+        if self.require_ack { "ordinary" } else { "lazy" }
+    }
+
+    pub fn validate_for_author(&self) -> Result<(), ApiError> {
+        let size = serde_json::to_vec(self)
+            .map_err(|e| {
+                ApiError::new(
+                    ErrorCode::InvalidRequest,
+                    format!("fact payload encode: {e}"),
+                )
+            })?
+            .len();
+        if size > AUTHOR_PAYLOAD_LIMIT {
+            return Err(ApiError::new(
+                ErrorCode::InvalidRequest,
+                "audience too large to replicate",
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// The `message.sent_session` v1 kind.
+pub struct MessageSentSession;
+
+impl FactKind for MessageSentSession {
+    const NAME: &'static str = "message.sent_session";
+    const MAJOR: u32 = 1;
+    type Payload = MessageSentSessionPayload;
+
+    fn creates(payload: &MessageSentSessionPayload) -> Option<EntityKey> {
+        message_key(&payload.message).ok()
+    }
+
+    fn needs(payload: &MessageSentSessionPayload) -> Vec<EntityKey> {
+        let mut seen = std::collections::BTreeSet::new();
+        let mut keys: Vec<EntityKey> = Vec::new();
+        for key in thread_key(&payload.thread)
+            .into_iter()
+            .chain(seat_key(&payload.author))
+        {
+            if seen.insert(key.as_str().to_owned()) {
+                keys.push(key);
+            }
+        }
+        for seat in payload
+            .seat_recipients
+            .iter()
+            .map(|r| &r.seat)
+            .chain(payload.session_receipts.iter().map(|r| &r.seat))
+        {
+            if keys.len() >= NEEDS_LIMIT {
+                break;
+            }
+            if let Ok(key) = seat_key(seat)
+                && seen.insert(key.as_str().to_owned())
+            {
+                keys.push(key);
+            }
+        }
+        keys
+    }
+
+    fn apply(
+        tx: &Transaction<'_>,
+        cx: &mut ApplyContext<'_>,
+        payload: MessageSentSessionPayload,
+    ) -> Result<(), FactError> {
+        payload.check().map_err(FactError::Rejected)?;
+        with_input(cx, |m| {
+            require_author(
+                tx,
+                m,
+                Self::NAME,
+                &AuthorRule::SeatHome(payload.author.clone()),
+            )?;
+            messages::materialize_session_message(tx, m, &payload)
         })
     }
 }

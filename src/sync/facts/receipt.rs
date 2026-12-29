@@ -18,9 +18,13 @@
 use rusqlite::Transaction;
 use serde::{Deserialize, Serialize};
 
-use super::payload::{ReferencedSeats, SettleBatch, SettleHow, message_key, receipt_settle_key};
+use super::payload::{
+    ReferencedSeats, SettleBatch, SettleHow, message_key, receipt_session_settle_key,
+    receipt_settle_key,
+};
 use super::{ApplyContext, FactError, FactKind, with_input};
-use crate::protocol::ids::{MessageId, SeatId};
+use crate::protocol::ids::{BindingId, MessageId, SeatId};
+use crate::protocol::results::{ApiError, ErrorCode};
 use crate::store::materialize::{AuthorRule, require_author};
 use crate::store::receipts;
 use crate::sync::EntityKey;
@@ -77,6 +81,73 @@ impl FactKind for ReceiptSettled {
                 &AuthorRule::SeatHome(payload.seat.clone()),
             )?;
             receipts::materialize_settlement(tx, m, &payload)
+        })
+    }
+}
+
+/// The `receipt.session_settled` v1 payload: settlement of one concrete `Session(B)` receipt
+/// (`target_binding_id = binding`), authored strictly by `seat`'s home node. Reuses existing
+/// [`SettleHow`] (no `session_ended` terminal state under D-3).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReceiptSessionSettledPayload {
+    pub message: MessageId,
+    pub seat: SeatId,
+    pub binding: BindingId,
+    pub how: SettleHow,
+    pub settled_at: i64,
+    #[serde(default)]
+    pub batch: SettleBatch,
+}
+
+impl ReferencedSeats for ReceiptSessionSettledPayload {
+    fn referenced_seats(&self) -> Vec<SeatId> {
+        vec![self.seat.clone()]
+    }
+}
+
+impl ReceiptSessionSettledPayload {
+    pub fn check(&self) -> Result<(), ApiError> {
+        if self.binding.as_str().is_empty() {
+            return Err(ApiError::new(
+                ErrorCode::InvalidRequest,
+                "receipt.session_settled requires a non-empty binding",
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// The `receipt.session_settled` v1 kind. Held by `materialize::HELD_KINDS` during restore-window
+/// own-history catch-up.
+pub struct ReceiptSessionSettled;
+
+impl FactKind for ReceiptSessionSettled {
+    const NAME: &'static str = "receipt.session_settled";
+    const MAJOR: u32 = 1;
+    type Payload = ReceiptSessionSettledPayload;
+
+    fn creates(payload: &ReceiptSessionSettledPayload) -> Option<EntityKey> {
+        receipt_session_settle_key(&payload.message, &payload.seat, &payload.binding).ok()
+    }
+
+    fn needs(payload: &ReceiptSessionSettledPayload) -> Vec<EntityKey> {
+        message_key(&payload.message).into_iter().collect()
+    }
+
+    fn apply(
+        tx: &Transaction<'_>,
+        cx: &mut ApplyContext<'_>,
+        payload: ReceiptSessionSettledPayload,
+    ) -> Result<(), FactError> {
+        payload.check().map_err(FactError::Rejected)?;
+        with_input(cx, |m| {
+            require_author(
+                tx,
+                m,
+                Self::NAME,
+                &AuthorRule::SeatHome(payload.seat.clone()),
+            )?;
+            receipts::materialize_session_settlement(tx, m, &payload)
         })
     }
 }

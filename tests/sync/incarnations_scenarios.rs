@@ -1733,12 +1733,15 @@ fn registry_lacking(kind: &str) -> &'static FactRegistry {
         thread::ThreadCreated,
         thread::ThreadRegister,
         thread::ThreadDirect,
+        thread::ThreadDirectSession,
         invitation::InvitationCreated,
         invitation::InvitationAnswered,
         membership::MembershipJoined,
         membership::MembershipLeft,
         message::MessageSent,
+        message::MessageSentSession,
         receipt::ReceiptSettled,
+        receipt::ReceiptSessionSettled,
     );
     let registry = builder.build();
     assert_eq!(

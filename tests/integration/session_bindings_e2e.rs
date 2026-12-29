@@ -69,25 +69,42 @@ fn two_agents_in_one_pane_settle_one_obligation_once_and_a_subagent_reads_only()
         .unwrap()
         .to_owned();
 
-    // The subagent reads the seat's stream (read-only) and cannot settle or send.
+    // D-2: default `inbox` never returns general seat mail to a subagent; `--include-seat-mail`
+    // reads the seat's stream read-only, while ACKing a seat receipt fails `receipt_wrong_session`
+    // and seat governance fails `top_level_required`.
     let sub_agent = Agent::codex("sess-a", &pane)
         .in_process(shared_pid)
         .thread("agent-1");
-    let items = smoke.cli(&sub_agent, &["inbox"]).data()["items"].clone();
+    let default_items = smoke.cli(&sub_agent, &["inbox"]).data()["items"].clone();
+    assert!(
+        default_items.as_array().unwrap().is_empty(),
+        "default subagent inbox must omit general seat mail (D-2): {default_items}"
+    );
+    let items = smoke
+        .cli(&sub_agent, &["inbox", "--include-seat-mail"])
+        .data()["items"]
+        .clone();
     assert!(
         items
             .as_array()
             .unwrap()
             .iter()
-            .any(|item| item["message"] == message.as_str()),
-        "the subagent sees the obligation: {items}"
+            .any(|item| item["message"] == message.as_str() && item["ack_candidate"].is_null()),
+        "the subagent sees the seat obligation read-only with --include-seat-mail: {items}"
     );
     let refused = smoke.cli(&sub_agent, &["ack", &message]);
     assert_eq!(refused.code, 1, "{}", refused.text());
     assert!(
-        refused.text().contains("subagent_read_only"),
+        refused.text().contains("receipt_wrong_session"),
         "{}",
         refused.text()
+    );
+    let refused_gov = smoke.cli(&sub_agent, &["nudge-threshold", "2"]);
+    assert_eq!(refused_gov.code, 1, "{}", refused_gov.text());
+    assert!(
+        refused_gov.text().contains("top_level_required"),
+        "{}",
+        refused_gov.text()
     );
     assert_eq!(
         smoke.receipts(&message, &seat),
@@ -136,9 +153,10 @@ fn two_agents_in_one_pane_settle_one_obligation_once_and_a_subagent_reads_only()
     assert_eq!(smoke.receipts(&message, &seat).len(), 1, "one obligation");
 }
 
-// Option C (TRUST-POLICY A4): a one-shot (`claude -p`) inside an occupied pane is classified as a
-// read-only `subagent` binding — its writes fail `subagent_read_only`, its text `inbox` enrolls
-// it as `role='subagent'` and advances only its own cursor without settling receipts, its exit
+// Option C (TRUST-POLICY A4) + Phase 1: a one-shot (`claude -p`) inside an occupied pane is
+// classified as a `subagent` binding — seat governance fails `top_level_required`, ACKing seat
+// receipts fails `receipt_wrong_session`, `inbox --include-seat-mail` enrolls it as
+// `role='subagent'` and advances only its own cursor without settling seat receipts, its exit
 // disconnects it with `liveness_process_exit` without disturbing the pane's live top-level
 // binding, and a later read reconnects the same subagent binding until that process exits again.
 #[test]
@@ -174,25 +192,33 @@ fn a_one_shot_adds_sends_exits_and_a_later_call_reconnects_until_its_process_exi
         .unwrap()
         .to_owned();
     let one_shot = Agent::claude("sess-p", &pane).shimmed();
-    // Writes by a one-shot on an occupied pane are refused as subagent_read_only.
+    // Seat-governance actions by a one-shot on an occupied pane fail `top_level_required`, and
+    // ACKing the parent's seat receipt fails `receipt_wrong_session`.
     let refused_create = smoke.cli(&one_shot, &["thread", "create", "--topic", "one-shot"]);
     assert_ne!(refused_create.code, 0, "{}", refused_create.text());
     assert!(
-        refused_create.text().contains("subagent_read_only"),
+        refused_create.text().contains("top_level_required"),
         "{}",
         refused_create.text()
     );
-    let refused_send = smoke.cli(&one_shot, &["send", &thread, "--body", "from the one-shot"]);
-    assert_ne!(refused_send.code, 0, "{}", refused_send.text());
+    let refused_ack = smoke.cli(&one_shot, &["ack", &msg1]);
+    assert_ne!(refused_ack.code, 0, "{}", refused_ack.text());
     assert!(
-        refused_send.text().contains("subagent_read_only"),
+        refused_ack.text().contains("receipt_wrong_session"),
         "{}",
-        refused_send.text()
+        refused_ack.text()
     );
 
-    // Default text `inbox` enrolls the one-shot as `role='subagent'` and displays mail without
-    // settling the seat's pending receipt.
-    let read = smoke.text(&one_shot, &["inbox"]);
+    // Default text `inbox` omits general seat mail (D-2); `inbox --include-seat-mail` enrolls the
+    // one-shot as `role='subagent'` and displays seat mail without settling the seat's receipt.
+    let default_read = smoke.text(&one_shot, &["inbox"]);
+    assert_eq!(default_read.code, 0, "{}", default_read.text());
+    assert!(
+        !default_read.stdout.contains("for child read"),
+        "default subagent inbox must omit general seat mail: {}",
+        default_read.text()
+    );
+    let read = smoke.text(&one_shot, &["inbox", "--include-seat-mail"]);
     assert_eq!(read.code, 0, "{}", read.text());
     assert!(read.stdout.contains("for child read"), "{}", read.text());
     assert_eq!(
@@ -474,12 +500,12 @@ fn codex_side_fork_reads_sends_and_settles_with_its_own_binding() {
     assert!(parent.stdout.contains("side-receipt"), "{}", parent.text());
 
     // A mismatched native thread/session remains a worker-shaped claim; it
-    // cannot borrow the other conversation's top-level write authority.
+    // cannot borrow the other conversation's top-level governance authority.
     let wrong = side.clone().thread(&main.session);
-    let refused = smoke.cli(&wrong, &["send", &thread, "--body", "wrong-session"]);
+    let refused = smoke.cli(&wrong, &["thread", "create", "--topic", "wrong-session"]);
     assert_eq!(refused.code, 1, "{}", refused.text());
     assert!(
-        refused.text().contains("subagent_read_only"),
+        refused.text().contains("top_level_required"),
         "{}",
         refused.text()
     );

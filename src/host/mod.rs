@@ -26,6 +26,12 @@ pub(crate) use hc::{HC_TERMINAL_ID_ENV, HC_TERMINAL_SOCKET_ENV};
 /// The launcher-supplied continuity key of one agent (TRUST-POLICY C1 *Continuity key*). It names
 /// that agent alone, so nothing threads starts inherits it.
 pub const CONTINUITY_KEY_ENV: &str = "HERDR_THREADS_CONTINUITY_KEY";
+/// Cooperative child marker (`HERDR_THREADS_CHILD=1`, strictly demoting): scrubbed from every
+/// daemon/handoff/launch child so it never leaks into a newly launched top-level pane.
+pub const CHILD_HINT_ENV: &str = "HERDR_THREADS_CHILD";
+/// Optional advisory child binding label (`HERDR_THREADS_CHILD_LABEL`): scrubbed alongside
+/// [`CHILD_HINT_ENV`].
+pub const CHILD_LABEL_ENV: &str = "HERDR_THREADS_CHILD_LABEL";
 
 /// The single env scrub list for every child the daemon side spawns (K5): the
 /// union of each host family's names. `spawn_detached` and handoff spawns
@@ -37,7 +43,7 @@ pub fn child_env_scrub_list() -> Vec<&'static str> {
         .iter()
         .chain(named::ENV_VARS)
         .chain(hc::ENV_VARS)
-        .chain([&CONTINUITY_KEY_ENV])
+        .chain([&CONTINUITY_KEY_ENV, &CHILD_HINT_ENV, &CHILD_LABEL_ENV])
     {
         if !names.contains(name) {
             names.push(name);

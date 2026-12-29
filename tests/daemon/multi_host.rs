@@ -625,6 +625,9 @@ impl Rig {
             target: HostTargetId::new(pane),
             agent_id: None,
             liveness: Some(liveness),
+            expected_binding: None,
+            child_hint: false,
+            child_label: None,
         }
     }
 
@@ -745,6 +748,7 @@ impl Rig {
             operation: self.op("send"),
             claim: from.claim.clone(),
             relays_user: false,
+            receipt_targets: Vec::new(),
         }))
         .unwrap();
     }

@@ -1811,7 +1811,11 @@ fn producer_ordering_control(
             execution: ExecutionId::new("00000000-0000-4000-8000-0000000000a1"),
             agent_id: None,
             liveness: Some(herdr_threads::protocol::authority::LivenessFingerprint::TEST),
+            expected_binding: None,
+            child_hint: false,
+            child_label: None,
         },
+        receipt_targets: Vec::new(),
     };
     while !matches!(
         StorePort::prepare_send_step(

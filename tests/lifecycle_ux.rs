@@ -971,6 +971,9 @@ fn stopped_daemon_is_unavailable_for_every_descriptor_read() {
         target: HostTargetId::new("w1:p1"),
         agent_id: None,
         liveness: None,
+        expected_binding: None,
+        child_hint: false,
+        child_label: None,
     };
     let scope = IntentScope::Cooperative {
         host: herdr_threads::test_support::test_host_locator(),

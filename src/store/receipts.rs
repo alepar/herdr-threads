@@ -11,7 +11,9 @@
 
 use crate::sync::facts::{
     payload::{SettleBatch, SettleHow},
-    receipt::{ReceiptSettled, ReceiptSettledPayload},
+    receipt::{
+        ReceiptSessionSettled, ReceiptSessionSettledPayload, ReceiptSettled, ReceiptSettledPayload,
+    },
 };
 use crate::{
     delivery::settle::{self, LazyFact, ModeFact, ReceiptFact, SettleFacts, SettlePlan},
@@ -56,40 +58,19 @@ pub fn ack_displayed_payload(request: &Ack) -> Value {
     json!({"kind":"ack_displayed", "messages":request.messages,"claim":request.claim})
 }
 
-/// Whether `claim` belongs to a canonical `subagent` binding or is classified as a child caller
-/// under Option C occupancy rules (so receipt settlement returns `SubagentReadOnly`, not
-/// `CallerUnverified`).
-fn is_subagent_or_child(
-    tx: &Transaction<'_>,
-    processes: &dyn crate::ports::ProcessInfo,
-    claim: &CallerClaim,
-) -> Result<bool, ApiError> {
-    if claim.is_subagent() {
-        return Ok(true);
-    }
-    if super::bindings::match_claim_or_registered_child(
-        tx,
-        &super::bindings::BindingKey::from_claim(claim),
-    )?
-    .is_some_and(|b| b.role == super::bindings::BindingRole::Subagent)
-    {
-        return Ok(true);
-    }
-    super::seats::is_child_caller(tx, processes, claim)
-}
-
 /// Validate complete native-context claims against canonical state before the resolver can
 /// reconnect a binding. This source never enrolls, reconnects or invents an obligation.
+/// Supports both top-level bindings (for `TopLevelOfSeat` / own `Session`) and subagent bindings
+/// (strictly for own `Session(self)` receipts).
 pub(super) fn validate_hook_context(
     tx: &Transaction<'_>,
-    processes: &dyn crate::ports::ProcessInfo,
+    _processes: &dyn crate::ports::ProcessInfo,
     claim: &CallerClaim,
     messages: &[MessageId],
 ) -> Result<(), ApiError> {
-    if claim.role != crate::protocol::authority::CallerRole::TopLevel
-        || crate::harness::registry::builtins()
-            .agent(claim.harness.as_str())
-            .is_err()
+    if crate::harness::registry::builtins()
+        .agent(claim.harness.as_str())
+        .is_err()
         || crate::delivery::declares(claim.harness.as_str(), DeliveryMechanism::HookPull)
     {
         return Err(api_error(
@@ -97,37 +78,74 @@ pub(super) fn validate_hook_context(
             "native context completion requires a standard-hook agent",
         ));
     }
-    let exact: bool = tx.query_row(
-        "SELECT EXISTS(SELECT 1 FROM seats s JOIN occupant_bindings b ON b.seat_id=s.id AND b.generation=s.generation WHERE s.id=?1 AND s.instance_id=?2 AND s.state!='retired' AND b.generation=?3 AND b.harness=?4 AND b.native_session=?5 AND b.execution_id=?6 AND b.target_id=?7 AND b.ended_at IS NULL AND b.liveness='connected' AND b.role='top_level' AND b.agent_id='' AND b.registered_at IS NOT NULL)",
-        params![claim.seat.as_str(),claim.instance,i64::try_from(claim.binding_generation).map_err(|_| api_error(ErrorCode::CallerUnverified,"binding generation exceeds storage range"))?,claim.harness.as_str(),claim.native_session.as_str(),claim.execution.as_str(),claim.target.as_str()], |r| r.get(0),
-    ).map_err(store_error)?;
-    if !exact {
-        if is_subagent_or_child(tx, processes, claim)? {
-            return Err(api_error(
-                ErrorCode::SubagentReadOnly,
-                crate::protocol::authority::SUBAGENT_READ_ONLY_DETAIL,
-            ));
-        }
+    let key = super::bindings::BindingKey::from_claim(claim);
+    let binding = super::bindings::match_claim_or_registered_child(tx, &key)?;
+    let Some(binding) = binding.filter(|b| {
+        b.ended_at.is_none()
+            && b.liveness == super::bindings::Liveness::Connected
+            && !b.readonly
+            && b.generation == claim.binding_generation
+    }) else {
         return Err(api_error(
             ErrorCode::CallerUnverified,
-            "native context completion requires the exact connected top-level binding",
+            "native context completion requires the exact connected binding",
+        ));
+    };
+    let seat_ok: bool = tx
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM seats s JOIN occupant_bindings b ON b.seat_id=s.id AND b.binding_id=?1 \
+             WHERE s.id=?2 AND s.instance_id=?3 AND s.state!='retired' AND s.generation=b.generation \
+               AND (b.execution_id=?4 OR (b.role='subagent' AND b.agent_id=b.native_session)) \
+               AND b.target_id=?5 AND (b.role='subagent' OR b.registered_at IS NOT NULL))",
+            params![
+                binding.binding_id.as_str(),
+                claim.seat.as_str(),
+                claim.instance,
+                claim.execution.as_str(),
+                claim.target.as_str()
+            ],
+            |r| r.get(0),
+        )
+        .map_err(store_error)?;
+    if !seat_ok {
+        return Err(api_error(
+            ErrorCode::CallerUnverified,
+            "native context completion requires the exact connected binding",
         ));
     }
     for id in messages {
-        let ordinary: bool = tx.query_row(
-            "SELECT EXISTS(SELECT 1 FROM messages WHERE id=?1 AND instance_id=?2 AND kind='ordinary')",
-            params![id.as_str(),claim.instance], |r|r.get(0),
-        ).map_err(store_error)?;
-        // Existing addressed receipts survive leave and may precede invitation acceptance.
-        // Receipt ownership, not current membership, authorizes their settlement.
-        let eligible = effective::effective_receipt(tx, id.as_str(), claim.seat.as_str())?
-            .is_some_and(|r| {
-                matches!(
+        let ordinary: bool = tx
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM messages WHERE id=?1 AND instance_id=?2 AND kind='ordinary')",
+                params![id.as_str(), claim.instance],
+                |r| r.get(0),
+            )
+            .map_err(store_error)?;
+        let receipts =
+            effective::effective_receipts_for_seat(tx, id.as_str(), claim.seat.as_str())?;
+        let mut owned_eligible = false;
+        for r in &receipts {
+            if effective::binding_owns_receipt(tx, &binding, &r.target_binding_id)?
+                && matches!(
                     r.state,
                     EffectiveReceiptState::Pending | EffectiveReceiptState::Acknowledged
                 )
-            });
-        if !ordinary || !eligible {
+            {
+                owned_eligible = true;
+                break;
+            }
+        }
+        if !ordinary || !owned_eligible {
+            if ordinary && !receipts.is_empty() {
+                return Err(api_error(
+                    ErrorCode::ReceiptWrongSession,
+                    format!(
+                        "receipt for {} belongs to another session on {}",
+                        id.as_str(),
+                        claim.seat.as_str()
+                    ),
+                ));
+            }
             return Err(api_error(
                 ErrorCode::InvalidRequest,
                 "native context receipt is not an addressed agent obligation",
@@ -149,12 +167,17 @@ pub(super) fn complete_hook_context(
     messages: &[MessageId],
 ) -> Result<(), ApiError> {
     validate_hook_context(tx, context.processes(), claim, messages)?;
-    let mut newly = Vec::new();
+    let binding = super::bindings::get(tx, &actor.binding_id)?
+        .ok_or_else(|| api_error(ErrorCode::StoreCorrupt, "resolved binding disappeared"))?;
+    let mut newly: Vec<(MessageId, String)> = Vec::new();
     for id in messages {
-        if effective::effective_receipt(tx, id.as_str(), claim.seat.as_str())?
-            .is_some_and(|r| r.state == EffectiveReceiptState::Pending)
-        {
-            newly.push(id.clone());
+        for r in effective::effective_receipts_for_seat(tx, id.as_str(), claim.seat.as_str())? {
+            if r.state == EffectiveReceiptState::Pending
+                && effective::binding_owns_receipt(tx, &binding, &r.target_binding_id)?
+            {
+                newly.push((id.clone(), r.target_binding_id));
+                break;
+            }
         }
     }
     let mut observation: Value =
@@ -167,7 +190,7 @@ pub(super) fn complete_hook_context(
     observation["action_provenance"] =
         json!(crate::protocol::authority::COOPERATIVE_HOOK_CONTEXT_PROVENANCE);
     observation["via"] = json!("hook_context");
-    settle_pending(
+    settle_pending_targets(
         context,
         tx,
         decision,
@@ -238,16 +261,35 @@ pub(super) fn plan_delivery_ack(
     }
     // A seat with a delivery row settles it as a row; any other seat by its receipt (D9).
     let mode = match super::lazy_delivery::lazy_completion_state(tx, instance, seat, binding, id)? {
-        super::lazy_delivery::LazyCompletion::NotAddressed => ModeFact::Receipt(
-            effective::effective_receipt(tx, id.as_str(), seat.as_str())?.map(|receipt| {
-                match receipt.state {
-                    EffectiveReceiptState::Pending => ReceiptFact::Pending,
-                    EffectiveReceiptState::Acknowledged => ReceiptFact::Acknowledged,
-                    EffectiveReceiptState::RecipientRetired => ReceiptFact::RecipientRetired,
-                    EffectiveReceiptState::NotRequired => ReceiptFact::NotRequired,
-                }
-            }),
-        ),
+        super::lazy_delivery::LazyCompletion::NotAddressed => {
+            let receipts = effective::effective_receipts_for_seat(tx, id.as_str(), seat.as_str())?;
+            let owned = match binding {
+                Some(b) => match super::bindings::get(tx, b)? {
+                    Some(row) => {
+                        let mut found = None;
+                        for r in receipts {
+                            if effective::binding_owns_receipt(tx, &row, &r.target_binding_id)? {
+                                found = Some(r);
+                                break;
+                            }
+                        }
+                        found
+                    }
+                    None => receipts
+                        .into_iter()
+                        .find(|r| r.target_binding_id.is_empty()),
+                },
+                None => receipts
+                    .into_iter()
+                    .find(|r| r.target_binding_id.is_empty()),
+            };
+            ModeFact::Receipt(owned.map(|receipt| match receipt.state {
+                EffectiveReceiptState::Pending => ReceiptFact::Pending,
+                EffectiveReceiptState::Acknowledged => ReceiptFact::Acknowledged,
+                EffectiveReceiptState::RecipientRetired => ReceiptFact::RecipientRetired,
+                EffectiveReceiptState::NotRequired => ReceiptFact::NotRequired,
+            }))
+        }
         super::lazy_delivery::LazyCompletion::Completed => ModeFact::Lazy(LazyFact::Completed),
         super::lazy_delivery::LazyCompletion::Pending => ModeFact::Lazy(LazyFact::Pending),
     };
@@ -390,12 +432,13 @@ pub fn ack_policy_delivered(
             "duplicate message in mod delivery ACK batch",
         ));
     }
-    if request.claim.role != crate::protocol::authority::CallerRole::TopLevel
+    let allow_subagent = request.mechanism == DeliveryMechanism::HookPull;
+    if (!allow_subagent && request.claim.role != crate::protocol::authority::CallerRole::TopLevel)
         || !crate::delivery::declares(request.claim.harness.as_str(), request.mechanism)
     {
         return Err(api_error(
             ErrorCode::InvalidRequest,
-            "delivery ACK requires a top-level claim of a harness with this delivery policy",
+            "delivery ACK requires a supported claim of a harness with this delivery policy",
         ));
     }
     let digest = request.digest;
@@ -425,22 +468,36 @@ pub fn ack_policy_delivered(
             Ok(())
         },
         |tx, decision| {
-            let actor = super::control::decide_accountable(
-                context,
-                tx,
-                decision,
-                permit,
-                request.claim,
-                &seat,
-                request.operation,
-                &ObligationRef::CheckIn(seat.clone()),
-                &digest,
-            )?;
-            let binding = super::bindings::match_claim(
-                tx,
-                &super::bindings::BindingKey::from_claim(request.claim),
-            )?
-            .map(|b| b.binding_id);
+            let (actor, binding_row) = if allow_subagent {
+                super::control::decide_accountable_for_session(
+                    context,
+                    tx,
+                    decision,
+                    permit,
+                    request.claim,
+                    &seat,
+                    request.operation,
+                    &ObligationRef::CheckIn(seat.clone()),
+                    &digest,
+                )?
+            } else {
+                let actor = super::control::decide_accountable(
+                    context,
+                    tx,
+                    decision,
+                    permit,
+                    request.claim,
+                    &seat,
+                    request.operation,
+                    &ObligationRef::CheckIn(seat.clone()),
+                    &digest,
+                )?;
+                let row = super::bindings::get(tx, &actor.binding_id)?.ok_or_else(|| {
+                    api_error(ErrorCode::StoreCorrupt, "resolved binding disappeared")
+                })?;
+                (actor, row)
+            };
+            let binding = Some(binding_row.binding_id.clone());
             let mut plans = Vec::with_capacity(request.messages.len());
             for id in request.messages {
                 plans.push(plan_delivery_ack(
@@ -451,13 +508,24 @@ pub fn ack_policy_delivered(
                     id,
                 )?);
             }
-            let settle_ids: Vec<MessageId> = request
-                .messages
-                .iter()
-                .zip(&plans)
-                .filter(|(_, plan)| matches!(plan, SettlePlan::Settle))
-                .map(|(id, _)| id.clone())
-                .collect();
+            let mut settle_targets: Vec<(MessageId, String)> = Vec::new();
+            for (id, plan) in request.messages.iter().zip(&plans) {
+                if matches!(plan, SettlePlan::Settle) {
+                    for r in effective::effective_receipts_for_seat(tx, id.as_str(), seat.as_str())?
+                    {
+                        if r.state == EffectiveReceiptState::Pending
+                            && effective::binding_owns_receipt(
+                                tx,
+                                &binding_row,
+                                &r.target_binding_id,
+                            )?
+                        {
+                            settle_targets.push((id.clone(), r.target_binding_id));
+                            break;
+                        }
+                    }
+                }
+            }
             let mut observation: Value =
                 serde_json::from_str(&actor.observation(decision.utc.0))
                     .map_err(|_| api_error(ErrorCode::StoreCorrupt, "ACK observation malformed"))?;
@@ -466,14 +534,14 @@ pub fn ack_policy_delivered(
             if let Some(row) = request.row {
                 observation["row"] = json!(row);
             }
-            let skipped = settle_pending(
+            let skipped = settle_pending_targets(
                 context,
                 tx,
                 decision,
                 &actor,
                 &seat,
                 request.operation,
-                &settle_ids,
+                &settle_targets,
                 &observation.to_string(),
                 if request.mechanism == DeliveryMechanism::PushChannel {
                     SettleHow::ModDelivered
@@ -486,8 +554,9 @@ pub fn ack_policy_delivered(
             // the ordinary messages it showed whole (settled now, or already settled elsewhere).
             // A refused id was never displayed and never advances the cursor.
             let mut complete_ids = Vec::new();
-            let mut shown_ids: Vec<MessageId> = settle_ids
+            let mut shown_ids: Vec<MessageId> = settle_targets
                 .into_iter()
+                .map(|(id, _)| id)
                 .filter(|id| !skipped.contains(id))
                 .collect();
             let mut results = Vec::with_capacity(plans.len());
@@ -583,29 +652,40 @@ fn ack_impl(
                 return Err(api_error(ErrorCode::Unauthorized, "seat retired"));
             }
             if displayed {
-                let harness: Option<String> = tx.query_row("SELECT harness FROM occupant_bindings WHERE seat_id=?1 AND ended_at IS NULL",[seat.as_str()],|r|r.get(0)).optional().map_err(store_error)?;
-                if harness.as_deref().is_some_and(|id| {
-                    id != "human" && crate::harness::registry::builtins().agent(id).is_err()
-                }) {
+                let key = super::bindings::BindingKey::from_claim(&request.claim);
+                let matched = super::bindings::match_claim_or_registered_child(tx, &key)?;
+                if let Some(ref b) = matched
+                    && b.harness != "human"
+                    && crate::harness::registry::builtins()
+                        .agent(&b.harness)
+                        .is_err()
+                {
                     return Err(api_error(
                         ErrorCode::Unsupported,
                         "stored binding harness has no registered adapter",
                     ));
                 }
-                let exact: bool = tx.query_row(
-                    "SELECT EXISTS(SELECT 1 FROM seats s JOIN occupant_bindings b ON b.seat_id=s.id AND b.generation=s.generation WHERE s.id=?1 AND b.generation=?2 AND b.harness=?3 AND b.native_session=?4 AND b.execution_id=?5 AND b.target_id=?6 AND b.ended_at IS NULL AND b.role='top_level' AND b.agent_id='')",
-                    params![seat.as_str(),i64::try_from(request.claim.binding_generation).map_err(|_| api_error(ErrorCode::CallerUnverified,"binding generation exceeds storage range"))?,request.claim.harness.as_str(),request.claim.native_session.as_str(),request.claim.execution.as_str(),request.claim.target.as_str()],|r|r.get(0)
-                ).map_err(store_error)?;
+                let exact = matched.as_ref().is_some_and(|b| {
+                    b.ended_at.is_none()
+                        && b.generation == request.claim.binding_generation
+                        && tx
+                            .query_row(
+                                "SELECT EXISTS(SELECT 1 FROM seats s JOIN occupant_bindings ob ON ob.seat_id=s.id AND ob.binding_id=?1 \
+                                 WHERE s.id=?2 AND s.generation=ob.generation AND ob.execution_id=?3 AND ob.target_id=?4)",
+                                params![
+                                    b.binding_id.as_str(),
+                                    seat.as_str(),
+                                    request.claim.execution.as_str(),
+                                    request.claim.target.as_str()
+                                ],
+                                |r| r.get::<_, bool>(0),
+                            )
+                            .unwrap_or(false)
+                });
                 if !exact {
-                    if is_subagent_or_child(tx, context.processes(), &request.claim)? {
-                        return Err(api_error(
-                            ErrorCode::SubagentReadOnly,
-                            crate::protocol::authority::SUBAGENT_READ_ONLY_DETAIL,
-                        ));
-                    }
                     return Err(api_error(
                         ErrorCode::CallerUnverified,
-                        "display ACK requires a connected top-level agent binding of the seat for this exact session",
+                        "display ACK requires a connected agent binding of the seat for this exact session",
                     ));
                 }
             }
@@ -619,8 +699,9 @@ fn ack_impl(
                     )
                     .optional()
                     .map_err(store_error)?;
-                let receipt = effective::effective_receipt(tx, id.as_str(), seat.as_str())?;
-                let eligible = receipt.as_ref().is_some_and(|receipt| {
+                let receipts =
+                    effective::effective_receipts_for_seat(tx, id.as_str(), seat.as_str())?;
+                let any_eligible = receipts.iter().any(|receipt| {
                     matches!(
                         receipt.state,
                         EffectiveReceiptState::Pending | EffectiveReceiptState::Acknowledged
@@ -628,7 +709,7 @@ fn ack_impl(
                         && request.claim.harness == Harness::Human
                         && receipt.state == EffectiveReceiptState::NotRequired)
                 });
-                if kind.as_deref() != Some("ordinary") || !eligible {
+                if kind.as_deref() != Some("ordinary") || !any_eligible {
                     return Err(api_error(
                         ErrorCode::InvalidRequest,
                         "ACK ID is not an addressed ordinary message",
@@ -639,7 +720,7 @@ fn ack_impl(
         },
         |tx, decision| {
             failpoint!("ack.after_decision_sample", context.failpoint_scope());
-            let actor = super::control::decide_accountable(
+            let (actor, binding) = super::control::decide_accountable_for_session(
                 context,
                 tx,
                 decision,
@@ -650,8 +731,7 @@ fn ack_impl(
                 &ObligationRef::CheckIn(seat.clone()),
                 &digest,
             )?;
-            // Any connected top-level binding of the seat may settle (spec §2 ACK). A
-            // fingerprinted call has already reconnected its binding in the resolver when it was
+            // A fingerprinted call has already reconnected its binding in the resolver when it was
             // disconnected by a process exit or migration; a disconnected binding that this call
             // could not reconnect (no fingerprint, or superseded, ended or retired) is refused
             // like a stale-context ACK.
@@ -661,17 +741,48 @@ fn ack_impl(
                     "a disconnected binding reconnects only on a fingerprinted call after a process exit or migration, not after a supersede or end event",
                 ));
             }
-            let mut newly = Vec::new();
+            let mut newly: Vec<(MessageId, String)> = Vec::new();
             let mut prior = Vec::new();
+            // Explicit multi-session resolution (A2): check every message against this caller's
+            // own receipt BEFORE writing anything; refuse foreign-only IDs with ReceiptWrongSession.
             for id in &request.messages {
-                let receipt = effective::effective_receipt(tx, id.as_str(), seat.as_str())?
-                    .ok_or_else(|| {
-                        api_error(ErrorCode::StoreCorrupt, "validated receipt disappeared")
-                    })?;
+                let receipts =
+                    effective::effective_receipts_for_seat(tx, id.as_str(), seat.as_str())?;
+                let owned = if !displayed && request.claim.harness == Harness::Human {
+                    receipts
+                        .iter()
+                        .find(|r| r.target_binding_id.is_empty())
+                        .cloned()
+                } else {
+                    let mut found = None;
+                    for r in &receipts {
+                        if effective::binding_owns_receipt(tx, &binding, &r.target_binding_id)? {
+                            found = Some(r.clone());
+                            break;
+                        }
+                    }
+                    found
+                };
+                let Some(receipt) = owned else {
+                    if !receipts.is_empty() {
+                        return Err(api_error(
+                            ErrorCode::ReceiptWrongSession,
+                            format!(
+                                "receipt for {} belongs to another session on {}",
+                                id.as_str(),
+                                seat.as_str()
+                            ),
+                        ));
+                    }
+                    return Err(api_error(
+                        ErrorCode::InvalidRequest,
+                        "ACK ID is not an addressed ordinary message",
+                    ));
+                };
                 if receipt.state == EffectiveReceiptState::Acknowledged {
                     prior.push(id.clone());
                 } else {
-                    newly.push(id.clone());
+                    newly.push((id.clone(), receipt.target_binding_id));
                 }
             }
             let observation = if displayed {
@@ -682,7 +793,7 @@ fn ack_impl(
             } else {
                 actor.observation(decision.utc.0)
             };
-            let skipped = settle_pending(
+            let skipped = settle_pending_targets(
                 context,
                 tx,
                 decision,
@@ -702,10 +813,14 @@ fn ack_impl(
                     OnHold::Fail
                 },
             )?;
-            newly.retain(|id| !skipped.contains(id));
+            let acknowledged: Vec<MessageId> = newly
+                .into_iter()
+                .map(|(id, _)| id)
+                .filter(|id| !skipped.contains(id))
+                .collect();
             failpoint!("ack.before_commit", context.failpoint_scope());
             Ok(CommandResult::Acknowledged(AckResult {
-                acknowledged: newly,
+                acknowledged,
                 already_acknowledged: prior,
             }))
         },
@@ -760,14 +875,14 @@ fn settle_route(
 /// stay pending.
 // Allowed: shared settlement authoring; each argument is one distinct input of the decision.
 #[allow(clippy::too_many_arguments)]
-fn settle_pending(
+fn settle_pending_targets(
     context: &StoreContext,
     tx: &Transaction<'_>,
     decision: DecisionInstant,
     actor: &AccountableActor,
     seat: &SeatId,
     operation: &OperationId,
-    newly: &[MessageId],
+    newly: &[(MessageId, String)],
     observation: &str,
     how: SettleHow,
     on_hold: OnHold,
@@ -779,11 +894,11 @@ fn settle_pending(
         SettleHow::Displayed | SettleHow::ModDelivered | SettleHow::Policy
     ) && super::bindings::is_readonly(tx, &actor.binding_id)?
     {
-        return Ok(newly.to_vec());
+        return Ok(newly.iter().map(|(id, _)| id.clone()).collect());
     }
     let mut threads = Vec::with_capacity(newly.len());
     let mut last_of: BTreeMap<ThreadId, usize> = BTreeMap::new();
-    for (index, id) in newly.iter().enumerate() {
+    for (index, (id, _)) in newly.iter().enumerate() {
         let thread: String = tx
             .query_row(
                 "SELECT thread_id FROM messages WHERE id=?1",
@@ -797,37 +912,191 @@ fn settle_pending(
     }
     let batch = batch_id(operation);
     let mut skipped = Vec::new();
-    for (index, (id, thread)) in newly.iter().zip(&threads).enumerate() {
-        let payload = ReceiptSettledPayload {
-            message: id.clone(),
-            seat: seat.clone(),
-            how,
-            settled_at: decision.utc.0,
-            batch: SettleBatch {
-                id: batch.clone(),
-                last_in_thread: last_of.get(thread) == Some(&index),
-            },
-        };
-        let route = settle_route(tx, context, thread, id)?;
-        let key = attribution::ack_key(id.as_str(), seat.as_str());
-        attribution::stage(tx, &key, actor, observation)?;
-        match route.emit::<ReceiptSettled>(
-            tx,
-            context,
-            decision,
-            &payload,
-            None,
-            materialize_settlement,
-        ) {
-            Ok(_) => {}
-            Err(error) if on_hold == OnHold::Skip && is_own_history_hold(&error) => {
-                attribution::discard(tx, &key)?;
-                skipped.push(id.clone());
+    for (index, ((id, target_binding), thread)) in newly.iter().zip(&threads).enumerate() {
+        let last_in_thread = last_of.get(thread) == Some(&index);
+        if target_binding.is_empty() {
+            let payload = ReceiptSettledPayload {
+                message: id.clone(),
+                seat: seat.clone(),
+                how,
+                settled_at: decision.utc.0,
+                batch: SettleBatch {
+                    id: batch.clone(),
+                    last_in_thread,
+                },
+            };
+            let route = settle_route(tx, context, thread, id)?;
+            let key = attribution::ack_key(id.as_str(), seat.as_str());
+            attribution::stage(tx, &key, actor, observation)?;
+            match route.emit::<ReceiptSettled>(
+                tx,
+                context,
+                decision,
+                &payload,
+                None,
+                materialize_settlement,
+            ) {
+                Ok(_) => {}
+                Err(error) if on_hold == OnHold::Skip && is_own_history_hold(&error) => {
+                    attribution::discard(tx, &key)?;
+                    skipped.push(id.clone());
+                }
+                Err(error) => return Err(error),
             }
-            Err(error) => return Err(error),
+        } else {
+            let payload = ReceiptSessionSettledPayload {
+                message: id.clone(),
+                seat: seat.clone(),
+                binding: BindingId::new(target_binding),
+                how,
+                settled_at: decision.utc.0,
+                batch: SettleBatch {
+                    id: batch.clone(),
+                    last_in_thread,
+                },
+            };
+            let route = settle_route(tx, context, thread, id)?;
+            let key = attribution::session_ack_key(id.as_str(), seat.as_str(), target_binding);
+            attribution::stage(tx, &key, actor, observation)?;
+            match route.emit::<ReceiptSessionSettled>(
+                tx,
+                context,
+                decision,
+                &payload,
+                None,
+                materialize_session_settlement,
+            ) {
+                Ok(_) => {}
+                Err(error) if on_hold == OnHold::Skip && is_own_history_hold(&error) => {
+                    attribution::discard(tx, &key)?;
+                    skipped.push(id.clone());
+                }
+                Err(error) => return Err(error),
+            }
         }
     }
     Ok(skipped)
+}
+
+/// Materializes one `receipt.session_settled` v1 (exact `Session(B)` receipt settlement,
+/// shared by journaled cross-node replication and local-only same-seat `ds<10>` threads).
+pub fn materialize_session_settlement(
+    tx: &Transaction<'_>,
+    m: &MaterializeInput<'_>,
+    payload: &ReceiptSessionSettledPayload,
+) -> Result<(), ApiError> {
+    let (message, seat, target_binding) =
+        (&payload.message, &payload.seat, payload.binding.as_str());
+    let thread: String = tx
+        .query_row(
+            "SELECT thread_id FROM messages WHERE id=?1",
+            [message.as_str()],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(store_error)?
+        .ok_or_else(|| api_error(ErrorCode::NotFound, "settled message not found"))?;
+    let thread = ThreadId::new(thread);
+    let settled_at = UtcMillis(payload.settled_at);
+    if let Some(receipt) = effective::effective_receipt_for_target(
+        tx,
+        message.as_str(),
+        seat.as_str(),
+        target_binding,
+    )? && receipt.state == EffectiveReceiptState::Pending
+    {
+        if effective_deadline(tx, &receipt)?.is_some_and(|deadline| deadline <= payload.settled_at)
+        {
+            schema::record_overdue_if_pending(
+                tx,
+                &ObligationRef::Receipt {
+                    message: message.clone(),
+                    seat: seat.clone(),
+                    target_binding: Some(payload.binding.clone()),
+                },
+                &TimeBasis::Decision,
+                settled_at,
+            )?;
+        }
+        let attribution = attribution::take(
+            tx,
+            m,
+            &attribution::session_ack_key(message.as_str(), seat.as_str(), target_binding),
+        )?;
+        if payload.how == SettleHow::Retired {
+            tx.execute(
+                "INSERT INTO receipt_state(message_id,seat_id,target_binding_id,state,available_at,deadline_at,retired_at,settle_batch) \
+                 VALUES (?1,?2,?3,'recipient_retired',?4,?5,?6,?7) \
+                 ON CONFLICT(message_id,seat_id,target_binding_id) DO UPDATE SET \
+                   state='recipient_retired', \
+                   available_at=COALESCE(receipt_state.available_at,excluded.available_at), \
+                   deadline_at=COALESCE(receipt_state.deadline_at,excluded.deadline_at), \
+                   retired_at=excluded.retired_at,settle_batch=excluded.settle_batch \
+                 WHERE receipt_state.state='pending'",
+                params![
+                    message.as_str(),
+                    seat.as_str(),
+                    target_binding,
+                    receipt.available_at,
+                    receipt.deadline_at,
+                    payload.settled_at,
+                    payload.batch.id
+                ],
+            )
+            .map_err(store_error)?;
+        } else {
+            let ack_binding = attribution.binding_id.as_deref().unwrap_or(target_binding);
+            tx.execute(
+                "INSERT INTO receipt_state(message_id,seat_id,target_binding_id,state,available_at,deadline_at,ack_actor_seat_id,ack_generation,ack_observation,acked_at,ack_binding_id,settle_batch) \
+                 VALUES (?1,?2,?3,'acked',?4,?5,?2,?6,?7,?8,?9,?10) \
+                 ON CONFLICT(message_id,seat_id,target_binding_id) DO UPDATE SET \
+                   state='acked',deadline_at=COALESCE(receipt_state.deadline_at,excluded.deadline_at), \
+                   ack_actor_seat_id=excluded.ack_actor_seat_id,ack_generation=excluded.ack_generation, \
+                   ack_observation=excluded.ack_observation,acked_at=excluded.acked_at, \
+                   ack_binding_id=excluded.ack_binding_id,settle_batch=excluded.settle_batch \
+                 WHERE receipt_state.state='pending'",
+                params![
+                    message.as_str(),
+                    seat.as_str(),
+                    target_binding,
+                    receipt.available_at,
+                    receipt.deadline_at,
+                    attribution.generation,
+                    attribution.observation,
+                    payload.settled_at,
+                    ack_binding,
+                    payload.batch.id
+                ],
+            )
+            .map_err(store_error)?;
+        }
+        schema::clear_warning_conditions_for_receipts_target(
+            tx,
+            thread.as_str(),
+            seat.as_str(),
+            target_binding,
+            m.decision.utc,
+        )?;
+        if crate::store::seats::is_local_seat(tx, seat)? {
+            tx.execute(
+                "INSERT INTO delivery_observations(seat_id,thread_id,acked) VALUES (?1,?2,1) \
+                 ON CONFLICT(seat_id,thread_id) DO UPDATE SET acked=acked+1",
+                params![seat.as_str(), thread.as_str()],
+            )
+            .map_err(store_error)?;
+        }
+    }
+    if payload.batch.last_in_thread && payload.how != SettleHow::Retired {
+        let compat = ReceiptSettledPayload {
+            message: payload.message.clone(),
+            seat: payload.seat.clone(),
+            how: payload.how,
+            settled_at: payload.settled_at,
+            batch: payload.batch.clone(),
+        };
+        append_batch_event(tx, &compat, &thread, settled_at)?;
+    }
+    Ok(())
 }
 
 /// Materializes one `receipt.settled` (fact-kinds design section 9), the one
@@ -903,6 +1172,7 @@ fn settle_receipt(
             &ObligationRef::Receipt {
                 message: message.clone(),
                 seat: seat.clone(),
+                target_binding: None,
             },
             &TimeBasis::Decision,
             UtcMillis(payload.settled_at),
@@ -922,11 +1192,11 @@ fn settle_receipt(
         .map_err(store_error)?;
     if payload.how == SettleHow::Retired {
         // Decoded, never authored in v1: retirement settles from `seat.retired`.
-        tx.execute("INSERT INTO receipt_state(message_id,seat_id,state,available_at,deadline_at,retired_at,settle_batch) VALUES (?1,?2,'recipient_retired',?3,?4,?5,?6) \
-            ON CONFLICT(message_id,seat_id) DO UPDATE SET state='recipient_retired',available_at=COALESCE(receipt_state.available_at,excluded.available_at),deadline_at=COALESCE(receipt_state.deadline_at,excluded.deadline_at),retired_at=excluded.retired_at,settle_batch=excluded.settle_batch WHERE receipt_state.state='pending'",
+        tx.execute("INSERT INTO receipt_state(message_id,seat_id,target_binding_id,state,available_at,deadline_at,retired_at,settle_batch) VALUES (?1,?2,'','recipient_retired',?3,?4,?5,?6) \
+            ON CONFLICT(message_id,seat_id,target_binding_id) DO UPDATE SET state='recipient_retired',available_at=COALESCE(receipt_state.available_at,excluded.available_at),deadline_at=COALESCE(receipt_state.deadline_at,excluded.deadline_at),retired_at=excluded.retired_at,settle_batch=excluded.settle_batch WHERE receipt_state.state='pending'",
             params![message.as_str(),seat.as_str(),receipt.available_at,receipt.deadline_at,payload.settled_at,payload.batch.id]).map_err(store_error)?;
     } else if manifest {
-        tx.execute("INSERT INTO receipt_state(message_id,seat_id,state,available_at,deadline_at,ack_actor_seat_id,ack_generation,ack_observation,acked_at,ack_binding_id,settle_batch) VALUES (?1,?2,'acked',?3,?4,?2,?5,?6,?7,?9,?10) ON CONFLICT(message_id,seat_id) DO UPDATE SET state='acked',deadline_at=CASE WHEN ?8 THEN COALESCE(receipt_state.deadline_at,excluded.deadline_at) ELSE receipt_state.deadline_at END,ack_actor_seat_id=excluded.ack_actor_seat_id,ack_generation=excluded.ack_generation,ack_observation=excluded.ack_observation,acked_at=excluded.acked_at,ack_binding_id=excluded.ack_binding_id,settle_batch=excluded.settle_batch WHERE receipt_state.state='pending'",
+        tx.execute("INSERT INTO receipt_state(message_id,seat_id,target_binding_id,state,available_at,deadline_at,ack_actor_seat_id,ack_generation,ack_observation,acked_at,ack_binding_id,settle_batch) VALUES (?1,?2,'','acked',?3,?4,?2,?5,?6,?7,?9,?10) ON CONFLICT(message_id,seat_id,target_binding_id) DO UPDATE SET state='acked',deadline_at=CASE WHEN ?8 THEN COALESCE(receipt_state.deadline_at,excluded.deadline_at) ELSE receipt_state.deadline_at END,ack_actor_seat_id=excluded.ack_actor_seat_id,ack_generation=excluded.ack_generation,ack_observation=excluded.ack_observation,acked_at=excluded.acked_at,ack_binding_id=excluded.ack_binding_id,settle_batch=excluded.settle_batch WHERE receipt_state.state='pending'",
             params![message.as_str(),seat.as_str(),receipt.available_at,receipt.deadline_at,attribution.generation,attribution.observation,payload.settled_at,pending,attribution.binding_id,payload.batch.id]).map_err(store_error)?;
     } else {
         // Persist the original projected clock before changing its state.
@@ -1122,7 +1392,7 @@ fn repair_receipt_discovery(
             for (at, message, seat) in rows {
                 project_receipt_origin(tx, table, &message, &seat)?;
                 if table == "receipt_state" {
-                    tx.execute(concat!("INSERT INTO receipt_due_sparse(message_id,seat_id,deadline_at) SELECT message_id,seat_id,deadline_at FROM receipt_state WHERE message_id=?1 AND seat_id=?2 AND state='pending' AND ack_required=1 AND deadline_at IS NOT NULL AND warning_message_id IS NULL AND ",deadline_owner_sql!("receipt_state.message_id")," ON CONFLICT(message_id,seat_id) DO UPDATE SET deadline_at=excluded.deadline_at"),params![message,seat]).map_err(store_error)?;
+                    tx.execute(concat!("INSERT INTO receipt_due_sparse(message_id,seat_id,target_binding_id,deadline_at) SELECT message_id,seat_id,target_binding_id,deadline_at FROM receipt_state WHERE message_id=?1 AND seat_id=?2 AND state='pending' AND ack_required=1 AND deadline_at IS NOT NULL AND warning_message_id IS NULL AND ",deadline_owner_sql!("receipt_state.message_id")," ON CONFLICT(message_id,seat_id,target_binding_id) DO UPDATE SET deadline_at=excluded.deadline_at"),params![message,seat]).map_err(store_error)?;
                 }
                 *after = at;
             }
@@ -1181,22 +1451,23 @@ pub fn scan_due(
             let sparse_high = if fresh {
                 tx.query_row("SELECT COALESCE(MAX(ordinal),0) FROM receipt_due_sparse", [], |r| r.get::<_,i64>(0)).map_err(store_error)?
             } else { current.sparse_high_water_ordinal };
-            let physical_page = |after_deadline: Option<i64>, after_ordinal:i64, cap:u16| -> Result<Vec<(i64,MessageId,SeatId,i64)>,ApiError> {
+            type DueReceiptRow = (i64, MessageId, SeatId, String, i64);
+            let physical_page = |after_deadline: Option<i64>, after_ordinal:i64, cap:u16| -> Result<Vec<DueReceiptRow>,ApiError> {
                 let mut stmt=tx.prepare(PHYSICAL_DUE_SELECTION).map_err(store_error)?;
-                stmt.query_map(params![after_deadline,after_ordinal,physical_high,i64::from(cap)],|r|Ok((r.get::<_,i64>(0)?,MessageId::new(r.get::<_,String>(1)?),SeatId::new(r.get::<_,String>(2)?),r.get::<_,i64>(3)?))).map_err(store_error)?.collect::<Result<Vec<_>,_>>().map_err(store_error)
+                stmt.query_map(params![after_deadline,after_ordinal,physical_high,i64::from(cap)],|r|Ok((r.get::<_,i64>(0)?,MessageId::new(r.get::<_,String>(1)?),SeatId::new(r.get::<_,String>(2)?),String::new(),r.get::<_,i64>(3)?))).map_err(store_error)?.collect::<Result<Vec<_>,_>>().map_err(store_error)
             };
             let physical_cap=due_limit.div_ceil(2);
             let mut physical=physical_page(current.after_deadline,current.after_ordinal,physical_cap)?;
             let sparse_cap=due_limit-u16::try_from(physical.len()).map_err(|_|api_error(ErrorCode::StoreCorrupt,"physical due batch too large"))?;
-            let mut stmt=tx.prepare(concat!("SELECT ordinal,message_id,seat_id,deadline_at FROM receipt_due_sparse WHERE ordinal>?1 AND ordinal<=?2 AND NOT ",frozen_seat_sql!("receipt_due_sparse.seat_id")," ORDER BY ordinal LIMIT ?3")).map_err(store_error)?;
-            let sparse=stmt.query_map(params![current.sparse_after_ordinal,sparse_high,i64::from(sparse_cap)],|r|Ok((r.get::<_,i64>(0)?,MessageId::new(r.get::<_,String>(1)?),SeatId::new(r.get::<_,String>(2)?),r.get::<_,i64>(3)?))).map_err(store_error)?.collect::<Result<Vec<_>,_>>().map_err(store_error)?;
+            let mut stmt=tx.prepare(concat!("SELECT ordinal,message_id,seat_id,target_binding_id,deadline_at FROM receipt_due_sparse WHERE ordinal>?1 AND ordinal<=?2 AND NOT ",frozen_seat_sql!("receipt_due_sparse.seat_id")," ORDER BY ordinal LIMIT ?3")).map_err(store_error)?;
+            let sparse=stmt.query_map(params![current.sparse_after_ordinal,sparse_high,i64::from(sparse_cap)],|r|Ok((r.get::<_,i64>(0)?,MessageId::new(r.get::<_,String>(1)?),SeatId::new(r.get::<_,String>(2)?),r.get::<_,String>(3)?,r.get::<_,i64>(4)?))).map_err(store_error)?.collect::<Result<Vec<_>,_>>().map_err(store_error)?;
             // A short sparse page lends its unused allowance back to physical
             // discovery. Every query uses the captured high water before LIMIT.
             let remaining=due_limit-u16::try_from(physical.len()+sparse.len()).map_err(|_|api_error(ErrorCode::StoreCorrupt,"due batch too large"))?;
             let physical_full=physical_cap>0 && physical.len()==usize::from(physical_cap);
             let physical_more=if remaining>0 && physical_full {
                 let last=physical.last().unwrap();
-                let extra=physical_page(Some(last.3),last.0,remaining)?;
+                let extra=physical_page(Some(last.4),last.0,remaining)?;
                 let full=extra.len()==usize::from(remaining);
                 physical.extend(extra);
                 full
@@ -1207,13 +1478,13 @@ pub fn scan_due(
         |tx, decision, (repair,current,due_limit,physical_high,sparse_high,physical_more,sparse_more,physical,sparse)| {
             let mut inserted=0u16;
             let inspected=repair.inspected+u16::try_from(physical.len()+sparse.len()).map_err(|_|api_error(ErrorCode::StoreCorrupt,"due batch too large"))?;
-            let physical_after=physical.last().map(|v|(v.3,v.0));
-            let sparse_after=sparse.last().map(|v|(v.0,v.3,v.1.as_str().to_owned(),v.2.as_str().to_owned()));
+            let physical_after=physical.last().map(|v|(v.4,v.0));
+            let sparse_after=sparse.last().map(|v|(v.0,v.4,v.1.as_str().to_owned(),v.2.as_str().to_owned()));
             for (source_high,candidates) in [(physical_high,physical),(sparse_high,sparse)] {
-                for (ordinal,message,seat,deadline) in candidates {
-                    let receipt=effective::effective_receipt(tx,message.as_str(),seat.as_str())?;
+                for (ordinal,message,seat,target_binding,deadline) in candidates {
+                    let receipt=effective::effective_receipt_for_target(tx,message.as_str(),seat.as_str(),&target_binding)?;
                     if ordinal<=source_high && deadline<=decision.utc.0 && match receipt.as_ref() { Some(v) if v.state==EffectiveReceiptState::Pending => effective_deadline(tx,v)?.is_some_and(|at|at<=decision.utc.0), _ => false } {
-                        let outcome=schema::record_overdue_if_pending(tx,&ObligationRef::Receipt{message:message.clone(),seat:seat.clone()},&TimeBasis::Decision,decision.utc)?;
+                        let outcome=schema::record_overdue_if_pending(tx,&ObligationRef::Receipt{message:message.clone(),seat:seat.clone(),target_binding:(!target_binding.is_empty()).then(|| BindingId::new(&target_binding))},&TimeBasis::Decision,decision.utc)?;
                         if outcome.inserted {
                             let (thread,instance):(String,String)=tx.query_row("SELECT m.thread_id,t.instance_id FROM messages m JOIN threads t ON t.id=m.thread_id WHERE m.id=?1",[message.as_str()],|r|Ok((r.get(0)?,r.get(1)?))).map_err(store_error)?;
                             schema::bump_filter_revision(tx,&instance,"inbox",seat.as_str())?;
@@ -1251,6 +1522,21 @@ pub fn effective_deadline(
     conn: &Connection,
     receipt: &effective::EffectiveReceipt,
 ) -> Result<Option<i64>, ApiError> {
+    if !receipt.target_binding_id.is_empty() {
+        let Some(frozen) = receipt.deadline_at else {
+            return Ok(None);
+        };
+        let extension: Option<i64> = conn
+            .query_row(
+                "SELECT extension_until FROM catch_up WHERE binding_id=?1 AND thread_id=?2",
+                params![receipt.target_binding_id, receipt.thread_id],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(store_error)?
+            .flatten();
+        return Ok(Some(extension.map_or(frozen, |until| frozen.max(until))));
+    }
     effective_deadline_for(
         conn,
         &receipt.seat_id,
@@ -1396,20 +1682,24 @@ pub fn scan_extension_lapses(
             let mut inspected = 0u16;
             for (_, seat, thread) in &rows {
                 let mut stmt = tx
-                    .prepare(concat!("SELECT message_id FROM receipts WHERE seat_id=?1 AND thread_id=?2 AND state='pending' AND ack_required=1 AND warning_message_id IS NULL AND deadline_at IS NOT NULL AND deadline_at<=?3 AND ",deadline_owner_sql!("receipts.message_id")," AND NOT ",frozen_seat_sql!("receipts.seat_id")," UNION SELECT s.message_id FROM receipt_state s JOIN messages m ON m.id=s.message_id WHERE s.seat_id=?1 AND m.thread_id=?2 AND s.state='pending' AND s.ack_required=1 AND s.warning_message_id IS NULL AND s.deadline_at IS NOT NULL AND s.deadline_at<=?3 AND ",deadline_owner_sql!("s.message_id")," AND NOT ",frozen_seat_sql!("s.seat_id")))
+                    .prepare(concat!("SELECT message_id,'' FROM receipts WHERE seat_id=?1 AND thread_id=?2 AND state='pending' AND ack_required=1 AND warning_message_id IS NULL AND deadline_at IS NOT NULL AND deadline_at<=?3 AND ",deadline_owner_sql!("receipts.message_id")," AND NOT ",frozen_seat_sql!("receipts.seat_id")," UNION SELECT s.message_id,s.target_binding_id FROM receipt_state s JOIN messages m ON m.id=s.message_id WHERE s.seat_id=?1 AND m.thread_id=?2 AND s.state='pending' AND s.ack_required=1 AND s.warning_message_id IS NULL AND s.deadline_at IS NOT NULL AND s.deadline_at<=?3 AND ",deadline_owner_sql!("s.message_id")," AND NOT ",frozen_seat_sql!("s.seat_id")))
                     .map_err(store_error)?;
-                let messages: Vec<String> = stmt
-                    .query_map(params![seat, thread, decision.utc.0], |r| r.get(0))
+                let messages: Vec<(String, String)> = stmt
+                    .query_map(params![seat, thread, decision.utc.0], |r| {
+                        Ok((r.get(0)?, r.get(1)?))
+                    })
                     .map_err(store_error)?
                     .collect::<Result<_, _>>()
                     .map_err(store_error)?;
-                for message in messages {
+                for (message, target_binding) in messages {
                     inspected = inspected.saturating_add(1);
                     let outcome = schema::record_overdue_if_pending(
                         tx,
                         &ObligationRef::Receipt {
                             message: MessageId::new(message),
                             seat: SeatId::new(seat.clone()),
+                            target_binding: (!target_binding.is_empty())
+                                .then(|| BindingId::new(&target_binding)),
                         },
                         &TimeBasis::Decision,
                         decision.utc,

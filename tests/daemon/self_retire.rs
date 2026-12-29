@@ -137,6 +137,9 @@ fn claim(named: bool, harness: Harness, session: &str, execution: &str) -> Calle
         target: HostTargetId::new(if named { "reviewer" } else { "p" }),
         agent_id: None,
         liveness: Some(crate::protocol::authority::LivenessFingerprint::TEST),
+        expected_binding: None,
+        child_hint: false,
+        child_label: None,
     }
 }
 const EXEC_1: &str = "00000000-0000-4000-8000-000000000001";
@@ -335,12 +338,10 @@ fn refused_for_subagent() {
     child.role = CallerRole::Subagent;
     child.agent_id = Some(AgentId::new("agent-1"));
     let error = only_error(retire(&f, &child, "retire-1", false));
-    assert!(
-        matches!(
-            error.code,
-            ErrorCode::InvalidRequest | ErrorCode::CallerUnverified | ErrorCode::SubagentReadOnly
-        ),
-        "{error:?}"
+    assert_eq!(error.code, ErrorCode::TopLevelRequired, "{error:?}");
+    assert_eq!(
+        error.detail,
+        crate::protocol::authority::TOP_LEVEL_REQUIRED_DETAIL
     );
     assert_eq!(seat_state(&f.db), "resolved");
     let operations: i64 =

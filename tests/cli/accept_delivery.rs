@@ -42,6 +42,9 @@ fn claim() -> CallerClaim {
         target: HostTargetId::new("w1:p1"),
         agent_id: None,
         liveness: None,
+        expected_binding: None,
+        child_hint: false,
+        child_label: None,
     }
 }
 

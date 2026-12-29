@@ -112,6 +112,9 @@ fn claim() -> CallerClaim {
         target: HostTargetId::new("p"),
         agent_id: None,
         liveness: Some(crate::protocol::authority::LivenessFingerprint::TEST),
+        expected_binding: None,
+        child_hint: false,
+        child_label: None,
     }
 }
 fn lifecycle(claim: CallerClaim, operation: &str) -> Command {
@@ -210,7 +213,7 @@ fn cooperative_routes_reject_wrong_owner_and_declared_child_without_decisions() 
             )
             .unwrap_err()
             .code,
-        ErrorCode::SubagentReadOnly
+        ErrorCode::TopLevelRequired
     );
     assert_eq!(
         db.query_row("SELECT count(*) FROM operations", [], |r| r
@@ -272,6 +275,7 @@ fn explicit_send_accept_and_ack_are_separate_sqlite_decisions() {
                 claim: sender,
                 relays_user: false,
                 user_intent: None,
+                receipt_targets: Vec::new(),
             }),
             peer,
             &budget(),
@@ -293,6 +297,7 @@ fn explicit_send_accept_and_ack_are_separate_sqlite_decisions() {
                     seat: Some(SeatId::new("recipient")),
                     thread: None,
                     page: Default::default(),
+                    binding: None,
                 }),
                 peer,
                 &budget(),
@@ -602,6 +607,7 @@ fn partial_send_preparation_survives_budget_expiry_and_resumes_exact_intent() {
         claim: sender,
         relays_user: false,
         user_intent: None,
+        receipt_targets: Vec::new(),
     });
     clock
         .expire
@@ -677,6 +683,7 @@ fn stale_sender_cannot_publish_a_prepared_message() {
         claim: sender,
         relays_user: false,
         user_intent: None,
+        receipt_targets: Vec::new(),
     };
     loop {
         match service
@@ -1188,6 +1195,7 @@ fn sends_succeed_after_host_outage_epoch_advance_and_reconfirmation() {
             claim: claim.clone(),
             relays_user: false,
             user_intent: None,
+            receipt_targets: Vec::new(),
         }),
         peer,
         &budget(),
@@ -1226,6 +1234,7 @@ fn sends_succeed_after_host_outage_epoch_advance_and_reconfirmation() {
                     seat: Some(SeatId::new(seat)),
                     thread: None,
                     page: Default::default(),
+                    binding: None,
                 }),
                 peer,
                 &budget(),
@@ -1359,6 +1368,7 @@ fn send_before_first_pass_to_structurally_continuous_seat_has_no_warning() {
             claim: sender.clone(),
             relays_user: false,
             user_intent: None,
+            receipt_targets: Vec::new(),
         }),
         peer,
         &budget(),
@@ -1429,6 +1439,7 @@ fn send_before_first_pass_to_structurally_continuous_seat_has_no_warning() {
                 seat: Some(SeatId::new("recipient")),
                 thread: None,
                 page: Default::default(),
+                binding: None,
             }),
             peer,
             &budget(),
@@ -1674,6 +1685,7 @@ impl SendScenario {
             claim: self.sender.clone(),
             relays_user: false,
             user_intent: None,
+            receipt_targets: Vec::new(),
         }
     }
 
@@ -2790,6 +2802,7 @@ fn lazy_inbox_fix_real_service_completion() {
                     claim: sender.clone(),
                     relays_user: false,
                     user_intent: None,
+                    receipt_targets: Vec::new(),
                 }),
                 peer,
                 &budget(),
@@ -2821,9 +2834,13 @@ fn lazy_inbox_fix_real_service_completion() {
         ErrorCode::Unauthorized,
     );
     let mut sub = request.clone();
-    sub.claim.role = CallerRole::Subagent;
+    sub.claim = subagent_of(&recipient);
     sub.operation = OperationId::new("sub");
-    assert_eq!(invoke(sub).unwrap_err().code, ErrorCode::SubagentReadOnly);
+    assert_eq!(
+        invoke(sub).unwrap(),
+        CommandResult::InboxDeliveryCompleted(vec![id.clone()]),
+        "subagent completes its own inbox delivery without marking seat-wide state displayed"
+    );
     let mut stale = request.clone();
     stale.claim.binding_generation += 1;
     stale.operation = OperationId::new("stale");
@@ -2841,6 +2858,11 @@ fn lazy_inbox_fix_real_service_completion() {
     assert_eq!(invoke(request.clone()).unwrap(), result);
     assert_eq!(invoke(request).unwrap(), result);
     let human = send("human-lazy");
+    db.execute(
+        "UPDATE occupant_bindings SET ended_at=1 WHERE seat_id='recipient' AND role='subagent'",
+        [],
+    )
+    .unwrap();
     db.execute("UPDATE occupant_bindings SET harness='human',observation_provenance='operator_human' WHERE seat_id='recipient' AND ended_at IS NULL", []).unwrap();
     assert_eq!(
         invoke(CompleteInboxDelivery {
@@ -2918,6 +2940,7 @@ fn two_sessions_on_one_seat_both_send() {
                     relays_user: false,
                     user_intent: None,
                     direct_recipient: None,
+                    receipt_targets: Vec::new(),
                 }),
                 peer,
                 &budget(),
@@ -2952,7 +2975,10 @@ fn subagent_of(top: &CallerClaim) -> CallerClaim {
 
 #[test]
 fn subagent_ack_send_accept_leave_invite_and_check_in_are_refused() {
-    use crate::protocol::commands::{Accept, Ack, Invite, Leave, Reject, SendMessage};
+    use crate::protocol::{
+        authority::ReceiptTarget,
+        commands::{Accept, Ack, Invite, Join, Leave, Reject, SendMessage},
+    };
     let (service, db) = fixture();
     let top = checked(&service, lifecycle(claim(), "top")).context;
     let peer = PeerIdentity::from_kernel(501);
@@ -2979,7 +3005,8 @@ fn subagent_ack_send_accept_leave_invite_and_check_in_are_refused() {
         .unwrap()
     };
     let operations = before(&db);
-    // The declared-role shape and the bare agent-id shape are both recognized.
+    // The declared-role shape and the bare agent-id shape are both recognized for seat-level
+    // governance refusals.
     let bare_agent = CallerClaim {
         auxiliary_session: false,
         host: crate::test_support::test_host_locator(),
@@ -2989,28 +3016,31 @@ fn subagent_ack_send_accept_leave_invite_and_check_in_are_refused() {
     for sub in [subagent_of(&top), bare_agent] {
         let op = |n: &str| OperationId::new(n);
         let commands = vec![
-            Command::Ack(Ack {
-                messages: vec![MessageId::new("m")],
-                operation: op("ack"),
-                claim: sub.clone(),
-            }),
-            Command::AckDisplayed(Ack {
-                messages: vec![MessageId::new("m")],
-                operation: op("ack-displayed"),
-                claim: sub.clone(),
-            }),
             Command::SendMessage(SendMessage {
                 priority: None,
                 delivery_mode: crate::protocol::commands::DeliveryMode::Ordinary,
                 thread: thread.clone(),
-                body: "from a subagent".into(),
+                body: "relayed user".into(),
                 invited_recipients: vec![],
                 deadline_millis: None,
-                operation: op("send"),
+                operation: op("send-relays-user"),
                 claim: sub.clone(),
-                relays_user: false,
+                relays_user: true,
                 user_intent: None,
                 direct_recipient: None,
+                receipt_targets: Vec::new(),
+            }),
+            Command::CreateThread(CreateThread {
+                name: None,
+                topic: "sub-topic".into(),
+                goal: "sub-goal".into(),
+                operation: op("create-thread"),
+                claim: sub.clone(),
+            }),
+            Command::Join(Join {
+                thread: thread.clone(),
+                operation: op("join"),
+                claim: sub.clone(),
             }),
             Command::Accept(Accept {
                 thread: thread.clone(),
@@ -3042,10 +3072,11 @@ fn subagent_ack_send_accept_leave_invite_and_check_in_are_refused() {
         for command in commands {
             let label = format!("{command:?}");
             let error = service.handle(command, peer, &budget()).unwrap_err();
-            assert_eq!(error.code, ErrorCode::SubagentReadOnly, "{label}");
+            assert_eq!(error.code, ErrorCode::TopLevelRequired, "{label}");
             assert_eq!(
                 error.detail,
-                crate::protocol::authority::SUBAGENT_READ_ONLY_DETAIL
+                crate::protocol::authority::TOP_LEVEL_REQUIRED_DETAIL,
+                "{label}"
             );
         }
     }
@@ -3060,6 +3091,141 @@ fn subagent_ack_send_accept_leave_invite_and_check_in_are_refused() {
         0,
         "a refusal enrolls no subagent binding"
     );
+
+    // Session-scoped send and own-session receipt ACK are admitted for declared subagents, while
+    // seat-level receipts belonging to the top-level session refuse subagent ACK with
+    // ReceiptWrongSession.
+    let sub = subagent_of(&top);
+    let sent = service
+        .handle(
+            Command::SendMessage(SendMessage {
+                priority: None,
+                delivery_mode: crate::protocol::commands::DeliveryMode::Ordinary,
+                thread: thread.clone(),
+                body: "from a subagent".into(),
+                invited_recipients: vec![],
+                deadline_millis: None,
+                operation: OperationId::new("sub-send-ok"),
+                claim: sub.clone(),
+                relays_user: false,
+                user_intent: None,
+                direct_recipient: None,
+                receipt_targets: Vec::new(),
+            }),
+            peer,
+            &budget(),
+        )
+        .unwrap();
+    assert!(matches!(sent, CommandResult::MessageSent(_)), "{sent:?}");
+    let sub_binding = BindingId::new(
+        db.query_row(
+            "SELECT binding_id FROM occupant_bindings WHERE seat_id='s' AND agent_id='agent-1'",
+            [],
+            |r| r.get::<_, String>(0),
+        )
+        .unwrap(),
+    );
+
+    // Another seat sends a message requiring a top-level ACK from seat `s`, and top sends a
+    // message requiring a session-targeted ACK from `sub_binding`.
+    db.execute("INSERT INTO seats(id,instance_id,state,role,target_id,generation,target_generation,created_at,home_node,is_local,host_id) VALUES ('other','34750f98bd59fcfc946da45aaabe933b','resolved','native','q',0,0,0,(SELECT id FROM local_node),1,(SELECT min(host_id) FROM herdr_hosts))", []).unwrap();
+    db.execute("INSERT INTO observed_targets(host_id,target_id,host_boot,epoch,generation,observation_sequence,provenance,occupancy,ui_state,top_level_occupant,observed_at,terminal_id,incarnation,incarnation_source_kind,connection_epoch) VALUES ((SELECT min(host_id) FROM herdr_hosts),'q','b',1,0,1,'fresh','unknown','unknown',0,0,'term-q','inc','coherent_enumeration',1)", []).unwrap();
+    db.execute(
+        "INSERT INTO memberships(thread_id,seat_id,state) VALUES (?1,'other','joined')",
+        [thread.as_str()],
+    )
+    .unwrap();
+    db.execute(
+        "INSERT INTO membership_intervals(thread_id,seat_id,episode,joined_seq) VALUES (?1,'other',1,1)",
+        [thread.as_str()],
+    )
+    .unwrap();
+    let mut other = claim();
+    other.seat = SeatId::new("other");
+    other.target = HostTargetId::new("q");
+    other.native_session = NativeSessionId::new("other-n");
+    other.execution = ExecutionId::new("00000000-0000-4000-8000-000000000009");
+    other.liveness = Some(crate::protocol::authority::LivenessFingerprint { pid: 9, start: 1 });
+    let other = checked(&service, lifecycle(other, "other-ci")).context;
+    let CommandResult::MessageSent(top_msg) = service
+        .handle(
+            Command::SendMessage(SendMessage {
+                priority: None,
+                delivery_mode: crate::protocol::commands::DeliveryMode::Ordinary,
+                thread: thread.clone(),
+                body: "for top-level".into(),
+                invited_recipients: vec![top.seat.clone()],
+                deadline_millis: None,
+                operation: OperationId::new("send-to-top"),
+                claim: other,
+                relays_user: false,
+                user_intent: None,
+                direct_recipient: None,
+                receipt_targets: Vec::new(),
+            }),
+            peer,
+            &budget(),
+        )
+        .unwrap()
+    else {
+        panic!("send-to-top")
+    };
+    for bad_ack in [
+        Command::Ack(Ack {
+            messages: vec![top_msg.clone()],
+            operation: OperationId::new("sub-ack-top"),
+            claim: sub.clone(),
+        }),
+        Command::AckDisplayed(Ack {
+            messages: vec![top_msg],
+            operation: OperationId::new("sub-ack-displayed-top"),
+            claim: sub.clone(),
+        }),
+    ] {
+        assert_eq!(
+            service.handle(bad_ack, peer, &budget()).unwrap_err().code,
+            ErrorCode::ReceiptWrongSession
+        );
+    }
+
+    let CommandResult::MessageSent(sub_msg) = service
+        .handle(
+            Command::SendMessage(SendMessage {
+                priority: None,
+                delivery_mode: crate::protocol::commands::DeliveryMode::Ordinary,
+                thread: thread.clone(),
+                body: "for subagent session".into(),
+                invited_recipients: vec![],
+                deadline_millis: None,
+                operation: OperationId::new("send-to-sub"),
+                claim: top.clone(),
+                relays_user: false,
+                user_intent: None,
+                direct_recipient: None,
+                receipt_targets: vec![ReceiptTarget::session(top.seat.clone(), sub_binding)],
+            }),
+            peer,
+            &budget(),
+        )
+        .unwrap()
+    else {
+        panic!("send-to-sub")
+    };
+    let CommandResult::Acknowledged(report) = service
+        .handle(
+            Command::Ack(Ack {
+                messages: vec![sub_msg.clone()],
+                operation: OperationId::new("sub-ack-own"),
+                claim: sub,
+            }),
+            peer,
+            &budget(),
+        )
+        .unwrap()
+    else {
+        panic!("sub-ack-own")
+    };
+    assert_eq!(report.acknowledged, vec![sub_msg]);
 }
 
 #[test]
@@ -3093,6 +3259,7 @@ fn subagent_reads_and_advance_cursors_are_allowed() {
                 seat: Some(sub.seat.clone()),
                 thread: None,
                 page: Default::default(),
+                binding: None,
             }),
             peer,
             &budget(),
@@ -3379,7 +3546,11 @@ fn hermes_child_start_registers_the_child_session_and_its_cli_claim_is_read_only
             &budget(),
         )
         .unwrap_err();
-    assert_eq!(error.code, ErrorCode::SubagentReadOnly, "{error:?}");
+    assert_eq!(error.code, ErrorCode::TopLevelRequired, "{error:?}");
+    assert_eq!(
+        error.detail,
+        crate::protocol::authority::TOP_LEVEL_REQUIRED_DETAIL
+    );
     assert_eq!(
         binding_states(&db).len(),
         2,
@@ -3645,7 +3816,7 @@ fn hermes_child_early_call_then_subagent_start(parent_lifecycle: bool) {
         early,
         ("disconnected".to_owned(), Some("superseded".to_owned()))
     );
-    // And the child stays read-only.
+    // And seat-level governance from the child is refused with TopLevelRequired.
     let error = service
         .handle(
             Command::CreateThread(CreateThread {
@@ -3659,7 +3830,7 @@ fn hermes_child_early_call_then_subagent_start(parent_lifecycle: bool) {
             &budget(),
         )
         .unwrap_err();
-    assert_eq!(error.code, ErrorCode::SubagentReadOnly, "{error:?}");
+    assert_eq!(error.code, ErrorCode::TopLevelRequired, "{error:?}");
 }
 
 /// Kills: a Hermes child's CLI call that arrives before `subagent_start` enrolls a top-level
@@ -3799,7 +3970,11 @@ fn hermes_child_check_in_is_refused_read_only() {
             &budget(),
         )
         .unwrap_err();
-    assert_eq!(error.code, ErrorCode::SubagentReadOnly, "{error:?}");
+    assert_eq!(error.code, ErrorCode::TopLevelRequired, "{error:?}");
+    assert_eq!(
+        error.detail,
+        crate::protocol::authority::TOP_LEVEL_REQUIRED_DETAIL
+    );
     assert_eq!(
         snapshot(&db),
         before,
@@ -3840,6 +4015,7 @@ fn binding_event_claim_shapes_are_validated() {
         binding_event(sub.clone(), SubagentStart, None, "a"),
         binding_event(sub.clone(), SubagentStop, None, "b"),
         binding_event(top.clone(), SessionEnd, None, "c"),
+        binding_event(sub.clone(), SessionEnd, None, "h"),
         binding_event(top.clone(), SubagentStart, Some("child"), "d"),
         binding_event(top.clone(), SubagentStop, Some("child"), "e"),
     ];
@@ -3849,7 +4025,6 @@ fn binding_event_claim_shapes_are_validated() {
     let invalid = [
         binding_event(top.clone(), SubagentStart, None, "f"),
         binding_event(top.clone(), SubagentStop, None, "g"),
-        binding_event(sub.clone(), SessionEnd, None, "h"),
         binding_event(
             sub.clone(),
             SubagentStart,
@@ -3913,6 +4088,7 @@ fn direct_thread_guarded_runtime_refuses_missing_target_without_effects() {
         claim: caller.clone(),
         relays_user: false,
         user_intent: None,
+        receipt_targets: Vec::new(),
     });
     for (command, expected) in [
         (ensure, ErrorCode::TargetUnresolved),
@@ -3965,6 +4141,7 @@ fn direct_thread_real_service_ensure_and_lazy_send() {
         claim: caller,
         relays_user: false,
         user_intent: None,
+        receipt_targets: Vec::new(),
     });
     assert!(matches!(
         service

@@ -121,9 +121,13 @@ fn request() -> SendMessage {
             target: HostTargetId::new("pa"),
             agent_id: None,
             liveness: Some(crate::protocol::authority::LivenessFingerprint::TEST),
+            expected_binding: None,
+            child_hint: false,
+            child_label: None,
         },
         relays_user: false,
         user_intent: None,
+        receipt_targets: Vec::new(),
     }
 }
 
@@ -693,6 +697,7 @@ fn mixed_ack_merged_pages_and_completion() {
                 seat: Some(SeatId::new(seat)),
                 page: PageRequest::default(),
                 seat_alerts: false,
+                include_seat_mail: false,
             }),
             &OutputSpec::default(),
             &budget(),

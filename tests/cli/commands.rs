@@ -419,6 +419,10 @@ fn claim() -> crate::protocol::authority::CallerClaim {
         target: HostTargetId::new("pane-1"),
         agent_id: None,
         liveness: None,
+        expected_binding: None,
+        child_hint: false,
+        child_label: None,
+
     }
 }
 
@@ -3991,6 +3995,10 @@ fn stamp_agent_id_sets_only_the_claim_agent_id() {
         target: HostTargetId::new("p"),
         agent_id: None,
         liveness: None,
+        expected_binding: None,
+        child_hint: false,
+        child_label: None,
+
     };
     let stamped = parsed.stamp_agent_id(claim.clone());
     assert_eq!(stamped.agent_id, Some(AgentId::new("a1")));
@@ -4789,6 +4797,7 @@ fn every_seat_valued_clap_argument_is_a_recorded_slot() {
             "seat",
             &["wake", "clear-quarantine", "--seat", "zz9"],
         ),
+        ("seat sessions", "seat", &["seat", "sessions", "zz9"]),
         ("wake list", "seat", &["wake", "list", "--seat", "zz9"]),
     ];
     fn walk(cmd: &clap::Command, path: &str, found: &mut Vec<(String, String)>) {

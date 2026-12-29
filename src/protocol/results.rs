@@ -34,6 +34,7 @@ pub enum CommandResult {
     PickerDirectory(PickerPage),
     Seats(Page<SeatSummary>),
     SeatInspect(SeatInspection),
+    SeatSessions(SeatSessionsReport),
     Inbox(Page<InboxItem>),
     InboxBatchV2(Page<InboxBatchV2Item>),
     MessageDeliveryModes(Vec<MessageDeliveryMode>),
@@ -106,6 +107,7 @@ pub enum CommandResult {
     Handoff(crate::protocol::handoff::HandoffResult),
     ThreadCreated(ThreadId),
     DirectThreadEnsured(DirectThreadEnsured),
+    DirectSessionThreadEnsured(DirectSessionThreadEnsured),
     Invitation(InvitationId),
     AlreadyJoined(AlreadyJoined),
     Joined(ThreadId),
@@ -235,6 +237,48 @@ pub struct DirectThreadInvitation {
     pub confirmation: crate::protocol::commands::InvitationConfirmation,
     pub effective_deadline_at: Option<UtcMillis>,
     pub inviter: Option<SeatId>,
+}
+
+/// Canonical selection for `EnsureSessionDirectThread` (`ds<10>`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DirectSessionThreadEnsured {
+    pub thread: ThreadId,
+    pub caller: SessionEndpoint,
+    pub peer: SessionEndpoint,
+    pub created: bool,
+}
+
+/// One session binding entry returned by `Command::SeatSessions`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SeatSessionEntry {
+    pub binding_id: BindingId,
+    pub role: String,
+    pub harness: String,
+    pub liveness: String,
+    pub connected: bool,
+    pub auxiliary: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+    pub observed_at: UtcMillis,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub disconnected_at: Option<UtcMillis>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub disconnect_reason: Option<String>,
+    pub provenance: String,
+}
+
+/// Answer to `Command::SeatSessions`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SeatSessionsReport {
+    pub seat: SeatId,
+    pub sessions: Vec<SeatSessionEntry>,
+    #[serde(default)]
+    pub omitted: u64,
 }
 
 /// Retained recipient decision; reason is untrusted peer data.
@@ -483,6 +527,17 @@ pub enum ErrorCode {
     /// SA2): the server's role owns that name, so it never binds. Use another name per command,
     /// or restart the server without the variable.
     InheritedSeatName,
+    /// A subagent attempted a seat-governance action that requires a top-level session.
+    TopLevelRequired,
+    /// An explicit ACK named a message whose pending receipt belongs to a different session.
+    ReceiptWrongSession,
+    /// A send targeted an explicit session that is already disconnected or ended.
+    SessionDisconnected,
+    /// The caller's `--as <b_id>` fence did not match its resolved canonical binding.
+    CallerMismatch,
+    /// A subagent targeted `--parent` (or its own pane's `TopLevelOfSeat`) on a seat with no
+    /// open or historical top-level agent session (e.g., an unparented headless drive pane).
+    NoTopLevelParent,
 }
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -1309,6 +1364,9 @@ pub struct BindingPresence {
     /// Subagent id; absent for top-level bindings.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agent_id: Option<String>,
+    /// Advisory child label; absent when unset.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
 }
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -1450,6 +1508,8 @@ pub struct BindingHistory {
     pub disconnect_reason: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agent_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub disconnected_at: Option<UtcMillis>,
 }
@@ -2134,6 +2194,9 @@ pub struct InvitationAcceptance {
 #[serde(deny_unknown_fields)]
 pub struct Recipient {
     pub seat: SeatId,
+    /// Explicit session target when this receipt is session-scoped; absent for `TopLevelOfSeat`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_binding: Option<BindingId>,
     pub status: ReceiptStatus,
     pub physical_status: ReceiptStatus,
     pub effective_status: ReceiptStatus,
@@ -2177,6 +2240,9 @@ pub struct PendingReceipt {
     pub message: MessageId,
     pub thread: ThreadId,
     pub seat: SeatId,
+    /// Explicit session target when this receipt is session-scoped; absent for `TopLevelOfSeat`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_binding: Option<BindingId>,
     pub sequence: u64,
     /// The native sender seat; `None` for a service-authored message.
     pub sender: Option<SeatId>,
@@ -2507,6 +2573,11 @@ impl ErrorCode {
         ErrorCode::ManagedDaemonRefused,
         ErrorCode::SeatNameInUse,
         ErrorCode::InheritedSeatName,
+        ErrorCode::TopLevelRequired,
+        ErrorCode::ReceiptWrongSession,
+        ErrorCode::SessionDisconnected,
+        ErrorCode::CallerMismatch,
+        ErrorCode::NoTopLevelParent,
     ];
 
     /// The failure class this code defaults to, or `None` for codes that
@@ -2561,6 +2632,11 @@ impl ErrorCode {
             ErrorCode::ManagedDaemonRefused => None,
             ErrorCode::SeatNameInUse => None,
             ErrorCode::InheritedSeatName => None,
+            ErrorCode::TopLevelRequired => None,
+            ErrorCode::ReceiptWrongSession => None,
+            ErrorCode::SessionDisconnected => None,
+            ErrorCode::CallerMismatch => None,
+            ErrorCode::NoTopLevelParent => None,
             // The daemon restarted between the caller's view and the request
             // (B5, protocol 2): retry against the new boot.
             ErrorCode::DaemonBootChanged => Some(ErrorClass::Transient),
@@ -2641,6 +2717,11 @@ api_error_constructors! {
     managed_daemon_refused => ManagedDaemonRefused,
     seat_name_in_use => SeatNameInUse,
     inherited_seat_name => InheritedSeatName,
+    top_level_required => TopLevelRequired,
+    receipt_wrong_session => ReceiptWrongSession,
+    session_disconnected => SessionDisconnected,
+    caller_mismatch => CallerMismatch,
+    no_top_level_parent => NoTopLevelParent,
 }
 
 #[cfg(test)]

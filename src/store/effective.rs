@@ -283,6 +283,8 @@ pub struct EffectiveReceipt {
     pub message_id: String,
     pub thread_id: String,
     pub seat_id: String,
+    /// `""` for `TopLevelOfSeat` / legacy v5 receipts; concrete `BindingId` for `Session(B)`.
+    pub target_binding_id: String,
     pub sequence: i64,
     pub source_ordinal: i64,
     pub decision_seq: Option<i64>,
@@ -353,11 +355,11 @@ pub struct EffectiveSeatAttention {
 }
 
 /// `SeatPending` physical candidate: open physical rows of the seat in ordinal order.
-pub(crate) const SEAT_PENDING_PHYSICAL_SQL: &str = "SELECT message_id,seat_id,ordinal FROM receipts INDEXED BY receipts_seat_state_ordinal WHERE seat_id=?1 AND state='pending' AND ordinal>?2 AND ordinal<=?3 ORDER BY ordinal LIMIT 1";
+pub(crate) const SEAT_PENDING_PHYSICAL_SQL: &str = "SELECT message_id,seat_id,ordinal,'' FROM receipts INDEXED BY receipts_seat_state_ordinal WHERE seat_id=?1 AND state='pending' AND ordinal>?2 AND ordinal<=?3 ORDER BY ordinal LIMIT 1";
 /// `SeatPending` manifest candidate: the pending projection, published rows only (the join is
 /// inside the seek, so a staged preparation costs no visit; its SQL work is bounded by
 /// `cleanup_unpublished` expiry).
-pub(crate) const SEAT_PENDING_MANIFEST_SQL: &str = "SELECT sm.message_id,d.seat_id,d.ordinal FROM digest_pending_manifest_receipts d INDEXED BY digest_pending_manifest_receipts_seat CROSS JOIN send_manifests sm ON sm.preparation_id=d.preparation_id WHERE d.seat_id=?1 AND d.ordinal>?2 AND d.ordinal<=?3 ORDER BY d.ordinal LIMIT 1";
+pub(crate) const SEAT_PENDING_MANIFEST_SQL: &str = "SELECT sm.message_id,d.seat_id,d.ordinal,d.target_binding_id FROM digest_pending_manifest_receipts d INDEXED BY digest_pending_manifest_receipts_seat CROSS JOIN send_manifests sm ON sm.preparation_id=d.preparation_id WHERE d.seat_id=?1 AND d.ordinal>?2 AND d.ordinal<=?3 ORDER BY d.ordinal LIMIT 1";
 
 fn receipt_high_water(
     db: &Connection,
@@ -417,43 +419,43 @@ fn receipt_candidate(
     manifest: bool,
     after: i64,
     high_water: i64,
-) -> Result<Option<(String, String, i64)>, ApiError> {
+) -> Result<Option<(String, String, i64, String)>, ApiError> {
     let (sql, key): (&str, Option<&str>) = match (scope, manifest) {
         (ReceiptScanScope::Seat(seat), false) => (
-            "SELECT message_id,seat_id,ordinal FROM receipts WHERE seat_id=?1 AND ordinal>?2 AND ordinal<=?3 ORDER BY ordinal LIMIT 1",
+            "SELECT message_id,seat_id,ordinal,'' FROM receipts WHERE seat_id=?1 AND ordinal>?2 AND ordinal<=?3 ORDER BY ordinal LIMIT 1",
             Some(seat),
         ),
         (ReceiptScanScope::Seat(seat), true) => (
-            "SELECT sm.message_id,pr.seat_id,pr.ordinal FROM prepared_recipients pr LEFT JOIN send_manifests sm ON sm.preparation_id=pr.preparation_id WHERE pr.seat_id=?1 AND pr.ordinal>?2 AND pr.ordinal<=?3 ORDER BY pr.ordinal LIMIT 1",
+            "SELECT sm.message_id,pr.seat_id,pr.ordinal,pr.target_binding_id FROM prepared_recipients pr LEFT JOIN send_manifests sm ON sm.preparation_id=pr.preparation_id WHERE pr.seat_id=?1 AND pr.ordinal>?2 AND pr.ordinal<=?3 ORDER BY pr.ordinal LIMIT 1",
             Some(seat),
         ),
         (ReceiptScanScope::SeatPending(seat), false) => (SEAT_PENDING_PHYSICAL_SQL, Some(seat)),
         (ReceiptScanScope::SeatPending(seat), true) => (SEAT_PENDING_MANIFEST_SQL, Some(seat)),
         (ReceiptScanScope::Thread(thread), false) => (
-            "SELECT message_id,seat_id,ordinal FROM receipts WHERE thread_id=?1 AND state='pending' AND ordinal>?2 AND ordinal<=?3 ORDER BY ordinal LIMIT 1",
+            "SELECT message_id,seat_id,ordinal,'' FROM receipts WHERE thread_id=?1 AND state='pending' AND ordinal>?2 AND ordinal<=?3 ORDER BY ordinal LIMIT 1",
             Some(thread),
         ),
         // Pending-only: the v8 projection holds every staged recipient until
         // its terminal settlement, keyed by the staged row's thread and
         // ordinal, so settled history is never visited (digest fix3).
         (ReceiptScanScope::Thread(thread), true) => (
-            "SELECT sm.message_id,d.seat_id,d.ordinal FROM digest_pending_manifest_receipts d LEFT JOIN send_manifests sm ON sm.preparation_id=d.preparation_id WHERE d.thread_id=?1 AND d.ordinal>?2 AND d.ordinal<=?3 ORDER BY d.ordinal LIMIT 1",
+            "SELECT sm.message_id,d.seat_id,d.ordinal,d.target_binding_id FROM digest_pending_manifest_receipts d LEFT JOIN send_manifests sm ON sm.preparation_id=d.preparation_id WHERE d.thread_id=?1 AND d.ordinal>?2 AND d.ordinal<=?3 ORDER BY d.ordinal LIMIT 1",
             Some(thread),
         ),
         (ReceiptScanScope::Message(message), false) => (
-            "SELECT message_id,seat_id,ordinal FROM receipts WHERE message_id=?1 AND ordinal>?2 AND ordinal<=?3 ORDER BY ordinal LIMIT 1",
+            "SELECT message_id,seat_id,ordinal,'' FROM receipts WHERE message_id=?1 AND ordinal>?2 AND ordinal<=?3 ORDER BY ordinal LIMIT 1",
             Some(message),
         ),
         (ReceiptScanScope::Message(message), true) => (
-            "SELECT sm.message_id,pr.seat_id,pr.ordinal FROM send_manifests sm JOIN prepared_recipients pr ON pr.preparation_id=sm.preparation_id WHERE sm.message_id=?1 AND pr.ordinal>?2 AND pr.ordinal<=?3 ORDER BY pr.ordinal LIMIT 1",
+            "SELECT sm.message_id,pr.seat_id,pr.ordinal,pr.target_binding_id FROM send_manifests sm JOIN prepared_recipients pr ON pr.preparation_id=sm.preparation_id WHERE sm.message_id=?1 AND pr.ordinal>?2 AND pr.ordinal<=?3 ORDER BY pr.ordinal LIMIT 1",
             Some(message),
         ),
         (ReceiptScanScope::Instance(_), false) => (
-            "SELECT message_id,seat_id,ordinal FROM receipts WHERE ordinal>?2 AND ordinal<=?3 ORDER BY ordinal LIMIT 1",
+            "SELECT message_id,seat_id,ordinal,'' FROM receipts WHERE ordinal>?2 AND ordinal<=?3 ORDER BY ordinal LIMIT 1",
             None,
         ),
         (ReceiptScanScope::Instance(_), true) => (
-            "SELECT sm.message_id,pr.seat_id,pr.ordinal FROM prepared_recipients pr LEFT JOIN send_manifests sm ON sm.preparation_id=pr.preparation_id WHERE pr.ordinal>?2 AND pr.ordinal<=?3 ORDER BY pr.ordinal LIMIT 1",
+            "SELECT sm.message_id,pr.seat_id,pr.ordinal,pr.target_binding_id FROM prepared_recipients pr LEFT JOIN send_manifests sm ON sm.preparation_id=pr.preparation_id WHERE pr.ordinal>?2 AND pr.ordinal<=?3 ORDER BY pr.ordinal LIMIT 1",
             None,
         ),
     };
@@ -462,6 +464,7 @@ fn receipt_candidate(
             r.get::<_, Option<String>>(0)?.unwrap_or_default(),
             r.get(1)?,
             r.get(2)?,
+            r.get(3)?,
         ))
     })
     .optional()
@@ -558,7 +561,9 @@ pub fn scan_effective_receipts(
         if candidate.0.is_empty() {
             continue;
         } // unpublished preparation
-        let Some(receipt) = effective_receipt(db, &candidate.0, &candidate.1)? else {
+        let Some(receipt) =
+            effective_receipt_for_target(db, &candidate.0, &candidate.1, &candidate.3)?
+        else {
             continue;
         };
         if !manifest && receipt.source == ReceiptSource::Manifest {
@@ -1863,7 +1868,92 @@ pub fn effective_receipt(
     message_id: &str,
     seat_id: &str,
 ) -> Result<Option<EffectiveReceipt>, ApiError> {
-    Ok(effective_receipt_with_key_deadline(db, message_id, seat_id)?.map(|(receipt, _)| receipt))
+    effective_receipt_for_target(db, message_id, seat_id, "")
+}
+
+/// Effective receipt for an exact `(message_id, seat_id, target_binding_id)` triple.
+/// `target_binding_id == ""` selects `TopLevelOfSeat` / legacy receipts; non-empty selects `Session(B)`.
+pub fn effective_receipt_for_target(
+    db: &Connection,
+    message_id: &str,
+    seat_id: &str,
+    target_binding_id: &str,
+) -> Result<Option<EffectiveReceipt>, ApiError> {
+    Ok(
+        effective_receipt_with_key_deadline_for_target(db, message_id, seat_id, target_binding_id)?
+            .map(|(receipt, _)| receipt),
+    )
+}
+
+/// Every effective receipt on `(message_id, seat_id)` across all `target_binding_id` values
+/// (manifest targets ordered by `target_binding_id`, plus any legacy physical receipt when no
+/// manifest `""` row exists).
+pub fn effective_receipts_for_seat(
+    db: &Connection,
+    message_id: &str,
+    seat_id: &str,
+) -> Result<Vec<EffectiveReceipt>, ApiError> {
+    let mut targets: Vec<String> = {
+        let mut stmt = db
+            .prepare_cached(
+                "SELECT pr.target_binding_id FROM send_manifests sm \
+                 JOIN prepared_recipients pr ON pr.preparation_id=sm.preparation_id \
+                 WHERE sm.message_id=?1 AND pr.seat_id=?2 ORDER BY pr.target_binding_id",
+            )
+            .map_err(store_error)?;
+        stmt.query_map(params![message_id, seat_id], |r| r.get(0))
+            .map_err(store_error)?
+            .collect::<Result<_, _>>()
+            .map_err(store_error)?
+    };
+    if targets.is_empty() {
+        targets.push(String::new());
+    }
+    let mut out = Vec::with_capacity(targets.len());
+    for target in targets {
+        if let Some(receipt) = effective_receipt_for_target(db, message_id, seat_id, &target)? {
+            out.push(receipt);
+        }
+    }
+    Ok(out)
+}
+
+/// Canonical A2 receipt ownership predicate (ht-aulh):
+/// - Excludes read-only, disconnected, ended, `managed_launch`, and `human` bindings.
+/// - `target_binding_id == ""` (`TopLevelOfSeat`): only `top_level` bindings; an auxiliary
+///   top-level binding (`auxiliary_session = 1`) is excluded ONLY while a connected writable
+///   non-placeholder non-auxiliary `top_level` binding exists on the same seat.
+/// - `target_binding_id != ""` (`Session(B)`): strictly `caller.binding_id == target_binding_id`.
+pub fn binding_owns_receipt(
+    db: &Connection,
+    caller: &super::bindings::BindingRow,
+    target_binding_id: &str,
+) -> Result<bool, ApiError> {
+    use super::bindings::{BindingRole, Liveness};
+    use crate::protocol::authority::{HUMAN_HARNESS_STR, MANAGED_LAUNCH_PROVENANCE};
+    if caller.liveness != Liveness::Connected
+        || caller.ended_at.is_some()
+        || caller.provenance == MANAGED_LAUNCH_PROVENANCE
+        || caller.harness == HUMAN_HARNESS_STR
+    {
+        return Ok(false);
+    }
+    if target_binding_id.is_empty() {
+        if caller.role != BindingRole::TopLevel {
+            return Ok(false);
+        }
+        if caller.auxiliary_session {
+            let has_non_aux_primary =
+                super::control::direct_session::exists_connected_writable_non_aux_top_level(
+                    db,
+                    &caller.seat,
+                )?;
+            return Ok(!has_non_aux_primary);
+        }
+        Ok(true)
+    } else {
+        Ok(caller.binding_id.as_str() == target_binding_id)
+    }
 }
 
 /// The SQL spelling of [`effective_receipt_with_key_deadline`]'s `available_at` for a logical,
@@ -1899,6 +1989,15 @@ pub(crate) fn effective_receipt_with_key_deadline(
     message_id: &str,
     seat_id: &str,
 ) -> Result<Option<(EffectiveReceipt, Option<i64>)>, ApiError> {
+    effective_receipt_with_key_deadline_for_target(db, message_id, seat_id, "")
+}
+
+pub(crate) fn effective_receipt_with_key_deadline_for_target(
+    db: &Connection,
+    message_id: &str,
+    seat_id: &str,
+    target_binding_id: &str,
+) -> Result<Option<(EffectiveReceipt, Option<i64>)>, ApiError> {
     type LogicalColumns = Option<(
         String,
         i64,
@@ -1925,10 +2024,10 @@ pub(crate) fn effective_receipt_with_key_deadline(
         "SELECT sm.thread_id, sm.base_sequence, pr.ordinal, sm.decision_seq, sm.decision_at, pr.frozen_duration_ms, pr.eligible_at_snapshot, pr.availability_provenance, rs.state, rs.warning_message_id, rs.ack_actor_seat_id, rs.ack_generation, rs.ack_observation, rs.acked_at, s.retired_at, s.retired_seq, MIN(pr.ack_required,COALESCE(rs.ack_required,1)), rs.available_at, rs.deadline_at, COALESCE(cut.historical_decision_seq,0) \
          FROM send_manifests sm JOIN prepared_recipients pr ON pr.preparation_id=sm.preparation_id \
          JOIN seats s ON s.id=pr.seat_id \
-         LEFT JOIN receipt_state rs ON rs.message_id=sm.message_id AND rs.seat_id=pr.seat_id \
+         LEFT JOIN receipt_state rs ON rs.message_id=sm.message_id AND rs.seat_id=pr.seat_id AND rs.target_binding_id=pr.target_binding_id \
          LEFT JOIN receipt_send_time_cutovers cut ON cut.instance_id=sm.instance_id \
-         WHERE sm.message_id=?1 AND pr.seat_id=?2",
-        params![message_id, seat_id],
+         WHERE sm.message_id=?1 AND pr.seat_id=?2 AND pr.target_binding_id=?3",
+        params![message_id, seat_id, target_binding_id],
         |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?, r.get(8)?, r.get(9)?, r.get(10)?, r.get(11)?, r.get(12)?, r.get(13)?, r.get(14)?, r.get(15)?, r.get(16)?, r.get(17)?, r.get(18)?, r.get(19)?)),
     ).optional().map_err(store_error)?;
     if let Some((
@@ -2012,6 +2111,7 @@ pub(crate) fn effective_receipt_with_key_deadline(
             message_id: message_id.to_owned(),
             thread_id,
             seat_id: seat_id.to_owned(),
+            target_binding_id: target_binding_id.to_owned(),
             sequence,
             source_ordinal: ordinal,
             decision_seq: Some(send_seq),
@@ -2028,6 +2128,9 @@ pub(crate) fn effective_receipt_with_key_deadline(
             retired_at,
         };
         return Ok(Some((receipt, key_deadline)));
+    }
+    if !target_binding_id.is_empty() {
+        return Ok(None);
     }
     type PhysicalColumns = Option<(
         String,
@@ -2096,6 +2199,7 @@ pub(crate) fn effective_receipt_with_key_deadline(
                     message_id: message_id.to_owned(),
                     thread_id,
                     seat_id: seat_id.to_owned(),
+                    target_binding_id: String::new(),
                     sequence,
                     source_ordinal: ordinal,
                     decision_seq,
@@ -2137,18 +2241,40 @@ pub fn receipt_soft_poked_at(
     seat_id: &str,
     source: ReceiptSource,
 ) -> Result<SoftPoked, ApiError> {
-    let sql = match source {
-        ReceiptSource::Manifest => {
-            "SELECT soft_poked_at FROM receipt_state WHERE message_id=?1 AND seat_id=?2"
-        }
+    receipt_soft_poked_at_for_target(db, message_id, seat_id, "", source)
+}
+
+/// Target-scoped variant of [`receipt_soft_poked_at`].
+pub fn receipt_soft_poked_at_for_target(
+    db: &Connection,
+    message_id: &str,
+    seat_id: &str,
+    target_binding_id: &str,
+    source: ReceiptSource,
+) -> Result<SoftPoked, ApiError> {
+    let row: Option<Option<i64>> = match source {
+        ReceiptSource::Manifest => db
+            .query_row(
+                "SELECT soft_poked_at FROM receipt_state WHERE message_id=?1 AND seat_id=?2 AND target_binding_id=?3",
+                params![message_id, seat_id, target_binding_id],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(store_error)?,
         ReceiptSource::Physical => {
-            "SELECT soft_poked_at FROM receipts WHERE message_id=?1 AND seat_id=?2"
+            if !target_binding_id.is_empty() {
+                None
+            } else {
+                db.query_row(
+                    "SELECT soft_poked_at FROM receipts WHERE message_id=?1 AND seat_id=?2",
+                    params![message_id, seat_id],
+                    |r| r.get(0),
+                )
+                .optional()
+                .map_err(store_error)?
+            }
         }
     };
-    let row: Option<Option<i64>> = db
-        .query_row(sql, params![message_id, seat_id], |r| r.get(0))
-        .optional()
-        .map_err(store_error)?;
     Ok(match row {
         None => SoftPoked::NoRow,
         Some(None) => SoftPoked::Unpoked,

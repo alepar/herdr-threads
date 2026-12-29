@@ -81,6 +81,14 @@ pub const PEER_LAUNCH_MODEL_CAP: &str = "peer.launch.model.v1";
 /// Capability: this node answers [`PeerFrame::ModelsQuery`] with [`PeerFrame::ModelsReply`]
 /// (`models --kind HARNESS --space @MACHINE`).
 pub const PEER_MODELS_CAP: &str = "peer.models.v1";
+/// Capability: this node supports cross-node session messaging (`thread.direct_session` v1,
+/// `message.sent_session` v1, and `receipt.session_settled` v1). Senders verify the destination's
+/// home node advertises this capability before authoring cross-node session routes or remote
+/// session-targeted receipts.
+pub const SESSION_MESSAGING_CAP: &str = "session.msg.v1";
+/// Capability: this node answers [`AddrTarget::Session`] with [`AddrOutcome::Session`]
+/// (resolving a remote session binding `b<tag><8>` and reporting its seat, role, and liveness).
+pub const ADDR_SESSION_CAP: &str = "addr.session.v1";
 /// Longest harness id or profile/binary/scope path in a `models_query` or `models_reply`, in bytes.
 pub const MAX_MODELS_TEXT_BYTES: usize = 4096;
 /// Longest `reason`, `note`, `detail`, `source` or model attribute in a `models_reply`, in bytes.
@@ -488,6 +496,12 @@ pub enum AddrTarget {
         #[serde(default)]
         seat: String,
     },
+    /// Resolve an exact session binding ID (`b<tag><8>`) hosted on the
+    /// answering node (cap [`ADDR_SESSION_CAP`]).
+    Session {
+        #[serde(default)]
+        location: String,
+    },
     #[default]
     #[serde(other)]
     Unknown,
@@ -516,6 +530,22 @@ pub enum AddrOutcome {
         path: String,
         #[serde(default)]
         pane: String,
+    },
+    /// One local session binding (`b<tag><8>`) resolved on its home node
+    /// (answer to [`AddrTarget::Session`], cap [`ADDR_SESSION_CAP`]).
+    Session {
+        #[serde(default)]
+        seat: String,
+        #[serde(default)]
+        binding: String,
+        #[serde(default)]
+        harness: String,
+        #[serde(default)]
+        role: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        label: Option<String>,
+        #[serde(default)]
+        liveness: String,
     },
     /// One pane, which holds no resolved seat.
     NoSeat {

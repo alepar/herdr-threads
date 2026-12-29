@@ -247,6 +247,9 @@ impl Matrix {
             target: HostTargetId::new(seat),
             agent_id: None,
             liveness: Some(crate::protocol::authority::LivenessFingerprint::TEST),
+            expected_binding: None,
+            child_hint: false,
+            child_label: None,
         };
         self.lifecycle(claim, &format!("checkin-{seat}-{n}"))
     }
@@ -400,6 +403,7 @@ impl Matrix {
             claim: claim.clone(),
             relays_user: false,
             user_intent: None,
+            receipt_targets: Vec::new(),
         }))
         .map(|result| match result {
             CommandResult::MessageSent(id) => id,
@@ -434,6 +438,7 @@ impl Matrix {
                     seat: Some(SeatId::new(seat)),
                     thread: None,
                     page: page.clone(),
+                    binding: None,
                 }))
                 .unwrap()
             else {
@@ -988,6 +993,7 @@ impl Matrix {
                 seat: Some(SeatId::new(seat)),
                 thread: None,
                 page: PageRequest::default(),
+                binding: None,
             }))
             .unwrap()
         else {
@@ -1337,6 +1343,7 @@ fn paged_reads_output_failure_and_partial_utf8_body_keep_every_obligation() {
                 seat: Some(SeatId::new("r")),
                 thread: None,
                 page: page.clone(),
+                binding: None,
             }))
             .unwrap()
         else {
@@ -1384,6 +1391,7 @@ fn paged_reads_output_failure_and_partial_utf8_body_keep_every_obligation() {
                 limit: 20,
                 max_bytes: 256,
             },
+            binding: None,
         }))
         .unwrap_err();
     assert_eq!(error.code, ErrorCode::InvalidBudget, "{error:?}");
@@ -1926,6 +1934,9 @@ impl Matrix {
                 target: HostTargetId::new(pane),
                 agent_id: None,
                 liveness: Some(crate::protocol::authority::LivenessFingerprint::TEST),
+                expected_binding: None,
+                child_hint: false,
+                child_label: None,
             };
             claims.push(self.lifecycle(claim, &format!("checkin-{pane}")));
         }
@@ -2546,6 +2557,9 @@ fn resolved_never_registered_seat_registers_on_first_lifecycle_check_in_after_re
         target: HostTargetId::new("pane-u"),
         agent_id: None,
         liveness: Some(crate::protocol::authority::LivenessFingerprint::TEST),
+        expected_binding: None,
+        child_hint: false,
+        child_label: None,
     };
     let cli = m.cli_seat(&u);
     let operator_ops = || {
@@ -2808,6 +2822,7 @@ fn failpoints_cannot_be_armed_through_requests_or_foreign_scopes() {
             claim: s.clone(),
             relays_user: false,
             user_intent: None,
+            receipt_targets: Vec::new(),
         }),
     };
     let encoded = serde_json::to_value(&base).unwrap();

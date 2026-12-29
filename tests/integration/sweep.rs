@@ -496,7 +496,7 @@ fn installed_flow_prelaunch_handoff_to_explicit_receipt_survives_daemon_restart(
     assert_eq!(plugin.pending_for(&b, &handoff), Some(started.clone()));
     assert_eq!(membership(&plugin, top, &thread, &b), "invited");
 
-    // A child context can read but cannot ACK or accept.
+    // A child context without a subagent session identity can read, and cannot ACK a seat receipt or accept.
     for args in [
         &["ack", handoff.as_str()][..],
         &["accept", thread.as_str()][..],
@@ -504,7 +504,8 @@ fn installed_flow_prelaunch_handoff_to_explicit_receipt_survives_daemon_restart(
         let (code, _, stderr) = plugin.command(Some(child), args);
         assert_eq!(code, 1, "child {args:?} must be refused: {stderr}");
         assert!(
-            stderr.contains("subagent_read_only") && stderr.contains("only top-level agents"),
+            stderr.contains("top_level_required")
+                && stderr.contains("subagents may read, send, ACK their own session receipts"),
             "{stderr}"
         );
     }

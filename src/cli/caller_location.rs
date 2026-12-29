@@ -36,7 +36,9 @@ use std::collections::HashMap;
 use std::ffi::OsString;
 
 use crate::host::named::tmux;
-use crate::host::{HC_TERMINAL_ID_ENV, HC_TERMINAL_SOCKET_ENV, named, native};
+use crate::host::{
+    CHILD_HINT_ENV, CHILD_LABEL_ENV, HC_TERMINAL_ID_ENV, HC_TERMINAL_SOCKET_ENV, named, native,
+};
 use crate::protocol::commands::HINT_PANE_HOST;
 use crate::protocol::ids::{
     ContinuityKey, HostLocator, HostTargetId, NAMED_HOST_LOCATOR, SeatName,
@@ -178,6 +180,8 @@ impl CallerEnv {
             &HC_TERMINAL_SOCKET_ENV,
             &HERDR_SOCKET_ENV,
             &CONTINUITY_KEY_ENV,
+            &CHILD_HINT_ENV,
+            &CHILD_LABEL_ENV,
         ]);
         let vars = names
             .filter_map(|&name| {
@@ -207,9 +211,26 @@ impl CallerEnv {
             .is_some_and(|value| value == "1")
     }
 
+    /// The environment marks the caller as a cooperative child (`HERDR_THREADS_CHILD=1`).
+    pub fn child_hint(&self) -> bool {
+        self.vars
+            .get(CHILD_HINT_ENV)
+            .is_some_and(|value| value == "1")
+    }
+
+    /// Optional advisory child label (`HERDR_THREADS_CHILD_LABEL`), validated against
+    /// `valid_child_label`.
+    pub fn child_label(&self) -> Option<String> {
+        let label = self.text(CHILD_LABEL_ENV)?;
+        crate::protocol::authority::valid_child_label(&label).then_some(label)
+    }
+
     /// The valid continuity key the environment carries; an invalid value is absent, with no
-    /// diagnostic. [`caller_continuity_key`] decides whether it is presented.
+    /// diagnostic. Ignored when `child_hint()` is set. [`caller_continuity_key`] decides whether it is presented.
     fn continuity_key(&self) -> Option<ContinuityKey> {
+        if self.child_hint() {
+            return None;
+        }
         ContinuityKey::parse(self.text(CONTINUITY_KEY_ENV)?).ok()
     }
 
@@ -502,7 +523,9 @@ pub fn seat_filter(
     if !entry
         && (name == named::ENV_SEAT_NAME
             || name == named::ENV_SEAT_READONLY
-            || name == CONTINUITY_KEY_ENV)
+            || name == CONTINUITY_KEY_ENV
+            || name == crate::host::CHILD_HINT_ENV
+            || name == crate::host::CHILD_LABEL_ENV)
     {
         return None;
     }

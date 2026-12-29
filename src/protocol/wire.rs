@@ -43,7 +43,9 @@ use std::io::{self, Write};
 ///    v1.0.x CLI or daemon (protocol 8, no host locators) is refused at the version check.
 /// 10: retire pre-v10 always-on capability shims and superseded V1 parallel local RPCs (`InboxBatch`,
 ///     `DeliveryPull`) (ht-l6qp).
-pub const PROTOCOL_VERSION: u16 = 10;
+/// 11: per-session receipts, writable subagents, `ds<10>` session-pair direct threads,
+///     `seat sessions`, `--as` caller fence, and `include_seat_mail` default filtering (ht-aulh).
+pub const PROTOCOL_VERSION: u16 = 11;
 pub const MAX_WIRE_FRAME_BYTES: usize = 1_048_576;
 /// Only replies to modern explicitly frozen-policy automatic topology requests use this envelope.
 pub const MAX_AUTOMATIC_RESPONSE_FRAME_BYTES: usize = 2 * MAX_WIRE_FRAME_BYTES;

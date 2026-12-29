@@ -79,6 +79,7 @@ fn send_with_intent(
         operation: OperationId::new(key),
         relays_user,
         user_intent,
+        receipt_targets: Vec::new(),
     };
     loop {
         match store
@@ -182,6 +183,7 @@ fn relays_user_flag_is_recorded_and_priority() {
         operation: OperationId::new("digest"),
         relays_user: false,
         user_intent: None,
+        receipt_targets: Vec::new(),
     };
     let without = schema::canonical_digest(&send_payload(&request)).unwrap();
     request.relays_user = true;

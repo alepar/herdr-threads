@@ -728,9 +728,20 @@ fn config1_claude_main_and_two_subagents() {
             "{binding:?} starts at the join point"
         );
     }
-    // A subagent's passive read sees the mail (through the hook-inserted `--agent-id`) and moves
-    // no cursor; the main session's display moves only the main cursor.
-    let passive = smoke.cli(&main, &["--agent-id=agent-1", "inbox"]);
+    // D-2: default subagent `inbox` omits general seat mail; `--include-seat-mail` sees the seat's
+    // mail (through the hook-inserted `--agent-id`) and moves no cursor; the main session's
+    // display moves only the main cursor.
+    let default_passive = smoke.cli(&main, &["--agent-id=agent-1", "inbox"]);
+    assert_eq!(
+        default_passive.data()["items"].as_array().map(Vec::len),
+        Some(0),
+        "{}",
+        default_passive.text()
+    );
+    let passive = smoke.cli(
+        &main,
+        &["--agent-id=agent-1", "inbox", "--include-seat-mail"],
+    );
     let items = passive.data()["items"].clone();
     assert_eq!(items.as_array().map(Vec::len), Some(2), "{items}");
     for binding in [&top, &one, &two] {
@@ -747,7 +758,22 @@ fn config1_claude_main_and_two_subagents() {
         );
     }
 
-    // Subagents are read-only: a send and an ack are refused, nothing is attributed to them.
+    // Seat governance requires top-level (`top_level_required`), while a subagent `send` is
+    // permitted and attributed to the subagent's own binding, never the parent's.
+    let refused_leave = smoke.cli(&main, &["--agent-id=agent-2", "leave", &thread]);
+    assert_eq!(refused_leave.code, 1, "{}", refused_leave.text());
+    assert!(
+        refused_leave.text().contains("top_level_required"),
+        "{}",
+        refused_leave.text()
+    );
+    let refused_threshold = smoke.cli(&main, &["--agent-id=agent-2", "nudge-threshold", "2"]);
+    assert_eq!(refused_threshold.code, 1, "{}", refused_threshold.text());
+    assert!(
+        refused_threshold.text().contains("top_level_required"),
+        "{}",
+        refused_threshold.text()
+    );
     let sent = smoke.cli(
         &main,
         &[
@@ -758,26 +784,17 @@ fn config1_claude_main_and_two_subagents() {
             "from a subagent",
         ],
     );
-    assert_eq!(sent.code, 1, "{}", sent.text());
-    assert!(
-        sent.text().contains("subagent_read_only"),
-        "{}",
-        sent.text()
-    );
-    let acked = smoke.cli(&main, &["--agent-id=agent-2", "ack", &thread]);
-    assert_eq!(acked.code, 1, "{}", acked.text());
-    assert!(
-        acked.text().contains("subagent_read_only"),
-        "{}",
-        acked.text()
-    );
-    assert_eq!(
-        smoke.count(
-            "SELECT COUNT(*) FROM messages WHERE thread_id=?1 AND body LIKE '%from a subagent%'",
-            &[&thread]
-        ),
-        0
-    );
+    assert_eq!(sent.code, 0, "{}", sent.text());
+    let sent_id = sent.data().as_str().unwrap().to_owned();
+    let sender_binding: String = smoke
+        .db()
+        .query_row(
+            "SELECT sender_binding_id FROM messages WHERE id=?1",
+            [&sent_id],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(sender_binding, two.id);
 
     // The installed PreToolUse hook rewrites a subagent's `ht` call, and only that.
     let rewritten = smoke.hook(
@@ -907,7 +924,18 @@ fn config1_subagent_display_advances_its_own_cursor() {
         .cli(&peer, &["send", &thread, "--body", "hello"])
         .data();
     let sub = smoke.binding(&seat, "claude", "sess-main", "agent-1");
-    let read = smoke.text(&main, &["--agent-id=agent-1", "inbox"]);
+    let before = smoke.cursor(&sub.id, &thread);
+    let default_read = smoke.text(&main, &["--agent-id=agent-1", "inbox"]);
+    assert_eq!(default_read.code, 0, "{}", default_read.text());
+    assert_eq!(
+        smoke.cursor(&sub.id, &thread),
+        before,
+        "default subagent inbox omits general seat mail (D-2)"
+    );
+    let read = smoke.text(
+        &main,
+        &["--agent-id=agent-1", "inbox", "--include-seat-mail"],
+    );
     assert_eq!(read.code, 0, "{}", read.text());
     assert_eq!(smoke.cursor(&sub.id, &thread), Some(smoke.head(&thread)));
 }
@@ -947,7 +975,7 @@ fn config2_codex_embedded_and_managed_daemon() {
     );
     assert_eq!(write.code, 1, "{}", write.text());
     assert!(
-        write.text().contains("subagent_read_only"),
+        write.text().contains("top_level_required"),
         "{}",
         write.text()
     );
@@ -1019,12 +1047,12 @@ impl Smoke {
     }
 }
 
-// Option C (TRUST-POLICY A4): while Claude is live in the pane, a `hermes -z` one-shot inheriting
-// Claude's session variable gets its own Hermes `subagent` binding (writes refused
-// `subagent_read_only`, reads work without settling Claude's receipt, process exit disconnects it
-// without disturbing Claude). Once Claude exits, an interactive Hermes in the pane enrolls cleanly
-// as `top_level`, sends attributed to its binding, ignores `on_session_end`, and disconnects on
-// `on_session_finalize`.
+// Option C (TRUST-POLICY A4) + Phase 1: while Claude is live in the pane, a `hermes -z` one-shot
+// inheriting Claude's session variable gets its own Hermes `subagent` binding (seat governance
+// refused `top_level_required`, `inbox --include-seat-mail` reads without settling Claude's
+// receipt, process exit disconnects it without disturbing Claude). Once Claude exits, an
+// interactive Hermes in the pane enrolls cleanly as `top_level`, sends attributed to its binding,
+// ignores `on_session_end`, and disconnects on `on_session_finalize`.
 #[test]
 fn config3_hermes_interactive_and_a_one_shot_in_a_claude_pane() {
     let Some(mut smoke) =
@@ -1047,16 +1075,17 @@ fn config3_hermes_interactive_and_a_one_shot_in_a_claude_pane() {
     let claude_binding = smoke.binding(&seat, "claude", "sess-claude", "");
 
     // `hermes -z` from Claude's Bash tool: a Hermes process (nearest harness) whose environment
-    // still carries Claude's session variable. Under Option C it is classified as a read-only
-    // Hermes `subagent` binding: writes fail `subagent_read_only`, reads enroll and display mail
-    // without touching Claude's binding or settling receipts.
+    // still carries Claude's session variable. Under Option C + Phase 1 it is classified as a
+    // Hermes `subagent` binding: seat governance fails `top_level_required`, and
+    // `inbox --include-seat-mail` enrolls and displays mail without touching Claude's binding or
+    // settling seat receipts.
     let one_shot = Agent::hermes("herm-z", &pane)
         .shimmed()
         .inheriting("CLAUDE_CODE_SESSION_ID", "sess-claude");
-    let refused = smoke.cli(&one_shot, &["send", &thread, "--body", "from herm-z"]);
+    let refused = smoke.cli(&one_shot, &["thread", "create", "--topic", "from herm-z"]);
     assert_ne!(refused.code, 0, "{}", refused.text());
     assert!(
-        refused.text().contains("subagent_read_only"),
+        refused.text().contains("top_level_required"),
         "{}",
         refused.text()
     );
@@ -1076,7 +1105,14 @@ fn config3_hermes_interactive_and_a_one_shot_in_a_claude_pane() {
         .as_str()
         .unwrap()
         .to_owned();
-    let z_read = smoke.text(&one_shot, &["inbox"]);
+    let z_default = smoke.text(&one_shot, &["inbox"]);
+    assert_eq!(z_default.code, 0, "{}", z_default.text());
+    assert!(
+        !z_default.stdout.contains("please ack"),
+        "default subagent inbox must omit general seat mail (D-2): {}",
+        z_default.text()
+    );
+    let z_read = smoke.text(&one_shot, &["inbox", "--include-seat-mail"]);
     assert_eq!(z_read.code, 0, "{}", z_read.text());
     assert!(z_read.stdout.contains("please ack"), "{}", z_read.text());
     let z_binding = smoke.binding(&seat, "hermes", "herm-z", "");
@@ -2032,13 +2068,14 @@ fn config9_foreground_and_background_agents_in_one_pane() {
     let refused_create = smoke.cli(&one_shot, &["thread", "create", "--topic", "one-shot's"]);
     assert_ne!(refused_create.code, 0, "{}", refused_create.text());
     assert!(
-        refused_create.text().contains("subagent_read_only"),
+        refused_create.text().contains("top_level_required"),
         "{}",
         refused_create.text()
     );
-    // Seed a message so text `inbox` enrolls the one-shot as `role='subagent'`.
+    // Seed a message so `inbox --include-seat-mail` displays it and enrolls the one-shot as
+    // `role='subagent'`.
     smoke.cli(&peer, &["send", &thread, "--body", "seed child"]);
-    let one_shot_read = smoke.text(&one_shot, &["inbox"]);
+    let one_shot_read = smoke.text(&one_shot, &["inbox", "--include-seat-mail"]);
     assert_eq!(one_shot_read.code, 0, "{}", one_shot_read.text());
 
     // Separate bindings: `fg` and readonly `bg` are top_level, while `one_shot` is `subagent`.

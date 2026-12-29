@@ -825,6 +825,7 @@ fn settle_next_physical_receipt(
             &ObligationRef::Receipt {
                 message: message.clone(),
                 seat: SeatId::new(scope.seat),
+                target_binding: None,
             },
             &TimeBasis::Retirement(scope.job.clone()),
             scope.decided,
@@ -849,34 +850,41 @@ fn settle_next_logical_receipt(
     warnings: &mut i64,
     retired: &mut i64,
 ) -> Result<bool, ApiError> {
-    type NextColumns = Option<(i64, Option<String>, Option<i64>, Option<String>, String)>;
+    type NextColumns = Option<(
+        i64,
+        Option<String>,
+        Option<i64>,
+        Option<String>,
+        String,
+        String,
+    )>;
     let next: NextColumns = match scope.thread.as_deref() {
         Some(thread) => tx
             .query_row(
-                "SELECT pr.ordinal,sm.message_id,sm.decision_seq,rs.state,pr.thread_id FROM prepared_recipients pr \
+                "SELECT pr.ordinal,sm.message_id,sm.decision_seq,rs.state,pr.thread_id,pr.target_binding_id FROM prepared_recipients pr \
                  LEFT JOIN send_manifests sm ON sm.preparation_id=pr.preparation_id \
-                 LEFT JOIN receipt_state rs ON rs.message_id=sm.message_id AND rs.seat_id=pr.seat_id \
+                 LEFT JOIN receipt_state rs ON rs.message_id=sm.message_id AND rs.seat_id=pr.seat_id AND rs.target_binding_id=pr.target_binding_id \
                  WHERE pr.seat_id=?1 AND pr.thread_id=?2 AND pr.ack_required=1 AND pr.ordinal>?3 ORDER BY pr.ordinal LIMIT 1",
                 params![scope.seat, thread, *obligation_ordinal],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)),
             )
             .optional()
             .map_err(store_error)?,
         None => tx
             .query_row(
-                "SELECT pr.ordinal,sm.message_id,sm.decision_seq,rs.state,pr.thread_id FROM prepared_recipients pr \
+                "SELECT pr.ordinal,sm.message_id,sm.decision_seq,rs.state,pr.thread_id,pr.target_binding_id FROM prepared_recipients pr \
                  LEFT JOIN send_manifests sm ON sm.preparation_id=pr.preparation_id \
-                 LEFT JOIN receipt_state rs ON rs.message_id=sm.message_id AND rs.seat_id=pr.seat_id \
+                 LEFT JOIN receipt_state rs ON rs.message_id=sm.message_id AND rs.seat_id=pr.seat_id AND rs.target_binding_id=pr.target_binding_id \
                  WHERE pr.seat_id=?1 \
                    AND NOT EXISTS(SELECT 1 FROM memberships m WHERE m.seat_id=?1 AND m.thread_id=pr.thread_id AND m.ordinal<=?2) \
                    AND pr.ack_required=1 AND pr.ordinal>?3 ORDER BY pr.ordinal LIMIT 1",
                 params![scope.seat, scope.high_water, *obligation_ordinal],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)),
             )
             .optional()
             .map_err(store_error)?,
     };
-    let Some((ordinal, message, send_seq, state, row_thread)) = next else {
+    let Some((ordinal, message, send_seq, state, row_thread, target_binding)) = next else {
         return Ok(false);
     };
     *obligation_ordinal = ordinal;
@@ -892,40 +900,49 @@ fn settle_next_logical_receipt(
         && state.as_deref().is_none_or(|status| status == "pending")
     {
         let message = MessageId::new(message);
-        let receipt = crate::store::effective::effective_receipt(tx, message.as_str(), scope.seat)?
-            .ok_or_else(|| {
-                api_error(
-                    ErrorCode::StoreCorrupt,
-                    "published recipient lacks logical receipt",
-                )
-            })?;
+        let receipt = crate::store::effective::effective_receipt_for_target(
+            tx,
+            message.as_str(),
+            scope.seat,
+            &target_binding,
+        )?
+        .ok_or_else(|| {
+            api_error(
+                ErrorCode::StoreCorrupt,
+                "published recipient lacks logical receipt",
+            )
+        })?;
         if receipt.state != crate::store::effective::EffectiveReceiptState::NotRequired {
             let outcome = schema::record_overdue_if_pending(
                 tx,
                 &ObligationRef::Receipt {
                     message: message.clone(),
                     seat: SeatId::new(scope.seat),
+                    target_binding: (!target_binding.is_empty())
+                        .then(|| crate::protocol::ids::BindingId::new(&target_binding)),
                 },
                 &TimeBasis::Retirement(scope.job.clone()),
                 scope.decided,
             )?;
             *warnings += i64::from(outcome.inserted);
             tx.execute(
-                "INSERT INTO receipt_state(message_id,seat_id,state,available_at,deadline_at,retired_at) VALUES (?1,?2,'recipient_retired',?3,?4,?5) \
-                 ON CONFLICT(message_id,seat_id) DO UPDATE SET state='recipient_retired',available_at=COALESCE(receipt_state.available_at,excluded.available_at),deadline_at=COALESCE(receipt_state.deadline_at,excluded.deadline_at),retired_at=excluded.retired_at WHERE receipt_state.state='pending'",
+                "INSERT INTO receipt_state(message_id,seat_id,target_binding_id,state,available_at,deadline_at,retired_at) VALUES (?1,?2,?6,'recipient_retired',?3,?4,?5) \
+                 ON CONFLICT(message_id,seat_id,target_binding_id) DO UPDATE SET state='recipient_retired',available_at=COALESCE(receipt_state.available_at,excluded.available_at),deadline_at=COALESCE(receipt_state.deadline_at,excluded.deadline_at),retired_at=excluded.retired_at WHERE receipt_state.state='pending'",
                 params![
                     message.as_str(),
                     scope.seat,
                     receipt.available_at,
                     receipt.deadline_at,
-                    scope.cutover
+                    scope.cutover,
+                    target_binding
                 ],
             )
             .map_err(store_error)?;
-            schema::clear_warning_conditions_for_receipts(
+            schema::clear_warning_conditions_for_receipts_target(
                 tx,
                 &row_thread,
                 scope.seat,
+                &target_binding,
                 scope.decided,
             )?;
             *retired += 1;

@@ -23,6 +23,8 @@ Options:
           Agent harness making the cooperative call [possible values: claude, codex, hermes, agy, opencode, pi, synthetic_fourth]
       --cooperative-role <COOPERATIVE_ROLE>
           Agent role for the cooperative call [possible values: top-level, subagent]
+      --as <BINDING_ID>
+          Verify that the resolved calling session matches this binding ID (fails with caller_mismatch otherwise). Emitted on subagent ready commands to prevent parent misattribution
   -h, --help
           Print help
 

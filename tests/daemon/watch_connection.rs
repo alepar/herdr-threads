@@ -136,6 +136,9 @@ fn claim() -> CallerClaim {
         target: HostTargetId::new("pane-w"),
         agent_id: None,
         liveness: None,
+        expected_binding: None,
+        child_hint: false,
+        child_label: None,
     }
 }
 

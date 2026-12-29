@@ -13,7 +13,7 @@ pub(super) fn historical_confirm(
 ) -> Result<crate::protocol::delivery::DeliveryPresentationConfirmationReplyV2, ApiError> {
     use crate::protocol::delivery::DeliveryPresentationConfirmationReplyV2 as Reply;
     request.validate().map_err(ApiError::invalid_request)?;
-    let Some(binding) = binding_scope(db, &request.claim)? else {
+    let Some(binding) = binding_scope(db, &request.claim, request.consumer)? else {
         return Ok(Reply::empty(Confirmation::StaleBinding));
     };
     let mut state = load(db, &request.claim, &binding, request.consumer)?;

@@ -129,6 +129,7 @@ fn bind(db: &rusqlite::Connection, session: &str) {
         fingerprint: Some(crate::protocol::authority::LivenessFingerprint { pid: 99, start: 9 }),
         placement: &place,
         trigger: EnrollTrigger::Lifecycle,
+        label: None,
     };
     enroll_with_hooks(db, &request, crate::protocol::time::UtcMillis(5), &[]).unwrap();
 }

@@ -259,6 +259,9 @@ mod binding_presentation {
                 target: HostTargetId::new("p"),
                 agent_id: None,
                 liveness: None,
+                expected_binding: None,
+                child_hint: false,
+                child_label: None,
             }
         }
         fn input(&self, name: &str) -> PresentationInput {
@@ -1332,6 +1335,7 @@ mod binding_presentation {
                         max_bytes: 65_536,
                     },
                     seat_alerts: false,
+                    include_seat_mail: false,
                 }),
                 &ReadContext {
                     instance: "34750f98bd59fcfc946da45aaabe933b".into(),

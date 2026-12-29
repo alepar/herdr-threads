@@ -350,6 +350,7 @@ fn enroll_in(tx: &Connection, seat: &SeatId, harness: &str, session: &str) -> Re
             fingerprint: None,
             placement: &place,
             trigger: EnrollTrigger::Lifecycle,
+            label: None,
         },
         UtcMillis(5),
     )
@@ -832,6 +833,7 @@ fn held_kinds_list_matches_the_spec() {
         HELD_KINDS,
         [
             "receipt.settled",
+            "receipt.session_settled",
             "membership.joined",
             "membership.left",
             "invitation.answered",

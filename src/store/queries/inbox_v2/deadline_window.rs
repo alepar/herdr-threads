@@ -104,6 +104,7 @@ impl DeadlineWindow {
         seat: &SeatId,
         reading: Option<&BindingId>,
         current_agent: bool,
+        include_seat_mail: bool,
         cursor: &DeadlineCursor,
         decision: u64,
         visits: &mut usize,
@@ -176,6 +177,7 @@ impl DeadlineWindow {
                     after as i64,
                     high_unread as i64,
                     decision,
+                    include_seat_mail,
                 )?
                 else {
                     after = high_unread;
@@ -198,14 +200,22 @@ impl DeadlineWindow {
                 // The key's deadline is the receipt's stored deadline, else its send-time
                 // projection, whatever its state (not its effective deadline, which a settle can
                 // move), so an item ACKed between pages keeps its key; only the ACK offer needs a
-                // pending receipt.
+                // pending receipt. Prefer the caller's exact session target before the seat target.
                 let (receipt, key_deadline) =
-                    crate::store::effective::effective_receipt_with_key_deadline(
+                    match crate::store::effective::effective_receipt_with_key_deadline_for_target(
                         db,
                         &id,
                         seat.as_str(),
-                    )?
-                    .map_or((None, None), |(r, key)| (Some(r), key));
+                        binding.as_str(),
+                    )? {
+                        Some((r, key)) => (Some(r), key),
+                        None => crate::store::effective::effective_receipt_with_key_deadline(
+                            db,
+                            &id,
+                            seat.as_str(),
+                        )?
+                        .map_or((None, None), |(r, key)| (Some(r), key)),
+                    };
                 let pending = receipt.as_ref().is_some_and(|r| {
                     r.state == EffectiveReceiptState::Pending
                         && r.decision_seq.unwrap_or(0) <= decision as i64

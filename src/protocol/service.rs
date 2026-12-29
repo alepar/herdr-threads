@@ -1253,6 +1253,9 @@ mod contract_tests {
                 target: HostTargetId::new("target-1"),
                 agent_id: None,
                 liveness: Some(crate::protocol::authority::LivenessFingerprint::TEST),
+                expected_binding: None,
+                child_hint: false,
+                child_label: None,
             },
         };
         assert_eq!(

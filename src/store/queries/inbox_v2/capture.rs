@@ -52,15 +52,25 @@ pub(super) fn reader(
             "inbox claim is for another seat",
         ));
     }
-    Ok(
-        match crate::store::bindings::match_claim_or_registered_child(
-            db,
-            &crate::store::bindings::BindingKey::from_claim(claim),
-        )? {
-            Some(binding) => Reader::Bound(binding.binding_id, binding.role),
-            None => Reader::Unknown,
-        },
-    )
+    let matched = crate::store::bindings::match_claim_or_registered_child(
+        db,
+        &crate::store::bindings::BindingKey::from_claim(claim),
+    )?;
+    if let Some(expected) = claim.expected_binding.as_ref()
+        && matched.as_ref().map(|b| &b.binding_id) != Some(expected)
+    {
+        return Err(api_error(
+            ErrorCode::CallerMismatch,
+            format!(
+                "expected binding {} does not match live caller binding",
+                expected.as_str()
+            ),
+        ));
+    }
+    Ok(match matched {
+        Some(binding) => Reader::Bound(binding.binding_id, binding.role),
+        None => Reader::Unknown,
+    })
 }
 pub(super) fn bound(reader: &Reader) -> Option<&BindingId> {
     match reader {

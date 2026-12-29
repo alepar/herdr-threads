@@ -127,6 +127,9 @@ fn claim(seat: &str, session: &str, execution: &str, agent: Option<&str>) -> Cal
         target: HostTargetId::new(format!("p{seat}")),
         agent_id: agent.map(AgentId::new),
         liveness: None,
+        expected_binding: None,
+        child_hint: false,
+        child_label: None,
     }
 }
 fn claim_a() -> CallerClaim {
@@ -234,6 +237,7 @@ fn send_full(
         claim: claim_a(),
         relays_user: false,
         direct_recipient: None,
+        receipt_targets: Vec::new(),
     };
     loop {
         let progress = messages::prepare_send_step(
@@ -292,10 +296,21 @@ enum Row {
 }
 
 fn page(fx: &Fx, claim: Option<&CallerClaim>) -> Vec<Row> {
-    page_in(fx, claim, None)
+    page_full(fx, claim, None, false)
+}
+fn page_with_seat_mail(fx: &Fx, claim: Option<&CallerClaim>) -> Vec<Row> {
+    page_full(fx, claim, None, true)
 }
 /// `page`, thread-scoped (`InboxQuery.thread`, ht-br0) when `thread` is set.
 fn page_in(fx: &Fx, claim: Option<&CallerClaim>, thread: Option<&str>) -> Vec<Row> {
+    page_full(fx, claim, thread, false)
+}
+fn page_full(
+    fx: &Fx,
+    claim: Option<&CallerClaim>,
+    thread: Option<&str>,
+    include_seat_mail: bool,
+) -> Vec<Row> {
     let CommandResult::InboxBatchV2(page) = query_with_output(
         &fx.context,
         "34750f98bd59fcfc946da45aaabe933b",
@@ -310,6 +325,7 @@ fn page_in(fx: &Fx, claim: Option<&CallerClaim>, thread: Option<&str>) -> Vec<Ro
                 cursor: None,
             },
             seat_alerts: false,
+            include_seat_mail,
         }),
         &OutputSpec::default(),
         &budget(),
@@ -338,6 +354,75 @@ fn page_in(fx: &Fx, claim: Option<&CallerClaim>, thread: Option<&str>) -> Vec<Ro
             _ => None,
         })
         .collect()
+}
+fn send_session_ack(
+    fx: &mut Fx,
+    body: &str,
+    target_seat: &str,
+    target_binding: &BindingId,
+) -> MessageId {
+    fx.sends += 1;
+    let request = SendMessage {
+        priority: None,
+        delivery_mode: crate::protocol::commands::DeliveryMode::Ordinary,
+        user_intent: None,
+        thread: ThreadId::new("t"),
+        body: body.into(),
+        invited_recipients: Vec::new(),
+        deadline_millis: None,
+        operation: OperationId::new(format!("send-{}", fx.sends)),
+        claim: claim_a(),
+        relays_user: false,
+        direct_recipient: None,
+        receipt_targets: vec![crate::protocol::authority::ReceiptTarget::session(
+            SeatId::new(target_seat),
+            target_binding.clone(),
+        )],
+    };
+    loop {
+        let progress = messages::prepare_send_step(
+            &fx.context,
+            &mut fx.conn,
+            &request,
+            messages::MessageLimits::default(),
+            &budget(),
+            crate::ports::DurableWorkAdmission { max_units: 1 },
+        )
+        .unwrap();
+        if matches!(
+            progress,
+            crate::ports::SendPreparationProgress::Ready { .. }
+        ) {
+            break;
+        }
+    }
+    let mut permit = store(fx)
+        .issue_cooperative_permit(
+            crate::ports::CooperativePermitRequest {
+                claim: request.claim.clone(),
+                operation: request.operation.clone(),
+                obligation: ObligationRef::Control(request.thread.clone()),
+                payload_hash: crate::store::schema::canonical_digest(&messages::send_payload(
+                    &request,
+                ))
+                .unwrap(),
+                check_in_mode: None,
+            },
+            &budget(),
+        )
+        .unwrap();
+    let CommandResult::MessageSent(id) = messages::publish_send(
+        &fx.context,
+        &mut fx.conn,
+        &request,
+        &mut permit,
+        &budget(),
+        || 65536,
+    )
+    .unwrap() else {
+        panic!("send_session_ack")
+    };
+    id
 }
 fn msg(id: &MessageId, ack: bool) -> Row {
     Row::Msg(id.as_str().to_owned(), ack)
@@ -458,7 +543,7 @@ fn one_bindings_display_never_hides_mail_from_the_other() {
 fn subagent_display_advances_only_its_own_cursor() {
     let mut fx = fx("bi-subagent");
     let parent = binding_of(&fx, &claim_b1());
-    insert_binding(
+    let sub_binding = insert_binding(
         &fx.conn,
         "b",
         "nb1",
@@ -469,8 +554,10 @@ fn subagent_display_advances_only_its_own_cursor() {
     let m1 = send(&mut fx, "one");
     let before = page(&fx, Some(&claim_b1()));
     assert_eq!(before, vec![msg(&m1, true)]);
-    // The subagent sees the message but is never offered the ACK.
-    assert_eq!(page(&fx, Some(&sub)), vec![msg(&m1, false)]);
+    // D-2: default `include_seat_mail: false` never returns general seat mail to a subagent.
+    assert_eq!(page(&fx, Some(&sub)), vec![]);
+    // Opt-in `include_seat_mail: true` shows seat mail read-only (never offered the ACK).
+    assert_eq!(page_with_seat_mail(&fx, Some(&sub)), vec![msg(&m1, false)]);
     advance(&fx, &sub, "adv-sub", &[&m1]);
     assert_cursor(&fx, &sub, &m1, None);
     assert_eq!(cursor(&fx, &claim_b1()), Some(0));
@@ -481,8 +568,18 @@ fn subagent_display_advances_only_its_own_cursor() {
             .unwrap()
             .is_some_and(|r| r.state == crate::store::effective::EffectiveReceiptState::Pending)
     );
-    // The obligation is seat-wide, so it stays on the subagent's page too.
-    assert_eq!(page(&fx, Some(&sub)), vec![msg(&m1, false)]);
+    // Once the subagent's own cursor passed `m1`, the unowned seat-wide receipt is not re-listed
+    // to the subagent.
+    assert_eq!(page_with_seat_mail(&fx, Some(&sub)), vec![]);
+    // A `Session(sub)` receipt addressed directly to the subagent IS returned on its default page
+    // (`include_seat_mail: false`) as an ACK candidate; a top-level binding sees only a passive
+    // lazy sibling copy (never an ACK candidate).
+    let m_own = send_session_ack(&mut fx, "for-sub-only", "b", &sub_binding);
+    assert_eq!(page(&fx, Some(&sub)), vec![msg(&m_own, true)]);
+    assert_eq!(
+        page(&fx, Some(&claim_b1())),
+        vec![msg(&m1, true), Row::Lazy(m_own.as_str().to_owned())]
+    );
 }
 
 #[test]
@@ -643,6 +740,11 @@ fn bound_lazy_stream_is_per_binding() {
             .iter()
             .any(|row| matches!(row, Row::Lazy(id) if id == m.as_str()))
     };
+    let shows_seat_mail = |fx: &Fx, c: &CallerClaim| {
+        page_with_seat_mail(fx, Some(c))
+            .iter()
+            .any(|row| matches!(row, Row::Lazy(id) if id == m.as_str()))
+    };
     assert!(shows(&fx, &claim_b1()), "nb1 displays the lazy message");
     advance(&fx, &claim_b1(), "lazy-adv-1", &[&m]);
     assert!(
@@ -651,9 +753,19 @@ fn bound_lazy_stream_is_per_binding() {
     );
     assert!(shows(&fx, &claim_b2()), "nb2 still sees it");
     advance(&fx, &claim_b2(), "lazy-adv-2", &[&m]);
-    assert!(shows(&fx, &sub), "the subagent's own cursor is short of it");
+    assert!(
+        !shows(&fx, &sub),
+        "default subagent inbox never returns general seat lazy mail (D-2)"
+    );
+    assert!(
+        shows_seat_mail(&fx, &sub),
+        "with include_seat_mail, the subagent's own cursor is short of it"
+    );
     advance(&fx, &sub, "lazy-adv-sub", &[&m]);
-    assert!(!shows(&fx, &sub), "the subagent's cursor passed it");
+    assert!(
+        !shows_seat_mail(&fx, &sub),
+        "the subagent's cursor passed it"
+    );
 }
 
 /// A p0 row displayed before an older p1 row of the same thread is not offered again to the binding
@@ -678,12 +790,23 @@ fn out_of_order_display_through_advance_cursors_is_not_reoffered() {
             .iter()
             .any(|row| matches!(row, Row::Lazy(id) if id == m.as_str()))
     };
-    for c in [claim_b1(), sub.clone()] {
-        assert!(
-            shows(&fx, &c, &low) && shows(&fx, &c, &urgent),
-            "both unread"
-        );
-    }
+    let shows_seat_mail = |fx: &Fx, c: &CallerClaim, m: &MessageId| {
+        page_with_seat_mail(fx, Some(c))
+            .iter()
+            .any(|row| matches!(row, Row::Lazy(id) if id == m.as_str()))
+    };
+    assert!(
+        shows(&fx, &claim_b1(), &low) && shows(&fx, &claim_b1(), &urgent),
+        "both unread for top-level"
+    );
+    assert!(
+        !shows(&fx, &sub, &low) && !shows(&fx, &sub, &urgent),
+        "default subagent inbox omits general seat mail (D-2)"
+    );
+    assert!(
+        shows_seat_mail(&fx, &sub, &low) && shows_seat_mail(&fx, &sub, &urgent),
+        "both unread for subagent with include_seat_mail"
+    );
     advance(&fx, &claim_b1(), "ooo-top", &[&urgent]);
     assert!(
         !shows(&fx, &claim_b1(), &urgent),
@@ -695,7 +818,7 @@ fn out_of_order_display_through_advance_cursors_is_not_reoffered() {
         "another binding's stream is untouched"
     );
     advance(&fx, &sub, "ooo-sub", &[&urgent]);
-    assert!(!shows(&fx, &sub, &urgent) && shows(&fx, &sub, &low));
+    assert!(!shows_seat_mail(&fx, &sub, &urgent) && shows_seat_mail(&fx, &sub, &low));
     advance(&fx, &claim_b1(), "ooo-low", &[&low]);
     assert!(!shows(&fx, &claim_b1(), &low) && !shows(&fx, &claim_b1(), &urgent));
     let marks: i64 = fx
@@ -754,6 +877,9 @@ fn binding_enrolled_after_leave_gets_no_old_lazy_history() {
 
 /// The warning refs of seat b's bound v2 page for `claim`.
 fn warning_refs(fx: &Fx, claim: &CallerClaim) -> Vec<String> {
+    warning_refs_full(fx, claim, false)
+}
+fn warning_refs_full(fx: &Fx, claim: &CallerClaim, include_seat_mail: bool) -> Vec<String> {
     let CommandResult::InboxBatchV2(page) = query_with_output(
         &fx.context,
         "34750f98bd59fcfc946da45aaabe933b",
@@ -768,6 +894,7 @@ fn warning_refs(fx: &Fx, claim: &CallerClaim) -> Vec<String> {
                 cursor: None,
             },
             seat_alerts: false,
+            include_seat_mail,
         }),
         &OutputSpec::default(),
         &budget(),
@@ -830,14 +957,16 @@ fn bound_warning_cutoff_is_the_reading_bindings_own_offer_frontier() {
         warning_refs(&fx, &claim_b1()).is_empty(),
         "nb1 was already offered it"
     );
-    // A subagent without its own row reads its parent's frontier, not an empty one.
+    // D-2: default subagent inbox omits seat warnings; opt-in `include_seat_mail: true` reads the
+    // subagent's parent frontier when the subagent has no warning_offer row of its own.
     let sub1 = claim("b", "nb1", EXEC_B1, Some("ag1"));
     let sub2 = claim("b", "nb2", EXEC_B2, Some("ag2"));
+    assert!(warning_refs(&fx, &sub2).is_empty());
     assert!(
-        warning_refs(&fx, &sub1).is_empty(),
+        warning_refs_full(&fx, &sub1, true).is_empty(),
         "nb1's frontier covers it"
     );
-    assert_eq!(warning_refs(&fx, &sub2), ["warning"]);
+    assert_eq!(warning_refs_full(&fx, &sub2, true), ["warning"]);
 }
 
 // ht-br0: a thread-scoped page (`InboxQuery.thread`) lists only the reader's unread lazy rows of
@@ -894,6 +1023,7 @@ fn thread_scoped_page_lists_only_that_threads_lazy_rows() {
                 cursor: Some("v2:anything".into()),
             },
             seat_alerts: false,
+            include_seat_mail: false,
         }),
         &OutputSpec::default(),
         &budget(),
@@ -1025,6 +1155,7 @@ fn traverse(
                     cursor: cursor.take(),
                 },
                 seat_alerts: false,
+                include_seat_mail: false,
             }),
             &OutputSpec::default(),
             &budget(),
@@ -1240,7 +1371,7 @@ fn a_receipt_without_a_stored_deadline_is_shown_once_across_a_settle() {
         // a pending receipt leaves it NULL.
         fx.conn
             .execute(
-                "INSERT INTO receipt_state(message_id,seat_id,state,ack_actor_seat_id,ack_generation,ack_observation,acked_at) VALUES(?1,'b','acked','b',1,'proof',2000) ON CONFLICT(message_id,seat_id) DO UPDATE SET state='acked',deadline_at=NULL,available_at=NULL,ack_actor_seat_id='b',ack_generation=1,ack_observation='proof',acked_at=2000",
+                "INSERT INTO receipt_state(message_id,seat_id,state,ack_actor_seat_id,ack_generation,ack_observation,acked_at) VALUES(?1,'b','acked','b',1,'proof',2000) ON CONFLICT(message_id,seat_id,target_binding_id) DO UPDATE SET state='acked',deadline_at=NULL,available_at=NULL,ack_actor_seat_id='b',ack_generation=1,ack_observation='proof',acked_at=2000",
                 [m.as_str()],
             )
             .unwrap();
@@ -1522,6 +1653,7 @@ fn seat_alerts_ride_the_first_page_only() {
                     cursor: cursor.take(),
                 },
                 seat_alerts: true,
+                include_seat_mail: false,
             }),
             &OutputSpec::default(),
             &budget(),

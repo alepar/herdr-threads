@@ -164,6 +164,9 @@ impl Rig {
                     target: self.request().target,
                     agent_id: None,
                     liveness: Some(LivenessFingerprint::TEST),
+                    expected_binding: None,
+                    child_hint: false,
+                    child_label: None,
                 },
                 operation: OperationId::new("initial-check-in"),
                 continuity_key: None,
@@ -363,6 +366,7 @@ fn unchanged_named_resolution_preserves_publication_and_eligibility_fences() {
         claim: claim.clone(),
         relays_user: false,
         user_intent: None,
+        receipt_targets: Vec::new(),
     };
     let mut db = rig.store.context().open_writer().unwrap();
     loop {

@@ -234,6 +234,9 @@ fn check_in_flagged(
         target: HostTargetId::new(target),
         agent_id: None,
         liveness: Some(crate::protocol::authority::LivenessFingerprint { pid, start: 1 }),
+        expected_binding: None,
+        child_hint: false,
+        child_label: None,
     };
     let command = Command::CheckIn(CheckIn {
         readonly,

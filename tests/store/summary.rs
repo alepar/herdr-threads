@@ -140,6 +140,9 @@ impl Fx {
             target: HostTargetId::new(format!("pane-{seat}")),
             agent_id: None,
             liveness: Some(crate::protocol::authority::LivenessFingerprint::TEST),
+            expected_binding: None,
+            child_hint: false,
+            child_label: None,
         }
     }
 

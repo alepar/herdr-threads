@@ -43,6 +43,18 @@ const UNCHAINED_KINDS: &[(&str, u32)] = &[
         <seat::SeatObligationsExpired as FactKind>::NAME,
         <seat::SeatObligationsExpired as FactKind>::MAJOR,
     ),
+    (
+        <thread::ThreadDirectSession as FactKind>::NAME,
+        <thread::ThreadDirectSession as FactKind>::MAJOR,
+    ),
+    (
+        <message::MessageSentSession as FactKind>::NAME,
+        <message::MessageSentSession as FactKind>::MAJOR,
+    ),
+    (
+        <receipt::ReceiptSessionSettled as FactKind>::NAME,
+        <receipt::ReceiptSessionSettled as FactKind>::MAJOR,
+    ),
 ];
 
 fn fixtures_root() -> PathBuf {

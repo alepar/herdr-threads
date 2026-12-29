@@ -115,7 +115,11 @@ fn complete_inbox_delivery_rejects_subagent_and_bad_batch() {
         let mut subagent = value;
         subagent["args"]["claim"]["role"] = serde_json::json!("subagent");
         let command: Command = serde_json::from_value(subagent).unwrap();
-        assert!(command.validate().is_err());
+        assert_eq!(
+            command.validate().is_ok(),
+            accepted,
+            "subagent count={count}"
+        );
     }
 }
 

@@ -123,6 +123,9 @@ pub(crate) enum Daemon {
 pub(crate) struct DaemonDetails {
     pub(crate) states: Result<HarnessStatesReport, String>,
     rich: Result<crate::protocol::results::HarnessHealthV2Report, String>,
+    /// Raw capability strings returned by `Command::Capabilities`; `None` when the call failed or
+    /// returned another variant (omitted from `/doctor/daemon/capabilities`).
+    capabilities: Option<Vec<String>>,
     /// `report.wake` (`wake_report`).
     wake: Value,
 }
@@ -132,16 +135,26 @@ pub(crate) struct DaemonDetails {
 /// represented as a complete rich answer.
 fn daemon_details(client: &dyn LocalClient, budget: &CallBudget) -> DaemonDetails {
     use crate::protocol::capabilities::{Capabilities, HARNESS_HEALTH_V2};
-    let capabilities = match client.call(Command::Capabilities, budget) {
-        Ok(CommandResult::Capabilities(list)) => Ok(Capabilities::from_list(list.capabilities)),
-        Ok(_) => Err(
-            "capabilities returned another result; rich runtime evidence unavailable".to_owned(),
+    let (raw_capabilities, capabilities) = match client.call(Command::Capabilities, budget) {
+        Ok(CommandResult::Capabilities(list)) => (
+            Some(list.capabilities.clone()),
+            Ok(Capabilities::from_list(list.capabilities)),
         ),
-        Err(error) => Err(format!(
-            "capabilities failed: {} ({}); rich runtime evidence unavailable",
-            error.detail,
-            exit::code_name(&error.code)
-        )),
+        Ok(_) => (
+            None,
+            Err(
+                "capabilities returned another result; rich runtime evidence unavailable"
+                    .to_owned(),
+            ),
+        ),
+        Err(error) => (
+            None,
+            Err(format!(
+                "capabilities failed: {} ({}); rich runtime evidence unavailable",
+                error.detail,
+                exit::code_name(&error.code)
+            )),
+        ),
     };
     let rich = match &capabilities {
         Err(error) => Err(error.clone()),
@@ -168,7 +181,12 @@ fn daemon_details(client: &dyn LocalClient, budget: &CallBudget) -> DaemonDetail
             .as_ref()
             .is_ok_and(|c| c.supports(crate::protocol::capabilities::WAKE_QUARANTINE_CLEAR_V1)),
     );
-    DaemonDetails { states, rich, wake }
+    DaemonDetails {
+        states,
+        rich,
+        capabilities: raw_capabilities,
+        wake,
+    }
 }
 
 pub(crate) fn probe_daemon(
@@ -1287,7 +1305,7 @@ fn report_captured(
                     rich = answered.rich;
                     daemon_limitations = health.limitations.clone();
                     let version_matches = health.software_version == env!("CARGO_PKG_VERSION");
-                    report["daemon"] = json!({
+                    let mut daemon_json = json!({
                         "state": daemon_state_label(&health),
                         "software_version": health.software_version,
                         "version_matches": version_matches,
@@ -1301,6 +1319,10 @@ fn report_captured(
                         "limitations": health.limitations,
                         "notes": health.notes,
                     });
+                    if let Some(capabilities) = answered.capabilities {
+                        daemon_json["capabilities"] = json!(capabilities);
+                    }
+                    report["daemon"] = daemon_json;
                     if code == exit::EXIT_OK {
                         if !version_matches {
                             code = exit::EXIT_UNAVAILABLE;

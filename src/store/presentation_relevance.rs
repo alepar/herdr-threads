@@ -1260,7 +1260,7 @@ pub(super) fn advance(
         return Err(corrupt("negative relevance notice frontier"));
     }
     let mut work = RelevanceWork::default();
-    let Some(binding) = super::invitation_content::binding_scope(db, claim)? else {
+    let Some(binding) = super::invitation_content::binding_scope(db, claim, consumer)? else {
         return Ok(result(Relevance::Unknown, work));
     };
     if confirming(db, claim)? || alert_pending(db, claim, &binding)? {
@@ -1347,7 +1347,7 @@ pub(super) fn revalidate(
     }
     let now = fence(db)?;
     let mut work = RelevanceWork::default();
-    let Some(binding) = super::invitation_content::binding_scope(db, claim)? else {
+    let Some(binding) = super::invitation_content::binding_scope(db, claim, consumer)? else {
         return Ok(result(Relevance::Unknown, work));
     };
     if confirming(db, claim)? || alert_pending(db, claim, &binding)? {

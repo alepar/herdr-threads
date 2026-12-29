@@ -40,6 +40,8 @@ pub enum Command {
     /// Bounded presence with `omitted_bindings` and enriched last-activity-first history;
     /// gated by `seat.inspect_v2`.
     SeatInspectV2(SeatInspectV2Query),
+    /// Read-only list of session bindings on a seat (`seat sessions [SEAT]`).
+    SeatSessions(SeatSessionsQuery),
     Inbox(InboxQuery),
     /// Read-only v2 inbox contract.
     InboxBatchV2(InboxQuery),
@@ -109,6 +111,7 @@ pub enum Command {
     CompleteHandoff(crate::protocol::handoff::HandoffMutation),
     CreateThread(CreateThread),
     EnsureDirectThread(EnsureDirectThread),
+    EnsureSessionDirectThread(EnsureSessionDirectThread),
     Invite(Invite),
     Join(Join),
     Accept(Accept),
@@ -448,6 +451,9 @@ pub struct DirectoryQuery {
     pub membership_filter: DirectoryMembership,
     /// Retained legacy wire name: case-sensitive literal substring of thread name or topic.
     pub topic_contains: Option<String>,
+    /// Include `ds<10>` direct session-pair threads (hidden from routine listings by default).
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub include_session_threads: bool,
     pub page: PageRequest,
 }
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -518,6 +524,16 @@ pub struct SeatInspectV2Query {
 }
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
+pub struct SeatSessionsQuery {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub seat: Option<SeatId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub binding: Option<BindingId>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub include_ended: bool,
+}
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct InboxQuery {
     pub seat: Option<SeatId>,
     pub page: PageRequest,
@@ -541,11 +557,18 @@ pub struct InboxQuery {
     /// to a daemon advertising the capability.
     #[serde(default, skip_serializing_if = "is_false")]
     pub seat_alerts: bool,
+    /// When false (default), a subagent's inbox includes only its own `Session(self)` receipts
+    /// and own `ds<10>` session-pair threads. When true, general seat-scoped threads are also
+    /// included on demand (read-only for seat receipts).
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub include_seat_mail: bool,
 }
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct WarningsQuery {
     pub seat: SeatId,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub binding: Option<BindingId>,
     pub page: PageRequest,
 }
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -691,6 +714,8 @@ pub struct DeliveryInspectQuery {
 #[serde(deny_unknown_fields)]
 pub struct PendingReceiptsQuery {
     pub seat: Option<SeatId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub binding: Option<BindingId>,
     pub thread: Option<ThreadId>,
     pub page: PageRequest,
 }
@@ -953,6 +978,15 @@ pub struct EnsureDirectThread {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub creation_policy: Option<EnsureCreationPolicy>,
     pub recipient: SeatId,
+    pub operation: OperationId,
+    pub claim: CallerClaim,
+}
+
+/// Ensure (or look up) a `ds<10>` direct session-pair thread between the caller and `peer`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct EnsureSessionDirectThread {
+    pub peer: SessionEndpoint,
     pub operation: OperationId,
     pub claim: CallerClaim,
 }
@@ -1311,6 +1345,10 @@ pub struct SendMessage {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub direct_recipient: Option<SeatId>,
     pub invited_recipients: Vec<SeatId>,
+    /// Explicit per-session or role-level receipt targets (`--require-ack <seat|b_id>`).
+    /// Merged with `invited_recipients` (each treated as `TopLevelOfSeat`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub receipt_targets: Vec<crate::protocol::authority::ReceiptTarget>,
     pub deadline_millis: Option<u64>,
     pub operation: OperationId,
     pub claim: CallerClaim,
@@ -1320,11 +1358,28 @@ pub struct SendMessage {
     pub relays_user: bool,
 }
 
+/// Maximum total explicit receipt targets on one send.
+pub const MAX_RECEIPT_TARGETS: usize = 256;
+
 impl SendMessage {
+    /// Combined explicit receipt targets: `invited_recipients` (as `TopLevelOfSeat`) followed
+    /// by `receipt_targets`, preserving caller order.
+    pub fn effective_receipt_targets(&self) -> Vec<crate::protocol::authority::ReceiptTarget> {
+        let mut out =
+            Vec::with_capacity(self.invited_recipients.len() + self.receipt_targets.len());
+        for seat in &self.invited_recipients {
+            out.push(crate::protocol::authority::ReceiptTarget::top_level(
+                seat.clone(),
+            ));
+        }
+        out.extend(self.receipt_targets.iter().cloned());
+        out
+    }
+
     /// The delivery-option rules every client and the daemon enforce before staging (priority
     /// design D3/D9). Details are model-visible: 44, 32, 44 and 50 bytes.
     pub fn validate_delivery_options(&self) -> Result<(), &'static str> {
-        let explicit = !self.invited_recipients.is_empty();
+        let explicit = !self.invited_recipients.is_empty() || !self.receipt_targets.is_empty();
         if self.delivery_mode == DeliveryMode::Lazy
             && self.priority == Some(crate::protocol::priority::DeliveryPriority::p0())
         {
@@ -1338,6 +1393,10 @@ impl SendMessage {
         }
         if self.delivery_mode == DeliveryMode::Lazy && explicit {
             return Err("lazy messages cannot request receipts or deadlines");
+        }
+        let combined = self.effective_receipt_targets();
+        if has_duplicate(&combined) {
+            return Err("duplicate explicit receipt target");
         }
         Ok(())
     }
@@ -1536,6 +1595,7 @@ impl Command {
             Self::BeginHandoff(v) | Self::CompleteHandoff(v) => Some(&v.identity.claim),
             Self::CreateThread(v) => Some(&v.claim),
             Self::EnsureDirectThread(v) => Some(&v.claim),
+            Self::EnsureSessionDirectThread(v) => Some(&v.claim),
             Self::Invite(v) => Some(&v.claim),
             Self::Join(v) => Some(&v.claim),
             Self::Accept(v) => Some(&v.claim),
@@ -1555,6 +1615,23 @@ impl Command {
             Self::SetThreadName(v) => Some(&v.claim),
             Self::Archive(v) | Self::Reopen(v) => Some(&v.claim),
             _ => None,
+        }
+    }
+
+    /// Whether a subagent binding is permitted to execute this accountable command.
+    /// Seat-wide governance commands return `false` and require a top-level binding.
+    pub fn subagent_allowed(&self) -> bool {
+        match self {
+            Self::SendMessage(v) => !v.relays_user && v.user_intent.is_none(),
+            Self::EnsureSessionDirectThread(_)
+            | Self::Ack(_)
+            | Self::AckDisplayed(_)
+            | Self::CompleteInboxDelivery(_)
+            | Self::DeliveryPullV2(_)
+            | Self::DeliveryPresentationConfirmV2(_)
+            | Self::DeliveryConfirm(_) => true,
+            Self::Reopen(v) => is_direct_session_thread_id(v.thread.as_str()),
+            _ => false,
         }
     }
 
@@ -1745,8 +1822,10 @@ impl Command {
         {
             claim.validate_binding_fields()?;
         }
-        if claim.is_some_and(|v| v.role == crate::protocol::authority::CallerRole::Subagent) {
-            return Err("declared subagents cannot perform accountable operations");
+        if claim.is_some_and(|v| v.role == crate::protocol::authority::CallerRole::Subagent)
+            && !self.subagent_allowed()
+        {
+            return Err("declared subagents cannot perform seat-level operations");
         }
         match self {
             Self::Stop(stop)
@@ -1878,7 +1957,6 @@ impl Command {
                     (None, false) if subagent_event => {
                         Err("a subagent event names an agent id or a child session")
                     }
-                    (None, true) if !subagent_event => Err("a session end is top-level"),
                     _ => Ok(()),
                 }
             }
@@ -1910,7 +1988,12 @@ impl Command {
             Self::SendMessage(send) if send.validate_delivery_options().is_err() => {
                 Err(send.validate_delivery_options().unwrap_err())
             }
-            Self::SendMessage(send) if send.invited_recipients.len() > MAX_BATCH_ITEMS => {
+            Self::SendMessage(send)
+                if send.invited_recipients.len() > MAX_BATCH_ITEMS
+                    || send.receipt_targets.len() > MAX_RECEIPT_TARGETS
+                    || send.invited_recipients.len() + send.receipt_targets.len()
+                        > MAX_RECEIPT_TARGETS =>
+            {
                 Err("too many explicit recipients")
             }
             Self::Ack(ack) | Self::AckDisplayed(ack)
@@ -2013,6 +2096,7 @@ pub enum PermitMutation {
     CompleteHandoff(crate::protocol::handoff::HandoffMutation),
     CreateThread(CreateThread),
     EnsureDirectThread(EnsureDirectThread),
+    EnsureSessionDirectThread(EnsureSessionDirectThread),
     Invite(Invite),
     Join(Join),
     Accept(Accept),
@@ -2064,6 +2148,7 @@ impl TryFrom<Command> for PermitMutation {
             Command::CompleteHandoff(v) => Ok(Self::CompleteHandoff(v)),
             Command::CreateThread(v) => Ok(Self::CreateThread(v)),
             Command::EnsureDirectThread(v) => Ok(Self::EnsureDirectThread(v)),
+            Command::EnsureSessionDirectThread(v) => Ok(Self::EnsureSessionDirectThread(v)),
             Command::Invite(v) => Ok(Self::Invite(v)),
             Command::Join(v) => Ok(Self::Join(v)),
             Command::Accept(v) => Ok(Self::Accept(v)),
@@ -2121,6 +2206,9 @@ mod host_locator_tests {
             target: HostTargetId::new("w1:p1"),
             agent_id: None,
             liveness: None,
+            expected_binding: None,
+            child_hint: false,
+            child_label: None,
         }
     }
 

@@ -126,9 +126,8 @@ fn first_inbox_prints_m8_once_then_same_seat() {
     }
     let child_out = read("child.out");
     assert!(
-        child_out.contains("Subagents may discover, read and summarize")
-            && !child_out.contains("seat_name_in_use"),
-        "descendant receives read-only child context without M7 refusal: {child_out}"
+        child_out.contains("Subagent session <b_id>:") && !child_out.contains("seat_name_in_use"),
+        "descendant receives subagent child context without M7 refusal: {child_out}"
     );
     assert_eq!(rig.seat_count(), 1, "one seat for all four processes");
     let rows: Vec<(String, String, bool)> = {

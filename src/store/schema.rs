@@ -23,9 +23,7 @@ use std::{
 };
 
 use super::connection::{DecisionInstant, StoreContext, api_error, store_error};
-use super::effective::{
-    EffectiveReceiptState, ReceiptSource, effective_observation, effective_receipt,
-};
+use super::effective::{EffectiveReceiptState, ReceiptSource, effective_observation};
 use super::handoff_obligations;
 
 /// The node store baseline: the one reviewed schema, applied verbatim to an
@@ -213,7 +211,96 @@ pub(crate) const NODE_DELTAS: &[NodeDelta] = &[
         sql: include_str!("../../migrations/node/0024_prepared_warning_pending.sql"),
         rebuild: None,
     },
+    NodeDelta {
+        version: 25,
+        sql: include_str!("../../migrations/node/0025_session_messaging.sql"),
+        rebuild: Some(Rebuild {
+            copy: copy_session_messaging_v25,
+            sql_after: include_str!("../../migrations/node/0025_session_messaging_after.sql"),
+        }),
+    },
 ];
+
+/// Row copy for NodeDelta 25: backfill `occupant_bindings.last_activity_at` and copy the five
+/// rebuilt receipt projection tables with `target_binding_id = ''`, preserving autoincrement
+/// high-water marks.
+fn copy_session_messaging_v25(conn: &Connection) -> Result<(), ApiError> {
+    conn.execute_batch(
+        "UPDATE occupant_bindings
+         SET last_activity_at = MAX(observed_at, COALESCE(disconnected_at, observed_at), COALESCE(registered_at, observed_at));
+
+         INSERT INTO prepared_recipients_new(
+             ordinal, preparation_id, thread_id, seat_id, target_binding_id,
+             receipt_ordinal, frozen_duration_ms, eligible_at_snapshot,
+             availability_provenance, ack_required
+         )
+         SELECT ordinal, preparation_id, thread_id, seat_id, '',
+                receipt_ordinal, frozen_duration_ms, eligible_at_snapshot,
+                availability_provenance, ack_required
+         FROM prepared_recipients;
+
+         INSERT INTO receipt_state_new(
+             message_id, seat_id, target_binding_id, state, available_at, deadline_at,
+             ack_actor_seat_id, ack_generation, ack_observation, acked_at, retired_at,
+             warning_message_id, soft_poked_at, ack_required, ack_binding_id, settle_batch
+         )
+         SELECT message_id, seat_id, '', state, available_at, deadline_at,
+                ack_actor_seat_id, ack_generation, ack_observation, acked_at, retired_at,
+                warning_message_id, soft_poked_at, ack_required, ack_binding_id, settle_batch
+         FROM receipt_state;
+
+         INSERT INTO receipt_due_sparse_new(ordinal, message_id, seat_id, target_binding_id, deadline_at)
+         SELECT ordinal, message_id, seat_id, '', deadline_at
+         FROM receipt_due_sparse;
+
+         INSERT INTO digest_pending_manifest_receipts_new(
+             seat_id, preparation_id, target_binding_id, thread_id, ordinal, decision_seq
+         )
+         SELECT seat_id, preparation_id, '', thread_id, ordinal, decision_seq
+         FROM digest_pending_manifest_receipts;
+
+         INSERT INTO receipt_warning_origins_new(
+             ordinal, instance_id, seat_id, warning_id, source_message_id,
+             origin_binding_id, target_binding_id
+         )
+         SELECT o.ordinal, o.instance_id, o.seat_id, o.warning_id, o.source_message_id,
+                COALESCE((SELECT m.sender_binding_id FROM messages m WHERE m.id=o.source_message_id), ''),
+                ''
+         FROM receipt_warning_origins o;",
+    )
+    .map_err(store_error)?;
+    // Preserve sqlite_sequence high-waters when rows were deleted before migration.
+    for (old_tbl, new_tbl) in [
+        ("prepared_recipients", "prepared_recipients_new"),
+        ("receipt_due_sparse", "receipt_due_sparse_new"),
+        ("receipt_warning_origins", "receipt_warning_origins_new"),
+    ] {
+        let old_seq: Option<i64> = conn
+            .query_row(
+                "SELECT seq FROM sqlite_sequence WHERE name=?1",
+                [old_tbl],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(store_error)?;
+        if let Some(seq) = old_seq {
+            let updated = conn
+                .execute(
+                    "UPDATE sqlite_sequence SET seq=MAX(seq,?1) WHERE name=?2",
+                    params![seq, new_tbl],
+                )
+                .map_err(store_error)?;
+            if updated == 0 {
+                conn.execute(
+                    "INSERT INTO sqlite_sequence(name, seq) VALUES (?1, ?2)",
+                    params![new_tbl, seq],
+                )
+                .map_err(store_error)?;
+            }
+        }
+    }
+    Ok(())
+}
 
 /// Latest `PRAGMA user_version` supported by this binary's production schema.
 pub const NODE_LATEST_SCHEMA_VERSION: i64 = NODE_SCHEMA_VERSION + NODE_DELTAS.len() as i64;
@@ -1394,7 +1481,7 @@ pub fn carry_pending(db: &Connection, seat: &str, instance: &str) -> Result<bool
          WHERE s.id=?1 AND h.node_id=?2 AND s.state='resolved' \
            AND (h.reconciled_boot IS NOT h.recovery_boot OR h.reconciled_epoch IS NOT h.recovery_epoch) \
            AND b.ended_at IS NULL AND b.registered_at IS NOT NULL AND b.liveness='connected' \
-           AND b.observation_provenance IN (?3,?4,?5,?6) AND b.target_id=s.target_id \
+           AND b.observation_provenance IN (?3,?4,?5,?6,?7) AND b.target_id=s.target_id \
            AND b.host_boot=h.host_boot AND b.host_boot=s.structural_host_boot AND b.host_epoch<h.host_epoch \
            AND b.incarnation IS NOT NULL AND b.incarnation=s.structural_incarnation)",
         params![
@@ -1403,7 +1490,8 @@ pub fn carry_pending(db: &Connection, seat: &str, instance: &str) -> Result<bool
             CARRIED_BINDING_PROVENANCES[0],
             CARRIED_BINDING_PROVENANCES[1],
             CARRIED_BINDING_PROVENANCES[2],
-            CARRIED_BINDING_PROVENANCES[3]
+            CARRIED_BINDING_PROVENANCES[3],
+            CARRIED_BINDING_PROVENANCES[4]
         ],
         |r| r.get(0),
     )
@@ -2104,14 +2192,30 @@ pub fn clear_warning_conditions_for_receipts(
     seat: &str,
     decision_at: UtcMillis,
 ) -> Result<u32, ApiError> {
+    clear_warning_conditions_for_receipts_target(tx, thread, seat, "", decision_at)
+}
+
+/// Close a receipt warning condition scoped to `(thread, seat, target_binding_id)`.
+pub fn clear_warning_conditions_for_receipts_target(
+    tx: &Transaction<'_>,
+    thread: &str,
+    seat: &str,
+    target_binding_id: &str,
+    decision_at: UtcMillis,
+) -> Result<u32, ApiError> {
+    let condition_key = if target_binding_id.is_empty() {
+        seat.to_owned()
+    } else {
+        format!("{seat}:{target_binding_id}")
+    };
     let Some((ordinal, warning)) =
-        super::attention::WarningCondition::open_receipt_for_clear(tx, thread, seat)?
+        super::attention::WarningCondition::open_receipt_for_clear(tx, thread, &condition_key)?
     else {
         return Ok(0);
     };
     let pending: bool = tx.query_row(
-        "SELECT EXISTS(SELECT 1 FROM receipts r JOIN messages m ON m.id=r.message_id WHERE r.thread_id=?1 AND r.seat_id=?2 AND r.warning_message_id=?3 AND r.state='pending' AND r.ack_required=1 AND NOT EXISTS(SELECT 1 FROM human_receipt_waivers w WHERE w.seat_id=r.seat_id AND m.decision_seq<=w.through_decision_seq)) OR EXISTS(SELECT 1 FROM receipt_state rs JOIN messages m ON m.id=rs.message_id WHERE m.thread_id=?1 AND rs.seat_id=?2 AND rs.warning_message_id=?3 AND rs.state='pending' AND rs.ack_required=1 AND NOT EXISTS(SELECT 1 FROM human_receipt_waivers w WHERE w.seat_id=rs.seat_id AND m.decision_seq<=w.through_decision_seq))",
-        params![thread,seat,warning], |r| r.get(0),
+        "SELECT (?4='' AND EXISTS(SELECT 1 FROM receipts r JOIN messages m ON m.id=r.message_id WHERE r.thread_id=?1 AND r.seat_id=?2 AND r.warning_message_id=?3 AND r.state='pending' AND r.ack_required=1 AND NOT EXISTS(SELECT 1 FROM human_receipt_waivers w WHERE w.seat_id=r.seat_id AND m.decision_seq<=w.through_decision_seq))) OR EXISTS(SELECT 1 FROM receipt_state rs JOIN messages m ON m.id=rs.message_id WHERE m.thread_id=?1 AND rs.seat_id=?2 AND rs.target_binding_id=?4 AND rs.warning_message_id=?3 AND rs.state='pending' AND rs.ack_required=1 AND NOT EXISTS(SELECT 1 FROM human_receipt_waivers w WHERE w.seat_id=rs.seat_id AND m.decision_seq<=w.through_decision_seq))",
+        params![thread, seat, warning, target_binding_id], |r| r.get(0),
     ).map_err(store_error)?;
     if pending {
         return Ok(0);
@@ -2307,9 +2411,19 @@ fn record_overdue_inner(
                     false,
                 )
             }
-            ObligationRef::Receipt { message, seat } => {
-                let row = effective_receipt(tx, message.as_str(), seat.as_str())?
-                    .ok_or_else(|| api_error(ErrorCode::NotFound, "receipt obligation missing"))?;
+            ObligationRef::Receipt {
+                message,
+                seat,
+                target_binding,
+            } => {
+                let target_key = target_binding.as_ref().map_or("", |b| b.as_str());
+                let row = super::effective::effective_receipt_for_target(
+                    tx,
+                    message.as_str(),
+                    seat.as_str(),
+                    target_key,
+                )?
+                .ok_or_else(|| api_error(ErrorCode::NotFound, "receipt obligation missing"))?;
                 if row.state == EffectiveReceiptState::NotRequired {
                     return Ok(OverdueOutcome {
                         warning: None,
@@ -2327,8 +2441,8 @@ fn record_overdue_inner(
                             |r| r.get::<_, String>(0),
                         ).map_err(store_error)?,
                         ReceiptSource::Manifest => tx.query_row(
-                            "SELECT state FROM receipt_state WHERE message_id=?1 AND seat_id=?2",
-                            params![message.as_str(), seat.as_str()],
+                            "SELECT state FROM receipt_state WHERE message_id=?1 AND seat_id=?2 AND target_binding_id=?3",
+                            params![message.as_str(), seat.as_str(), target_key],
                             |r| r.get::<_, String>(0),
                         ).optional().map_err(store_error)?.unwrap_or_else(|| "pending".to_owned()),
                     }
@@ -2341,6 +2455,22 @@ fn record_overdue_inner(
                     }
                     .to_owned()
                 };
+                let event_key = if target_key.is_empty() {
+                    format!(
+                        "overdue:receipt:{}:{}:{}",
+                        message.as_str().len(),
+                        message.as_str(),
+                        seat.as_str()
+                    )
+                } else {
+                    format!(
+                        "overdue:receipt:{}:{}:{}:{}",
+                        message.as_str().len(),
+                        message.as_str(),
+                        seat.as_str(),
+                        target_key
+                    )
+                };
                 (
                     ThreadId::new(row.thread_id),
                     seat.clone(),
@@ -2348,12 +2478,7 @@ fn record_overdue_inner(
                     status,
                     Some(message.clone()),
                     None,
-                    format!(
-                        "overdue:receipt:{}:{}:{}",
-                        message.as_str().len(),
-                        message.as_str(),
-                        seat.as_str()
-                    ),
+                    event_key,
                     row.source == ReceiptSource::Manifest,
                 )
             }
@@ -2491,15 +2616,30 @@ fn record_overdue_inner(
         source_message: source_message.as_ref(),
         source_invitation: source_invitation.as_ref(),
     };
+    let condition_key_owned: String;
     let condition = match obligation {
         ObligationRef::Invitation(id) => (
             super::attention::WarningConditionKind::Invitation,
             id.as_str(),
         ),
-        ObligationRef::Receipt { seat, .. } => (
-            super::attention::WarningConditionKind::Receipt,
-            seat.as_str(),
-        ),
+        ObligationRef::Receipt {
+            seat,
+            target_binding,
+            ..
+        } => {
+            if let Some(binding) = target_binding {
+                condition_key_owned = format!("{}:{}", seat.as_str(), binding.as_str());
+                (
+                    super::attention::WarningConditionKind::Receipt,
+                    condition_key_owned.as_str(),
+                )
+            } else {
+                (
+                    super::attention::WarningConditionKind::Receipt,
+                    seat.as_str(),
+                )
+            }
+        }
         ObligationRef::Handoff(_) => (
             super::attention::WarningConditionKind::Receipt,
             seat.as_str(),
@@ -2558,15 +2698,31 @@ fn record_overdue_inner(
     let (source_table, source_where, source_parameters): (&str, &str, Vec<String>) =
         match obligation {
             ObligationRef::Invitation(id) => ("invitations", "id=?2", vec![id.as_str().to_owned()]),
-            ObligationRef::Receipt { message, seat } => (
+            ObligationRef::Receipt {
+                message,
+                seat,
+                target_binding,
+            } => {
                 if manifest_receipt {
-                    "receipt_state"
+                    (
+                        "receipt_state",
+                        "message_id=?2 AND seat_id=?3 AND target_binding_id=?4",
+                        vec![
+                            message.as_str().to_owned(),
+                            seat.as_str().to_owned(),
+                            target_binding
+                                .as_ref()
+                                .map_or_else(String::new, |b| b.as_str().to_owned()),
+                        ],
+                    )
                 } else {
-                    "receipts"
-                },
-                "message_id=?2 AND seat_id=?3",
-                vec![message.as_str().to_owned(), seat.as_str().to_owned()],
-            ),
+                    (
+                        "receipts",
+                        "message_id=?2 AND seat_id=?3",
+                        vec![message.as_str().to_owned(), seat.as_str().to_owned()],
+                    )
+                }
+            }
             // The ledger row carries no warning marker; its condition is the pair's receipt
             // condition.
             ObligationRef::Handoff(_) => ("", "", Vec::new()),
@@ -2576,13 +2732,20 @@ fn record_overdue_inner(
         "UPDATE {source_table} SET warning_message_id=?1 WHERE {source_where} AND (warning_message_id IS NULL OR warning_message_id=?1)"
     );
     if manifest_receipt {
-        tx.execute("INSERT INTO receipt_state(message_id, seat_id, state, warning_message_id) VALUES (?1, ?2, 'pending', ?3) ON CONFLICT(message_id,seat_id) DO UPDATE SET warning_message_id=excluded.warning_message_id WHERE receipt_state.warning_message_id IS NULL OR receipt_state.warning_message_id=excluded.warning_message_id",
-            params![source_message.as_ref().unwrap().as_str(), seat.as_str(), warning.as_str()]).map_err(store_error)?;
+        let target_key = match obligation {
+            ObligationRef::Receipt { target_binding, .. } => {
+                target_binding.as_ref().map_or("", |b| b.as_str())
+            }
+            _ => "",
+        };
+        tx.execute("INSERT INTO receipt_state(message_id, seat_id, target_binding_id, state, warning_message_id) VALUES (?1, ?2, ?4, 'pending', ?3) ON CONFLICT(message_id,seat_id,target_binding_id) DO UPDATE SET warning_message_id=excluded.warning_message_id WHERE receipt_state.warning_message_id IS NULL OR receipt_state.warning_message_id=excluded.warning_message_id",
+            params![source_message.as_ref().unwrap().as_str(), seat.as_str(), warning.as_str(), target_key]).map_err(store_error)?;
     }
     let changed = match source_parameters.as_slice() {
         [] => Ok(1),
         [one] => tx.execute(&marker_sql, params![warning.as_str(), one]),
         [one, two] => tx.execute(&marker_sql, params![warning.as_str(), one, two]),
+        [one, two, three] => tx.execute(&marker_sql, params![warning.as_str(), one, two, three]),
         _ => unreachable!(),
     }
     .map_err(store_error)?;

@@ -6,6 +6,7 @@ pub(in crate::store::queries) fn hydrate_message(
     lazy: bool,
     current_agent: bool,
     seat: &SeatId,
+    reading: Option<&BindingId>,
     position: Option<&crate::protocol::pagination::InboxBatchV2BodyPosition>,
 ) -> Result<Option<Item>, ApiError> {
     let row=db.query_row("SELECT thread_id,sequence,actor_seat_id,body,author_role,relays_user,user_intent,author_role_backfilled,priority FROM messages WHERE id=?1 AND kind='ordinary'",[id],|r|Ok((r.get::<_,String>(0)?,r.get::<_,i64>(1)? as u64,r.get::<_,Option<String>>(2)?,r.get::<_,String>(3)?,r.get::<_,Option<String>>(4)?,r.get::<_,bool>(5)?,r.get::<_,Option<String>>(6)?,r.get::<_,bool>(7)?,r.get::<_,i64>(8)?))).optional().map_err(store_error)?;
@@ -73,6 +74,34 @@ pub(in crate::store::queries) fn hydrate_message(
             wakes,
         }
     } else {
+        let receipts = crate::store::effective::effective_receipts_for_seat(db, id, seat.as_str())?;
+        let owned_receipt = match reading {
+            Some(binding) => {
+                let row = crate::store::bindings::get(db, binding)?;
+                match row {
+                    Some(row) => {
+                        let mut matched = None;
+                        for r in &receipts {
+                            if crate::store::effective::binding_owns_receipt(
+                                db,
+                                &row,
+                                &r.target_binding_id,
+                            )? {
+                                matched = Some(r);
+                                break;
+                            }
+                        }
+                        matched
+                    }
+                    None => receipts.iter().find(|r| r.target_binding_id.is_empty()),
+                }
+            }
+            None => receipts.iter().find(|r| r.target_binding_id.is_empty()),
+        };
+        let is_ack_candidate = current_agent
+            && owned_receipt.is_some_and(|r| {
+                r.state == crate::store::effective::EffectiveReceiptState::Pending
+            });
         Item::Message {
             priority: Some(priority),
             thread: thread_id,
@@ -89,8 +118,8 @@ pub(in crate::store::queries) fn hydrate_message(
             body_start: offset,
             body_end: body_len,
             body_len,
-            ack_candidate: current_agent.then_some(message),
-            deadline_at: crate::store::effective::effective_receipt(db, id, seat.as_str())?
+            ack_candidate: is_ack_candidate.then_some(message),
+            deadline_at: owned_receipt
                 .filter(|r| r.state == crate::store::effective::EffectiveReceiptState::Pending)
                 .and_then(|r| r.deadline_at)
                 .map(crate::protocol::time::UtcMillis),

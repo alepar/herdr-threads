@@ -432,6 +432,9 @@ fn lazy_markers_real_store_preserves_pending_delivery_and_ready_cached_summary()
         target: HostTargetId::new("pane-s"),
         agent_id: None,
         liveness: None,
+        expected_binding: None,
+        child_hint: false,
+        child_label: None,
     };
     let req = SummaryRequest {
         thread: ThreadId::new("t"),

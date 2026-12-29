@@ -89,13 +89,13 @@ pub(crate) fn backfill_receipt_deadlines_in(
     }
     if physical == physical_high && inspected < limit && prepared < prepared_high {
         let allowance = limit - inspected;
-        let rows: Vec<(i64, Option<String>, String)> = {
+        let rows: Vec<(i64, Option<String>, String, String)> = {
             // Include unpublished rows in the row budget. Filtering them in a
             // JOIN could hide an unbounded staged run before the first match.
-            let mut statement = tx.prepare("SELECT pr.ordinal,sm.message_id,pr.seat_id FROM prepared_recipients pr LEFT JOIN send_manifests sm ON sm.preparation_id=pr.preparation_id WHERE pr.ordinal>?1 AND pr.ordinal<=?2 ORDER BY pr.ordinal LIMIT ?3").map_err(store_error)?;
+            let mut statement = tx.prepare("SELECT pr.ordinal,sm.message_id,pr.seat_id,pr.target_binding_id FROM prepared_recipients pr LEFT JOIN send_manifests sm ON sm.preparation_id=pr.preparation_id WHERE pr.ordinal>?1 AND pr.ordinal<=?2 ORDER BY pr.ordinal LIMIT ?3").map_err(store_error)?;
             statement
                 .query_map(params![prepared, prepared_high, allowance], |r| {
-                    Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+                    Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
                 })
                 .map_err(store_error)?
                 .collect::<Result<_, _>>()
@@ -104,14 +104,19 @@ pub(crate) fn backfill_receipt_deadlines_in(
         let count = u16::try_from(rows.len())
             .map_err(|_| api_error(ErrorCode::StoreCorrupt, "manifest backfill batch too large"))?;
         inspected += count;
-        for (ordinal, message, seat) in rows {
+        for (ordinal, message, seat, target_binding) in rows {
             if let Some(message) = message
-                && effective_receipt(tx, &message, &seat)?
-                    .is_some_and(|receipt| receipt.state == EffectiveReceiptState::Pending)
+                && super::effective::effective_receipt_for_target(
+                    tx,
+                    &message,
+                    &seat,
+                    &target_binding,
+                )?
+                .is_some_and(|receipt| receipt.state == EffectiveReceiptState::Pending)
             {
-                let indexed: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM receipt_state WHERE message_id=?1 AND seat_id=?2 AND deadline_at IS NOT NULL)",params![message,seat],|r|r.get(0)).map_err(store_error)?;
+                let indexed: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM receipt_state WHERE message_id=?1 AND seat_id=?2 AND target_binding_id=?3 AND deadline_at IS NOT NULL)",params![message,seat,target_binding],|r|r.get(0)).map_err(store_error)?;
                 if !indexed {
-                    project_receipt(tx, &message, &seat, true)?;
+                    project_receipt(tx, &message, &seat, &target_binding, true)?;
                 }
             }
             prepared = ordinal;
@@ -613,13 +618,24 @@ fn send_unit(
         .checked_add(1)
         .ok_or_else(|| api_error(ErrorCode::StoreCorrupt, "send cursor overflow"))?;
     if next <= recipients {
-        let seat:String=tx.query_row("SELECT seat_id FROM prepared_recipients WHERE preparation_id=?1 AND receipt_ordinal=?2",params![preparation,next],|r|r.get(0)).map_err(store_error)?;
+        let (seat, target_binding): (String, String) = tx
+            .query_row(
+                "SELECT seat_id,target_binding_id FROM prepared_recipients WHERE preparation_id=?1 AND receipt_ordinal=?2",
+                params![preparation, next],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .map_err(store_error)?;
         // A suppressed recipient (settled history) still gets its receipt row,
-        // but no attention.
+        // but no attention. Keyed by `seat` for TopLevelOfSeat and `seat/binding` for Session(B).
+        let suppress_key = if target_binding.is_empty() {
+            seat.clone()
+        } else {
+            format!("{seat}/{target_binding}")
+        };
         let attend = !suppressed
             .as_deref()
-            .is_some_and(|list| list.split('\n').any(|s| s == seat));
-        project_receipt(tx, &message, &seat, attend)?;
+            .is_some_and(|list| list.split('\n').any(|s| s == suppress_key));
+        project_receipt(tx, &message, &seat, &target_binding, attend)?;
         return Ok((position + 1, false));
     }
     if next <= recipients + warnings {
@@ -727,14 +743,16 @@ fn project_receipt(
     tx: &Connection,
     message: &str,
     seat: &str,
+    target_binding: &str,
     attend: bool,
 ) -> Result<(), ApiError> {
-    let effective = effective_receipt(tx, message, seat)?
-        .ok_or_else(|| api_error(ErrorCode::StoreCorrupt, "published receipt missing"))?;
+    let effective =
+        super::effective::effective_receipt_for_target(tx, message, seat, target_binding)?
+            .ok_or_else(|| api_error(ErrorCode::StoreCorrupt, "published receipt missing"))?;
     let prior: Option<String> = tx
         .query_row(
-            "SELECT state FROM receipt_state WHERE message_id=?1 AND seat_id=?2",
-            params![message, seat],
+            "SELECT state FROM receipt_state WHERE message_id=?1 AND seat_id=?2 AND target_binding_id=?3",
+            params![message, seat, target_binding],
             |r| r.get(0),
         )
         .optional()
@@ -797,9 +815,21 @@ fn project_receipt(
         }
         deadline => deadline,
     };
-    tx.execute("INSERT INTO receipt_state(message_id,seat_id,state,available_at,deadline_at,ack_required,retired_at) VALUES(?1,?2,?3,?4,?5,?6,?7) ON CONFLICT(message_id,seat_id) DO UPDATE SET available_at=COALESCE(receipt_state.available_at,excluded.available_at),deadline_at=COALESCE(receipt_state.deadline_at,excluded.deadline_at),ack_required=MIN(receipt_state.ack_required,excluded.ack_required) WHERE receipt_state.state='pending'",params![message,seat,physical_state,effective.available_at,deadline_at,ack_required,retired_at]).map_err(store_error)?;
+    tx.execute("INSERT INTO receipt_state(message_id,seat_id,target_binding_id,state,available_at,deadline_at,ack_required,retired_at) VALUES(?1,?2,?8,?3,?4,?5,?6,?7) ON CONFLICT(message_id,seat_id,target_binding_id) DO UPDATE SET available_at=COALESCE(receipt_state.available_at,excluded.available_at),deadline_at=COALESCE(receipt_state.deadline_at,excluded.deadline_at),ack_required=MIN(receipt_state.ack_required,excluded.ack_required) WHERE receipt_state.state='pending'",params![message,seat,physical_state,effective.available_at,deadline_at,ack_required,retired_at,target_binding]).map_err(store_error)?;
     // A receipt settled at write by an expiry owes nothing, so it gets no attention.
+    // A receipt targeted to a subagent or auxiliary session never wakes the parent seat.
+    let target_wakes_seat = if target_binding.is_empty() {
+        true
+    } else {
+        tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM occupant_bindings WHERE binding_id=?1 AND role='top_level' AND auxiliary_session=0)",
+            [target_binding],
+            |r| r.get::<_, bool>(0),
+        )
+        .map_err(store_error)?
+    };
     if attend
+        && target_wakes_seat
         && effective.state == EffectiveReceiptState::Pending
         && physical_state == "pending"
         && prior.is_none()
@@ -822,10 +852,17 @@ fn timer_unit(
             |r| r.get(0),
         )
         .map_err(store_error)?;
-    let row:Option<(i64,Option<String>)>=tx.query_row("SELECT pr.ordinal,sm.message_id FROM prepared_recipients pr LEFT JOIN send_manifests sm ON sm.preparation_id=pr.preparation_id WHERE pr.seat_id=?1 AND pr.ordinal>?2 AND pr.ordinal<=?3 ORDER BY pr.ordinal LIMIT 1",params![seat,sql(position)?,sql(high_water)?],|r|Ok((r.get(0)?,r.get(1)?))).optional().map_err(store_error)?;
-    if let Some((ordinal, message)) = row {
+    let row: Option<(i64, Option<String>, String)> = tx
+        .query_row(
+            "SELECT pr.ordinal,sm.message_id,pr.target_binding_id FROM prepared_recipients pr LEFT JOIN send_manifests sm ON sm.preparation_id=pr.preparation_id WHERE pr.seat_id=?1 AND pr.ordinal>?2 AND pr.ordinal<=?3 ORDER BY pr.ordinal LIMIT 1",
+            params![seat, sql(position)?, sql(high_water)?],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .optional()
+        .map_err(store_error)?;
+    if let Some((ordinal, message, target_binding)) = row {
         if let Some(message) = message {
-            project_receipt(tx, &message, &seat, true)?;
+            project_receipt(tx, &message, &seat, &target_binding, true)?;
         }
         return Ok((
             u64::try_from(ordinal)

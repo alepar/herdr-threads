@@ -142,9 +142,13 @@ fn send_request(mut explicit: Vec<&str>) -> SendMessage {
             target: HostTargetId::new("pa"),
             agent_id: None,
             liveness: Some(crate::protocol::authority::LivenessFingerprint::TEST),
+            expected_binding: None,
+            child_hint: false,
+            child_label: None,
         },
         relays_user: false,
         user_intent: None,
+        receipt_targets: Vec::new(),
     }
 }
 
@@ -414,6 +418,9 @@ fn ack_request(ids: Vec<MessageId>) -> Ack {
             target: HostTargetId::new("pb"),
             agent_id: None,
             liveness: Some(crate::protocol::authority::LivenessFingerprint::TEST),
+            expected_binding: None,
+            child_hint: false,
+            child_label: None,
         },
     }
 }
@@ -2995,6 +3002,7 @@ fn pending_only_thread_candidates_cover_every_canonical_pending_receipt() {
         &ObligationRef::Receipt {
             message: anchored.clone(),
             seat: SeatId::new("b"),
+            target_binding: None,
         },
         &crate::ports::TimeBasis::Decision,
         UtcMillis(deadline + 1),
@@ -3154,6 +3162,7 @@ fn receipt_view(
         ack_observation: None,
         acked_at: None,
         retired_at: None,
+        target_binding_id: String::new(),
     }
 }
 
@@ -3578,6 +3587,7 @@ fn record_overdue_uses_effective_for_both_bases() {
     let obligation = |message: &str| ObligationRef::Receipt {
         message: MessageId::new(message),
         seat: SeatId::new("b"),
+        target_binding: None,
     };
     // Decision basis: between frozen and effective is not overdue; the same
     // instant without an extension is.
@@ -3658,6 +3668,7 @@ fn retirement_cutover_is_classified_against_the_effective_deadline() {
                         &ObligationRef::Receipt {
                             message: MessageId::new(message),
                             seat: SeatId::new("b"),
+                            target_binding: None,
                         },
                         &basis,
                         at.utc,

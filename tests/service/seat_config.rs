@@ -170,6 +170,9 @@ impl Fixture {
             target: HostTargetId::new(target),
             agent_id: None,
             liveness: Some(crate::protocol::authority::LivenessFingerprint::TEST),
+            expected_binding: None,
+            child_hint: false,
+            child_label: None,
         }
     }
     /// Checks the seat's top-level binding in and returns the context the daemon answers with.
@@ -429,7 +432,7 @@ fn agent_tier_refusals_reach_the_client() {
             .handle(command, owner(), &budget())
             .unwrap_err()
             .code,
-        ErrorCode::SubagentReadOnly
+        ErrorCode::TopLevelRequired
     );
     // Unknown key and bad values reach the client unchanged.
     assert_eq!(
@@ -659,12 +662,12 @@ fn a_subagent_claim_on_a_human_tier_write_is_refused_and_writes_nothing() {
                 .unwrap_err();
             assert_eq!(
                 refused.code,
-                ErrorCode::SubagentReadOnly,
+                ErrorCode::TopLevelRequired,
                 "{name} set {key}"
             );
             assert_eq!(
                 refused.detail,
-                crate::protocol::authority::SUBAGENT_READ_ONLY_DETAIL,
+                crate::protocol::authority::TOP_LEVEL_REQUIRED_DETAIL,
                 "{name} set {key}"
             );
             let refused = f
@@ -683,7 +686,12 @@ fn a_subagent_claim_on_a_human_tier_write_is_refused_and_writes_nothing() {
                 .unwrap_err();
             assert_eq!(
                 refused.code,
-                ErrorCode::SubagentReadOnly,
+                ErrorCode::TopLevelRequired,
+                "{name} unset {key}"
+            );
+            assert_eq!(
+                refused.detail,
+                crate::protocol::authority::TOP_LEVEL_REQUIRED_DETAIL,
                 "{name} unset {key}"
             );
         }

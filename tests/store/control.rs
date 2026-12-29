@@ -1747,6 +1747,9 @@ fn claim(seat: &str) -> CallerClaim {
         target: HostTargetId::new(seat),
         agent_id: None,
         liveness: Some(crate::protocol::authority::LivenessFingerprint::TEST),
+        expected_binding: None,
+        child_hint: false,
+        child_label: None,
     }
 }
 fn permit(
@@ -2034,6 +2037,7 @@ fn required_then_independent_ordinary_acceptance_keeps_one_join_interval() {
             membership_filter: crate::protocol::commands::DirectoryMembership::Joined,
             topic_contains: None,
             page: Default::default(),
+            include_session_threads: false,
         });
     let CommandResult::Directory(threads) = crate::store::queries::query(
         &context,
@@ -2052,6 +2056,7 @@ fn required_then_independent_ordinary_acceptance_keeps_one_join_interval() {
         seat: Some(SeatId::new("s2")),
         page: Default::default(),
         seat_alerts: false,
+        include_seat_mail: false,
     });
     let CommandResult::Inbox(before) = crate::store::queries::query(
         &context,
@@ -3178,6 +3183,7 @@ fn managed_required_reattach_preserves_upgraded_ordinary_invitation_and_history(
         page: Default::default(),
         claim: None,
         seat_alerts: false,
+        include_seat_mail: false,
     });
     let CommandResult::Inbox(page) = crate::store::queries::query(
         &context,
@@ -3586,6 +3592,7 @@ fn managed_release_cancels_only_required_invitation_and_replay_retains_history()
             membership_filter: crate::protocol::commands::DirectoryMembership::Invited,
             topic_contains: None,
             page: Default::default(),
+            include_session_threads: false,
         });
     let CommandResult::Directory(directory) = crate::store::queries::query(
         &context,
@@ -11849,6 +11856,7 @@ fn invitation_rejection_delivers_reason_once_as_a_thread_warning() {
             page: Default::default(),
             claim: None,
             seat_alerts: false,
+            include_seat_mail: false,
         }),
         &budget,
     )
@@ -13042,6 +13050,7 @@ fn directory_name_mutations_stale_filtered_cursors_but_replay_and_noop_do_not() 
                         limit: 1,
                         max_bytes: 65536,
                     },
+                    include_session_threads: false,
                 })
             };
             let first = |filtered| {

@@ -661,6 +661,9 @@ fn fixture_claim(seat: &str) -> crate::protocol::authority::CallerClaim {
         target: HostTargetId::new(seat),
         agent_id: None,
         liveness: Some(crate::protocol::authority::LivenessFingerprint::TEST),
+        expected_binding: None,
+        child_hint: false,
+        child_label: None,
     }
 }
 
@@ -719,6 +722,7 @@ fn rerunning_send_attention_producer_does_not_reenqueue() {
         claim: fixture_claim("s1"),
         relays_user: false,
         user_intent: None,
+        receipt_targets: Vec::new(),
     };
     loop {
         match StorePort::prepare_send_step(

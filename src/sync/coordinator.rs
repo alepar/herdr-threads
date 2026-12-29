@@ -582,10 +582,28 @@ pub struct SyncSnapshot {
     pub advertised: BTreeMap<LogKey, u64>,
 }
 
+/// Outcome of checking whether an active direct link to a peer node
+/// negotiated a given capability.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PeerCapStatus {
+    /// An active direct link to the node negotiated the requested capability.
+    Supported,
+    /// An active direct link exists, but the peer did not advertise the capability.
+    MissingCap { version: Option<String> },
+    /// No active direct link to the node (offline, unknown, or relayed-only).
+    NotLinked,
+}
+
 enum Request {
     Snapshot(oneshot::Sender<SyncSnapshot>),
     /// This node's own seats, to publish on `seat_status` (ht-xg88).
     PublishSeats(Vec<SeatStatusEntry>),
+    /// Check whether an active direct link to `node` negotiated `cap`.
+    CheckPeerCap {
+        node: NodeUuid,
+        cap: &'static str,
+        reply: oneshot::Sender<PeerCapStatus>,
+    },
     /// Resolve an address on another node (remote addresses).
     ResolveRemote {
         node: NodeUuid,
@@ -734,6 +752,32 @@ impl SyncHandle {
         }
     }
 
+    /// Check whether an active direct link to `node` negotiated `cap`.
+    pub async fn check_peer_cap(
+        &self,
+        node: NodeUuid,
+        cap: &'static str,
+        wait: Duration,
+        cancel: &Cancellation,
+    ) -> Option<PeerCapStatus> {
+        let (tx, rx) = oneshot::channel();
+        let ask = async {
+            self.requests
+                .send(Request::CheckPeerCap {
+                    node,
+                    cap,
+                    reply: tx,
+                })
+                .await
+                .ok()?;
+            Some(rx.await.unwrap_or(PeerCapStatus::NotLinked))
+        };
+        tokio::select! {
+            result = timeout(wait, ask) => result.ok().flatten(),
+            () = cancel.cancelled() => None,
+        }
+    }
+
     /// The round-complete signal (written only by the actor).
     pub fn signals(&self) -> Arc<SyncSignals> {
         self.signals.clone()
@@ -839,6 +883,11 @@ pub struct CoordinatorOptions {
     /// Advertise [`crate::sync::frame::PEER_MODELS_CAP`] (default; only with
     /// `advertise_addr_resolve`).
     pub advertise_peer_models: bool,
+    /// Advertise [`crate::sync::frame::SESSION_MESSAGING_CAP`] (default).
+    pub advertise_session_messaging: bool,
+    /// Advertise [`crate::sync::frame::ADDR_SESSION_CAP`] (default; only with
+    /// `advertise_addr_resolve`).
+    pub advertise_addr_session: bool,
     /// The stall thresholds of node status.
     pub timings: StallTimings,
 }
@@ -854,6 +903,8 @@ impl Default for CoordinatorOptions {
             advertise_peer_handoff: true,
             advertise_peer_launch_model: true,
             advertise_peer_models: true,
+            advertise_session_messaging: true,
+            advertise_addr_session: true,
             timings: StallTimings::default(),
         }
     }
@@ -890,8 +941,9 @@ impl CoordinatorOptions {
     /// The capabilities the hello advertises, in order.
     fn caps(&self) -> Vec<String> {
         use crate::sync::frame::{
-            ADDR_CHECK_CAP, ADDR_RESOLVE_CAP, PEER_HANDOFF_CAP, PEER_LAUNCH_CAP,
+            ADDR_CHECK_CAP, ADDR_RESOLVE_CAP, ADDR_SESSION_CAP, PEER_HANDOFF_CAP, PEER_LAUNCH_CAP,
             PEER_LAUNCH_MODEL_CAP, PEER_LAUNCH_TERMINAL_CAP, PEER_MODELS_CAP,
+            SESSION_MESSAGING_CAP,
         };
         let mut caps = vec![FORK_CAP];
         if self.advertise_opaque {
@@ -899,6 +951,9 @@ impl CoordinatorOptions {
         }
         caps.push(NODE_INFO_CAP);
         caps.push(SEAT_STATUS_CAP);
+        if self.advertise_session_messaging {
+            caps.push(SESSION_MESSAGING_CAP);
+        }
         if self.advertise_addr_resolve {
             caps.push(ADDR_RESOLVE_CAP);
             if self.advertise_peer_launch {
@@ -918,6 +973,9 @@ impl CoordinatorOptions {
             }
             if self.advertise_addr_check {
                 caps.push(ADDR_CHECK_CAP);
+            }
+            if self.advertise_addr_session {
+                caps.push(ADDR_SESSION_CAP);
             }
         }
         caps.into_iter().map(str::to_owned).collect()
@@ -949,6 +1007,12 @@ impl CoordinatorOptions {
         }
         if has(crate::sync::frame::PEER_MODELS_CAP) {
             self.advertise_peer_models = false;
+        }
+        if has(crate::sync::frame::SESSION_MESSAGING_CAP) {
+            self.advertise_session_messaging = false;
+        }
+        if has(crate::sync::frame::ADDR_SESSION_CAP) {
+            self.advertise_addr_session = false;
         }
     }
 }
@@ -2934,6 +2998,26 @@ impl Actor {
     fn on_request(&mut self, request: Request) {
         match request {
             Request::PublishSeats(seats) => self.on_publish_seats(seats),
+            Request::CheckPeerCap { node, cap, reply } => {
+                let status = self
+                    .by_node
+                    .get(&node)
+                    .and_then(|ids| {
+                        ids.iter()
+                            .copied()
+                            .find_map(|id| self.links.get(&id).filter(|e| e.is_active()))
+                    })
+                    .map_or(PeerCapStatus::NotLinked, |entry| {
+                        if entry.handle.peer().caps.iter().any(|c| c == cap) {
+                            PeerCapStatus::Supported
+                        } else {
+                            PeerCapStatus::MissingCap {
+                                version: entry.peer_version.clone(),
+                            }
+                        }
+                    });
+                let _ = reply.send(status);
+            }
             Request::ResolveRemote {
                 node,
                 target,

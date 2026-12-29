@@ -287,6 +287,8 @@ fn unique_point(line: &str, alias: &str, event: bool) -> bool {
         "rd" => &[&["binding_id=?", "message_id=?"]],
         "lm" => &[&["thread_id=?", "seat_id=?"]],
         "ld" => &[&["thread_id=?"]],
+        "lds" => &[&["thread_id=?"]],
+        "lob" => &[&["binding_id=?"]],
         "ls" => &[&["id=?"]],
         "li" => &[&["thread_id=?", "seat_id=?", "episode=?"]],
         "m" => &[&["id=?"]],
@@ -376,6 +378,9 @@ fn claim() -> CallerClaim {
         target: HostTargetId::new("w:p1"),
         agent_id: None,
         liveness: None,
+        expected_binding: None,
+        child_hint: false,
+        child_label: None,
     }
 }
 
@@ -402,7 +407,8 @@ fn q4_episode_private_and_reconciliation_points_have_constant_sqlite_work() {
                     Value::Integer(2100000),
                 ],
                 &[
-                    "r", "sm", "m", "b", "lc", "lc", "rdm", "rd", "lm", "ld", "ls", "li",
+                    "r", "sm", "m", "b", "lc", "lc", "rdm", "rd", "lm", "ld", "ls", "li", "lds",
+                    "lob", "lob",
                 ],
             );
             assert_eq!(private.0, want, "private candidate={n}");
@@ -432,7 +438,8 @@ fn q4_episode_private_and_reconciliation_points_have_constant_sqlite_work() {
                     row[3].clone(),
                 ],
                 &[
-                    "r", "sm", "b", "lc", "lc", "rdm", "rd", "lm", "ld", "ls", "li",
+                    "r", "sm", "b", "lc", "lc", "rdm", "rd", "lm", "ld", "ls", "li", "lds", "lob",
+                    "lob",
                 ],
             );
             assert_eq!(recon.0, want, "recon candidate={n}");
@@ -445,7 +452,7 @@ fn q4_episode_private_and_reconciliation_points_have_constant_sqlite_work() {
                     text(binding.as_str()),
                     text("34750f98bd59fcfc946da45aaabe933b"),
                 ],
-                &["m", "lc", "lm", "ld", "ls", "li"],
+                &["m", "lc", "lm", "ld", "ls", "li", "lds", "lob", "lob"],
             );
             assert_eq!(continuation.0, want, "continued scope candidate={n}");
             work.push((private.1, canonical.1, recon.1, continuation.1));
@@ -491,7 +498,7 @@ fn q4_scalar_agreement_and_strict_retirement_use_exact_scope() {
         Value::Integer(canonical.3),
     ];
     let aliases = [
-        "r", "sm", "b", "lc", "lc", "rdm", "rd", "lm", "ld", "ls", "li",
+        "r", "sm", "b", "lc", "lc", "rdm", "rd", "lm", "ld", "ls", "li", "lds", "lob", "lob",
     ];
     assert_eq!(
         indexed(
@@ -555,7 +562,7 @@ fn q4_scalar_agreement_and_strict_retirement_use_exact_scope() {
             text(binding.as_str()),
             text("34750f98bd59fcfc946da45aaabe933b"),
         ],
-        &["m", "lc", "lm", "ld", "ls", "li"],
+        &["m", "lc", "lm", "ld", "ls", "li", "lds", "lob", "lob"],
     );
     assert_eq!(scope.0, [vec![Value::Integer(0)]]);
     tx.rollback().unwrap();
@@ -836,6 +843,7 @@ fn public_warning_page(
                 max_bytes: 65536,
             },
             seat_alerts: false,
+            include_seat_mail: false,
         },
         &crate::protocol::output::OutputSpec::default(),
         &budget(),

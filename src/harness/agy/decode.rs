@@ -167,7 +167,8 @@ pub(super) fn encode(
         vec![]
     } else {
         let lifecycle_from_turn_start = event.metadata.native_event == "PreInvocation"
-            && matches!(event.intent, EventIntent::Lifecycle(_));
+            && matches!(event.intent, EventIntent::Lifecycle(_))
+            && matches!(event.role, EventRole::TopLevel);
         let text = if lifecycle_from_turn_start {
             format!("{PRE_INVOCATION_LIFECYCLE_PREFIX}{text}")
         } else {

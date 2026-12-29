@@ -517,6 +517,7 @@ mod tests {
             message_id: "m".into(),
             thread_id: "t".into(),
             seat_id: "s".into(),
+            target_binding_id: String::new(),
             sequence: 1,
             source_ordinal: 1,
             decision_seq: Some(1),

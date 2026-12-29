@@ -148,6 +148,9 @@ fn confirm_restored_binding(
         agent_id: None,
         liveness: Some(fingerprint),
         auxiliary_session: false,
+        expected_binding: None,
+        child_hint: false,
+        child_label: None,
     };
     connect_restored(tx, at, instance, &claim, generation, placement)
 }
@@ -1414,6 +1417,9 @@ pub fn decide_continuity(
             // one at the seat's read position; both run the enroll hooks.
             let claim = crate::protocol::authority::CallerClaim {
                 auxiliary_session: false,
+                expected_binding: None,
+                child_hint: false,
+                child_label: None,
                 instance: instance.clone(),
                 host: command.host.clone(),
                 seat: seat.clone(),
@@ -2317,6 +2323,7 @@ pub fn decide_host_session_continuity(
                     fingerprint: None,
                     placement: &placement,
                     trigger: bindings::EnrollTrigger::PlainCall,
+                    label: None,
                 },
                 at.utc,
             )?;

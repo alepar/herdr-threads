@@ -1267,6 +1267,14 @@ impl Registry {
             .find(|r| r.metadata().id == harness_id)
             .is_some_and(|r| r.output_policy().channel_owned_delivery)
     }
+    /// Whether subagent hook stdout directly injects into model context and may settle own
+    /// `Session(self)` receipts via `HookContext` after stdout flush.
+    pub fn subagent_hook_stdout_acks(&self, harness_id: &str) -> bool {
+        self.registrations
+            .iter()
+            .find(|r| r.metadata().id == harness_id)
+            .is_none_or(|r| r.adapter.subagent_hook_stdout_acks())
+    }
     /// The binding policy of an agent harness id; `"human"` and unknown ids give the default.
     pub fn binding_policy(&self, harness_id: &str) -> BindingPolicy {
         self.registrations

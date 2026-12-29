@@ -1191,13 +1191,14 @@ fn saved_seat_scalar(
     let bound_epoch: Option<i64> = match &structural_proof {
         Some(proof) => conn
             .query_row(
-                "SELECT MIN(host_epoch) FROM occupant_bindings WHERE seat_id=?1 AND ended_at IS NULL AND registered_at IS NOT NULL AND observation_provenance IN (?2,?3,?4,?5) AND host_boot=?6 AND incarnation=?7 AND target_id=?8",
+                "SELECT MIN(host_epoch) FROM occupant_bindings WHERE seat_id=?1 AND ended_at IS NULL AND registered_at IS NOT NULL AND observation_provenance IN (?2,?3,?4,?5,?6) AND host_boot=?7 AND incarnation=?8 AND target_id=?9",
                 params![
                     &id,
                     CARRIED_BINDING_PROVENANCES[0],
                     CARRIED_BINDING_PROVENANCES[1],
                     CARRIED_BINDING_PROVENANCES[2],
                     CARRIED_BINDING_PROVENANCES[3],
+                    CARRIED_BINDING_PROVENANCES[4],
                     proof.host_boot().as_str(),
                     proof.incarnation(),
                     target.as_deref()

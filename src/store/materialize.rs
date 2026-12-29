@@ -133,6 +133,7 @@ pub fn local_only(
 /// match kind strings.
 pub const HELD_KINDS: &[&str] = &[
     "receipt.settled",
+    "receipt.session_settled",
     "membership.joined",
     "membership.left",
     "invitation.answered",

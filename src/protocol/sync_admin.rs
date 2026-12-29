@@ -40,6 +40,7 @@ pub const DEFAULT_PRUNE_OLDER_THAN_MS: u64 = 7 * 24 * 3_600_000;
 /// One operator or status request.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
+#[allow(clippy::large_enum_variant)]
 pub enum SyncCommand {
     PeerAdd {
         ssh_dest: String,

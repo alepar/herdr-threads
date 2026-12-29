@@ -101,6 +101,9 @@ impl Actor {
     fn claim(&self) -> CallerClaim {
         CallerClaim {
             auxiliary_session: false,
+            expected_binding: None,
+            child_hint: false,
+            child_label: None,
             instance: self.instance.clone(),
             host: crate::test_support::test_host_locator(),
             seat: self.seat.clone(),
@@ -239,6 +242,7 @@ fn send_one(
         body: format!("history {operation}"),
         direct_recipient: None,
         invited_recipients: recipients.into_iter().map(SeatId::new).collect(),
+        receipt_targets: Vec::new(),
         deadline_millis,
         operation: OperationId::new(operation),
         claim: from.claim(),

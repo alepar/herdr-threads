@@ -435,6 +435,7 @@ fn public_facade_pages_participants_recipients_and_canonical_pending_ids() {
             seat: None,
             thread: Some(ThreadId::new("t")),
             page: page(cursor),
+            binding: None,
         });
         let CommandResult::PendingReceipts(result) =
             StorePort::query(&store, &command, &read, &budget()).unwrap()
@@ -980,6 +981,7 @@ fn public_facade_mixed_retirement_keeps_cutover_across_quanta_and_reopen() {
             seat: Some(SeatId::new("retiring")),
             thread: Some(ThreadId::new("receipts")),
             page: PageRequest::default(),
+            binding: None,
         }),
         &read,
         &budget(),
@@ -1769,6 +1771,9 @@ fn fixture_claim(seat: &str, target: &str) -> CallerClaim {
         target: HostTargetId::new(target),
         agent_id: None,
         liveness: Some(crate::protocol::authority::LivenessFingerprint::TEST),
+        expected_binding: None,
+        child_hint: false,
+        child_label: None,
     }
 }
 /// Mutates through the production cooperative path: the service-local permit
@@ -1842,6 +1847,7 @@ fn public_facade_creates_invites_sends_accepts_acks_and_archives_with_stable_ids
         claim: fixture_claim("s1", "s1"),
         relays_user: false,
         user_intent: None,
+        receipt_targets: Vec::new(),
     };
     loop {
         match StorePort::prepare_send_step(
@@ -1941,6 +1947,7 @@ fn public_facade_routes_directory_through_real_query_connection() {
             limit: 20,
             max_bytes: 16_384,
         },
+        include_session_threads: false,
     });
     let read = ReadContext {
         instance: "34750f98bd59fcfc946da45aaabe933b".into(),
@@ -1982,6 +1989,7 @@ fn default_directory_and_inbox_resolve_only_the_trusted_selected_seat() {
         membership_filter: DirectoryMembership::Default,
         topic_contains: None,
         page: PageRequest::default(),
+        include_session_threads: false,
     });
     let read = ReadContext {
         instance: "34750f98bd59fcfc946da45aaabe933b".into(),
@@ -2002,6 +2010,7 @@ fn default_directory_and_inbox_resolve_only_the_trusted_selected_seat() {
         seat: None,
         page: PageRequest::default(),
         seat_alerts: false,
+        include_seat_mail: false,
     });
     let CommandResult::Inbox(page) = StorePort::query(&store, &inbox, &read, &budget()).unwrap()
     else {
@@ -2194,6 +2203,9 @@ fn invalid_inbox_completion_writes_no_state() {
         target: HostTargetId::new("p"),
         agent_id: None,
         liveness: Some(crate::protocol::authority::LivenessFingerprint::TEST),
+        expected_binding: None,
+        child_hint: false,
+        child_label: None,
     };
     let completion = CompleteInboxDelivery {
         receipt_candidates: Vec::new(),
@@ -2615,6 +2627,7 @@ fn public_join_send(
         claim: fixture_claim("s1", "s1"),
         relays_user: false,
         user_intent: None,
+        receipt_targets: Vec::new(),
     };
     for _ in 0..16 {
         if matches!(
@@ -2925,6 +2938,7 @@ fn public_join_invalidates_prepared_send_and_new_send_includes_new_member() {
         claim: fixture_claim("s1", "s1"),
         relays_user: false,
         user_intent: None,
+        receipt_targets: Vec::new(),
     };
     for _ in 0..16 {
         if matches!(

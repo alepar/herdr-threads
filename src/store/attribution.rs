@@ -34,6 +34,11 @@ pub(crate) fn ack_key(message: &str, seat: &str) -> String {
     format!("ack:{message}/{seat}")
 }
 
+/// `ack:<message>/<seat>/<binding>`: the acknowledging binding of a `receipt.session_settled`.
+pub(crate) fn session_ack_key(message: &str, seat: &str, binding: &str) -> String {
+    format!("ack:{message}/{seat}/{binding}")
+}
+
 /// `answer:<invitation>`: the answering binding of an `invitation.answered`.
 pub(crate) fn answer_key(invitation: &str) -> String {
     format!("answer:{invitation}")

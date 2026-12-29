@@ -129,6 +129,8 @@ pub mod prefix {
     /// Service notification preparation; its message is `n<same tag and suffix>`.
     pub const NOTIFY_PREPARATION: &str = "np";
     pub const NOTIFY: &str = "n";
+    /// Session binding (`b<tag><8>`). Legacy 32-hex binding IDs remain valid opaque IDs.
+    pub const BINDING: &str = "b";
 }
 
 /// Length of the random base62 suffix of a newly generated public ID:
@@ -299,6 +301,131 @@ pub fn is_direct_thread_id(value: &str) -> bool {
         })
 }
 
+/// Prefix of a deterministic direct session-pair thread ID (`ds<10 base62>`).
+pub const DIRECT_SESSION_THREAD_PREFIX: &str = "ds";
+
+const DIRECT_SESSION_THREAD_DOMAIN: &[u8] = b"herdr-threads/direct-session/v1";
+
+/// Canonical endpoint of a `ds<10>` direct session-pair thread.
+/// `binding == None` denotes the seat's `TopLevelOfSeat` role (`""` in storage).
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SessionEndpoint {
+    pub seat: SeatId,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub binding: Option<BindingId>,
+}
+
+impl SessionEndpoint {
+    pub fn top_level(seat: SeatId) -> Self {
+        Self {
+            seat,
+            binding: None,
+        }
+    }
+
+    pub fn session(seat: SeatId, binding: BindingId) -> Self {
+        Self {
+            seat,
+            binding: Some(binding),
+        }
+    }
+
+    pub fn binding_key(&self) -> &str {
+        self.binding.as_ref().map_or("", BindingId::as_str)
+    }
+}
+
+/// Why no direct session-pair thread ID exists for a pair of endpoints.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DirectSessionIdError {
+    /// Both endpoints are identical.
+    SameEndpoint,
+    /// Neither endpoint names a concrete session (two top-level roles use `d<10>`).
+    BothTopLevel,
+}
+
+impl std::fmt::Display for DirectSessionIdError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::SameEndpoint => {
+                f.write_str("a direct session thread needs two different endpoints")
+            }
+            Self::BothTopLevel => {
+                f.write_str("two top-level seat endpoints use a seat direct thread")
+            }
+        }
+    }
+}
+
+impl std::error::Error for DirectSessionIdError {}
+
+/// Canonical ordering of two session endpoints: `(seat_a, binding_a) < (seat_b, binding_b)`.
+pub fn order_session_endpoints<'a>(
+    a: &'a SessionEndpoint,
+    b: &'a SessionEndpoint,
+) -> Result<(&'a SessionEndpoint, &'a SessionEndpoint), DirectSessionIdError> {
+    let key_a = (a.seat.as_str(), a.binding_key());
+    let key_b = (b.seat.as_str(), b.binding_key());
+    if key_a == key_b {
+        return Err(DirectSessionIdError::SameEndpoint);
+    }
+    if key_a.1.is_empty() && key_b.1.is_empty() {
+        return Err(DirectSessionIdError::BothTopLevel);
+    }
+    if key_a < key_b {
+        Ok((a, b))
+    } else {
+        Ok((b, a))
+    }
+}
+
+/// The deterministic ID `ds<10 base62>` of the direct session-pair thread between `a` and `b`.
+pub fn direct_session_thread_id(
+    a: &SessionEndpoint,
+    b: &SessionEndpoint,
+) -> Result<ThreadId, DirectSessionIdError> {
+    use sha2::{Digest, Sha256};
+
+    let (lo, hi) = order_session_endpoints(a, b)?;
+    let mut hasher = Sha256::new();
+    hasher.update(DIRECT_SESSION_THREAD_DOMAIN);
+    for ep in [lo, hi] {
+        let seat = ep.seat.as_str();
+        let binding = ep.binding_key();
+        hasher.update((seat.len() as u32).to_be_bytes());
+        hasher.update(seat.as_bytes());
+        hasher.update((binding.len() as u32).to_be_bytes());
+        hasher.update(binding.as_bytes());
+    }
+    let digest = hasher.finalize();
+    let mut head = [0u8; 16];
+    head.copy_from_slice(&digest[..16]);
+    let digits = base62_digits(u128::from_be_bytes(head), DIRECT_THREAD_DIGITS);
+    Ok(ThreadId::new(format!(
+        "{DIRECT_SESSION_THREAD_PREFIX}{digits}"
+    )))
+}
+
+/// True when `value` has the shape of a [`direct_session_thread_id`] (`ds<10 base62>`).
+pub fn is_direct_session_thread_id(value: &str) -> bool {
+    value
+        .strip_prefix(DIRECT_SESSION_THREAD_PREFIX)
+        .is_some_and(|body| {
+            body.len() == DIRECT_THREAD_DIGITS && body.bytes().all(|b| b.is_ascii_alphanumeric())
+        })
+}
+
+/// True when `value` has the shape of a binding ID: either `b<tag><8 base62>` or a legacy
+/// 32-lowercase-hex binding ID.
+pub fn is_binding_id(value: &str) -> bool {
+    is_public_id(prefix::BINDING, value)
+        || (value.len() == 32
+            && value
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)))
+}
+
 /// HostLocator: the wire name of one Herdr server, its canonical socket path.
 ///
 /// Owns: the parse rules (absolute, 1..=4096 bytes, no NUL, no empty, `.` or
@@ -406,7 +533,8 @@ impl SeatName {
                 .bytes()
                 .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
             && !value.starts_with(['-', '.'])
-            && !is_public_id(prefix::SEAT, &value);
+            && !is_public_id(prefix::SEAT, &value)
+            && !is_public_id(prefix::BINDING, &value);
         if !valid {
             return Err("invalid seat name");
         }

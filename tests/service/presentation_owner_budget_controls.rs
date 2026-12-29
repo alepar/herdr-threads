@@ -196,6 +196,9 @@ impl Fixture {
             target: HostTargetId::new("p"),
             agent_id: None,
             liveness: Some(LivenessFingerprint::TEST),
+            expected_binding: None,
+            child_hint: false,
+            child_label: None,
         };
         let CommandResult::CheckedIn(checked) = service
             .handle(

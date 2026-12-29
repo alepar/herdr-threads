@@ -189,7 +189,7 @@ pub fn init_for_new_binding(tx: &Connection, binding: &BindingId) -> Result<usiz
          WITH inherit(thread_id,from_binding) AS (\
            SELECT mb.thread_id, (SELECT c2.binding_id FROM occupant_bindings o2 \
                 CROSS JOIN binding_cursors c2 ON c2.binding_id=o2.binding_id AND c2.thread_id=mb.thread_id \
-                WHERE o2.seat_id=b.seat_id AND o2.binding_id<>?1 \
+                WHERE o2.seat_id=b.seat_id AND o2.binding_id<>?1 AND o2.role='top_level' \
                 ORDER BY c2.seq DESC, c2.binding_id LIMIT 1) \
            FROM occupant_bindings b JOIN memberships mb ON mb.seat_id=b.seat_id AND mb.state='joined' \
            WHERE b.binding_id=?1 \
@@ -208,7 +208,7 @@ pub fn init_for_new_binding(tx: &Connection, binding: &BindingId) -> Result<usiz
              SELECT ?1, m.thread_id, COALESCE(\
                  (SELECT MAX(c.seq) FROM occupant_bindings o CROSS JOIN binding_cursors c \
                    ON c.binding_id=o.binding_id AND c.thread_id=m.thread_id \
-                   WHERE o.seat_id=b.seat_id AND o.binding_id<>?1),",
+                   WHERE o.seat_id=b.seat_id AND o.binding_id<>?1 AND o.role='top_level'),",
             first_cursor_sql!("m.thread_id", "b.seat_id"),
             ",0) \
              FROM occupant_bindings b JOIN memberships m ON m.seat_id=b.seat_id AND m.state='joined' \
@@ -239,7 +239,7 @@ pub fn seed_preview(db: &Connection, seat: &SeatId, thread: &ThreadId) -> Result
     let max: Option<i64> = db
         .query_row(
             "SELECT MAX(c.seq) FROM occupant_bindings o CROSS JOIN binding_cursors c \
-             ON c.binding_id=o.binding_id AND c.thread_id=?2 WHERE o.seat_id=?1",
+             ON c.binding_id=o.binding_id AND c.thread_id=?2 WHERE o.seat_id=?1 AND o.role='top_level'",
             params![seat.as_str(), thread.as_str()],
             |r| r.get(0),
         )
@@ -275,7 +275,7 @@ pub fn init_for_join(tx: &Connection, seat: &SeatId, thread: &ThreadId) -> Resul
         "UPDATE lazy_recipients SET legacy_pending=1 WHERE seat_id=?1 AND thread_id=?2 AND legacy_pending=0 AND state='pending' \
          AND message_id IN (SELECT m.id FROM messages m WHERE m.thread_id=?2 AND m.actor_seat_id IS NOT ?1 AND m.sequence>COALESCE(\
            (SELECT MAX(c.seq) FROM binding_cursors c JOIN occupant_bindings o ON o.binding_id=c.binding_id \
-             WHERE o.seat_id=?1 AND c.thread_id=?2),0))",
+             WHERE o.seat_id=?1 AND c.thread_id=?2 AND o.role='top_level'),0))",
         params![seat.as_str(), thread.as_str()],
     )
     .map_err(store_error)?;
@@ -375,8 +375,20 @@ pub const RECEIVABLE_FROM: &str = "prepared_recipients pr \
 pub const RECEIVABLE_WHERE: &str = "pr.seat_id=?1 AND m.kind='ordinary'";
 /// Appended to `RECEIVABLE_WHERE`: unread by a binding, i.e. in a thread the seat has joined, past the binding's cursor
 /// (a missing cursor row counts as 0) and not marked displayed by it (`binding_row_displays`, a row it displayed above
-/// its cursor; ht-yha.63). Bind `?2` = the binding.
-pub const UNREAD_EXTRA: &str = "AND EXISTS(SELECT 1 FROM memberships mb WHERE mb.thread_id=m.thread_id AND mb.seat_id=pr.seat_id AND mb.state='joined') \
+/// its cursor; ht-yha.63). Excludes seat-addressed (`target_binding_id=''`) rows for subagent bindings (D-2 default).
+/// Bind `?2` = the binding.
+pub const UNREAD_EXTRA: &str = "AND (EXISTS(SELECT 1 FROM memberships mb WHERE mb.thread_id=m.thread_id AND mb.seat_id=pr.seat_id AND mb.state='joined') \
+    OR EXISTS(SELECT 1 FROM direct_session_threads ds WHERE ds.thread_id=m.thread_id AND ((ds.seat_a=pr.seat_id AND (ds.binding_a=?2 OR ds.binding_a='')) OR (ds.seat_b=pr.seat_id AND (ds.binding_b=?2 OR ds.binding_b=''))))) \
+    AND (pr.target_binding_id=?2 OR (pr.target_binding_id='' AND EXISTS(SELECT 1 FROM occupant_bindings ob WHERE ob.binding_id=?2 AND ob.role='top_level'))) \
+    AND m.sequence > COALESCE((SELECT c.seq FROM binding_cursors c WHERE c.binding_id=?2 AND c.thread_id=m.thread_id),0) \
+    AND NOT EXISTS(SELECT 1 FROM binding_row_displays d WHERE d.binding_id=?2 AND d.message_id=m.id)";
+
+/// Same as `UNREAD_EXTRA`, but also admits seat-addressed (`target_binding_id=''`) rows for
+/// opt-in subagent reads (`inbox --include-seat-mail`, read-only via `binding_owns_receipt`).
+/// Bind `?2` = the binding.
+pub const UNREAD_EXTRA_ALL: &str = "AND (EXISTS(SELECT 1 FROM memberships mb WHERE mb.thread_id=m.thread_id AND mb.seat_id=pr.seat_id AND mb.state='joined') \
+    OR EXISTS(SELECT 1 FROM direct_session_threads ds WHERE ds.thread_id=m.thread_id AND ((ds.seat_a=pr.seat_id AND (ds.binding_a=?2 OR ds.binding_a='')) OR (ds.seat_b=pr.seat_id AND (ds.binding_b=?2 OR ds.binding_b=''))))) \
+    AND (pr.target_binding_id=?2 OR pr.target_binding_id='') \
     AND m.sequence > COALESCE((SELECT c.seq FROM binding_cursors c WHERE c.binding_id=?2 AND c.thread_id=m.thread_id),0) \
     AND NOT EXISTS(SELECT 1 FROM binding_row_displays d WHERE d.binding_id=?2 AND d.message_id=m.id)";
 
@@ -460,7 +472,8 @@ pub fn first_ordinary_walk_stop(
         .query_row(
             &format!(
                 "SELECT MIN(x.sequence) FROM messages x WHERE x.thread_id=?2 AND x.sequence>?3 \
-                 AND EXISTS(SELECT 1 FROM {RECEIVABLE_FROM} WHERE {RECEIVABLE_WHERE} AND m.id=x.id) \
+                 AND EXISTS(SELECT 1 FROM {RECEIVABLE_FROM} WHERE {RECEIVABLE_WHERE} AND m.id=x.id \
+                     AND (pr.target_binding_id=?4 OR (pr.target_binding_id='' AND EXISTS(SELECT 1 FROM occupant_bindings ob WHERE ob.binding_id=?4 AND ob.role='top_level')))) \
                  AND NOT {WALK_DISPLAY_ACKED}"
             ),
             params![seat.as_str(), thread.as_str(), to_i64(after)?, binding.as_str()],
@@ -514,7 +527,8 @@ pub(super) fn advance_through_displayed_with_change(
     };
     let mut stmt = tx
         .prepare(&format!(
-            "SELECT x.sequence, (EXISTS(SELECT 1 FROM {RECEIVABLE_FROM} WHERE {RECEIVABLE_WHERE} AND m.id=x.id) \
+            "SELECT x.sequence, (EXISTS(SELECT 1 FROM {RECEIVABLE_FROM} WHERE {RECEIVABLE_WHERE} AND m.id=x.id \
+                 AND (pr.target_binding_id=?4 OR pr.target_binding_id='')) \
              OR EXISTS(SELECT 1 FROM lazy_recipients lr WHERE lr.message_id=x.id AND lr.seat_id=?1)) AND x.sender_binding_id IS NOT ?4, \
              {WALK_DISPLAY_ACKED}, \
              EXISTS(SELECT 1 FROM binding_row_displays d WHERE d.binding_id=?4 AND d.message_id=x.id) \

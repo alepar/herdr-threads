@@ -97,12 +97,18 @@ pub(super) fn current_agent(
     seat: &SeatId,
     reading: Option<&BindingId>,
 ) -> Result<bool, ApiError> {
-    let selector = if reading.is_some() {
-        "b.binding_id=?2"
+    let (role_clause, selector) = if reading.is_some() {
+        (
+            "((b.role='top_level' AND b.registered_at IS NOT NULL) OR b.role='subagent')",
+            "b.binding_id=?2",
+        )
     } else {
-        "?2 IS NULL ORDER BY b.ordinal DESC LIMIT 1"
+        (
+            "b.role='top_level' AND b.registered_at IS NOT NULL",
+            "?2 IS NULL ORDER BY b.ordinal DESC LIMIT 1",
+        )
     };
-    let current_harness:Option<String>=db.query_row(&format!("SELECT b.harness FROM seats s JOIN occupant_bindings b ON b.seat_id=s.id WHERE s.id=?1 AND s.state='resolved' AND b.ended_at IS NULL AND b.registered_at IS NOT NULL AND b.role='top_level' AND b.liveness='connected' AND b.target_id=s.target_id AND b.target_generation=s.target_generation AND b.native_session<>'' AND b.execution_id<>'' AND {selector}"),params![seat.as_str(),reading.map(|b| b.as_str())],|r|r.get(0)).optional().map_err(store_error)?;
+    let current_harness:Option<String>=db.query_row(&format!("SELECT b.harness FROM seats s JOIN occupant_bindings b ON b.seat_id=s.id WHERE s.id=?1 AND s.state='resolved' AND b.ended_at IS NULL AND {role_clause} AND b.liveness='connected' AND b.target_id=s.target_id AND b.target_generation=s.target_generation AND b.native_session<>'' AND b.execution_id<>'' AND {selector}"),params![seat.as_str(),reading.map(|b| b.as_str())],|r|r.get(0)).optional().map_err(store_error)?;
     Ok(current_harness
         .as_deref()
         .is_some_and(|harness| crate::harness::registry::builtins().agent(harness).is_ok()))
@@ -150,8 +156,10 @@ pub(super) fn query_mode(
                 crate::store::seats::is_child_caller(db, store.processes(), claim).unwrap_or(false)
             }));
     let subset = match (ordinary_only, q.thread.as_ref()) {
+        (true, _) if is_subagent => PageSubset::SubagentOwned,
         (true, _) => PageSubset::Presentation,
         (false, Some(thread)) => PageSubset::ThreadScoped(thread),
+        (false, None) if is_subagent && !q.include_seat_mail => PageSubset::SubagentOwned,
         (false, None) if q.pushed && is_subagent => PageSubset::SubagentPushed,
         (false, None) if q.pushed => PageSubset::Pushed,
         (false, None) => PageSubset::All,
@@ -180,12 +188,25 @@ pub(super) fn query_mode(
     if state.publication_decision_high_water > decision as u64 {
         return Err(invalid("inbox snapshot is in the future"));
     }
-    // Receipt eligibility is canonical registered-agent eligibility (as
-    // in inbox v1, with its exact current-binding predicate, and display-ACK
-    // settlement), never a fixed harness list:
-    // a Hermes binding's pending receipts are ACK candidates too. Subagents and
-    // daemon-classified children are read-only and never carry ACK candidates.
-    let current_agent = !is_subagent && current_agent(db, seat, reading)?;
+    // A connected non-readonly agent binding may carry `ack_candidate` for receipts it owns
+    // (`hydrate_message` verifies `binding_owns_receipt` when `reading` is `Some`).
+    let current_agent = if is_subagent {
+        reading.is_some_and(|b| {
+            crate::store::bindings::get(db, b)
+                .ok()
+                .flatten()
+                .is_some_and(|row| {
+                    !row.readonly
+                        && row.ended_at.is_none()
+                        && row.liveness == crate::store::bindings::Liveness::Connected
+                        && crate::harness::registry::builtins()
+                            .agent(&row.harness)
+                            .is_ok()
+                })
+        })
+    } else {
+        current_agent(db, seat, reading)?
+    };
     // Progress is compared to the original capture, before retirement.
     let initial = state.clone();
     let dh = state.publication_decision_high_water;
@@ -199,6 +220,7 @@ pub(super) fn query_mode(
             lazy,
             current_agent,
             seat,
+            reading,
             Some(&body),
         )?
         .is_none()
@@ -240,8 +262,13 @@ pub(super) fn query_mode(
             lazy_body_position(db, instance, seat, body.message.as_str(), dh)?
                 .is_some_and(|position| state.rows.after.is_none_or(|after| position > after))
         } else {
-            crate::store::effective::effective_receipt(db, body.message.as_str(), seat.as_str())?
-                .is_some_and(|r| r.decision_seq.unwrap_or(0) <= dh as i64)
+            crate::store::effective::effective_receipts_for_seat(
+                db,
+                body.message.as_str(),
+                seat.as_str(),
+            )?
+            .into_iter()
+            .any(|r| r.decision_seq.unwrap_or(0) <= dh as i64)
         };
         if !addressed {
             return Err(invalid("continued body is not captured addressed content"));
@@ -253,6 +280,10 @@ pub(super) fn query_mode(
     // first page, and only when it leaves room for mail; the CLI's advance right after the
     // display enrolls the binding, so it is shown once.
     if matches!(reader, Reader::Unknown)
+        && !matches!(
+            subset,
+            PageSubset::SubagentOwned | PageSubset::SubagentPushed
+        )
         && q.page.cursor.is_none()
         && q.thread.is_none()
         && q.page.limit >= 2

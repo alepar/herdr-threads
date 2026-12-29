@@ -104,6 +104,9 @@ pub(crate) fn claim() -> CallerClaim {
         target: HostTargetId::new("p"),
         agent_id: None,
         liveness: Some(crate::protocol::authority::LivenessFingerprint::TEST),
+        expected_binding: None,
+        child_hint: false,
+        child_label: None,
     }
 }
 pub(crate) fn budget() -> CallBudget {
@@ -401,6 +404,7 @@ fn cooperative_send_uses_claim_context_and_keeps_exact_replay() {
         operation: OperationId::new("send"),
         relays_user: false,
         user_intent: None,
+        receipt_targets: Vec::new(),
     };
     loop {
         match store
@@ -1402,6 +1406,7 @@ fn independent_current_and_issuance_budgets_stop_accountable_sqlite_waits() {
                         operation: OperationId::new("send"),
                         relays_user: false,
                         user_intent: None,
+                        receipt_targets: Vec::new(),
                     };
                     loop {
                         match store
@@ -2241,6 +2246,7 @@ fn builtin_warning_dedup_open_clear_and_new_episode_are_offered_once() {
         &crate::protocol::commands::WarningsQuery {
             seat: SeatId::new("s"),
             page: Default::default(),
+            binding: None,
         },
         &Default::default(),
     )
@@ -2615,6 +2621,7 @@ fn programmatic_notices_settle_page_by_page_for_the_current_occupant() {
         &crate::protocol::commands::WarningsQuery {
             seat: SeatId::new("s"),
             page: Default::default(),
+            binding: None,
         },
         &Default::default(),
     )
@@ -3167,6 +3174,7 @@ fn a_launched_seats_own_p0_send_owes_it_no_wake() {
         claim: launched,
         relays_user: false,
         user_intent: None,
+        receipt_targets: Vec::new(),
     };
     loop {
         let step = crate::store::messages::prepare_send_step(
@@ -4142,6 +4150,7 @@ fn agent_plain_call_replaces_the_human_binding() {
             fingerprint: None,
             placement: &place,
             trigger: crate::store::bindings::EnrollTrigger::Lifecycle,
+            label: None,
         },
         UtcMillis(1),
     )
@@ -4200,6 +4209,7 @@ fn agent_reconnect_replaces_the_human_binding() {
             fingerprint: None,
             placement: &place,
             trigger: crate::store::bindings::EnrollTrigger::Lifecycle,
+            label: None,
         },
         UtcMillis(1),
     )
@@ -4305,6 +4315,7 @@ fn human_seat_receipt_waivers_and_no_wake_hold() {
                 fingerprint: None,
                 placement: &place,
                 trigger: crate::store::bindings::EnrollTrigger::PlainCall,
+                label: None,
             },
             UtcMillis(1),
         )

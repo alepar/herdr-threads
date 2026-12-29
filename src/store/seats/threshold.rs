@@ -135,7 +135,7 @@ pub(crate) fn write_threshold(
 ) -> Result<CommandResult, ApiError> {
     use crate::protocol::authority::CallerRole;
     if claim.role == CallerRole::Subagent {
-        return Err(api_error(ErrorCode::InvalidRequest, subagent_refusal));
+        return Err(api_error(ErrorCode::TopLevelRequired, subagent_refusal));
     }
     let seat = claim.seat.clone();
     // Before the transaction: its claim precheck would refuse a remote seat with the less useful

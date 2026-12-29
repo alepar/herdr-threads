@@ -155,6 +155,9 @@ fn claim(
             pid: 1000 + seat.bytes().map(u32::from).sum::<u32>(),
             start: 1,
         }),
+        expected_binding: None,
+        child_hint: false,
+        child_label: None,
     }
 }
 
@@ -315,6 +318,7 @@ pub(super) fn published_notice() -> (Fixture, CallerClaim, InvitationId, Message
                 operation: OperationId::new("virtual-warning-send"),
                 claim: recipient.clone(),
                 relays_user: false,
+                receipt_targets: Vec::new(),
             }),
             peer(),
             &budget(),
@@ -736,6 +740,7 @@ fn pi_channel_owned_checkins_preserve_unoffered_notices_mail_and_read_cursors() 
                 operation: OperationId::new("pi-mail"),
                 claim: sender,
                 relays_user: false,
+                receipt_targets: Vec::new(),
             }),
             peer(),
             &budget(),
@@ -755,6 +760,7 @@ fn pi_channel_owned_checkins_preserve_unoffered_notices_mail_and_read_cursors() 
                 operation: OperationId::new("pi-lazy-mail"),
                 claim: fixture_claim(&f, "x", "px", fourth(), "virtual-warning-inviter"),
                 relays_user: false,
+                receipt_targets: Vec::new(),
             }),
             peer(),
             &budget(),
@@ -894,6 +900,7 @@ fn late_notice_successor_preserves_newer_canonical_warning_wake_frontier() {
                 operation: OperationId::new("liveness-new-cause"),
                 claim: owner.clone(),
                 relays_user: false,
+                receipt_targets: Vec::new(),
             }),
             peer(),
             &budget(),
@@ -910,6 +917,7 @@ fn late_notice_successor_preserves_newer_canonical_warning_wake_frontier() {
             &ObligationRef::Receipt {
                 message,
                 seat: sink.seat,
+                target_binding: None,
             },
             &crate::ports::TimeBasis::Decision,
             f.clock.utc_now(),
@@ -1283,6 +1291,7 @@ mod legacy_pi_attention_offer {
                     operation: OperationId::new("modern-late-cause"),
                     claim: author,
                     relays_user: false,
+                    receipt_targets: Vec::new(),
                 }),
                 peer(),
                 &budget(),
@@ -1299,6 +1308,7 @@ mod legacy_pi_attention_offer {
                 &ObligationRef::Receipt {
                     message: message.clone(),
                     seat: owner.seat.clone(),
+                    target_binding: None,
                 },
                 &crate::ports::TimeBasis::Decision,
                 f.clock.utc_now(),

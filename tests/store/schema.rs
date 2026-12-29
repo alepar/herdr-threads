@@ -1801,6 +1801,7 @@ fn receipt_cutover_skips_unstarted_future_and_terminal_rows() {
                         &ObligationRef::Receipt {
                             message: MessageId::new(id),
                             seat: SeatId::new("s"),
+                            target_binding: None,
                         },
                         &basis,
                         at.utc,
@@ -2483,7 +2484,8 @@ fn receipt_warning_keys_distinguish_ids_containing_colons() {
                             tx,
                             &ObligationRef::Receipt {
                                 message: MessageId::new(message),
-                                seat: SeatId::new(seat)
+                                seat: SeatId::new(seat),
+                                target_binding: None,
                             },
                             &TimeBasis::Decision,
                             at.utc
@@ -2513,6 +2515,7 @@ fn receipt_warning_condition_is_quiet_for_second_pending_source() {
             &ObligationRef::Receipt {
                 message: MessageId::new(id),
                 seat: SeatId::new("s"),
+                target_binding: None,
             },
             &TimeBasis::Decision,
             at,
@@ -2556,7 +2559,8 @@ fn receipt_warning_condition_survives_writer_reopen() {
                         tx,
                         &ObligationRef::Receipt {
                             message: MessageId::new("m1"),
-                            seat: SeatId::new("s")
+                            seat: SeatId::new("s"),
+                            target_binding: None,
                         },
                         &TimeBasis::Decision,
                         at.utc
@@ -2579,7 +2583,8 @@ fn receipt_warning_condition_survives_writer_reopen() {
                         tx,
                         &ObligationRef::Receipt {
                             message: MessageId::new("m2"),
-                            seat: SeatId::new("s")
+                            seat: SeatId::new("s"),
+                            target_binding: None,
                         },
                         &TimeBasis::Decision,
                         at.utc
@@ -2911,6 +2916,7 @@ fn receipt_reopen_publishes_queued_clear_before_new_open() {
                     &ObligationRef::Receipt {
                         message: MessageId::new("m1"),
                         seat: SeatId::new("s"),
+                        target_binding: None,
                     },
                     &TimeBasis::Decision,
                     at.utc,
@@ -2952,7 +2958,8 @@ fn receipt_reopen_publishes_queued_clear_before_new_open() {
                         tx,
                         &ObligationRef::Receipt {
                             message: MessageId::new("m2"),
-                            seat: SeatId::new("s")
+                            seat: SeatId::new("s"),
+                            target_binding: None,
                         },
                         &TimeBasis::Decision,
                         at.utc
@@ -2987,6 +2994,7 @@ fn human_waiver_closes_warned_receipt_without_acking_it() {
                     &ObligationRef::Receipt {
                         message: MessageId::new("m"),
                         seat: SeatId::new("s"),
+                        target_binding: None,
                     },
                     &TimeBasis::Decision,
                     at.utc,
@@ -3088,6 +3096,7 @@ fn receipt_warning_condition_clears_once_and_reopens_with_new_source() {
             &ObligationRef::Receipt {
                 message: MessageId::new(id),
                 seat: SeatId::new("s"),
+                target_binding: None,
             },
             &TimeBasis::Decision,
             at,
@@ -3176,6 +3185,7 @@ fn delayed_warning_attribution_keeps_open_and_clear_actionable_in_order() {
                     &ObligationRef::Receipt {
                         message: MessageId::new("m"),
                         seat: SeatId::new("s"),
+                        target_binding: None,
                     },
                     &TimeBasis::Decision,
                     at.utc,

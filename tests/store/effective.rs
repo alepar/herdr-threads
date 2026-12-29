@@ -486,6 +486,7 @@ fn overdue_manifest_receipt_gets_sparse_marker_and_one_warning_atomically() {
     let obligation = ObligationRef::Receipt {
         message: MessageId::new("m"),
         seat: SeatId::new("s"),
+        target_binding: None,
     };
     let tx = db.transaction().unwrap();
     let warning =
@@ -544,6 +545,7 @@ fn overdue_receipt_warning_carries_the_recipients_wake_disposition() {
             &ObligationRef::Receipt {
                 message: MessageId::new("m"),
                 seat: SeatId::new("s"),
+                target_binding: None,
             },
             &TimeBasis::Decision,
             UtcMillis(1500),
@@ -578,6 +580,7 @@ fn persisted_overdue_transition_stays_actionable_until_offered_after_human_check
         &ObligationRef::Receipt {
             message: MessageId::new("m"),
             seat: SeatId::new("s"),
+            target_binding: None,
         },
         &TimeBasis::Decision,
         UtcMillis(1500),

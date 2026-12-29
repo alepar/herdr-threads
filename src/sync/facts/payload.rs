@@ -18,7 +18,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::protocol::ids::{InvitationId, MessageId, SeatId, ThreadId};
+use crate::protocol::ids::{BindingId, InvitationId, MessageId, SeatId, ThreadId};
 use crate::sync::{EntityKey, EnvelopeError};
 
 /// A seat's published kind; it fixes the ACK expectation of remote recipients.
@@ -46,6 +46,18 @@ pub struct RecipientSpec {
     pub receipt: ReceiptObligation,
     /// Origin wall-clock Unix ms; `None` when the receipt is not timed.
     #[serde(default)]
+    pub deadline_at: Option<i64>,
+}
+
+/// One session-targeted recipient of a `message.sent_session`, as the author fixed it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionRecipientSpec {
+    pub seat: SeatId,
+    pub target_binding: BindingId,
+    #[serde(default)]
+    pub receipt: ReceiptObligation,
+    /// Origin wall-clock Unix ms; `None` when the receipt is not timed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub deadline_at: Option<i64>,
 }
 
@@ -129,6 +141,18 @@ impl ReferencedSeats for [RecipientSpec] {
     }
 }
 
+impl ReferencedSeats for SessionRecipientSpec {
+    fn referenced_seats(&self) -> Vec<SeatId> {
+        vec![self.seat.clone()]
+    }
+}
+
+impl ReferencedSeats for [SessionRecipientSpec] {
+    fn referenced_seats(&self) -> Vec<SeatId> {
+        self.iter().map(|r| r.seat.clone()).collect()
+    }
+}
+
 /// `s<id>`: a seat (`seat.created` creates it).
 pub fn seat_key(seat: &SeatId) -> Result<EntityKey, EnvelopeError> {
     EntityKey::new(seat.as_str())
@@ -153,6 +177,21 @@ pub fn message_key(message: &MessageId) -> Result<EntityKey, EnvelopeError> {
 /// (`receipt.settled` creates it; catch-up suppression asks for it).
 pub fn receipt_settle_key(message: &MessageId, seat: &SeatId) -> Result<EntityKey, EnvelopeError> {
     EntityKey::new(format!("{}/{}", message.as_str(), seat.as_str()))
+}
+
+/// `m<id>/s<id>/b<id>`: the settlement of one message for one concrete session
+/// binding (`receipt.session_settled` creates it; catch-up suppression asks for it).
+pub fn receipt_session_settle_key(
+    message: &MessageId,
+    seat: &SeatId,
+    binding: &BindingId,
+) -> Result<EntityKey, EnvelopeError> {
+    EntityKey::new(format!(
+        "{}/{}/{}",
+        message.as_str(),
+        seat.as_str(),
+        binding.as_str()
+    ))
 }
 
 /// `i<id>/answer`: the answer to one invitation (`invitation.answered`

@@ -297,6 +297,13 @@ pub trait HarnessAdapter: Send + Sync + 'static {
     fn binding_turn_delivery(&self, _provenance: Option<&str>) -> bool {
         true
     }
+    /// Whether a subagent's hook stdout directly injects into model context and may auto-ACK the
+    /// subagent's own `Session(self)` receipts via `CompleteInboxDelivery(via: HookContext)` after
+    /// stdout write+flush. False for harnesses where hook stdout can be dropped or requires
+    /// transcript/branch confirmation (HookPull, plugin-injected, or branch-confirmed harnesses).
+    fn subagent_hook_stdout_acks(&self) -> bool {
+        true
+    }
     /// The Herdr agent kind whose `agent_session` report may restore this harness's seat after a
     /// cold Herdr restart (TRUST-POLICY C1 host session continuity, ht-iygh D1): Herdr's agent
     /// record for the seat's saved pane must name this kind and the session of the seat's ended

@@ -361,6 +361,9 @@ fn record_historical_direct_receipt_control(
         },
         request: Request {
             target: target.clone(),
+            target_binding: None,
+            session_pair: false,
+            parent_target: false,
             delivery_mode: mode,
             priority: None,
             body: body.into(),
@@ -1488,6 +1491,9 @@ fn ensure_command(
             target: HostTargetId::new("seat-a"),
             agent_id: None,
             liveness: None,
+            expected_binding: None,
+            child_hint: false,
+            child_label: None,
         },
     })
 }

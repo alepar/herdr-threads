@@ -271,6 +271,9 @@ pub fn caller_claim(
     };
     Ok(CallerClaim {
         auxiliary_session: false,
+        expected_binding: None,
+        child_hint: false,
+        child_label: None,
         instance: context.instance.to_string(),
         host,
         seat: SeatId::parse(context.seat.clone()).map_err(|_| ContextError::Invalid)?,
@@ -583,6 +586,8 @@ pub fn decode_request(request: &PendingCheckIn) -> Result<Command, ContextError>
     // from: the rebuilt claim takes the frozen bit, so it stays in the replayed command.
     let mut expected = caller_claim(&request.context, check.claim.host.clone())?;
     expected.auxiliary_session = frozen.auxiliary_session;
+    expected.child_hint = frozen.child_hint;
+    expected.child_label = frozen.child_label.clone();
     if frozen != expected
         || check.operation.as_str() != request.operation_id.to_string()
         || check.mode != mode
@@ -1084,6 +1089,7 @@ fn run_hook_event_reporting_inner<C: LocalClient + ?Sized, W: Write>(
             ),
             membership_filter: DirectoryMembership::Default,
             topic_contains: None,
+            include_session_threads: false,
             page: PageRequest {
                 cursor: None,
                 limit: 8,
@@ -1416,10 +1422,9 @@ pub struct SubagentBoundary {
     pub mark: Option<(String, AttentionToken)>,
 }
 
-/// The wording of a subagent's notice (spec §2): it may read and summarize, its parent session
-/// ACKs and replies.
-pub const SUBAGENT_NOTICE_WORDING: &str =
-    "read-only: you may read and summarize; your parent session ACKs and replies";
+/// The wording of a subagent's notice: it may reply and ACK receipts addressed to its own
+/// session; seat-level actions stay with its top-level parent.
+pub const SUBAGENT_NOTICE_WORDING: &str = "session mail: you may reply and ACK receipts addressed to your session; seat actions stay top-level";
 
 /// Non-durable tool-boundary notice for a subagent binding (ht-54r.9). A subagent never checks in
 /// for the seat, so nothing is written and nothing is settled on the server: one read-only digest
@@ -1462,11 +1467,9 @@ pub fn subagent_boundary<C: LocalClient + ?Sized>(
     if digest.mod_channel_live {
         return Ok(SubagentBoundary::default());
     }
-    // The seat's own obligations are the parent's: this subagent's view is its stream.
+    // Seat-level invitations are the parent's; own session receipts belong to this subagent.
     digest.invitations = Default::default();
-    digest.receipts = Default::default();
     digest.token.invitation = None;
-    digest.token.receipt = None;
     let key = crate::harness::context::attention_mark_key(
         claim.harness.as_str(),
         claim.native_session.as_str(),
@@ -1488,7 +1491,8 @@ pub fn subagent_boundary<C: LocalClient + ?Sized>(
             mark: (contexts.attention_mark(&key) != Some(next)).then_some((key, next)),
         });
     }
-    let stream = if digest.mail.as_ref().is_some_and(|mail| mail.count > 0)
+    let stream = if digest.receipts.count > 0
+        || digest.mail.as_ref().is_some_and(|mail| mail.count > 0)
         || digest.lazy.as_ref().is_some_and(|lazy| lazy.count > 0)
     {
         "new mail"

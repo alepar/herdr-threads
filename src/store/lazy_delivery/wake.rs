@@ -9,7 +9,7 @@ macro_rules! view_seek_sql {
         concat!(
             "SELECT ",
             $column,
-            " FROM binding_pending p INDEXED BY binding_pending_order JOIN occupant_bindings b ON b.binding_id=p.binding_id JOIN lazy_recipients r ON r.ordinal=p.ordinal JOIN messages m ON m.id=r.message_id WHERE p.binding_id=?1 AND p.priority=?2 AND ",
+            " FROM binding_pending p INDEXED BY binding_pending_order JOIN occupant_bindings b ON b.binding_id=p.binding_id JOIN lazy_recipients r ON r.ordinal=p.ordinal JOIN messages m ON m.id=r.message_id WHERE p.binding_id=?1 AND p.priority=?2 AND p.wake_eligible=1 AND ",
             binding_lazy_unread_sql!(),
             " ORDER BY p.decision_seq ",
             $order,
@@ -24,7 +24,7 @@ macro_rules! legacy_seek_sql {
         concat!(
             "SELECT ",
             $column,
-            " FROM lazy_recipients r INDEXED BY lazy_recipients_legacy_order JOIN messages m ON m.id=r.message_id WHERE r.seat_id=?1 AND r.priority=?2 AND r.legacy_pending=1 AND r.decision_seq IS NOT NULL ORDER BY r.decision_seq ",
+            " FROM lazy_recipients r INDEXED BY lazy_recipients_legacy_order JOIN messages m ON m.id=r.message_id WHERE r.seat_id=?1 AND r.priority=?2 AND r.legacy_pending=1 AND r.wake_eligible=1 AND r.decision_seq IS NOT NULL ORDER BY r.decision_seq ",
             $order,
             " LIMIT 1"
         )
@@ -51,7 +51,7 @@ pub(crate) const DORMANT_WINDOW: i64 = 4096;
 macro_rules! dormant_rows_sql {
     () => {
         concat!(
-            "lazy_recipients r JOIN messages m ON m.id=r.message_id JOIN occupant_bindings b ON b.binding_id=?1 WHERE r.ordinal IN (SELECT ordinal FROM lazy_recipients INDEXED BY lazy_recipients_pending_seat_ordinal WHERE seat_id=?2 AND state='pending' ORDER BY ordinal DESC LIMIT ?5) AND r.decision_seq IS NOT NULL AND r.priority BETWEEN ?3 AND ?4 AND ",
+            "lazy_recipients r JOIN messages m ON m.id=r.message_id JOIN occupant_bindings b ON b.binding_id=?1 WHERE r.ordinal IN (SELECT ordinal FROM lazy_recipients INDEXED BY lazy_recipients_pending_seat_ordinal WHERE seat_id=?2 AND state='pending' ORDER BY ordinal DESC LIMIT ?5) AND r.decision_seq IS NOT NULL AND r.wake_eligible=1 AND r.priority BETWEEN ?3 AND ?4 AND ",
             binding_lazy_unread_sql!()
         )
     };

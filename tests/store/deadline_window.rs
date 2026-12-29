@@ -105,6 +105,7 @@ fn collect(
         &seat(),
         reading.as_ref(),
         true,
+        true,
         cursor,
         DECISION,
         visits,
@@ -245,7 +246,7 @@ fn manifest_receipt(db: &Connection, n: i64, seq: i64, published: bool, acked: b
     db.execute("INSERT INTO send_manifests(preparation_id,message_id,instance_id,thread_id,decision_seq,decision_at,base_sequence,interval_high_water,recipient_count,warning_count) VALUES (?1,?2,'34750f98bd59fcfc946da45aaabe933b','t',?3,7000,?3,0,1,0)",
         rusqlite::params![format!("p{n}"), format!("u{n}"), seq]).unwrap();
     if acked {
-        db.execute("INSERT INTO receipt_state(message_id,seat_id,state,ack_actor_seat_id,ack_generation,ack_observation,acked_at) VALUES (?1,'s','acked','s',1,'o',1) ON CONFLICT(message_id,seat_id) DO UPDATE SET state='acked',ack_actor_seat_id='s',ack_generation=1,ack_observation='o',acked_at=1",
+        db.execute("INSERT INTO receipt_state(message_id,seat_id,state,ack_actor_seat_id,ack_generation,ack_observation,acked_at) VALUES (?1,'s','acked','s',1,'o',1) ON CONFLICT(message_id,seat_id,target_binding_id) DO UPDATE SET state='acked',ack_actor_seat_id='s',ack_generation=1,ack_observation='o',acked_at=1",
             [format!("u{n}")]).unwrap();
     }
 }
@@ -535,9 +536,13 @@ mod page_level {
                 target: HostTargetId::new("pa"),
                 agent_id: None,
                 liveness: Some(crate::protocol::authority::LivenessFingerprint::TEST),
+                expected_binding: None,
+                child_hint: false,
+                child_label: None,
             },
             relays_user: false,
             user_intent: None,
+            receipt_targets: Vec::new(),
         }
     }
 
@@ -603,6 +608,7 @@ mod page_level {
                 seat: Some(SeatId::new("b")),
                 page: PageRequest::default(),
                 seat_alerts: false,
+                include_seat_mail: false,
             }),
             &OutputSpec::default(),
             &budget(),
@@ -629,7 +635,7 @@ mod page_level {
         let (context, mut conn) = setup(&iso);
         for n in 0..500 {
             let id = send(&context, &mut conn, &request(&format!("hist{n}"), true));
-            conn.execute("INSERT INTO receipt_state(message_id,seat_id,state,ack_actor_seat_id,ack_generation,ack_observation,acked_at) VALUES (?1,'b','acked','b',1,'o',1) ON CONFLICT(message_id,seat_id) DO UPDATE SET state='acked',ack_actor_seat_id='b',ack_generation=1,ack_observation='o',acked_at=1", [id.as_str()]).unwrap();
+            conn.execute("INSERT INTO receipt_state(message_id,seat_id,state,ack_actor_seat_id,ack_generation,ack_observation,acked_at) VALUES (?1,'b','acked','b',1,'o',1) ON CONFLICT(message_id,seat_id,target_binding_id) DO UPDATE SET state='acked',ack_actor_seat_id='b',ack_generation=1,ack_observation='o',acked_at=1", [id.as_str()]).unwrap();
         }
         conn.execute("INSERT INTO binding_cursors(binding_id,thread_id,seq) SELECT binding_id,'t',(SELECT max(sequence) FROM messages) FROM occupant_bindings WHERE seat_id='b' ON CONFLICT(binding_id,thread_id) DO UPDATE SET seq=excluded.seq", []).unwrap();
         for n in 0..100 {

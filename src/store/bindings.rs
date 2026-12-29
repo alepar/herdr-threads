@@ -172,6 +172,9 @@ pub struct BindingRow {
     pub provenance: String,
     pub ended_at: Option<UtcMillis>,
     pub concurrent_session: bool,
+    pub readonly: bool,
+    pub auxiliary_session: bool,
+    pub label: Option<String>,
 }
 
 impl BindingRow {
@@ -212,6 +215,8 @@ pub struct EnrollRequest<'a> {
     pub fingerprint: Option<LivenessFingerprint>,
     pub placement: &'a BindingPlacement,
     pub trigger: EnrollTrigger,
+    /// Optional advisory child label (`HERDR_THREADS_CHILD_LABEL`), stored on `subagent` rows only.
+    pub label: Option<&'a str>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -236,7 +241,7 @@ pub const ENROLL_HOOKS: &[(&str, EnrollHook)] = &[
     ("same_pid_supersede", same_pid_supersede),
 ];
 
-const COLUMNS: &str = "ordinal,binding_id,seat_id,harness,native_session,agent_id,role,parent_binding,lineage_from,liveness,disconnected_at,disconnect_reason,liveness_pid,liveness_start,migrated,migrated_session,generation,observation_provenance,ended_at,concurrent_session";
+const COLUMNS: &str = "ordinal,binding_id,seat_id,harness,native_session,agent_id,role,parent_binding,lineage_from,liveness,disconnected_at,disconnect_reason,liveness_pid,liveness_start,migrated,migrated_session,generation,observation_provenance,ended_at,concurrent_session,readonly,auxiliary_session,label";
 
 fn corrupt(detail: &str) -> ApiError {
     api_error(ErrorCode::StoreCorrupt, detail.to_owned())
@@ -269,6 +274,9 @@ fn row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Result<BindingRow, ApiError>> 
     let migrated_session: Option<String> = r.get(15)?;
     let provenance: String = r.get(17)?;
     let concurrent_session: bool = r.get(19)?;
+    let readonly: i64 = r.get(20)?;
+    let auxiliary_session: i64 = r.get(21)?;
+    let label: Option<String> = r.get(22)?;
     let build = || -> Result<BindingRow, ApiError> {
         let fingerprint = match (pid, start) {
             (Some(pid), Some(start)) => Some(LivenessFingerprint {
@@ -305,6 +313,9 @@ fn row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Result<BindingRow, ApiError>> 
             provenance,
             ended_at: ended_at.map(UtcMillis),
             concurrent_session,
+            readonly: readonly != 0,
+            auxiliary_session: auxiliary_session != 0,
+            label,
         })
     };
     Ok(build())
@@ -353,12 +364,25 @@ pub(crate) fn enroll_with_hooks(
         ),
         None => (None, None),
     };
+    let binding_id = super::public_ids::fresh(
+        tx,
+        crate::protocol::ids::prefix::BINDING,
+        &[(
+            "occupant_bindings",
+            "binding_id",
+            crate::protocol::ids::prefix::BINDING,
+        )],
+    )?;
+    let stored_label = (request.role == BindingRole::Subagent)
+        .then_some(request.label)
+        .flatten()
+        .filter(|l| crate::protocol::authority::valid_child_label(l));
     // A registered row is inserted connected: like `connect`, it can change its seat's staged
     // availability pair (on any path, a plain call's enrollment included).
     super::schema::fence_seat_availability(tx, key.seat.as_str(), || {
         tx.execute(
-        "INSERT INTO occupant_bindings(seat_id,generation,target_generation,target_id,terminal_id,incarnation,host_boot,host_epoch,harness,native_session,execution_id,observation_provenance,observed_at,registered_at,role,parent_binding,agent_id,lineage_from,liveness_pid,liveness_start,concurrent_session,liveness_boot) \
-         VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,CASE WHEN ?19 IS NULL THEN NULL ELSE (SELECT boot FROM node_kernel_boot WHERE id=1) END)",
+        "INSERT INTO occupant_bindings(binding_id,seat_id,generation,target_generation,target_id,terminal_id,incarnation,host_boot,host_epoch,harness,native_session,execution_id,observation_provenance,observed_at,registered_at,role,parent_binding,agent_id,lineage_from,liveness_pid,liveness_start,concurrent_session,liveness_boot,label) \
+         VALUES (?22,?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,CASE WHEN ?19 IS NULL THEN NULL ELSE (SELECT boot FROM node_kernel_boot WHERE id=1) END,?23)",
         params![
             key.seat.as_str(),
             to_i64(place.generation, "generation")?,
@@ -381,6 +405,8 @@ pub(crate) fn enroll_with_hooks(
             pid,
             start,
             request.trigger == EnrollTrigger::Fork,
+            binding_id,
+            stored_label,
         ],
     )
     .map_err(store_error)
@@ -799,9 +825,9 @@ pub fn liveness_candidates(
         .query_map([seat.map(SeatId::as_str)], |r| {
             Ok((
                 row(r)?,
-                r.get::<_, String>(20)?,
-                r.get::<_, i64>(21)?,
-                r.get::<_, i64>(22)?,
+                r.get::<_, String>(23)?,
+                r.get::<_, i64>(24)?,
+                r.get::<_, i64>(25)?,
             ))
         })
         .map_err(store_error)?
@@ -991,6 +1017,16 @@ pub fn launch_placeholder_replace(
             &binding.binding_id.as_str(),
         ],
     )?;
+    if let Some(first) = placeholders.first() {
+        // Record the replaced `managed_launch` placeholder as lineage so subsequent calls from
+        // this launched top-level session preserve `managed_launch` precedence over any inherited
+        // `HERDR_THREADS_CHILD=1` marker.
+        tx.execute(
+            "UPDATE occupant_bindings SET lineage_from=COALESCE(lineage_from,?1) WHERE binding_id=?2",
+            params![first.binding_id.as_str(), binding.binding_id.as_str()],
+        )
+        .map_err(store_error)?;
+    }
     for placeholder in &placeholders {
         end_binding(tx, &placeholder.binding_id, DisconnectReason::Replaced, now)?;
     }
@@ -1246,6 +1282,9 @@ fn attach_subagent_with_hooks(
             fingerprint: claim.liveness,
             placement,
             trigger: EnrollTrigger::PlainCall,
+            // Native subagents carry their own `agent_id` and never inherit an outer worker's
+            // `HERDR_THREADS_CHILD_LABEL`.
+            label: None,
         },
         now,
         hooks,
@@ -1286,6 +1325,8 @@ pub fn registered_child_claim(
     let agent = AgentId::parse(child.as_str().to_owned()).map_err(|_| subagent_shape_error())?;
     Ok(CallerClaim {
         auxiliary_session: false,
+        child_hint: false,
+        child_label: None,
         role: crate::protocol::authority::CallerRole::Subagent,
         native_session: child.clone(),
         agent_id: Some(agent),
@@ -1378,10 +1419,10 @@ pub fn end_event_subagent(
     }
 }
 
-/// A session's end event (spec §3): disconnects the open top-level binding `key` names and
-/// every open subagent binding attached to it, or disconnects a standalone child-harness
-/// `subagent` binding (`agent_id = ''`) when `key.agent_id.is_none()`. Returns how many changed;
-/// an unknown binding is a no-op. It never ends a binding (TRUST-POLICY).
+/// A session's end event: disconnects the open top-level binding `key` names and every open
+/// subagent binding attached to it, or disconnects ONLY the targeted `subagent` binding when the
+/// matched row is a subagent (never its parent or siblings). Returns how many changed; an unknown
+/// binding is a no-op. It never ends a binding (TRUST-POLICY).
 pub fn end_event_session(
     tx: &Connection,
     key: &BindingKey,
@@ -1390,10 +1431,6 @@ pub fn end_event_session(
     let Some(root) = match_claim(tx, key)? else {
         return Ok(0);
     };
-    let standalone_child = root.role == BindingRole::Subagent && key.agent_id.is_none();
-    if root.role != BindingRole::TopLevel && !standalone_child {
-        return Ok(0);
-    }
     let mut changed = u32::from(disconnect(
         tx,
         &root.binding_id,
@@ -1418,6 +1455,241 @@ pub fn end_event_session(
         }
     }
     Ok(changed)
+}
+
+/// Soft cap on open, disconnected, unpinned subagent rows per seat before oldest excess rows are ended.
+pub const MAX_OPEN_DISCONNECTED_SUBAGENTS_PER_SEAT: usize = 64;
+/// Maximum retained ended unpinned subagent rows per seat (including retired seats).
+pub const MAX_RETAINED_ENDED_SUBAGENTS_PER_SEAT: usize = 256;
+/// Retention window for ended unpinned subagent rows (7 days in ms).
+pub const ENDED_SUBAGENT_RETENTION_MS: i64 = 7 * 24 * 60 * 60 * 1_000;
+/// Maximum dependent rows deleted per pruning quantum to keep write transactions bounded.
+pub const PRUNE_ROW_QUANTUM: usize = 1_000;
+
+/// Outcome of one bounded subagent pruning pass.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct SubagentPruneStats {
+    pub ended_open_excess: usize,
+    pub pruned_bindings: usize,
+    pub deleted_dependent_rows: usize,
+}
+
+/// True when `binding_id` on `seat_id` is pinned by a pending `Session(B)` receipt or an
+/// unarchived `ds<10>` session-pair thread.
+fn subagent_binding_pinned(
+    tx: &Connection,
+    seat_id: &str,
+    binding_id: &str,
+) -> Result<bool, ApiError> {
+    let pinned: bool = tx
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM receipt_state rs WHERE rs.seat_id=?1 AND rs.target_binding_id=?2 AND rs.state='pending') \
+             OR EXISTS(SELECT 1 FROM digest_pending_manifest_receipts d WHERE d.seat_id=?1 AND d.target_binding_id=?2) \
+             OR EXISTS(SELECT 1 FROM direct_session_threads ds JOIN threads t ON t.id=ds.thread_id \
+                       WHERE t.archived=0 AND ((ds.seat_a=?1 AND ds.binding_a=?2) OR (ds.seat_b=?1 AND ds.binding_b=?2)))",
+            params![seat_id, binding_id],
+            |r| r.get(0),
+        )
+        .map_err(store_error)?;
+    Ok(pinned)
+}
+
+/// Read-only check whether any seat has excess open disconnected subagents or ended subagents
+/// eligible for pruning, so an idle liveness pass performs zero writes.
+pub fn has_prunable_subagent_bindings(db: &Connection, now: UtcMillis) -> Result<bool, ApiError> {
+    let cutoff = now.0.saturating_sub(ENDED_SUBAGENT_RETENTION_MS);
+    let any: bool = db
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM occupant_bindings WHERE role='subagent' AND ended_at IS NULL AND liveness='disconnected' GROUP BY seat_id HAVING COUNT(*) > ?1) \
+             OR EXISTS(SELECT 1 FROM occupant_bindings WHERE role='subagent' AND ended_at IS NOT NULL AND ended_at <= ?2) \
+             OR EXISTS(SELECT 1 FROM occupant_bindings WHERE role='subagent' AND ended_at IS NOT NULL GROUP BY seat_id HAVING COUNT(*) > ?3)",
+            params![
+                MAX_OPEN_DISCONNECTED_SUBAGENTS_PER_SEAT as i64,
+                cutoff,
+                MAX_RETAINED_ENDED_SUBAGENTS_PER_SEAT as i64
+            ],
+            |r| r.get(0),
+        )
+        .map_err(store_error)?;
+    Ok(any)
+}
+
+/// Bounded subagent hygiene (ht-aulh):
+/// 1. End oldest excess open disconnected unpinned subagents above `MAX_OPEN_DISCONNECTED_SUBAGENTS_PER_SEAT` per seat.
+/// 2. Durably delete ended unpinned subagents (on both live and retired seats) older than
+///    `ENDED_SUBAGENT_RETENTION_MS` or exceeding `MAX_RETAINED_ENDED_SUBAGENTS_PER_SEAT` per seat,
+///    cascading all 11 FK child tables within `PRUNE_ROW_QUANTUM` rows per call.
+pub fn prune_subagent_bindings(
+    tx: &Connection,
+    now: UtcMillis,
+) -> Result<SubagentPruneStats, ApiError> {
+    let mut stats = SubagentPruneStats::default();
+    let mut budget_left = PRUNE_ROW_QUANTUM;
+
+    // Pass 1: soft-cap open disconnected unpinned subagents per seat.
+    let overflow_seats: Vec<String> = {
+        let mut stmt = tx
+            .prepare(
+                "SELECT seat_id FROM occupant_bindings \
+                 WHERE role='subagent' AND ended_at IS NULL AND liveness='disconnected' \
+                 GROUP BY seat_id HAVING COUNT(*) > ?1 \
+                 ORDER BY COUNT(*) DESC LIMIT 16",
+            )
+            .map_err(store_error)?;
+        stmt.query_map([MAX_OPEN_DISCONNECTED_SUBAGENTS_PER_SEAT as i64], |r| {
+            r.get(0)
+        })
+        .map_err(store_error)?
+        .collect::<Result<_, _>>()
+        .map_err(store_error)?
+    };
+    for seat_id in overflow_seats {
+        if budget_left == 0 {
+            break;
+        }
+        let open_subs: Vec<String> = {
+            let mut stmt = tx
+                .prepare(
+                    "SELECT binding_id FROM occupant_bindings \
+                     WHERE seat_id=?1 AND role='subagent' AND ended_at IS NULL AND liveness='disconnected' \
+                     ORDER BY last_activity_at ASC, ordinal ASC",
+                )
+                .map_err(store_error)?;
+            stmt.query_map([seat_id.as_str()], |r| r.get(0))
+                .map_err(store_error)?
+                .collect::<Result<_, _>>()
+                .map_err(store_error)?
+        };
+        let mut excess = open_subs
+            .len()
+            .saturating_sub(MAX_OPEN_DISCONNECTED_SUBAGENTS_PER_SEAT);
+        for binding_id in open_subs {
+            if excess == 0 || budget_left == 0 {
+                break;
+            }
+            if subagent_binding_pinned(tx, &seat_id, &binding_id)? {
+                continue;
+            }
+            tx.execute(
+                "UPDATE occupant_bindings SET ended_at=?2 WHERE binding_id=?1 AND ended_at IS NULL",
+                params![binding_id, now.0],
+            )
+            .map_err(store_error)?;
+            stats.ended_open_excess += 1;
+            excess -= 1;
+            budget_left = budget_left.saturating_sub(1);
+        }
+    }
+
+    // Pass 2: durably prune ended unpinned subagents (live AND retired seats).
+    let cutoff = now.0.saturating_sub(ENDED_SUBAGENT_RETENTION_MS);
+    let mut candidates: Vec<(String, String)> = {
+        let mut stmt = tx
+            .prepare(
+                "SELECT seat_id, binding_id FROM occupant_bindings \
+                 WHERE role='subagent' AND ended_at IS NOT NULL AND ended_at <= ?1 \
+                 ORDER BY ended_at ASC, ordinal ASC LIMIT 128",
+            )
+            .map_err(store_error)?;
+        stmt.query_map([cutoff], |r| Ok((r.get(0)?, r.get(1)?)))
+            .map_err(store_error)?
+            .collect::<Result<_, _>>()
+            .map_err(store_error)?
+    };
+    if candidates.len() < 128 {
+        let cap_seats: Vec<String> = {
+            let mut stmt = tx
+                .prepare(
+                    "SELECT seat_id FROM occupant_bindings \
+                     WHERE role='subagent' AND ended_at IS NOT NULL \
+                     GROUP BY seat_id HAVING COUNT(*) > ?1 \
+                     ORDER BY COUNT(*) DESC LIMIT 16",
+                )
+                .map_err(store_error)?;
+            stmt.query_map([MAX_RETAINED_ENDED_SUBAGENTS_PER_SEAT as i64], |r| r.get(0))
+                .map_err(store_error)?
+                .collect::<Result<_, _>>()
+                .map_err(store_error)?
+        };
+        let mut seen: std::collections::HashSet<String> =
+            candidates.iter().map(|(_, b)| b.clone()).collect();
+        for seat_id in cap_seats {
+            let mut stmt = tx
+                .prepare(
+                    "SELECT binding_id FROM occupant_bindings \
+                     WHERE seat_id=?1 AND role='subagent' AND ended_at IS NOT NULL \
+                     ORDER BY ended_at DESC, ordinal DESC LIMIT -1 OFFSET ?2",
+                )
+                .map_err(store_error)?;
+            let excess: Vec<String> = stmt
+                .query_map(
+                    params![
+                        seat_id.as_str(),
+                        MAX_RETAINED_ENDED_SUBAGENTS_PER_SEAT as i64
+                    ],
+                    |r| r.get(0),
+                )
+                .map_err(store_error)?
+                .collect::<Result<_, _>>()
+                .map_err(store_error)?;
+            for binding_id in excess.into_iter().rev() {
+                if seen.insert(binding_id.clone()) {
+                    candidates.push((seat_id.clone(), binding_id));
+                }
+            }
+        }
+    }
+
+    const CHILD_TABLES: &[&str] = &[
+        "invitation_presentation_items",
+        "invitation_presentation_consumers",
+        "presentation_warning_proofs",
+        "binding_pending",
+        "binding_row_displays",
+        "binding_cursors",
+        "warning_offer",
+        "digest_notice_offer",
+        "in_turn_offer",
+        "catch_up",
+        "native_turn_state",
+    ];
+    for (seat_id, binding_id) in candidates {
+        if budget_left == 0 {
+            break;
+        }
+        if subagent_binding_pinned(tx, &seat_id, &binding_id)? {
+            continue;
+        }
+        let mut dep_rows = 0usize;
+        for table in CHILD_TABLES {
+            let deleted = tx
+                .execute(
+                    &format!("DELETE FROM {table} WHERE binding_id=?1"),
+                    [binding_id.as_str()],
+                )
+                .map_err(store_error)?;
+            dep_rows += deleted;
+        }
+        tx.execute(
+            "UPDATE occupant_bindings SET parent_binding=NULL WHERE parent_binding=?1",
+            [binding_id.as_str()],
+        )
+        .map_err(store_error)?;
+        tx.execute(
+            "UPDATE occupant_bindings SET lineage_from=NULL WHERE lineage_from=?1",
+            [binding_id.as_str()],
+        )
+        .map_err(store_error)?;
+        tx.execute(
+            "DELETE FROM occupant_bindings WHERE binding_id=?1",
+            [binding_id.as_str()],
+        )
+        .map_err(store_error)?;
+        stats.pruned_bindings += 1;
+        stats.deleted_dependent_rows += dep_rows;
+        budget_left = budget_left.saturating_sub(dep_rows.max(1));
+    }
+    Ok(stats)
 }
 
 /// Ends every open binding of the seat: connected ones go through `disconnect(reason)` first (so
@@ -1578,6 +1850,18 @@ fn resolve_claim_with_occupancy_and_hooks(
     hooks: &[(&str, EnrollHook)],
 ) -> Result<Resolution, ApiError> {
     let resolution = resolve_claim_inner(tx, request, occupancy, now, hooks)?;
+    if let Some(expected) = &request.claim.expected_binding
+        && resolution.binding().binding_id != *expected
+    {
+        return Err(api_error(
+            ErrorCode::CallerMismatch,
+            format!(
+                "caller session {} does not match --as {}",
+                resolution.binding().binding_id.as_str(),
+                expected.as_str()
+            ),
+        ));
+    }
     if request.claim.harness != crate::protocol::authority::Harness::Human
         && resolution.binding().role == BindingRole::TopLevel
     {
@@ -1965,7 +2249,9 @@ fn resolve_claim_inner(
         EnrollTrigger::PlainCall
     };
     let outcome = if let OccupancyClass::Child { parent } = occupancy {
-        let provenance = if subagent {
+        let provenance = if claim.child_hint {
+            crate::protocol::authority::COOPERATIVE_ENV_CHILD_PROVENANCE
+        } else if subagent {
             sub_provenance
         } else {
             crate::protocol::authority::COOPERATIVE_ENV_SESSION_PROVENANCE
@@ -1981,6 +2267,9 @@ fn resolve_claim_inner(
                 fingerprint: claim.liveness,
                 placement: &place,
                 trigger: EnrollTrigger::PlainCall,
+                label: (!subagent)
+                    .then_some(claim.child_label.as_deref())
+                    .flatten(),
             },
             now,
             hooks,
@@ -2009,6 +2298,7 @@ fn resolve_claim_inner(
                         fingerprint: claim.liveness,
                         placement: &parent_place,
                         trigger: EnrollTrigger::PlainCall,
+                        label: None,
                     },
                     now,
                     hooks,
@@ -2037,6 +2327,7 @@ fn resolve_claim_inner(
                 fingerprint: claim.liveness,
                 placement: &place,
                 trigger,
+                label: None,
             },
             now,
             hooks,
@@ -2089,11 +2380,11 @@ impl Binding {
         target_generation: i64,
         target: &str,
         incarnation: &str,
-        provenances: [&str; 4],
+        provenances: [&str; 5],
     ) -> Result<Option<String>, ApiError> {
         let changed = tx
             .execute(
-                "UPDATE occupant_bindings SET host_epoch=?1,target_generation=?2 WHERE seat_id=?3 AND ended_at IS NULL AND registered_at IS NOT NULL AND host_boot=?4 AND target_id=?5 AND incarnation=?6 AND observation_provenance IN (?7,?8,?9,?10) AND (host_epoch!=?1 OR target_generation!=?2)",
+                "UPDATE occupant_bindings SET host_epoch=?1,target_generation=?2 WHERE seat_id=?3 AND ended_at IS NULL AND registered_at IS NOT NULL AND host_boot=?4 AND target_id=?5 AND incarnation=?6 AND observation_provenance IN (?7,?8,?9,?10,?11) AND (host_epoch!=?1 OR target_generation!=?2)",
                 params![
                     host_epoch,
                     target_generation,
@@ -2104,7 +2395,8 @@ impl Binding {
                     provenances[0],
                     provenances[1],
                     provenances[2],
-                    provenances[3]
+                    provenances[3],
+                    provenances[4]
                 ],
             )
             .map_err(store_error)?;
@@ -2113,7 +2405,7 @@ impl Binding {
         }
         let provenance: String = tx
             .query_row(
-                "SELECT observation_provenance FROM occupant_bindings WHERE seat_id=?1 AND ended_at IS NULL AND registered_at IS NOT NULL AND host_boot=?2 AND host_epoch=?3 AND target_id=?4 AND observation_provenance IN (?5,?6,?7,?8) ORDER BY ordinal DESC LIMIT 1",
+                "SELECT observation_provenance FROM occupant_bindings WHERE seat_id=?1 AND ended_at IS NULL AND registered_at IS NOT NULL AND host_boot=?2 AND host_epoch=?3 AND target_id=?4 AND observation_provenance IN (?5,?6,?7,?8,?9) ORDER BY ordinal DESC LIMIT 1",
                 params![
                     seat.as_str(),
                     boot,
@@ -2122,7 +2414,8 @@ impl Binding {
                     provenances[0],
                     provenances[1],
                     provenances[2],
-                    provenances[3]
+                    provenances[3],
+                    provenances[4]
                 ],
                 |r| r.get(0),
             )

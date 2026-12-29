@@ -51,6 +51,7 @@ fn request<'a>(key: &'a BindingKey, place: &'a BindingPlacement) -> EnrollReques
         fingerprint: Some(crate::protocol::authority::LivenessFingerprint { pid: 7, start: 9 }),
         placement: place,
         trigger: EnrollTrigger::Lifecycle,
+        label: None,
     }
 }
 fn enrolled(outcome: EnrollOutcome) -> (BindingRow, bool) {
@@ -362,6 +363,9 @@ fn binding_key_from_claim_reads_seat_harness_session_and_agent() {
         target: HostTargetId::new("p"),
         agent_id: Some(AgentId::new("a1")),
         liveness: None,
+        expected_binding: None,
+        child_hint: false,
+        child_label: None,
     };
     assert_eq!(BindingKey::from_claim(&claim), key("sess-A", Some("a1")));
 }
@@ -414,6 +418,9 @@ mod resolution {
             target: HostTargetId::new("p"),
             agent_id: agent.map(AgentId::new),
             liveness: Some(FP),
+            expected_binding: None,
+            child_hint: false,
+            child_label: None,
         }
     }
     fn resolve(
@@ -771,14 +778,18 @@ mod resolution {
             .clone();
         let top_key = key("sess-A", None);
         let sub_key = key("sess-A", Some("a1"));
-        // A top-level key is no subagent target and vice versa.
+        // A top-level key is no subagent target; SessionEnd on a subagent disconnects only that
+        // subagent (never its top-level parent or sibling subagents).
         assert_eq!(end_event_subagent(&db, &top_key, UtcMillis(60)).unwrap(), 0);
-        assert_eq!(end_event_session(&db, &sub_key, UtcMillis(60)).unwrap(), 0);
         assert_eq!(
             end_event_session(&db, &key("sess-Z", None), UtcMillis(60)).unwrap(),
             0
         );
-        assert_eq!(end_event_subagent(&db, &sub_key, UtcMillis(60)).unwrap(), 1);
+        assert_eq!(end_event_session(&db, &sub_key, UtcMillis(60)).unwrap(), 1);
+        assert_eq!(
+            get(&db, &top.binding_id).unwrap().unwrap().liveness,
+            Liveness::Connected
+        );
         assert_eq!(end_event_subagent(&db, &sub_key, UtcMillis(61)).unwrap(), 0);
         assert_eq!(end_event_session(&db, &top_key, UtcMillis(62)).unwrap(), 1);
         for binding in [top, sub] {
@@ -1661,6 +1672,9 @@ mod exclusivity {
             target: HostTargetId::new("p"),
             agent_id: None,
             liveness: (harness != Harness::Human).then_some(LivenessFingerprint { pid, start: 9 }),
+            expected_binding: None,
+            child_hint: false,
+            child_label: None,
         }
     }
     fn resolve(db: &Connection, claim: &CallerClaim, lifecycle: bool) -> Resolution {
@@ -2422,6 +2436,9 @@ mod lineage {
             target: HostTargetId::new("p"),
             agent_id: None,
             liveness: Some(LivenessFingerprint { pid, start: 9 }),
+            expected_binding: None,
+            child_hint: false,
+            child_label: None,
         }
     }
     fn resolve(db: &Connection, claim: &CallerClaim, lineage: Option<&BindingId>) -> BindingRow {

@@ -24,6 +24,7 @@ fn enroll_binding(db: &Connection, session: &str, subagent_of: Option<&BindingId
         fingerprint: None,
         placement: &p,
         trigger: EnrollTrigger::Lifecycle,
+        label: None,
     };
     match enroll(db, &req, UtcMillis(10)).unwrap() {
         EnrollOutcome::Enrolled { binding, .. } => binding.binding_id,
@@ -1237,9 +1238,9 @@ fn reconnect_reseeds_exactly_the_unread_rows() {
 
 #[test]
 fn the_view_triggers_spell_the_held_predicate() {
-    let v47 = include_str!("../../migrations/node/0004_sibling_delivery.sql");
+    let v25 = include_str!("../../migrations/node/0025_session_messaging_after.sql");
     for name in ["binding_pending_publish", "binding_pending_legacy_set"] {
-        let statement = v47
+        let statement = v25
             .split("\n\n")
             .map(str::trim)
             .find(|s| s.contains(&format!("CREATE TRIGGER {name} ")))
@@ -1250,7 +1251,7 @@ fn the_view_triggers_spell_the_held_predicate() {
         );
     }
     // ht-yha.67 (M10): publication writes only the rows the reader scope admits.
-    let publish = v47
+    let publish = v25
         .split("\n\n")
         .map(str::trim)
         .find(|s| s.contains("CREATE TRIGGER binding_pending_publish "))
@@ -1689,6 +1690,7 @@ fn enroll_successor(db: &Connection, session: &str, predecessor: &BindingId) -> 
         fingerprint: None,
         placement: &p,
         trigger: EnrollTrigger::Lifecycle,
+        label: None,
     };
     match enroll(db, &req, UtcMillis(10)).unwrap() {
         EnrollOutcome::Enrolled { binding, .. } => binding.binding_id,

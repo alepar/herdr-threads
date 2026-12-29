@@ -1110,7 +1110,11 @@ mod activation {
                 };
                 Ok(CallerClaim { auxiliary_session: false, host: self.fx.host_locator(), instance: self.fx.instance.to_string(), seat: herdr_threads::protocol::ids::SeatId::new(row.get::<_,String>(0)?), binding_generation: u64::try_from(row.get::<_, i64>(1)?).expect("canonical binding generation is nonnegative"),
                     role: herdr_threads::protocol::authority::CallerRole::TopLevel, harness: herdr_threads::protocol::authority::Harness::Claude,
-                    native_session: herdr_threads::protocol::ids::NativeSessionId::new("origin-session"), execution: herdr_threads::protocol::ids::ExecutionId::new(row.get::<_,String>(2)?), target: herdr_threads::protocol::ids::HostTargetId::new("w9:p2"), agent_id: None, liveness })
+                    native_session: herdr_threads::protocol::ids::NativeSessionId::new("origin-session"), execution: herdr_threads::protocol::ids::ExecutionId::new(row.get::<_,String>(2)?), target: herdr_threads::protocol::ids::HostTargetId::new("w9:p2"), agent_id: None, liveness,
+                    expected_binding: None,
+                    child_hint: false,
+                    child_label: None,
+ })
             }).unwrap();
             let CommandResult::ThreadCreated(thread) = self
                 .fx
@@ -1168,6 +1172,7 @@ mod activation {
                     operation: OperationId::new("activation-ordinary-send"),
                     claim: origin,
                     relays_user: false,
+                    receipt_targets: Vec::new(),
                 }))
                 .unwrap();
         }

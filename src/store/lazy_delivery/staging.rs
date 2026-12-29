@@ -25,7 +25,30 @@ pub fn stage_recipient(
     seat: &SeatId,
     priority: crate::protocol::priority::DeliveryPriority,
 ) -> Result<(), ApiError> {
-    tx.execute("INSERT INTO lazy_recipients(preparation_id,message_id,thread_id,seat_id,priority) VALUES(?1,?2,?3,?4,?5)",params![preparation,message.as_str(),thread.as_str(),seat.as_str(),priority.get()]).map_err(store_error)?;
+    stage_recipient_with_wake(tx, preparation, message, thread, seat, priority, true)
+}
+
+pub fn stage_recipient_with_wake(
+    tx: &Transaction<'_>,
+    preparation: &str,
+    message: &MessageId,
+    thread: &ThreadId,
+    seat: &SeatId,
+    priority: crate::protocol::priority::DeliveryPriority,
+    wake_eligible: bool,
+) -> Result<(), ApiError> {
+    tx.execute(
+        "INSERT INTO lazy_recipients(preparation_id,message_id,thread_id,seat_id,priority,wake_eligible) VALUES(?1,?2,?3,?4,?5,?6)",
+        params![
+            preparation,
+            message.as_str(),
+            thread.as_str(),
+            seat.as_str(),
+            priority.get(),
+            i64::from(wake_eligible)
+        ],
+    )
+    .map_err(store_error)?;
     Ok(())
 }
 

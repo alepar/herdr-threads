@@ -211,7 +211,7 @@ fn fourth_author_consumers() {
                     output["synthetic_context"]
                         .as_str()
                         .unwrap()
-                        .contains("forbidden to subagents")
+                        .contains("Subagent session <b_id>:")
                 );
             }
         }
@@ -875,7 +875,7 @@ mod enum_only_callback {
                         output["synthetic_context"]
                             .as_str()
                             .unwrap()
-                            .contains("forbidden to subagents")
+                            .contains("Subagent session <b_id>:")
                     );
                 }
             }

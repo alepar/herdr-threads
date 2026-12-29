@@ -752,9 +752,20 @@ fn valid_completion(completion: &EmissionCompletion) -> bool {
         ]
         .into_iter()
         .all(bounded_id)
-        && claim.role == crate::protocol::authority::CallerRole::TopLevel
+        && matches!(
+            claim.role,
+            crate::protocol::authority::CallerRole::TopLevel
+                | crate::protocol::authority::CallerRole::Subagent
+        )
         && valid_hex(&completion.conversation_key, 64)
-        && completion.conversation_key == hex_digest(claim.native_session.as_str().as_bytes())
+        && completion.conversation_key
+            == hex_digest(
+                claim
+                    .agent_id
+                    .as_ref()
+                    .map_or(claim.native_session.as_str(), |a| a.as_str())
+                    .as_bytes(),
+            )
         && completion
             .previous_digest
             .as_deref()

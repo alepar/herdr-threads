@@ -998,7 +998,7 @@ fn d2_accept_required_instruction_is_fixed_plugin_text_not_peer_data() {
         let (fixed, peer) = context.split_once("peer_data: ").unwrap();
         assert!(fixed.contains(D2_REQUIRED), "{fixed}");
         assert!(fixed.contains("ACK means receipt only."));
-        assert!(fixed.contains("Subagents may discover, read and summarize"));
+        assert!(fixed.contains("Subagent session <b_id>:"));
         assert_eq!(serde_json::from_str::<String>(peer).unwrap(), "mail");
         assert!(!peer.contains("accept-required"));
     }

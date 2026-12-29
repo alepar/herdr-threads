@@ -1165,6 +1165,7 @@ fn elected_service_fixture(custom_settings: bool) {
             membership_filter: DirectoryMembership::All,
             topic_contains: None,
             page: PageRequest::default(),
+            include_session_threads: false,
         }),
         &budget(),
     )
@@ -1196,6 +1197,7 @@ fn elected_service_fixture(custom_settings: bool) {
             limit: 1,
             max_bytes: 256,
         },
+        include_session_threads: false,
     });
     let selected_error = client
         .call_with_output(listing.clone(), &selected, &budget())
@@ -1255,6 +1257,7 @@ fn elected_service_fixture(custom_settings: bool) {
                     limit: 1,
                     max_bytes: 4_096,
                 },
+                include_session_threads: false,
             }),
             &selected,
             &budget(),

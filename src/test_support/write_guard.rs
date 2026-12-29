@@ -50,6 +50,7 @@ pub const REPLICATED_TABLES: &[&str] = &[
     "seats",
     "threads",
     "direct_threads",
+    "direct_session_threads",
     "invitations",
     "invitation_rejections",
     "memberships",

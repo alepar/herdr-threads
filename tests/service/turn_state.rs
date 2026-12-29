@@ -227,6 +227,9 @@ fn claim(role: CallerRole, liveness: Option<LivenessFingerprint>) -> CallerClaim
         target: HostTargetId::new("alice"),
         agent_id: None,
         liveness,
+        expected_binding: None,
+        child_hint: false,
+        child_label: None,
     }
 }
 

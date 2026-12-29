@@ -100,7 +100,9 @@ fn bounded(text: &str, max: usize) -> String {
 fn oversized(target: &AddrTarget) -> bool {
     let long = |t: &Option<String>| t.as_ref().is_some_and(|t| t.len() > MAX_ADDR_TEXT_BYTES);
     match target {
-        AddrTarget::Seat { location } => location.len() > MAX_ADDR_TEXT_BYTES,
+        AddrTarget::Seat { location } | AddrTarget::Session { location } => {
+            location.len() > MAX_ADDR_TEXT_BYTES
+        }
         AddrTarget::Pane { space, tab, pane } => long(space) || long(tab) || long(pane),
         AddrTarget::Check { seat } => seat.len() > MAX_ADDR_TEXT_BYTES,
         AddrTarget::Unknown => false,
@@ -129,6 +131,21 @@ fn bound_outcome(outcome: AddrOutcome) -> AddrOutcome {
             seat: b(seat),
             path: b(path),
             pane: b(pane),
+        },
+        AddrOutcome::Session {
+            seat,
+            binding,
+            harness,
+            role,
+            label,
+            liveness,
+        } => AddrOutcome::Session {
+            seat: b(seat),
+            binding: b(binding),
+            harness: b(harness),
+            role: b(role),
+            label: label.map(b),
+            liveness: b(liveness),
         },
         AddrOutcome::NoSeat { path, pane } => AddrOutcome::NoSeat {
             path: b(path),
@@ -207,6 +224,7 @@ impl Actor {
         let entry = &self.links[&link_id];
         let needs: &[&str] = match target {
             AddrTarget::Check { .. } => &[ADDR_RESOLVE_CAP, ADDR_CHECK_CAP],
+            AddrTarget::Session { .. } => &[ADDR_RESOLVE_CAP, crate::sync::frame::ADDR_SESSION_CAP],
             _ => &[ADDR_RESOLVE_CAP],
         };
         let caps = &entry.handle.peer().caps;
@@ -260,8 +278,15 @@ impl Actor {
             }));
         };
         let checks = entry.handle.peer().caps.iter().any(|c| c == ADDR_CHECK_CAP);
+        let sessions = entry
+            .handle
+            .peer()
+            .caps
+            .iter()
+            .any(|c| c == crate::sync::frame::ADDR_SESSION_CAP);
         if matches!(request.target, AddrTarget::Unknown)
             || (matches!(request.target, AddrTarget::Check { .. }) && !checks)
+            || (matches!(request.target, AddrTarget::Session { .. }) && !sessions)
         {
             return answer_now(refused("unsupported target"));
         }

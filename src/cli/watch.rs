@@ -808,6 +808,7 @@ impl PageSource for ClientPageSource<'_> {
                         max_bytes: PAGE_MAX_BYTES as u32,
                     },
                     seat_alerts: false,
+                    include_seat_mail: false,
                 }),
                 &cooperative_budget(self.clock),
             )
@@ -1202,10 +1203,13 @@ fn own_session_claim(
     session: &str,
     liveness: Option<crate::protocol::authority::LivenessFingerprint>,
 ) -> Result<CallerClaim, CallerFailure> {
+    let env = super::caller_location::CallerEnv::from_process();
     claim.native_session =
         NativeSessionId::parse(session.to_owned()).map_err(|_| CallerFailure::Other)?;
     claim.role = crate::protocol::authority::CallerRole::TopLevel;
     claim.agent_id = None;
+    claim.child_hint = env.child_hint();
+    claim.child_label = env.child_label();
     if liveness.is_some() {
         claim.liveness = liveness;
     }

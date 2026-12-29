@@ -269,14 +269,18 @@ impl LivenessWorker {
         let candidates = self.store.liveness_candidates(seat, budget)?;
         let decisions = classify(&candidates, self.processes.as_ref());
         let decisions = self.gate(&candidates, decisions, seat.is_none())?;
-        if decisions.is_empty() {
-            return Ok(PassOutcome {
-                checked: candidates.len(),
-                disconnected: 0,
-            });
+        let disconnected = if decisions.is_empty() {
+            0
+        } else {
+            let _turn = self.writer.enter_background(budget, self.store.clock())?;
+            self.store.apply_liveness(&decisions, budget)?
+        };
+        // On full passes, run bounded subagent hygiene only when prunable rows exist so idle
+        // passes remain zero-write.
+        if seat.is_none() && self.store.has_prunable_subagent_bindings(budget)? {
+            let _turn = self.writer.enter_background(budget, self.store.clock())?;
+            let _ = self.store.prune_subagent_bindings(budget)?;
         }
-        let _turn = self.writer.enter_background(budget, self.store.clock())?;
-        let disconnected = self.store.apply_liveness(&decisions, budget)?;
         Ok(PassOutcome {
             checked: candidates.len(),
             disconnected,

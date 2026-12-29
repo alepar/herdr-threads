@@ -570,6 +570,28 @@ fn scan_members(
     cursor: i64,
     registry: &crate::harness::registry::Registry,
 ) -> Result<(usize, bool, bool), ApiError> {
+    let scope: String = tx
+        .query_row("SELECT scope FROM threads WHERE id=?1", [thread], |r| {
+            r.get(0)
+        })
+        .map_err(store_error)?;
+    if scope == "session_pair" {
+        // A ds<10> session-pair thread archives once no concrete (`binding != ''`) endpoint is
+        // connected and zero pending receipts remain. An always-live TopLevelOfSeat (`binding = ''`)
+        // endpoint does not pin archival after its child endpoint has disconnected.
+        let concrete_connected: bool = tx
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM direct_session_threads ds \
+                 JOIN occupant_bindings b ON b.ended_at IS NULL AND b.liveness='connected' \
+                   AND ((ds.binding_a<>'' AND b.seat_id=ds.seat_a AND b.binding_id=ds.binding_a) \
+                     OR (ds.binding_b<>'' AND b.seat_id=ds.seat_b AND b.binding_id=ds.binding_b)) \
+                 WHERE ds.thread_id=?1)",
+                [thread],
+                |r| r.get(0),
+            )
+            .map_err(store_error)?;
+        return Ok((1, !concrete_connected, concrete_connected));
+    }
     let mut statement=tx.prepare("SELECT ordinal,seat_id FROM memberships WHERE thread_id=?1 AND state='joined' AND ordinal>?2 ORDER BY ordinal LIMIT ?3").map_err(store_error)?;
     let rows = statement
         .query_map(params![thread, cursor, PAGE as i64], |r| {
@@ -842,6 +864,9 @@ pub(crate) fn observation_ticket_with_registry(
     };
     let claim = CallerClaim {
         auxiliary_session: false,
+        expected_binding: None,
+        child_hint: false,
+        child_label: None,
         instance: instance.into(),
         host: super::hosts::seat_claim_host(db, seat),
         seat: SeatId::new(seat),

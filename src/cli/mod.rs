@@ -130,7 +130,7 @@ fn unsupported(detail: &str) -> RunError {
 
 pub(crate) fn subagent_read_only(detail: &str) -> RunError {
     RunError::Api(ApiError::new(
-        crate::protocol::results::ErrorCode::SubagentReadOnly,
+        crate::protocol::results::ErrorCode::TopLevelRequired,
         detail,
     ))
 }
@@ -1859,8 +1859,29 @@ where
     }
     let text_read = text_display(&parsed);
     match parsed.action {
-        CliAction::Wire(command) => {
+        CliAction::Wire(mut command) => {
             let (_, client) = connection.get()?;
+            // An agent's own inbox read (including `--json` / `--machine` and their pinned
+            // `--seat <self>` continuations) carries its claim so the daemon serves that
+            // binding's stream and D-2 scoping; machine reads move no cursor.
+            if let Command::Inbox(ref mut query) = command
+                && query.claim.is_none()
+                && (parsed.caller_read_default || (!text_read && query.seat.is_some()))
+                && let Some(claim) = body_reader_claim(
+                    &parsed.output,
+                    caller_pane,
+                    site,
+                    context,
+                    paths,
+                    connection,
+                    clock.as_ref(),
+                    parsed.expected_binding.as_ref(),
+                )
+                && (parsed.caller_read_default || query.seat.as_ref() == Some(&claim.seat))
+            {
+                query.seat = Some(claim.seat.clone());
+                query.claim = Some(claim);
+            }
             // An agent's text read: its claim serves a full body read's cursor advance and, for a
             // harness that may lack turn delivery, the pending-count line (ht-piggyback). Other
             // reads resolve no claim.
@@ -1878,6 +1899,7 @@ where
                     paths,
                     connection,
                     clock.as_ref(),
+                    parsed.expected_binding.as_ref(),
                 )
             } else {
                 None
@@ -2135,6 +2157,7 @@ fn advance_over_body_read<C: LocalClient + ?Sized>(
 
 /// The claim of the agent session calling from `caller_pane` (no explicit selection), derived
 /// as every seat-acting command derives it; `None` for a person or when anything is missing.
+#[allow(clippy::too_many_arguments)]
 fn body_reader_claim<C, F>(
     output: &OutputSpec,
     caller_pane: Option<&str>,
@@ -2143,6 +2166,7 @@ fn body_reader_claim<C, F>(
     paths: &NodePaths,
     connection: &LazyConnection<C, F>,
     clock: &dyn Clock,
+    expected_binding: Option<&crate::protocol::ids::BindingId>,
 ) -> Option<crate::protocol::authority::CallerClaim>
 where
     C: LocalClient,
@@ -2174,7 +2198,7 @@ where
     )
     .ok()?;
     let context = contexts.current().ok().flatten()?;
-    role_claim(&contexts, &context, selection.role).ok()
+    role_claim(&contexts, &context, selection.role, expected_binding).ok()
 }
 
 fn read_byte_bound(command: &Command) -> u32 {
@@ -2645,19 +2669,29 @@ fn subagent_identity(
 }
 
 /// The caller's claim for `context`: top-level as built, or, for a subagent, in the shape the
-/// hook builds (agent id, per-agent execution), never the parent's.
-fn role_claim(
+/// hook builds (agent id, per-agent execution), never the parent's. Also stamps cooperative child
+/// env hints (`HERDR_THREADS_CHILD`, `HERDR_THREADS_CHILD_LABEL`) and any `--as <b_id>` fence.
+pub(crate) fn role_claim(
     contexts: &crate::harness::context::ContextJournal,
     context: &crate::harness::context::OccupantContext,
     role: crate::harness::context::Role,
+    expected_binding: Option<&crate::protocol::ids::BindingId>,
 ) -> Result<crate::protocol::authority::CallerClaim, RunError> {
     let mut claim = contexts.claim(context).map_err(context_run_error)?;
+    let env = caller_location::CallerEnv::from_process();
+    claim.child_hint = env.child_hint();
+    if role == crate::harness::context::Role::TopLevel {
+        claim.child_label = env.child_label();
+    }
+    if let Some(expected) = expected_binding {
+        claim.expected_binding = Some(expected.clone());
+    }
     if role == crate::harness::context::Role::TopLevel {
         return Ok(claim);
     }
     let refused = || {
         subagent_read_only(
-            "subagents may read and summarize; only top-level agents check in, accept or ACK",
+            "subagents may read, send, ACK their own session receipts and run summary jobs; seat governance requires top-level",
         )
     };
     let Some((agent, native)) = subagent_identity(context) else {
@@ -2682,6 +2716,7 @@ fn run_display_inbox<C: LocalClient + ?Sized, W: Write>(
     query: &crate::protocol::commands::InboxQuery,
     output_spec: &OutputSpec,
     coop: &CooperativeContext<'_>,
+    expected_binding: Option<&crate::protocol::ids::BindingId>,
     client: &C,
     clock: &dyn Clock,
     writer: &mut W,
@@ -2711,7 +2746,7 @@ fn run_display_inbox<C: LocalClient + ?Sized, W: Write>(
             writer,
         );
     }
-    let claim = role_claim(contexts, &context, role)?;
+    let claim = role_claim(contexts, &context, role, expected_binding)?;
     let mut request = query.clone();
     request.seat = Some(claim.seat.clone());
     // A continuation must stay in the protocol that captured it.
@@ -2751,7 +2786,7 @@ fn run_display_inbox<C: LocalClient + ?Sized, W: Write>(
             "daemon returned no v2 inbox batch",
         )));
     }
-    let candidates = lazy_display::write_page(
+    let mut candidates = lazy_display::write_page(
         &result,
         output_spec,
         query.page.max_bytes,
@@ -2790,16 +2825,24 @@ fn run_display_inbox<C: LocalClient + ?Sized, W: Write>(
                 .collect(),
             _ => Vec::new(),
         };
+        // An initial own default text inbox read enrolls an unenrolled session (including a
+        // subagent whose D-2 inbox is empty and shows no first-contact seat history) via an empty
+        // `AdvanceCursors` so the binding and its initial cursors exist on the daemon.
+        let enroll_first_page_text = output_spec.format
+            == crate::protocol::output::OutputFormat::Text
+            && query.page.cursor.is_none()
+            && query.thread.is_none();
         let empty: [MessageId; 0] = [];
-        let batches: Vec<&[MessageId]> =
-            if candidates.displayed.is_empty() && (showed_history || !alerts.is_empty()) {
-                vec![&empty[..]]
-            } else {
-                candidates
-                    .displayed
-                    .chunks(crate::protocol::commands::MAX_BATCH_ITEMS)
-                    .collect()
-            };
+        let batches: Vec<&[MessageId]> = if candidates.displayed.is_empty()
+            && (showed_history || !alerts.is_empty() || enroll_first_page_text)
+        {
+            vec![&empty[..]]
+        } else {
+            candidates
+                .displayed
+                .chunks(crate::protocol::commands::MAX_BATCH_ITEMS)
+                .collect()
+        };
         for batch in batches {
             let _ = client.call(
                 Command::AdvanceCursors(crate::protocol::commands::AdvanceCursors {
@@ -2817,8 +2860,10 @@ fn run_display_inbox<C: LocalClient + ?Sized, W: Write>(
         }
     }
     if subagent {
-        // A subagent's display settles nothing: no display ACK, no delivery completion.
-        return Ok(());
+        // Subagent display advances its own cursor via `AdvanceCursors` above and auto-ACKs
+        // strictly its own `Session(self)` receipts (`candidates.ordinary`, populated only where
+        // `binding_owns_receipt` is true); it never completes seat-wide lazy rows.
+        candidates.lazy.clear();
     }
     lazy_display::settle(
         candidates,
@@ -2846,6 +2891,7 @@ fn inbox_topics<C: LocalClient + ?Sized>(
         membership: Some(seat),
         membership_filter: DirectoryMembership::All,
         topic_contains: None,
+        include_session_threads: false,
         page: PageRequest {
             cursor: None,
             limit: 50,
@@ -3270,7 +3316,10 @@ pub(crate) fn run_selected<C: LocalClient + ?Sized, W: Write>(
         let saved = current
             .as_ref()
             .ok_or_else(|| caller_not_located("handoff requires lifecycle check-in"))?;
-        let claim = contexts.claim(saved).map_err(context_run_error)?;
+        let mut claim = contexts.claim(saved).map_err(context_run_error)?;
+        let env = caller_location::CallerEnv::from_process();
+        claim.child_hint = env.child_hint();
+        claim.child_label = env.child_label();
         // A remote handoff (N15): the launch runs there only now, after the
         // top-level and check-in checks above; the handoff then continues as
         // `--existing --seat <launched seat>`. The launch's request id is kept
@@ -4193,10 +4242,19 @@ where
         }
     }
     parsed.require_ack_panes.clear();
-    if let CliAction::Mutation(MutationSpec::Send { require_ack, .. }) = &mut parsed.action {
+    if let CliAction::Mutation(MutationSpec::Send {
+        require_ack,
+        receipt_targets,
+        ..
+    }) = &mut parsed.action
+    {
         for seat in seats {
             if !require_ack.contains(&seat) {
-                require_ack.push(seat);
+                require_ack.push(seat.clone());
+            }
+            let target = crate::protocol::authority::ReceiptTarget::top_level(seat);
+            if !receipt_targets.contains(&target) {
+                receipt_targets.push(target);
             }
         }
     }
@@ -5008,7 +5066,15 @@ pub fn run_cooperative<C: LocalClient + ?Sized, W: Write>(
     if let CliAction::Wire(Command::Inbox(query)) = &parsed.action
         && own_text_inbox
     {
-        return run_display_inbox(query, &parsed.output, coop, client, clock, writer);
+        return run_display_inbox(
+            query,
+            &parsed.output,
+            coop,
+            parsed.expected_binding.as_ref(),
+            client,
+            clock,
+            writer,
+        );
     }
     // ht-piggyback: a caller without turn delivery sees its pending count on top of any text
     // command but those that display mail or check in themselves.
@@ -5024,7 +5090,7 @@ pub fn run_cooperative<C: LocalClient + ?Sized, W: Write>(
             )
     ) && contexts.is_agent_caller()
         && let Ok(Some(context)) = contexts.current_snapshot()
-        && let Ok(claim) = role_claim(contexts, &context, role)
+        && let Ok(claim) = role_claim(contexts, &context, role, parsed.expected_binding.as_ref())
     {
         pending_hint::write(
             &parsed.output,
@@ -5045,7 +5111,7 @@ pub fn run_cooperative<C: LocalClient + ?Sized, W: Write>(
             && contexts.is_agent_caller()
             && let Some(context) = contexts.current().map_err(context_run_error)?
         {
-            let claim = role_claim(contexts, &context, role)?;
+            let claim = role_claim(contexts, &context, role, parsed.expected_binding.as_ref())?;
             query.seat = Some(claim.seat.clone());
             query.claim = Some(claim);
         }
@@ -5060,7 +5126,8 @@ pub fn run_cooperative<C: LocalClient + ?Sized, W: Write>(
         if text_read
             && let Some(message) = full_body_read(&read, &result)
             && let Ok(Some(context)) = contexts.current()
-            && let Ok(claim) = role_claim(contexts, &context, role)
+            && let Ok(claim) =
+                role_claim(contexts, &context, role, parsed.expected_binding.as_ref())
         {
             advance_over_body_read(client, clock, claim, message);
         }
@@ -5074,9 +5141,19 @@ pub fn run_cooperative<C: LocalClient + ?Sized, W: Write>(
         output::write_selected(&page, &parsed.output, request.max_bytes, writer)?;
         return Ok(());
     }
-    if role != Role::TopLevel {
+    let subagent_action_allowed = match &parsed.action {
+        CliAction::Mutation(
+            MutationSpec::Send { .. } | MutationSpec::DirectSend(_) | MutationSpec::Ack(_),
+        ) => true,
+        CliAction::Mutation(MutationSpec::Reopen(thread)) => {
+            crate::protocol::ids::is_direct_session_thread_id(thread.as_str())
+        }
+        CliAction::Retry(_) => true,
+        _ => false,
+    };
+    if role != Role::TopLevel && !subagent_action_allowed {
         return Err(subagent_read_only(
-            "subagents may read and summarize; only top-level agents check in, accept or ACK",
+            "this command requires a top-level binding; subagents may read, send, ACK their own session receipts and run summary jobs",
         ));
     }
     let current = || {
@@ -5165,7 +5242,7 @@ pub fn run_cooperative<C: LocalClient + ?Sized, W: Write>(
         }
         CliAction::Mutation(MutationSpec::DirectSend(request)) => {
             let context = current()?;
-            let claim = contexts.claim(&context).map_err(context_run_error)?;
+            let claim = role_claim(contexts, &context, role, parsed.expected_binding.as_ref())?;
             // A direct send's priority-0 recipients: the target at p0, and its ACK recipients.
             let mut wake_seats = request.require_ack.clone();
             if request.priority.is_some_and(|p| p.get() == 0) {
@@ -5192,7 +5269,7 @@ pub fn run_cooperative<C: LocalClient + ?Sized, W: Write>(
         }
         CliAction::Mutation(mutation) => {
             let context = current()?;
-            let claim = contexts.claim(&context).map_err(context_run_error)?;
+            let claim = role_claim(contexts, &context, role, parsed.expected_binding.as_ref())?;
             let scope = IntentScope::Cooperative {
                 instance: claim.instance.clone(),
                 host: claim.host.clone(),
@@ -5287,19 +5364,38 @@ pub fn run_cooperative<C: LocalClient + ?Sized, W: Write>(
             let scope = IntentScope::Cooperative {
                 instance: seed.instance.to_string(),
                 host: contexts.claim_host().map_err(context_run_error)?.clone(),
-                seat: crate::protocol::ids::SeatId::parse(seed.seat)
+                seat: crate::protocol::ids::SeatId::parse(seed.seat.clone())
                     .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?,
             };
             if pending.header.scope != scope {
                 return Err(unsupported("retry belongs to a different instance or seat"));
             }
-            if let Some(claim) = &replay
-                && (claim.target.as_str() != seed.target
-                    || claim.role != crate::protocol::authority::CallerRole::TopLevel)
-            {
-                return Err(mapping_error(
-                    "retry belongs to a different caller location or role",
-                ));
+            if let Some(claim) = &replay {
+                let expected_role = match role {
+                    Role::TopLevel => crate::protocol::authority::CallerRole::TopLevel,
+                    Role::Subagent => crate::protocol::authority::CallerRole::Subagent,
+                };
+                if claim.target.as_str() != seed.target
+                    || claim.role != expected_role
+                    || (parsed.expected_binding.is_some()
+                        && claim.expected_binding != parsed.expected_binding)
+                {
+                    return Err(RunError::Api(ApiError::new(
+                        crate::protocol::results::ErrorCode::CallerMismatch,
+                        "retry belongs to a different caller session or role",
+                    )));
+                }
+                if let Ok(live_claim) =
+                    role_claim(contexts, &seed, role, parsed.expected_binding.as_ref())
+                    && role == Role::Subagent
+                    && (claim.agent_id != live_claim.agent_id
+                        || claim.execution != live_claim.execution)
+                {
+                    return Err(RunError::Api(ApiError::new(
+                        crate::protocol::results::ErrorCode::CallerMismatch,
+                        "retry belongs to a different caller session",
+                    )));
+                }
             }
             if direct_send::plan(&pending.semantic).is_some() {
                 return direct_send::retry(
@@ -5446,10 +5542,12 @@ fn cooperative_semantic(mutation: MutationSpec) -> io::Result<SemanticMutation> 
             thread,
             body,
             require_ack,
+            receipt_targets,
             deadline_millis,
             relays_user,
             user_intent,
         } => {
+            let has_session = receipt_targets.iter().any(|t| t.binding.is_some());
             SemanticMutation::SendMessage {
                 // The `send.priority_v1` shape: the priority is carried, `delivery_mode` omitted.
                 delivery_mode: crate::protocol::commands::DeliveryMode::Ordinary,
@@ -5457,7 +5555,12 @@ fn cooperative_semantic(mutation: MutationSpec) -> io::Result<SemanticMutation> 
                 thread,
                 body,
                 direct_recipient: None,
-                invited_recipients: require_ack,
+                invited_recipients: if has_session { Vec::new() } else { require_ack },
+                receipt_targets: if has_session {
+                    receipt_targets
+                } else {
+                    Vec::new()
+                },
                 deadline_millis,
                 relays_user,
                 user_intent,

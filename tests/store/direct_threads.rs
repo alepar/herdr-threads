@@ -189,6 +189,7 @@ fn direct_lazy_invited_target_is_frozen_without_receipt() {
         claim: claim("s1"),
         relays_user: false,
         user_intent: None,
+        receipt_targets: Vec::new(),
     };
     loop {
         match store
@@ -244,6 +245,7 @@ fn send_direct(store: &SqliteStore, thread: &ThreadId, mode: DeliveryMode, key: 
         claim: claim("s1"),
         relays_user: false,
         user_intent: None,
+        receipt_targets: Vec::new(),
     };
     while let crate::ports::SendPreparationProgress::More { .. } = store
         .prepare_send_step(
@@ -368,6 +370,7 @@ fn pair_corrupt_membership_refuses_raw_send_preparation() {
         claim: claim("s1"),
         relays_user: false,
         user_intent: None,
+        receipt_targets: Vec::new(),
     };
     assert!(
         store
@@ -403,6 +406,7 @@ fn send_request_to(
         claim: claim(from),
         relays_user: false,
         user_intent: None,
+        receipt_targets: Vec::new(),
     }
 }
 fn prepare(store: &SqliteStore, v: &SendMessage) -> Result<(), ApiError> {

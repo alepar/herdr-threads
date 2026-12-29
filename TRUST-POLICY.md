@@ -200,6 +200,22 @@ permission prompts, unrecognized status-box rows, and the full-screen `alt+j` su
 approval card intercepts Enter from the parent `>` composer would require re-gating on that banner (no new provenance,
 wire value, or schema migration).
 
+Amended 2026-12-28 for session-scoped receipts, writable subagents, and cross-node session messaging (ht-aulh):
+receipt keys separate `TopLevelOfSeat` (`target_binding_id = ''`) from concrete `Session(B)` (`b<tag><8>`); writable
+`subagent` bindings may send into active seat-joined threads or their own `ds<10>` 1:1 session-pair channels (zero
+`memberships` rows), reopen their own archived `ds<10>`, ACK strictly their own `Session(self)` receipts
+(`receipt_wrong_session` on foreign-only batches), advance their own cursors, and execute `summary` jobs, while
+seat-wide governance fails with `top_level_required` and `--as <b_id>` enforces `caller_mismatch`; new binding-claim
+provenance `cooperative_env_child` (`HERDR_THREADS_CHILD=1`, ignored across `managed_launch` placeholders and
+`lineage_from` successors, after nested native subagent parent-attachment with `label = None`; `no_top_level_parent`
+on unparented same-seat `TopLevelOfSeat` targeting; `session_disconnected` on disconnected/ended session targets);
+cross-node replication via `thread.direct_session` v1 (`EitherSeatHome`), `message.sent_session` v1 (plus additive
+`message.sent.sender_binding` and `wake_eligible = 0` on passive parent copies), `receipt.session_settled` v1
+(`SeatHome(seat)`, held kind), and `AddrTarget::Session` / `AddrOutcome::Session`, gated strictly on destination peer
+capabilities `session.msg.v1` + `addr.session.v1` (fast refusal vs `v5`/unlinked peers and `session_disconnected`
+without authoring parked facts; whole-fact `parked_unknown` relay and upgrade convergence on `v5` peers); local
+capability `session.messaging_v1` (A1, A3, A4, A5, A8, N4, N5, N14, Pi).
+
 ## Abstract
 
 herdr-threads gives coding agents in Herdr panes a durable mailbox: threads, invitations, messages that an
@@ -881,8 +897,12 @@ commands require immediate argv[1] `human`: `ht human me init [--operator]`,
 Put `--state-dir`, `--host-endpoint` and output flags after `human`. `--human` changes
 output formatting only; relay, user-intent and delivery flags do not declare a person.
 Root accountable actions refuse inferred Human contexts. The namespace records no new
-provenance and confers no canonical authority. Subagents read with `--machine` or `--json`
-and never mutate, accept or ACK.
+provenance and confers no canonical authority. Subagents act under the scoped A4/A5 write
+allowlist (sending into active seat-joined threads or their own `ds<10>` session pairs,
+reopening their own archived `ds<10>`, ACKing strictly their own `Session(self)` receipts via
+explicit `ack` or own text `inbox`, advancing their own cursors, and running `summary`, while
+seat-wide governance fails with `top_level_required`); optional `--as <b_id>` fences any call to
+an exact expected binding (`caller_mismatch` when the resolved canonical binding differs).
 
 Retry classification reads the original validated frozen semantic and scope before
 state creation, connection, completed presentation or cleanup. Retained person/operator
@@ -910,11 +930,11 @@ records there are replay machinery, never its identity.
 | Value | Where | Meaning |
 |---|---|---|
 | `cooperative_top_level` | bindings, receipts | The pane's top-level agent claimed the action through its hook-registered check-in. Prompted, not proven: a disobedient child is indistinguishable. |
-| `cooperative_inbox_display` | receipt action observation | The selected top-level agent's text `inbox` command fully wrote and flushed a bounded page before claiming that its listed complete messages were displayed. It is a cooperative output claim, not proof that the model consumed the text. The receipt retains the binding's observation provenance separately. JSON, machine, foreign-seat and other read commands do not make this claim. |
+| `cooperative_inbox_display` | receipt action observation | The selected connected writable agent binding's text `inbox` command fully wrote and flushed a bounded page before claiming that its listed complete owned messages were displayed (top-level settles owned `TopLevelOfSeat` and own `Session(self)` receipts per `binding_owns_receipt`; subagents settle strictly own `Session(self)` receipts, never seat receipts; A5). It is a cooperative output claim, not proof that the model consumed the text. The receipt retains the binding's observation provenance separately. JSON, machine, foreign-seat, `--include-seat-mail` seat-receipt rows, and other read commands do not make this claim. |
 | `cooperative_mod_channel` | mod channel registrations only (process-local) | The pane's top-level session of a harness whose adapter declares a push delivery channel (today Claude, opencode through its herdr-threads plugin, and pi through its native extension), through that harness's bundled herdr-threads mod's (or plugin's) `watch` child, opened a delivery channel for its own binding. Channels are held per binding: every connected top-level binding of such a harness on a seat may hold one, and its deliveries, closes, grace and stall cooldown are that binding's alone. The daemon decides the registration against A2 (seat resolved and not held; the claim's key of seat, a harness that declares a push delivery channel, native session and no agent id names an open, connected, top-level binding of that harness (whatever its observation provenance); no stall cooldown for that binding; `mod_delivery` on). A subagent claim, an unknown session or a disconnected binding holds no channel, and a binding that disconnects or ends loses its channel. It grants nothing but receiving that binding's deliveries and making `cooperative_mod_delivery` claims through that binding. Never on bindings or receipts. |
 | `cooperative_mod_delivery` | receipt action observation; lazy completion claim | The mod reported that a delivery path's predicate held (spec D6): for an ordinary message, that its full body entered the model's context through the mod (in the Claude mod, unified on `$.session.append`: a `$.session.append` of its frame that resolved without `deny`, either while busy inside a non-aborted main `tool.call` on an answered or errored result — returning `result` unchanged without `result.context`, arming `turns.wake` so the next main `turn.step` or `turn.start` that reads the stored row clears `turns.wake`, while a turn that ends without a following main `turn.step` leaves `turns.wake` armed for idle wake after any post-abort hold; accepted limit on older Claude Code builds that report `aborted: false` when Esc rejects a permission dialog: `tool.call` appends the row before `turn.complete` reveals the interrupt, so the row is durably stored once in the session JSONL and read once on the next turn or post-hold wake, never duplicated — or while idle, after which the mod submits the content-free wake prompt `wake up` (Claude Code supplies the plugin attribution; older mod records use `herdr-threads: wake up`), which carries no item; `watch ack --via context` applies only to older mod instances and the one-shot reload migration of a predecessor's legacy `turns.provisional` record, which adopts its own session's unrecorded IDs at load with ledger reason `predecessor_context`, arms `turns.wake` if unset and purges `provisional` from `$.state`; the `$.prompt.submit` wording applies only to a predecessor `turns.submitting` record written by an older mod instance: a submit that resolved without `drop`, or, after a plugin reload disposed the instance whose submit was still in flight, a main turn whose prompt carries the mod's frame naming the id, or the completion of the turn that was open when the successor loaded (the engine does not report the disposed instance's submit outcome)); for a lazy row, that it was appended to the transcript (`$.session.append` resolved without `deny`). When the append of an ordinary message resolved with the id of the row the engine stored, the mod reports it (`watch ack --via append --row <id>`) and the receipt's ACK observation records it as `row`: the mod's report of the stored transcript row, which an operator can look up in the session's transcript. The daemon checks only its form (1-128 ASCII letters, digits, `-`, `_`; `via = append`), not the transcript; it is part of the same cooperative claim, with no new provenance value. An append result without a row id still settles, with no `row` (lazy completions store no per-row source, so no row either). For opencode the plugin is the mod: the delivery path is the append alone, a `client.session.prompt` with `noReply` and one synthetic text part carrying the frame, into the bound session whether it is idle or running a turn (a running turn's next model step reads it); the claim is made only after the call returned the stored message, whose id (`data.info.id`) the ACK carries as `row`; a failed append, or one that returned no stored id, claims nothing. A waking item appended into a running turn sets a wake-pending mark that only a model step whose message list held the append clears (its assistant message names the append, or a later user message, as `parentID`; a step created after the append from a list read before it does not); if the session goes idle with the mark set (the turn ended on its final text, an interrupt or a rejected permission), the plugin submits the content-free wake `herdr-threads: wake up` with `client.session.promptAsync`, which carries no item, so the claimed item gets a turn. Receipt readers see `row` with the rest of the ACK observation, as they see its native session. The ACK is decided against the channel's own binding (the one the claim's key names) and the receipt records that binding as its ACK binding; the seat's receipt still settles once, so a second binding's ACK of the same id is `already_settled`. A cooperative delivery claim, not proof that the model read it. The receipt keeps the binding's observation provenance separately. A truncated item never carries it. |
-| `cooperative_hook_delivery` | receipt action observation; lazy completion claim | The top-level hook of a harness whose adapter declares hook-pull delivery reported that it found the id's frame header at the start of a line of a hook-injected step it decoded from the session's transcript, after a `DeliveryPullV2` showed the id (spec delivery-policy DP5/DP6). The daemon decides it against A2 and additionally requires that it recorded the id as offered to that binding (the connected top-level binding the claim's key names, at its binding generation) by a `DeliveryPullV2` (process-local offered ledger). A cooperative delivery claim, not proof that the model read it. The receipt keeps the binding's observation provenance separately. A truncated item never carries it. |
-| `cooperative_hook_context` | receipt action observation and lazy completion claim | A top-level standard native hook **of a harness whose adapter declares no hook-pull delivery** wrote and flushed output whose context carried the message's complete body, and the adapter reported that the output carries context (A8). Claimed by `CompleteInboxDelivery.via = hook_context`; its exact receipt candidates, source and original caller claim are frozen into the accountable payload digest. Receipt observations preserve binding provenance separately. Lazy rows store no per-row source. Not proof that the harness ingested it or the model read it. A prefix never carries it. The daemon refuses this claim from a hook-pull binding. |
+| `cooperative_hook_delivery` | receipt action observation; lazy completion claim | The hook of a harness whose adapter declares hook-pull delivery (`agy`) reported that it found the id's frame header at the start of a line of a hook-injected step it decoded from that binding's own `transcriptPath`, after a `DeliveryPullV2` showed the id (spec delivery-policy DP5/DP6). The daemon decides it against A2 and additionally requires that it recorded the id as offered to that binding (the connected top-level binding, or subagent binding strictly for its own `Session(self)` receipts and own `ds<10>` threads, that the claim's key of seat, harness, native session and `agent_id` names, at its binding generation; A5) by a `DeliveryPullV2` (process-local offered ledger). A cooperative delivery claim, not proof that the model read it. The receipt keeps the binding's observation provenance separately. A truncated item never carries it. |
+| `cooperative_hook_context` | receipt action observation and lazy completion claim | A standard native hook **of a harness whose adapter declares no hook-pull delivery** wrote and flushed output whose context carried the message's complete body, and the adapter reported that the output carries context (top-level for owned `TopLevelOfSeat` and own `Session(self)` receipts and lazy rows; subagent strictly for own `Session(self)` receipts and own `ds<10>` lazy rows on hook-context harnesses, never Pi `TurnStart` stdout; A5, A8). Claimed by `CompleteInboxDelivery.via = hook_context`; its exact receipt candidates, source and original caller claim are frozen into the accountable payload digest. Receipt observations preserve binding provenance separately. Lazy rows store no per-row source. Not proof that the harness ingested it or the model read it. A prefix never carries it. The daemon refuses this claim from a hook-pull binding. |
 | `operator_human` | bindings, receipts | A person declared this pane human with `ht human me init` and acted from it. Best effort: refused where the system sees evidence of an agent, and always from an agent session, `--operator` included (A4). |
 | `cooperative_continuity` | seat rebinds only | The seat was reattached because the same native harness session id matched (C1). Never on receipts. |
 | `service_unretire` | seat history (`allocation_decisions`) only | The service that owns the seat's continuity key undid its reversible retirement. Records the row's closure target; places nothing. Never on receipts. |
@@ -936,9 +956,10 @@ records there are replay machinery, never its identity.
 | `cooperative_named_seat` | named-host observation (snapshot rows of the built-in named host) | The named host's enumeration is a store read of the live local seats with `host_id = named` (`NamedSeatSource::live_named`), and `observe_current_target(name)` reports every valid `SeatName` present (generation 1, terminal `named:<name>`, fixed per-node boot and incarnation `named-host:node=<uuid>`). It is cooperative: presence is what the store says, not host evidence. Its snapshot is complete and stamped with the host's fixed boot and incarnation (`CoherentVerified` by `stamp_fixed_structure`, see Named presence), but the host is `NonClosing`, so it authorizes no absence closure; the host is `NonClosing`, and reconcile plans no `BeginRetirement` and no `MarkUnresolved` for a named seat an enumeration does not show. It names the observation only: a binding's provenance stays the caller's. Also the named-continuity record (C1): the reattachment of an unresolved named seat by the resolve of its name is written to seat history as a `cooperative_continuity` decision whose `operator_label` is `cooperative_named_seat`. Never on bindings or receipts. Named presence (SA17): the observation lane publishes the named capture with the host's fixed boot/incarnation stamped by reconcile (so the store admits it; closure authority stays `NonClosing`), the publication gives each resolved named seat its structural proof so the C4 carry keeps live bindings available across a daemon restart, and the named host never arms `baseline_hold_unclaimed` or a recovery hold (one unresolved named row never silences the liveness of the others; a publication releases any open hold). A named seat goes offline only when its bindings end, then shows inactive, unavailable since T, with one `recipient_unavailable` per episode. |
 | `cooperative_self_retire` | local `allocation_decisions.operator_label` (`cooperative_self_retire:<binding>`) of a self retirement only | A named seat's own top-level binding retired the seat with `seat retire --self` (`Command::SelfRetire`, a cooperative mutation: a declared subagent is refused). The daemon decides against A2: the seat is live, local and named (a pane or terminal seat is refused, M20), and no other top-level binding of the seat is connected unless `--force` (M18, which names the other bindings). It is scoped `self-retire:<seat>:<operation>` and checked before the live-seat precheck, so a replay returns the stored result. **Replicates as `RetireReason::Operator`:** the wire enum is closed (no `serde(other)`), so peers cannot tell a self retirement from an operator one; the distinction is node-local, in `seat inspect`'s allocation decisions. A same-user cooperative claim, not proof: anything that can act as the seat's binding can retire it. Never on bindings or receipts. |
 | `cooperative_env_session` | binding claims | The CLI or a hook took the caller's session id from its harness environment or hook payload (`CLAUDE_CODE_SESSION_ID`; `CODEX_SESSION_ID` with `CODEX_THREAD_ID`; `HERMES_SESSION_ID`; and the session variable a registered adapter declares in its caller shape, today agy's `ANTIGRAVITY_CONVERSATION_ID` and opencode's plugin-set `HERDR_THREADS_OPENCODE_SESSION`, and pi's extension-set `HERDR_THREADS_PI_SESSION`), choosing the innermost harness among the caller's ancestors. Cooperative and prompted, not native attestation. Never on receipts. |
-| `cooperative_hook_agent` | binding claims | herdr-threads' own Claude PreToolUse hook inserted `--agent-id=<agent_id>` into a recognized `herdr-threads`/`ht` command, attributing the call to that subagent. Shapes the hook cannot recognize stay attributed to the parent session. Never on receipts. |
+| `cooperative_env_child` | binding claims | The caller presented the strictly demoting cooperative `HERDR_THREADS_CHILD=1` environment marker (optionally with advisory `HERDR_THREADS_CHILD_LABEL`), classifying the binding as `role = 'subagent'` without triggering named-seat M7 `seat_name_in_use`. Ignored while an open `managed_launch` placeholder exists for the caller's harness and on subsequent calls from the top-level session that replaced it (tracked via `occupant_bindings.lineage_from`); evaluated after nested native subagents (`agent_id` present with an existing parent binding), which attach to their immediate parent with native provenance and fresh `label = None`; targeting `--parent` / same-seat `TopLevelOfSeat` on a seat with no open or historical non-human, non-placeholder top-level agent session fails with `no_top_level_parent`. Never promotes a child to `top_level` and never demotes an existing open `top_level` binding (`conflict`). Never on receipts. |
+| `cooperative_hook_agent` | binding claims | herdr-threads' own Claude PreToolUse hook inserted `--agent-id=<agent_id>` into a recognized `herdr-threads`/`ht` command (including heredocs and shell control keywords), attributing the call to that subagent; unrewritable direct shapes (`eval`, `bash -c`, `$(...)`, quoted/path-qualified binaries) fail closed (deny) in Claude subagent PreToolUse. Indirect wrapper scripts without `--as <b_id>` stay an accepted cooperative limit. Never on receipts. |
 | `liveness_process_exit` | binding disconnections only | The binding's fingerprinted process (pid and start time) no longer exists, or the pid now has a different start time. Structural evidence; it disconnects the binding and never ends it, moves a seat or merges seats. |
-| `liveness_end_event` | binding disconnections only | The harness reported an end event for this session (Codex SessionEnd/SubagentStop, Claude SubagentStop, Hermes `on_session_finalize`/`subagent_stop`; never Hermes `on_session_end`, which fires after every turn). The hook sends a `BindingEvent` for the pane's seat; the daemon disconnects the named binding (a session end also disconnects the subagents attached to it) and never ends it, moves a seat or merges seats. An unknown or already disconnected binding is a no-op. A `BindingEvent` is not an accountable seat write, so a subagent claim may report one; a subagent start enrolls only the subagent binding (the parent first, if needed). |
+| `liveness_end_event` | binding disconnections only | The harness reported an end event for this session (Codex SessionEnd/SubagentStop, Claude SubagentStop, Hermes `on_session_finalize`/`subagent_stop`; never Hermes `on_session_end`, which fires after every turn). The hook sends a `BindingEvent` for the pane's seat; the daemon disconnects the named binding (a top-level session end also disconnects the subagents attached to it; a subagent's own `SessionEnd` disconnects only itself, never its parent root or siblings) and never ends it, moves a seat or merges seats. An unknown or already disconnected binding is a no-op. A `BindingEvent` is not an accountable seat write, so a subagent claim may report one; a subagent start enrolls only the subagent binding (the parent first, if needed). |
 | `canonical_binding_composer` | archival sample association only | The daemon associated a fresh registered-parser composer read with an already registered cooperative top-level binding after exact canonical binding, structural, activity and timing validation. The harness/session/execution in the association come from that binding; the host does not attest occupancy or current execution. This value authorizes no seat, binding, membership, receipt or invitation transition. |
 | `daemon_lifecycle` | automatic archive events only | The daemon applied the configured quiet-channel lifecycle policy after complete canonical validation. No actor seat, binding or receipt claim; no membership or continuity change. |
 | `legacy_local_journal_hint` | handoff archival vetoes only | A bounded read-only scan found a pending compound in this instance's intents directory. It can only prevent automatic archival; it authorizes no action and claims no native execution. |
@@ -1055,16 +1076,22 @@ model open work, and summary closure never changes receipt state or installs glo
   left as it is, so a delegate child's early CLI call never disconnects its parent and a placeholder never
   disconnects the session of its process. When `subagent_start`
   registers a child session, the child's connected top-level plain-call row on that seat is disconnected
-  `superseded` (the registered subagent binding replaces it), so the child is read-only from then on.
+  `superseded` (the registered subagent binding replaces it), so the child acts as a `subagent` binding from then on.
   Subagents never supersede and are never superseded, and a supersede-induced disconnect never triggers
   fast-forward. A superseded binding never reconnects on a plain call.
   A lineage successor
   supersedes its predecessor only after copying its cursors (except the plain-first late link, see
   *Lineage*). A seat is active while any open binding is
   connected, or while its open human binding sits on a resolved seat.
-- *Single live writable occupant and child-harness attribution (Option C, ht-2x2x; named seats D19, SA16)*:
+- *Single live writable occupant, child-harness attribution, and `HERDR_THREADS_CHILD=1` (Option C, ht-2x2x; session messaging, ht-aulh; named seats D19, SA16)*:
   when an enrolling, reconnecting, or write claim reaches the daemon, daemon A2 classifies occupancy
-  against canonical `occupant_bindings` and its own live process table (never environment markers):
+  against canonical `occupant_bindings` and its own live process table (plus the strictly demoting
+  cooperative `HERDR_THREADS_CHILD=1` marker recorded as `cooperative_env_child`, which never
+  promotes a child to `top_level`, is ignored both while an open `managed_launch` placeholder exists
+  for the caller's harness and on subsequent calls from the top-level session that replaced it via
+  `occupant_bindings.lineage_from`, runs after nested native subagents whose `agent_id` resolves an
+  existing parent binding attach to that parent with native provenance and `label = None`, and
+  bypasses named-seat M7 while unmarked unrelated live processes still fail M7):
   1. **Rule 1 — Live writable holder (any local seat).** Query other open, connected, writable,
      non-concurrent `top_level` bindings of the seat (`readonly = 0`, `concurrent_session = 0`,
      not `managed_launch`), skipping harnesses declaring `BindingPolicy::process_spans_seats` (today
@@ -1075,10 +1102,10 @@ model open work, and summary closure never changes receipt state or installs glo
      holder.start == caller.start`, preserving `/clear`, `/resume`, Codex `/side`, and Pi `/fork`).
      - On an **unnamed pane or `hc` terminal seat**, any distinct live process (descendants,
        siblings, `Setsid`-reparented children, or distinct-PID forks such as `codex exec fork`) is
-       classified as a read-only child (`role = 'subagent'`, `parent_binding = holder`), never
+       classified as a child subagent (`role = 'subagent'`, `parent_binding = holder`), never
        `top_level`. Sequential switches remain `top_level` once the prior holder exits.
      - On a **named seat** (`seats.name` set), a descendant of the live holder
-       (`caller_ancestors.contains(&holder.pid)`) is classified as a read-only child
+       (`caller_ancestors.contains(&holder.pid)`) is classified as a child subagent
        (`role = 'subagent'`, `parent_binding = holder`), an ancestor of the holder is admitted, and
        an unrelated live process is refused with `seat_name_in_use` (M7, `herdr-threads: seat <name>
        is held by live pid <pid>; use another name`; rollback keeps SA7 single-holder atomicity).
@@ -1097,29 +1124,50 @@ model open work, and summary closure never changes receipt state or installs glo
      `agy -p`/`--print`/`--prompt`/`acp`, `opencode run`/`serve`/`acp`, `pi -p`/`--print`/`--mode json|rpc`,
      `hermes -z`/`--oneshot`/`acp`) and the seat has no open `managed_launch` placeholder for that
      harness, daemon A2 classifies it as `role = 'subagent'` (`parent_binding = NULL`).
-  4. **Enforce read-only, realtime no-ACK delivery, and lifecycle boundaries.**
-     - Any accountable write (`CheckIn`, `SendMessage`, `Ack`, `Accept`, `Join`, `Leave`, `Invite`,
-       `CompleteInboxDelivery`, etc.) by a classified child or subagent fails with
-       `subagent_read_only` and rolls back; `AdvanceCursors` and reads enroll/resolve the child as
-       `role = 'subagent'` (`agent_id = ''`, `cooperative_env_session`) seeded at the seat frontier.
+  4. **Enforce scoped subagent write allowlist, session-scoped receipts, realtime delivery, and lifecycle boundaries (`ht-aulh`).**
+     - Seat-wide governance writes (`CheckIn`, `Join`, `Leave`, `Accept`, `Reject`, `AcceptRequired`,
+       `Invite`, `CreateThread`, `SetTopic`, `SetThreadName`, `Archive`, `Reopen` of non-`ds<10>`
+       threads, `SetNudgeThreshold`/`SetWakeOn`, `SetSeatConfig`/`UnsetSeatConfig`, `SelfRetire`,
+       `handoff`, `watch`, `human *`, `send --relays-user`/`--user-intent`) by a `subagent` binding
+       fail with `top_level_required` and roll back.
+     - Writable `subagent` bindings may send into active seat-joined threads or their own `ds<10>`
+       session-pair 1:1 threads (`EnsureSessionDirectThread`, zero `memberships` rows), ACK strictly
+       their own `Session(self)` receipts (`target_binding_id = caller.binding_id`; foreign-only
+       explicit ACK batches fail atomically with `receipt_wrong_session` before any writes), reopen
+       their own archived `ds<10>` threads while both endpoints are live, and execute `summary` jobs.
+     - By default (D-2), subagent hooks and default text `inbox` push only the child's own
+       `Session(self)` receipts and unread messages in its own `ds<10>` threads (general seat mail
+       is on-demand via `read` / `inbox --include-seat-mail` and never auto-ACKs parent receipts).
+       Hook-context harnesses (Codex, Claude, Hermes) auto-ACK own `Session(self)` receipts via
+       `CompleteInboxDelivery(via: HookContext)` after stdout flush; `agy` children confirm own
+       `Session(self)` receipts via `DeliveryPullV2` + child `transcriptPath` verification +
+       `DeliveryConfirm`; `opencode` children settle only after confirmed non-disposed synthetic
+       injection; Pi children never auto-ACK from `TurnStart` stdout and use explicit `ack` or text
+       `inbox`. Child-only obligations and child-authored overdue warnings never wake the parent
+       seat at any threshold (`T = -1..9`), and `AwaitingReceipt` skips all subagent calls.
      - Unparented declared subagents (`claim.is_subagent()` when `resolve_parent` is `None`) go
        through the same occupancy classification and never auto-enroll a stray `top_level` parent
-       row on an occupied, nested, or non-interactive pane.
-     - Both native subagents and daemon-classified child harnesses receive incoming ordinary and
-       lazy messages in real time through their normal hook/plugin/extension/bridge entry points
-       across all six adapters (`claude`/`codex` `UserPromptSubmit`/`PreToolUse`, `agy`
-       `PreInvocation`, OpenCode plugin `chat.message`/`tool.execute.after` with `watch` stopping
-       on `disabled`, Pi extension `before_agent_start`/`turn_end`/`agent_before_settle` across
-       `tui|print|json|rpc` with `admit()` child promotion, and Hermes Python bridge
-       `pre_llm_call` for both native `platform="subagent"` delegates and daemon-classified
-       children; `PageSubset::SubagentPushed`, `hook_inbox` `no_ack = true`) and text `inbox`,
-       advancing only their own binding cursor (`AdvanceCursors`) with zero ACK, zero receipt
-       settlement, zero seat-wide lazy completion, and zero advance of the parent's cursor.
+       row on an occupied, nested, or non-interactive pane. Targeting `--parent` or same-seat
+       `TopLevelOfSeat` on a seat with no open or historical non-human, non-`managed_launch`
+       top-level agent session fails with `no_top_level_parent`. A `managed_launch`-launched
+       top-level session records the replaced placeholder in `occupant_bindings.lineage_from` so
+       subsequent calls and 1:1 `direct_send` routing retain top-level `d<10>` precedence over any
+       inherited `HERDR_THREADS_CHILD=1`.
      - Child/subagent hooks never flip top-level `TurnState`, never receive `TurnEndDue`
        continuations (which require a connected `top_level` binding), never record top-level wake
-       receipt contact on refused or subagent calls, and never claim an unresolved pane via
+       receipt contact on refused or subagent calls, never shift parent/top-level cursor seeds
+       (`read_cursors` filters `role = 'top_level'`), and never claim an unresolved pane via
        `ContinuityCheckIn` `pane_continuity`. A standalone child-harness `role = 'subagent'` binding
-       (`agent_id = ''`) disconnects with `liveness_end_event` on its `SessionEnd`.
+       (`agent_id = ''`) disconnects with `liveness_end_event` on its `SessionEnd` (self-only).
+     - `herdr-threads` never resumes a stopped child for a receipt: sends targeting an already
+       disconnected/ended child are refused (`session_disconnected`, naming the parent seat);
+       in-flight receipts whose child stops before ACKing keep their ordinary missed-ACK deadline
+       and sender overdue notification (`wake=no_wake`).
+     - **Accepted limit (A1):** once subagents can write, an indirect Claude subagent wrapper script
+       that invokes `herdr-threads`/`ht` without `--as <b_id>` outside the PreToolUse Bash rewriter
+       remains cooperatively attributed to the parent session; direct heredocs, shell control
+       keywords, and unrewritable shapes (`eval`, `bash -c`, `$(...)`, quoted/path binaries) are
+       closed by the rewriter and fail-closed PreToolUse deny.
   Admitted beside a live holder: the same process (same pid and start, e.g. `/clear`, `/resume`,
   same-PID Codex `/side` and Pi `/fork`), `readonly` bindings (D3), `managed_launch` placeholders,
   and human claims (governed by human exclusivity). A call by an already-connected `top_level`
@@ -1281,31 +1329,38 @@ model open work, and summary closure never changes receipt state or installs glo
   shell that inherits one of these markers (for example a terminal opened from inside such a harness) is
   refused too; it acts from a clean shell or runs the command with the inherited variable unset. `human me
   init --operator` is no way out there: it is refused in an agent session (A4 *Agent to human*).
-- *Subagent read-only* (ht-54r.20, ht-54r.58): the daemon decides read-only from the role on the binding
-  row it resolves (A2), at every accountable entry point: check-in, handoff, create thread, invite, join,
-  accept, reject, send, ACK, display ACK, mod-delivery ACK, completion of an inbox delivery, leave, topic
-  and name changes, archive and reopen. A claim that resolves to a `subagent` binding row (a Hermes
-  registered child whose CLI claim is top-level-shaped, say) is refused `subagent_read_only` in the
-  deciding transaction. A subagent-shaped claim (the declared subagent role, or any agent id) is
-  additionally refused before dispatch: an early refusal with the stable code, never the authority.
-  Subagents read, summarize and advance their own binding's cursor: a subagent's text `inbox` displays
-  its own stream and sends only `AdvanceCursors` (never a display ACK or a delivery completion).
-  Where the subagent has no stream of its own (no recognizable agent id in its environment, or a daemon
-  without per-binding cursors), its text `inbox` is the plain read-only read: it carries no claim, moves
-  no cursor and settles nothing.
+- *Subagent governance boundary* (ht-54r.20, ht-54r.58; amended ht-aulh): the daemon decides role
+  permissions from the canonical binding row it resolves (A2, plus optional `--as <b_id>` fenced
+  with `caller_mismatch`). Seat-wide governance entry points (`CheckIn`, `handoff`, `CreateThread`,
+  `Invite`, `Join`, `Accept`, `AcceptRequired`, `Reject`, `Leave`, `SetTopic`, `SetThreadName`,
+  `Archive`, `Reopen` of non-`ds<10>` threads, `SetWakeOn`/`SetNudgeThreshold`, `SetSeatConfig`/
+  `UnsetSeatConfig`, `SelfRetire`, `watch`, `AckModDelivered`, `--relays-user`/`--user-intent`)
+  refuse any claim resolving to a `subagent` binding row with `top_level_required` (and CLI
+  early-refusal paths fail closed before dispatch). Writable `subagent` bindings may execute only
+  the scoped A5 allowlist (`send` into active seat-joined threads or own `ds<10>`, `reopen` of own
+  archived `ds<10>`, `ack` / display ACK / hook completion strictly for own `Session(self)`
+  receipts, `AdvanceCursors` on their own stream, and `summary`). Where a subagent has no stream of
+  its own (no recognizable session/agent claim), its text `inbox` stays a plain read-only read that
+  carries no claim, moves no cursor and settles nothing.
   Client-side role derivation fails closed: a malformed subagent marker (a `CODEX_THREAD_ID` that is not
   a valid id) is refused, never read as the top-level session. This is cooperative, on the recognized
-  claim: a Claude shape the hook cannot recognize stays attributed to the parent session (the accepted
-  limit from ht-54r.6) and is not refused.
-- *Receipt settlement by a top-level binding* (ht-54r.20): receipt obligations stay per seat. The first
-  connected top-level binding of the seat to ACK or fully display a message settles the obligation, once;
-  the receipt records that binding as `ack_binding_id` (beside the historical `ack_generation`, which is
-  the mapping generation). A later ACK of an already settled obligation, by any binding, succeeds with no
-  change and the first `ack_binding_id` stays. An ACK by a binding disconnected by
-  process exit or migration reconnects it first (a plain call carrying its live fingerprint does) and then
-  settles. A binding disconnected as superseded, ended by a harness end event or retired with its seat is
-  not reconnected by a plain call (only a lifecycle check-in of that session reclaims it), so its ACK is
-  refused as a stale-context ACK (`caller_unverified`), as is a claim without a fingerprint. Each ordinary send records the acting
+  claim: an indirect Claude wrapper script outside the PreToolUse rewriter without `--as <b_id>`
+  stays attributed to the parent session (accepted limit) and is not refused.
+- *Receipt ownership and settlement* (ht-54r.20; amended ht-aulh): receipt obligations are keyed by
+  `(message_id, recipient_seat_id, target_binding_id)`. `TopLevelOfSeat` (`target_binding_id = ''`,
+  addressed by seat/pane selectors and surviving `/clear` and restarts) is owned by any connected
+  writable non-auxiliary `top_level` binding of the seat (an auxiliary `top_level` binding owns it
+  only when no non-auxiliary primary is connected); `Session(B)` (`target_binding_id = b<tag><8>`)
+  is owned strictly by binding `B` (`binding_owns_receipt`; foreign-only explicit ACK batches fail
+  atomically with `receipt_wrong_session`). The first connected writable owning binding to ACK or
+  fully display a message settles that obligation once and records `ack_binding_id` (beside the
+  historical `ack_generation`, which is the mapping generation). A later ACK of an already settled
+  obligation by an owning binding succeeds with no change and the first `ack_binding_id` stays. An
+  ACK by a binding disconnected by process exit or migration reconnects it first (a plain call
+  carrying its live fingerprint does) and then settles. A binding disconnected as superseded, ended
+  by a harness end event or retired with its seat is not reconnected by a plain call (only a
+  lifecycle check-in of that session reclaims it), so its ACK is refused as a stale-context ACK
+  (`caller_unverified`), as is a claim without a fingerprint. Each ordinary send records the acting
   binding as `messages.sender_binding_id`; service-authored sends leave it empty.
 - *Lineage* (ht-54r.20): a successor copies its predecessor's cursors, then supersedes it, only when the
   predecessor is a top-level binding of the same seat and harness with the same process fingerprint (pid
@@ -1717,13 +1772,15 @@ and wake are unchanged.
 
 | Action | Who |
 |---|---|
-| ACK, accept, reject an ordinary invitation, send, leave, archive, reopen | a connected top-level binding of the seat (top-level agent or declared human); never a subagent binding |
-| advance one's own binding's read cursors (`AdvanceCursors`, a display of its own stream) | any binding of the seat, subagent bindings included; it moves only the caller's own binding cursors and settles nothing |
-| display ACK after text inbox output | any connected top-level agent binding of the seat, for exact canonical pending agent receipts fully displayed on the page; the daemon decides eligibility again before settlement |
-| native hook context receipt completion | an exact connected registered top-level standard-hook agent binding, for existing addressed ordinary agent receipts (including retained work after leave and explicit invitee receipts), after complete context output was written and flushed; never a subagent or hook-pull claim; no membership acceptance |
+| seat-wide governance (`join`, `leave`, `accept`, `reject`, `accept-required`, `invite`, `thread create/rename/topic/archive`, `reopen` of seat threads, top-level `check-in`, `watch`, `nudge-threshold`, `config seat`, `seat retire --self`, `handoff`, `--relays-user`/`--user-intent`) | a connected top-level binding of the seat (top-level agent or declared human); never a subagent binding (`top_level_required`) |
+| `send` (active seat-joined thread or own `ds<10>` 1:1 session pair) and `reopen` of own archived `ds<10>` | any connected writable binding of the seat (top-level or subagent; subagent 1:1 sends always use `ds<10>` and never create `memberships` rows) |
+| explicit `ack` (`Command::Ack`) | any connected writable agent binding that owns the receipt per `binding_owns_receipt`: `TopLevelOfSeat` (`target_binding_id = ''`) belongs to eligible primary `top_level` bindings (an auxiliary `top_level` binding owns it only when no non-auxiliary primary is connected); `Session(B)` belongs strictly to `B`. Foreign-only batches fail atomically with `receipt_wrong_session` |
+| advance one's own binding's read cursors (`AdvanceCursors`, a display of its own stream) | any binding of the seat, subagent bindings included; it moves only the caller's own binding cursors and never shifts top-level cursor seeds |
+| display ACK after text inbox output | any connected writable agent binding of the seat, strictly for its own owned pending receipts (`binding_owns_receipt`) fully displayed on the page; the daemon decides eligibility again before settlement |
+| native hook context receipt completion | an exact connected standard-hook agent binding (top-level for seat/own receipts; subagent strictly for own `Session(self)` receipts on hook-context harnesses, never Pi stdout or hook-pull), after complete context output was written and flushed; no membership acceptance |
 | open a mod delivery channel (`watch`) | the pane's top-level session of a push-channel harness through its mod, for its own connected top-level binding (the claim's native session); several bindings of one seat each hold their own; recorded as `cooperative_mod_channel`; it grants no other row |
 | mod delivery ACK (`watch ack`) | the connected top-level binding of a push-channel harness that holds a live channel (grace included), the one the claim's key names; the daemon decides each id again before settlement and refuses unknown, unaddressed and truncated ids |
-| hook-pull delivery (`DeliveryPullV2`, `DeliveryConfirm`) | the connected top-level binding of a hook-pull harness that the claim's key (seat, harness, native session) names, from any of its top-level hooks (including `Stop`); settlement only for ids the daemon offered to that binding; the daemon decides each id against A2 again; recorded as `cooperative_hook_delivery` |
+| hook-pull delivery (`DeliveryPullV2`, `DeliveryConfirm`) | the connected binding (top-level, or subagent strictly for own `Session(self)` receipts and own `ds<10>` threads) of a hook-pull harness that the claim's key (seat, harness, native session, agent_id) names, verifying its own `transcriptPath`; settlement only for ids the daemon offered to that binding; the daemon decides each id against A2 again; recorded as `cooperative_hook_delivery` |
 | set the nudge threshold (`SetNudgeThreshold`; legacy `wake-on [nudge\|all]` = threshold 0 \| -1) | a connected top-level binding of the seat (cooperative; changes wake eligibility only, never receipts or authority) |
 | read seat config (`GetSeatConfig`) | any caller, subagents included (the read carries no claim), for any local seat; a remote seat is refused (node-local) |
 | set or unset an agent-tier seat config key (`SetSeatConfig`/`UnsetSeatConfig`, tier `agent`; today `nudge_threshold`) | a connected top-level, non-read-only binding of the seat, for its own seat only (`cooperative_top_level`), decided exactly as `SetNudgeThreshold` (same permit, cooperative payload hash and wake re-judgement); never a subagent, a read-only binding (`HERDR_THREADS_SEAT_READONLY`) or another seat; an agent-tier write of a human-tier key is refused naming `ht human config seat set` |
@@ -1854,6 +1911,23 @@ participation still requires explicit repair. Modern direct sends and automatic
 handoffs send the policy with the pair ensure (an auto-joining daemon ignores it). A requested body ACK has its own send-time deadline and
 cannot accept an invitation or settle participation. Pair identity remains with its channel history;
 there is no seat merge, remapping or generation rollover and no new provenance value.
+
+**Direct session-pair channels (`ds<10>`).** `EnsureSessionDirectThread` resolves one deterministic
+1:1 session channel (`threads.scope = 'session_pair'`, `direct_session_threads`, `DirectSessionThreadEnsured`)
+for canonically ordered `SessionEndpoint`s `(seat_a, binding_a) < (seat_b, binding_b)` with at least one
+concrete `b<tag><8>` session binding, decided against A2 for any connected writable caller binding.
+Non-auxiliary top-level callers resolve to the `TopLevelOfSeat` endpoint `(seat, None)` so `child -> --parent`
+and `parent -> --seat <b_child>` converge on the same `ds<10>`, whereas subagents and auxiliary top-level
+sessions beside a connected writable primary resolve to concrete `(seat, Some(b_id))`. Creation writes zero
+`memberships` rows and no invitation, seeding `binding_cursors` at sequence 1 only for the open local
+endpoints so `ds<10>` traffic never pollutes seat-wide memberships or wakes the parent/sibling sessions.
+Same-seat `ds<10>` pairs remain node-local (`journaled = 0`); cross-seat `ds<10>` pairs replicate via
+`thread.direct_session` v1 (`journaled = 1`, converging concurrent creates by min-register
+`(created_hlc, created_node)`, N4). Targeting same-seat `TopLevelOfSeat` (`--parent` or `--seat <own_seat>`)
+on a seat with no open or historical non-human, non-`managed_launch` top-level agent session fails with
+`no_top_level_parent`; targeting an ended session or disconnected subagent fails with `session_disconnected`
+naming the parent seat. Sends on an archived `ds<10>` fail with `archived` until either live endpoint
+explicitly reopens it, and any ACK target on a `ds<10>` send must name only the other endpoint.
 
 **Voluntary self-join.** An explicit `join THREAD` enrolls the caller's seat in an active
 thread of its instance under the ordinary A2 deciding transaction and its existing
@@ -2080,9 +2154,14 @@ T < 0; the legacy `wake_on: all` is T = -1, `nudge` is T = 0) wakes an idle seat
 receipt, digest attention or poke). The threshold is read at every wake decision, never frozen at send.
 
 Only the caller's default text inbox, a standard native hook, a push-channel mod or a hook-pull harness's hook, as below, may claim completion after complete contiguous body output has
-been written and flushed. The completion handler validates the current top-level or human canonical
-caller (A2) and exact published addressed message IDs in its deciding transaction; declared subagents
-cannot complete delivery. JSON, machine, explicit-seat reads, history, bodies and summaries remain
+been written and flushed. The completion handler validates the current canonical caller binding (A2) and
+exact published addressed message IDs in its deciding transaction: top-level or human bindings complete
+seat/own delivery rows (clearing seat-wide `legacy_pending` / `displayed` state where applicable) and
+settle owned `TopLevelOfSeat` or `Session(self)` receipts (`binding_owns_receipt`); writable subagent
+bindings complete only their own binding view (`binding_pending_rows` / `binding_row_displays`, never
+seat-wide `legacy_pending` or `TopLevelOfSeat` receipts) and settle strictly their own `Session(self)`
+receipts (on text `inbox`, hook-context harnesses, `agy` `DeliveryConfirm`, or `opencode` synthetic
+injection; never Pi `TurnStart` stdout). JSON, machine, explicit-seat reads, history, bodies and summaries remain
 read-only for Lazy completion. A complete successful own text body display may separately advance only
 the calling binding's read cursor, as specified below; it is not Lazy completion or a receipt ACK.
 A binding's display of a message that stays above its cursor (delivery order is (priority, deadline, decision), the
@@ -2144,8 +2223,9 @@ cooperative claim that the row entered the model's context through the mod (`coo
 by the request; the daemon stores only the row's `displayed` progress and no per-row source. Like every lazy completion it is presentation bookkeeping: no ACK actor,
 adoption or proof of consumption.
 
-A standard native hook (top-level SessionStart, PreToolUse on any tool, Codex or Claude UserPromptSubmit, a due Codex
-Stop or qualified turn; never a subagent event) is a third completion source. A Codex Stop presents only when the daemon
+A standard native hook (SessionStart, PreToolUse on any tool, Codex or Claude UserPromptSubmit, a due top-level Codex
+Stop or qualified turn; subagent hook-context events strictly for the child's own `Session(self)` receipts and own
+`ds<10>` stream, never Pi `TurnStart` stdout) is a third completion source. A Codex Stop presents only when the daemon
 answers `TurnEndDue` true for the session's claim (an item that would wake the seat idle; decided against the
 canonical view, A2), at most once per turn (`stop_hook_active`), and its context reaches the model as the turn's
 continuation prompt (a user-role hook prompt), not as developer context; the claim is the same. Accepted limit: the
@@ -2189,25 +2269,27 @@ through `DeliveryConfirm` (`cooperative_hook_delivery`) or the caller's own text
 applies, never `cooperative_hook_context`.
 
 A hook-pull harness's hook is a fourth completion source: it completes lazy rows whose frame header it found in the
-session's transcript (`DeliveryConfirm`), decided by the daemon against A2, restricted to ids offered to the binding
-generation, under the `cooperative_hook_delivery` claim (no per-row source is stored). Same presentation-bookkeeping limits. It is the only hook path that completes a hook-pull seat's lazy rows.
+binding's own `transcriptPath` (`DeliveryConfirm`), decided by the daemon against A2, restricted to ids offered to that
+binding generation (top-level, or subagent strictly for own `ds<10>` lazy rows and own `Session(self)` receipts), under
+the `cooperative_hook_delivery` claim (no per-row source is stored). Same presentation-bookkeeping limits. It is the only hook path that completes a hook-pull binding's lazy rows.
 
 **Per-binding read position (`AdvanceCursors`, `InboxQuery.claim`).** An inbox read that carries the caller's
-claim is that binding's own stream: the messages of the seat's joined threads past the binding's cursors,
-the narrowly admitted current direct-invitation Lazy stream below, plus the seat's open invitations,
-its still-pending ACK obligations and, for a top-level binding, the seat-wide pending pre-join lazy rows
-(join frontier, below). A display moves only the displaying
+claim is that binding's own stream: for a top-level binding, the messages of the seat's joined threads and own `ds<10>`
+pairs past the binding's cursors, the narrowly admitted current direct-invitation Lazy stream below, plus the seat's open
+invitations, its owned pending ACK obligations (`binding_owns_receipt`) and the seat-wide pending pre-join lazy rows
+(join frontier, below); for a subagent binding, by default only its own `Session(self)` receipts and unread messages in
+its own `ds<10>` pairs (general seat mail is opt-in via `--include-seat-mail` and never settles seat receipts). A display moves only the displaying
 binding's cursors, with the exact message IDs it showed whole. The command is decided in the daemon against
 the canonical view (A2) and resolves the claim to its own binding like any plain cooperative call (it may
-enroll). It is the one write a declared subagent may send, because it changes no seat state: it records no ACK
-actor, creates no receipt, settles no obligation and attributes no action. Its `in_turn` form (a top-level
+enroll). Any binding (subagents included) may send `AdvanceCursors` for its own stream, because it changes no seat-wide state: it records no ACK
+actor, creates no receipt, settles no obligation and attributes no action (never shifting top-level cursor seeds). Its `in_turn` form (a top-level
 standard hook's in-turn display, above) adds only the binding's `in_turn_offer` rows, which affect wake
 eligibility and nothing else; a subagent's or a non-in-turn advance records none, and only the `in_turn`
 form may name invitations. A cursor never moves backwards,
 never moves past an unshown message the seat can receive except at a join and a resumed fast-forward (both
 below), and a read never enrolls. A client that fails to
-send it only causes redisplay (at least once). Only a top-level binding's display ACK settles the seat's
-obligation; other bindings see that message in their own stream marked settled. A full text `body <id>` read
+send it only causes redisplay (at least once). Only an owning binding's display ACK settles its receipt
+obligation (`TopLevelOfSeat` by an eligible top-level binding, `Session(B)` strictly by `B`); other bindings see a settled seat message marked settled. A full text `body <id>` read
 is such a display (ht-54r F1; a `--json` or `--machine` body read, like a machine inbox read, is read-only and
 moves nothing): when the written chunk reaches the end of the body and the read began at byte 0
 or followed the body's own continuation, the CLI sends that one id in the calling binding's `AdvanceCursors`
@@ -2395,15 +2477,22 @@ columns are never replicated.
 replayable with `sync unapplied replay`), a fact whose origin is not the kind's authorized author (fact-kinds
 section 17):
 - the seat's home node for the seat-scoped kinds (`seat.*` retirement via `seat.retired`,
-  `seat.retired_reversible` and `seat.unretired`, `membership.*` i.e. `membership.joined` and `membership.left`, `invitation.answered` for the invitee's seat, and `receipt.settled`
-  for the receipt's seat);
+  `seat.retired_reversible` and `seat.unretired`, `membership.*` i.e. `membership.joined` and `membership.left`,
+  `invitation.answered` for the invitee's seat, `receipt.settled` for the receipt's seat, and
+  `receipt.session_settled` v1 for the session receipt's seat, `creates = m<id>/s<id>/b<id>`,
+  `needs = [m<id>]`, held kind alongside `receipt.settled`);
 - for `invitation.created`, by its issuer kind (`inviter_kind`): a `seat` invitation names its inviter seat and
   is authorized only from that seat's home node; a `service` invitation (a registered service author) or an
   `operator` invitation (an operator command) names no inviter seat (the inviter is optional and, if present,
   ignored for authority) and takes its authority from the signing origin node, which also owns its deadline and
   overdue decision (`invitations.origin_node`). `invitations.inviter_seat_id` is set exactly for `seat`
   invitations (amended 2026-10-15, main v1 reconcile §4);
-- the author seat's home node for `message.sent`. Accepted limit (ht-5fr.43): a replicated `message.sent` is applied
+- the author seat's home node for `message.sent` (including additive optional `sender_binding`, omitted when `None`
+  and ignored by `v5` peers) and `message.sent_session` v1 (carrying `TopLevelOfSeat` and `Session(B)` obligations
+  or cross-seat `ds<10>` sends, keying `send_manifests.suppressed_seats` by `seat` vs `seat/binding`, and preserving
+  `wake_eligible = 0` on passive parent copies for child-only shared-thread ACKs and subagent `ds<10>` rows so
+  parent/sibling panes never wake at any threshold). Accepted limit (ht-5fr.43): a replicated `message.sent` or
+  `message.sent_session` is applied
   with its author's audience as signed. The applying node checks that the origin is the author's home node and does
   not re-check the author's membership or the recipients' membership against its own view, because membership
   converges asynchronously and apply is order-independent (root §3, §6). A misbehaving home node can therefore
@@ -2419,7 +2508,10 @@ section 17):
   ledger), so every node decides it alike. A node that cannot verify (older software) marks it `failed`; it is
   replayable after upgrade (best effort);
 - the creator's home node for `thread.created`;
-- the home node of either pair seat for `thread.direct`;
+- the home node of either pair seat for `thread.direct`, and (`EitherSeatHome(seat_a, seat_b)`) for cross-seat
+  `thread.direct_session` v1 (`creates = ds<10>`, `needs = [seat_a, seat_b]`, distinct seats, at least one concrete
+  session endpoint, ordered endpoint IDs, zero `memberships` rows, min-register `(created_hlc, created_node)`
+  convergence; same-seat `ds<10>` pairs stay local-only `journaled = 0`);
 - for `seat.created`, the node whose tag the seat ID carries: the ID's tag is one the origin has held (from its
   initial tag up to its current retag step), so a seat minted under the origin's pre-retag tag still passes.
 
@@ -2455,7 +2547,17 @@ no other fact is authored on a node for a remote seat. A seat's nudge threshold 
 seat's home node stores and reads it, the wake decision for a replicated message is made there against the
 message's replicated priority and the seat's current threshold, and setting the threshold of a remote seat is
 refused like any other action naming it (amended 2026-10-15, main v1 reconcile §1.1). Catch-up extensions exist only for local bindings, so a remote recipient
-mid catch-up can be reported overdue earlier than a local one would be (accepted limit).
+mid catch-up can be reported overdue earlier than a local one would be (accepted limit). Remote session bindings
+(`occupant_bindings`) are node-local and never replicate: authoring any cross-node `ds<10>`, remote `Session(B)`
+receipt, or send on a cross-node `ds<10>` requires the destination seat's home node to be reachable on a live direct
+link advertising both `session.msg.v1` and `addr.session.v1` and reporting any targeted concrete remote session as
+eligible (failing fast against `v5` or unlinked peers and returning `session_disconnected` naming the parent seat for
+disconnected or ended remote children, without authoring parked journal facts), while pane-level `TopLevelOfSeat`
+messaging (`d<10>`, `message.sent` v1, `receipt.settled` v1) remains ungated across `v5` and `v6` peers. Any `v5` peer
+that receives `thread.direct_session` v1, `message.sent_session` v1, or `receipt.session_settled` v1 from a mesh peer
+parks the whole signed fact as `parked_unknown` (never downgrading a child receipt to a parent seat obligation), relays
+the raw entry unchanged, and converges causally through startup `parked_unknown` / `parked_dep` replay upon upgrade
+(ht-aulh).
 
 **N6. Peer identity binding.** A link handshake is refused with `auth_failed` when SHA-256(hello pubkey)[0..16]
 differs from the node_uuid the peer claims, and also when a genesis pubkey is already recorded for that node_uuid
@@ -2539,7 +2641,10 @@ as for that exact seat ID (A2, N3, N5). Cached remote labels (N13) never take pa
 against the node directory (uuid, uuid prefix, tag, host label); more than one match is refused, never guessed.
 A node that cannot answer (no direct link, no cap, no answer in time, no live Herdr) leaves the address refused:
 the CLI never resolves its location locally instead (`src/cli/seat_resolution.rs` `resolve_at`,
-`src/service/remote_resolver.rs`).
+`src/service/remote_resolver.rs`). Remote session selectors (`b<tag><8>` whose tag belongs to another node, or
+`b<tag><8>@MACHINE`) resolve the same read-only way via `AddrTarget::Session` -> `AddrOutcome::Session` over a direct
+link that negotiated `addr.session.v1`, answering from the home node's `occupant_bindings` with seat, binding, harness,
+role, optional label, and liveness without mutating state.
 
 **N15. A peer-requested launch is this node's decision; a cross-node handoff is the sender's facts, or one signed request.**
 - *A new terminal on a herdr-core* (`LaunchTarget::NewTerminal`, cap `peer.launch.terminal.v1`) is sent only to a peer that advertised the cap and is decided here like any peer launch: the terminal gets no parent and no caller (`internal peer-target-create`, alias `peer-tab-create`), and no seat arrives from the request. This node's launcher allocates the seat, for a new terminal and for a new tab on a herdr-core alike, after the terminal exists and before its gate opens: an ordinary guarded resolution of that terminal with no caller, then a `managed_launch` binding on the gate shim's process, the same process the harness becomes. The launch stays attributed to the peer node in its `peer_requests` row (`peer_request:<node_uuid>`); the binding's provenance is `managed_launch`, as for a Herdr peer launch (a binding carrying the peer provenance would fall out of every `managed_launch` check, such as the first check-in's replacement of the placeholder). The requesting seat is not used, no bootstrap record exists here and for a bare launch nothing is sent here and the gate reads a gate-only record on the `peer_requests` row (see the launch gate paragraph in H3); a handoff's gate opens on its staged Send (*Remote handoff*).
@@ -2636,15 +2741,20 @@ A tombstone is removed, and the node is shown and its logs wanted again, in exac
   alive: the daemon removes the tombstone in the same write as an `unforgotten` `peer events` row and logs it.
   Relayed contact, gossip or a third node's link never removes one.
 
-## Pi native extension (2026-11-14, ht-jr1g)
+## Pi native extension (2026-11-14, ht-jr1g; amended 2026-12-28, ht-aulh)
 
-Pi admits only an explicitly claimed terminal TUI owner. Its extension supplies the native
-`sessionManager.getSessionId()` together with `HERDR_THREADS_PI_SESSION`,
-`HERDR_THREADS_PI_ROLE=top_level`, `HERDR_THREADS_PI_MODE=tui` and its positive process PID in
-`HERDR_THREADS_PI_PID`. The client selects the innermost actual supported pi entrypoint or native
-process before checking those claims. A PID variable alone never identifies pi. The claimed PID
-must equal that selected process; an inherited outer PID, missing or malformed role/session/mode,
-nonterminal mode or explicit child marker refuses attribution. Hook payload fields must agree with
+Pi admits an explicitly claimed terminal TUI owner (`HERDR_THREADS_PI_ROLE=top_level`,
+`HERDR_THREADS_PI_MODE=tui`) or an explicitly claimed child session (`HERDR_THREADS_PI_ROLE=child`
+across `HERDR_THREADS_PI_MODE=tui|print|json|rpc`). Its extension supplies the native
+`sessionManager.getSessionId()` together with `HERDR_THREADS_PI_SESSION`, role, mode and its
+positive process PID in `HERDR_THREADS_PI_PID` (marking the session `child` when an inherited
+`HERDR_THREADS_PI_ROLE=child` or foreign `HERDR_THREADS_PI_PID` is present, when `ctx.mode` is
+`print|json|rpc`, or when daemon `SessionStart` classifies the caller as a subagent under
+`HERDR_THREADS_CHILD=1` or A4 Rules 1–3). The client selects the innermost actual supported pi
+entrypoint or native process before checking those claims. A PID variable alone never identifies
+pi. The claimed PID must equal that selected process; an inherited outer PID on the current claim,
+missing or malformed role/session/mode, or `top_level` with a non-`tui` mode refuses attribution.
+Hook payload fields must agree with
 that same environment and actual process fingerprint before any lifecycle, Current or SessionEnd
 binding event. Evidence failure returns a decode refusal; it never downgrades and proceeds with a
 SessionEnd event. These are cooperative consistency checks under `cooperative_env_session`, not
@@ -2661,9 +2771,12 @@ Pi's lifecycle hook is observer-only: it registers/refreshes the canonical bindi
 fixed guidance/routing/diagnostics, never inbox or notice bodies. The adapter's neutral
 channel-owned output policy omits canonical CheckIn inbox hydration and notice selection before
 settlement; it advances neither warning-offer nor notice-offer frontiers for omitted output.
-Hook stdout grants no hook-context receipt, display, lazy completion or read-cursor advancement.
+Hook stdout grants no hook-context receipt, display, lazy completion or read-cursor advancement
+(`subagent_hook_stdout_acks = false`: Pi children open no `watch` channel, emit no `TurnEnd` idle
+edges, inject `TurnStart` hook output as `custom_message` with zero `TurnStart` stdout auto-ACK, and
+settle their own `Session(self)` receipts only via explicit `ack` or text `inbox`).
 Existing lifecycle cursor seeding and reconnect history rules retain their ordinary semantics.
-Only the extension's watch channel delivers mail. Guidance is tracked separately and never ACKed.
+For top-level TUI owners, only the extension's watch channel delivers mail. Guidance is tracked separately and never ACKed.
 
 Under the existing `cooperative_mod_delivery` provenance, a pi receipt requires the exact full
 unchanged custom-message frame and nonce both in the current native session's finalized current
@@ -2715,9 +2828,11 @@ after its source command, not substitute internal editor state for rendered evid
 shared native gate or other harness policy.
 
 Accepted limits: the explicit role is the bundled extension's cooperative assertion. A third-party
-launcher that strips ownership/child markers and starts another interactive TUI is indistinguishable
-from a new ordinary owner and must participate in the child contract. Arbitrary SDK/multisession,
-RPC/JSON/print and unknown-child hosts are excluded. Custom or remote shells that strip owner claims
+launcher that strips ownership/child markers and starts another interactive TUI on an unoccupied
+named seat is indistinguishable from a new ordinary owner and must participate in the child
+contract (`HERDR_THREADS_CHILD=1` or `HERDR_THREADS_PI_ROLE=child`; occupied panes and outer/non-interactive
+pane launches are still demoted by daemon A2 Rules 1–3). Arbitrary SDK/multisession and
+unknown-child hosts without the extension or child markers are excluded. Custom or remote shells that strip owner claims
 cannot be attributed. Current-branch and context observation are not disk flush, provider receipt
 or model consumption: later context handlers can transform/remove data and downstream transport can
 fail. Late callbacks that escaped an extension/runtime's own fences cannot supply native
@@ -2820,7 +2935,7 @@ introduced.
   - **Runtime-disabled plugin/extension modes.** `pi --no-extensions` (without `-e`) and
     `opencode --pure` / `OPENCODE_PURE=1` do not load the extension or plugin at all, so they have
     no runtime hook entry point for automatic in-turn child delivery; CLI calls from those processes
-    still obey daemon A2 Rules 1–3 (`subagent_read_only` on writes and no-ACK reads).
+    still obey daemon A2 Rules 1–4 (`top_level_required` on governance writes and the scoped subagent allowlist).
   - **Custom launcher wrappers.** Rule 2's env-free `/proc` classification matches each adapter's
     `CallerEnvShape` (`process_names` / `process_match`); an outer harness invoked through an
     unrecognized custom wrapper (for example `opencode` via a custom `node`/`bun` wrapper outside

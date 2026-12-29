@@ -189,9 +189,8 @@ pub const TOP_LEVEL_INSTRUCTION: &str = "Complete hook/channel deliveries and de
 /// The D2 `accept-required` procedure, emitted only when a required invitation
 /// is pending (and by adapters that carry no attention digest).
 pub const REQUIRED_INVITATION_INSTRUCTION: &str = "For a required invitation, read the current requirement ID, invitation ID and revision in thread participants, then explicitly use accept-required with those exact values. A required membership cannot be left until its service owner releases it; stale acceptance requires rereading the current revision.";
-/// Plugin-authored restriction shown to every role (cooperative: the pane
-/// identifies the top-level seat, so any write a child runs would act as it).
-pub const CHILD_RESTRICTION: &str = "Subagents may discover, read and summarize; never check in for this seat, accept or ACK. A subagent's text inbox shows its own stream read-only and ACKs nothing; inbox --machine or --json are read-only too. Every herdr-threads write (any accept, ack, check-in, send, leave, invite or other mutation) acts as the top-level seat and is forbidden to subagents. Return message IDs and summaries to the top-level agent.";
+/// Plugin-authored subagent guidance (366 bytes, -48 bytes vs v5.0.0).
+pub const CHILD_RESTRICTION: &str = "Subagent session <b_id>: you may send messages (--parent or --seat for 1:1; pass --as <b_id>) and ACK only receipts addressed to your session. Complete hook/inbox deliveries auto-ACK your own receipts only. Seat actions (join, leave, accept, reject, invite, config, retire, handoff, --relays-user) require top-level. Use 1:1 only for replies you will wait on.";
 /// Plain context for a later qualified output bridge. No tool commands or permission decisions.
 pub fn render_context(
     role: Role,
@@ -696,15 +695,6 @@ fn field(v: &Value, key: &str) -> Result<Option<String>, ContextError> {
         Some(Value::String(s)) if safe_text(s, 1024) => Ok(Some(s.clone())),
         _ => Err(ContextError::Invalid),
     }
-}
-fn declared_role(v: &Value) -> Result<Role, ContextError> {
-    let agent = field(v, "agent_id")?;
-    let kind = field(v, "agent_type")?;
-    Ok(if agent.is_some() || kind.is_some() {
-        Role::Subagent
-    } else {
-        Role::TopLevel
-    })
 }
 #[cfg(test)]
 #[path = "../../tests/harness/setup.rs"]

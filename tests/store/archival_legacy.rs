@@ -358,6 +358,7 @@ fn archival_legacy_valid_noncompound_does_not_veto_coverage() {
                     invited_recipients: vec![],
                     deadline_millis: None,
                     relays_user: false,
+                    receipt_targets: Vec::new(),
                 },
                 id.claim.clone(),
             )
@@ -396,6 +397,9 @@ fn archival_legacy_valid_noncompound_does_not_veto_coverage() {
                     },
                     request: Request {
                         target: herdr_threads::protocol::ids::SeatId::new("peer"),
+                        target_binding: None,
+                        session_pair: false,
+                        parent_target: false,
                         body: "direct work".into(),
                         delivery_mode: herdr_threads::protocol::commands::DeliveryMode::Ordinary,
                         priority: None,

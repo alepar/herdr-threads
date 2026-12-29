@@ -223,6 +223,8 @@ pub enum SemanticMutation {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         direct_recipient: Option<SeatId>,
         invited_recipients: Vec<SeatId>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        receipt_targets: Vec<crate::protocol::authority::ReceiptTarget>,
         deadline_millis: Option<u64>,
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         relays_user: bool,
@@ -396,12 +398,30 @@ impl SemanticMutation {
         }
     }
 
+    fn allows_subagent_frozen(&self) -> bool {
+        let Self::Frozen { mutation, .. } = self else {
+            return false;
+        };
+        matches!(
+            mutation.as_ref(),
+            Self::SendMessage {
+                relays_user: false,
+                ..
+            } | Self::Ack { .. }
+                | Self::AckDisplayed { .. }
+                | Self::CompleteInboxDelivery { .. }
+                | Self::Reopen { .. }
+                | Self::DirectSend(_)
+        )
+    }
+
     /// Mirrors the deterministic checks in Command::validate without creating
     /// a placeholder caller claim. This runs before an ordinal is reserved.
     pub fn validate(&self) -> io::Result<()> {
         if let Some(claim) = self.frozen_claim()
             && (claim.instance.is_empty()
-                || claim.role != crate::protocol::authority::CallerRole::TopLevel)
+                || (claim.role != crate::protocol::authority::CallerRole::TopLevel
+                    && !self.allows_subagent_frozen()))
         {
             return Err(invalid("top-level cooperative context required"));
         }
@@ -835,6 +855,7 @@ impl SemanticMutation {
                 body,
                 direct_recipient,
                 invited_recipients,
+                receipt_targets,
                 deadline_millis,
                 relays_user,
                 user_intent,
@@ -845,6 +866,7 @@ impl SemanticMutation {
                 body: body.clone(),
                 direct_recipient: direct_recipient.clone(),
                 invited_recipients: invited_recipients.clone(),
+                receipt_targets: receipt_targets.clone(),
                 deadline_millis: *deadline_millis,
                 operation,
                 claim: native()?,

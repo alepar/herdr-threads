@@ -154,6 +154,7 @@ mod fixtures {
             role: role.to_owned(),
             connected,
             agent_id: agent.map(str::to_owned),
+            label: None,
         };
         if seat == "seat-b" {
             vec![
@@ -231,6 +232,7 @@ mod fixtures {
             overdue,
             effective_deadline: None,
             deferred_until: None,
+            target_binding: None,
         };
         page(
             vec![
@@ -302,6 +304,9 @@ mod fixtures {
                 target: HostTargetId::new("pane-1"),
                 agent_id: None,
                 liveness: None,
+                expected_binding: None,
+                child_hint: false,
+                child_label: None,
             },
             seat: SeatId::new("seat-a"),
             offered_through: Some("evt-9".to_owned()),
@@ -780,6 +785,7 @@ fn run_inbox(presentation: crate::cli::output::Presentation) -> (String, Vec<Str
             ..Default::default()
         },
         seat_alerts: false,
+        include_seat_mail: false,
     };
     let mut out = Vec::new();
     crate::cli::run_wire(

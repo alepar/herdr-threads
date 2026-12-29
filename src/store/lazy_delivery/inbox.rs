@@ -22,6 +22,12 @@ const BINDING_FILTER_SQL: &str = concat!(
     binding_lazy_unread_sql!(),
     ")"
 );
+/// Same as [`BINDING_FILTER_SQL`], restricted to `ds<10>` session-pair threads (D-2 default for subagents).
+const SESSION_PAIR_BINDING_FILTER_SQL: &str = concat!(
+    "SELECT EXISTS(SELECT 1 FROM lazy_recipients r JOIN send_manifests sm ON sm.preparation_id=r.preparation_id AND sm.message_id=r.message_id JOIN messages m ON m.id=sm.message_id JOIN occupant_bindings b ON b.binding_id=?4 AND b.seat_id=r.seat_id JOIN direct_session_threads ds ON ds.thread_id=r.thread_id WHERE r.ordinal=?1 AND sm.instance_id=?2 AND sm.decision_seq<=?3 AND m.sequence<?5 AND ",
+    binding_lazy_unread_sql!(),
+    ")"
+);
 
 /// Which rows [`seek_pending`] may return after the ordered view seek (a post-seek filter; every
 /// rejected row costs one visit).
@@ -31,6 +37,8 @@ pub enum RowFilter<'a> {
     Seat,
     /// The binding's own unread rows (`binding_lazy_unread_sql!`, displayed marks excluded).
     Binding(&'a BindingId),
+    /// The binding's own unread rows restricted strictly to `ds<10>` session-pair threads (D-2).
+    SessionPairBinding(&'a BindingId),
     /// Binding unread in one thread, below `stop` (`read_cursors::first_ordinary_walk_stop`,
     /// computed once per seek call by the caller, as `pending_page_in` does).
     ThreadBinding {
@@ -100,6 +108,7 @@ pub fn seek_pending(
     // seat-level reader merges the connected top-level views and the seat's legacy rows.
     let (views, legacy): (Vec<String>, bool) = match filter {
         RowFilter::Binding(b)
+        | RowFilter::SessionPairBinding(b)
         | RowFilter::ThreadBinding { binding: b, .. }
         | RowFilter::PrivatePresentation(b) => (vec![b.as_str().to_owned()], false),
         RowFilter::Seat | RowFilter::Thread(_) => (connected_top_level(conn, seat.as_str())?, true),
@@ -194,6 +203,13 @@ pub fn seek_pending(
                 .query_row(params![ordinal, instance, dh], |r| r.get(0)),
             RowFilter::Binding(binding) => conn
                 .prepare_cached(BINDING_FILTER_SQL)
+                .map_err(store_error)?
+                .query_row(
+                    params![ordinal, instance, dh, binding.as_str(), i64::MAX],
+                    |r| r.get(0),
+                ),
+            RowFilter::SessionPairBinding(binding) => conn
+                .prepare_cached(SESSION_PAIR_BINDING_FILTER_SQL)
                 .map_err(store_error)?
                 .query_row(
                     params![ordinal, instance, dh, binding.as_str(), i64::MAX],
@@ -374,11 +390,27 @@ pub fn binding_lazy_window(
     through: i64,
     limit: i64,
 ) -> Result<Vec<PublishedLazyUnread>, ApiError> {
-    let mut stmt = db
-        .prepare_cached(&format!(
+    // D-2 default: a subagent's digest/pushed lazy window sees only its own `ds<10>` session-pair
+    // threads (never general seat mail).
+    let is_subagent: bool = db
+        .query_row(
+            "SELECT role='subagent' FROM occupant_bindings WHERE binding_id=?1",
+            [binding.as_str()],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(store_error)?
+        .unwrap_or(false);
+    let sql = if is_subagent {
+        format!(
+            "SELECT r.ordinal,r.message_id,r.thread_id,sm.decision_seq {BINDING_UNREAD_FROM} JOIN direct_session_threads ds ON ds.thread_id=r.thread_id WHERE {BINDING_UNREAD_WHERE} AND sm.instance_id=?3 AND sm.decision_seq<=?4 ORDER BY r.ordinal DESC LIMIT ?2"
+        )
+    } else {
+        format!(
             "SELECT r.ordinal,r.message_id,r.thread_id,sm.decision_seq {BINDING_UNREAD_FROM} WHERE {BINDING_UNREAD_WHERE} AND sm.instance_id=?3 AND sm.decision_seq<=?4 ORDER BY r.ordinal DESC LIMIT ?2"
-        ))
-        .map_err(store_error)?;
+        )
+    };
+    let mut stmt = db.prepare_cached(&sql).map_err(store_error)?;
     stmt.query_map(params![binding.as_str(), limit, instance, through], |r| {
         Ok(PublishedLazyUnread {
             ordinal: r.get(0)?,

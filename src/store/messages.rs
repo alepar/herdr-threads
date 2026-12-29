@@ -5,8 +5,8 @@ use crate::protocol::{
     authority::{MutationPermit, ObligationRef},
     commands::SendMessage,
     ids::{
-        MessageId, SeatId, ServiceAuthorId, ThreadId, prefix, send_message_id_for_preparation,
-        send_preparation_id_for_message,
+        BindingId, MessageId, SeatId, ServiceAuthorId, ThreadId, prefix,
+        send_message_id_for_preparation, send_preparation_id_for_message,
     },
     priority::DeliveryPriority,
     results::{ApiError, CommandResult, ErrorCode},
@@ -23,8 +23,13 @@ use super::{
     materialize::{FactRoute, MaterializeInput, journaled_route},
     schema,
 };
-use crate::sync::facts::message::{MessageSent, MessageSentPayload};
-use crate::sync::facts::payload::{ReceiptObligation, RecipientSpec, receipt_settle_key};
+use crate::sync::facts::message::{
+    MessageSent, MessageSentPayload, MessageSentSession, MessageSentSessionPayload,
+};
+use crate::sync::facts::payload::{
+    ReceiptObligation, RecipientSpec, SessionRecipientSpec, receipt_session_settle_key,
+    receipt_settle_key,
+};
 use sha2::{Digest, Sha256};
 
 fn require_live_budget(context: &StoreContext, budget: &CallBudget) -> Result<(), ApiError> {
@@ -95,6 +100,9 @@ pub fn send_payload(request: &SendMessage) -> Value {
     }
     if let Some(intent) = request.user_intent {
         payload["user_intent"] = json!(intent);
+    }
+    if !request.receipt_targets.is_empty() {
+        payload["receipt_targets"] = json!(request.receipt_targets);
     }
     payload
 }
@@ -213,7 +221,13 @@ fn prepare_send_step_impl(
     validate_delivery_options(request)?;
     require_live_budget(context, budget)?;
     let max_units = admission.max_units;
-    if max_units == 0 || max_units > 16 || request.invited_recipients.len() > 100 {
+    if max_units == 0
+        || max_units > 16
+        || request.invited_recipients.len() > 100
+        || request.receipt_targets.len() > crate::protocol::commands::MAX_RECEIPT_TARGETS
+        || request.invited_recipients.len() + request.receipt_targets.len()
+            > crate::protocol::commands::MAX_RECEIPT_TARGETS
+    {
         return Err(api_error(
             ErrorCode::InvalidRequest,
             "invalid send preparation admission",
@@ -273,7 +287,8 @@ fn prepare_send_step_impl(
         ));
     }
     // Only explicit ACK recipients get receipts, so only they have a duration (D9).
-    let duration = if request.invited_recipients.is_empty() {
+    let effective_targets = request.effective_receipt_targets();
+    let duration = if effective_targets.is_empty() {
         0
     } else {
         frozen_duration(request, limits)?
@@ -287,6 +302,7 @@ fn prepare_send_step_impl(
             format!("thread {} not found", request.thread.as_str()),
         )
     })?;
+    let session_pair = super::control::direct_session::direct_session_pair(&tx, &request.thread)?;
     super::control::validate_pair_send(&tx, request)?;
     if request.direct_recipient.is_some() {
         super::seats::cooperative_mapping(&tx, host, &request.claim, None)?;
@@ -294,7 +310,20 @@ fn prepare_send_step_impl(
     if archived {
         return Err(api_error(ErrorCode::Archived, "thread is archived"));
     }
-    if schema::effective_membership_state(&tx, &request.thread, &seat)?
+    if let Some((ref ep_a, ref ep_b)) = session_pair {
+        let matched = super::bindings::match_claim_or_registered_child(
+            &tx,
+            &super::bindings::BindingKey::from_claim(&request.claim),
+        )?;
+        if let Some(binding) = matched {
+            super::control::direct_session::validate_session_pair_send(&tx, &binding, request)?;
+        } else if seat != ep_a.seat && seat != ep_b.seat {
+            return Err(api_error(
+                ErrorCode::Unauthorized,
+                "sender is not an endpoint of this session channel",
+            ));
+        }
+    } else if schema::effective_membership_state(&tx, &request.thread, &seat)?
         .as_ref()
         .is_none_or(|v| v.state != "joined")
     {
@@ -407,7 +436,7 @@ fn prepare_send_step_impl(
             )
             .map_err(store_error)?;
         tx.execute("INSERT INTO send_preparations(id,instance_id,operation_scope,operation_key,digest,thread_id,captured_membership_revision,captured_lifecycle_revision,captured_eligibility_revision,captured_timeline_revision,captured_config_revision,interval_high_water,recipient_high_water,status,delivery_mode,priority) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?12,'building',?13,?14)",
-            params![id,instance,scope,request.operation.as_str(),digest.as_slice(),request.thread.as_str(),membership_revision,lifecycle_revision,eligibility_revision,timeline_revision,config_revision,high_water,if request.invited_recipients.is_empty() {"lazy"} else {"ordinary"},resolved_priority(request).get()]).map_err(store_error)?;
+            params![id,instance,scope,request.operation.as_str(),digest.as_slice(),request.thread.as_str(),membership_revision,lifecycle_revision,eligibility_revision,timeline_revision,config_revision,high_water,if effective_targets.is_empty() {"lazy"} else {"ordinary"},resolved_priority(request).get()]).map_err(store_error)?;
         (id, high_water, 0, 0, 0, "building".to_owned())
     };
     if count > 0 {
@@ -434,19 +463,178 @@ fn prepare_send_step_impl(
             "send preparation unavailable",
         ));
     }
-    let explicit: Vec<_> = request
+    if let Some((ep_a, ep_b)) = session_pair {
+        let matched = super::bindings::match_claim_or_registered_child(
+            &tx,
+            &super::bindings::BindingKey::from_claim(&request.claim),
+        )?;
+        let peer = if let Some(ref b) = matched {
+            if super::control::direct_session::caller_matches_endpoint(&tx, b, &ep_a)? {
+                ep_b
+            } else if super::control::direct_session::caller_matches_endpoint(&tx, b, &ep_b)? {
+                ep_a
+            } else {
+                return Err(api_error(
+                    ErrorCode::Unauthorized,
+                    "sender is not an endpoint of this session channel",
+                ));
+            }
+        } else if seat == ep_a.seat && seat != ep_b.seat {
+            ep_b
+        } else if seat == ep_b.seat && seat != ep_a.seat {
+            ep_a
+        } else {
+            return Err(api_error(
+                ErrorCode::Unauthorized,
+                "sender binding must be enrolled before same-seat session send",
+            ));
+        };
+        super::control::direct_session::validate_session_target_live(&tx, &instance, &peer)?;
+        let ack = !effective_targets.is_empty();
+        if ack
+            && (effective_targets.len() != 1
+                || effective_targets[0].seat != peer.seat
+                || effective_targets[0].binding != peer.binding)
+        {
+            return Err(api_error(
+                ErrorCode::InvalidRequest,
+                "session channel ACK target must name only the other endpoint",
+            ));
+        }
+        let target_binding = peer.binding_key();
+        let peer_remote = is_remote_seat(&tx, peer.seat.as_str())?;
+        let peer_is_human = if peer_remote {
+            tx.query_row(
+                "SELECT COALESCE(remote_kind,'agent')='human' FROM seats WHERE id=?1",
+                [peer.seat.as_str()],
+                |r| r.get::<_, bool>(0),
+            )
+            .map_err(store_error)?
+        } else {
+            schema::open_binding_role(&tx, &peer.seat)? == Some("human")
+        };
+        if ack && !peer_is_human {
+            stage_session_receipt(
+                &tx,
+                &prep_id,
+                &instance,
+                &request.thread,
+                peer.seat.as_str(),
+                target_binding,
+                duration,
+                &mut count,
+                &mut warning_count,
+            )?;
+        } else if !peer_remote {
+            let wake_eligible = match &peer.binding {
+                None => true,
+                Some(b) => tx
+                    .query_row(
+                        "SELECT EXISTS(SELECT 1 FROM occupant_bindings WHERE binding_id=?1 AND role='top_level' AND auxiliary_session=0)",
+                        [b.as_str()],
+                        |r| r.get::<_, bool>(0),
+                    )
+                    .map_err(store_error)?,
+            };
+            let message =
+                MessageId::new(send_message_id_for_preparation(&prep_id).ok_or_else(|| {
+                    api_error(ErrorCode::StoreCorrupt, "invalid send preparation ID")
+                })?);
+            super::lazy_delivery::stage_recipient_with_wake(
+                &tx,
+                &prep_id,
+                &message,
+                &request.thread,
+                &peer.seat,
+                resolved_priority(request),
+                wake_eligible,
+            )?;
+        }
+        tx.execute(
+            "UPDATE send_preparations SET recipient_cursor=?1,recipient_count=?2,warning_count=?3,status='sealed',prepared_at=?5 WHERE id=?4",
+            params![high_water, count, warning_count, prep_id, context.clock().utc_now().0],
+        )
+        .map_err(store_error)?;
+        tx.commit().map_err(store_error)?;
+        return Ok(SendPreparationProgress::Ready {
+            visited: 1,
+            preparation_id: prep_id,
+        });
+    }
+    let session_targets: Vec<&crate::protocol::authority::ReceiptTarget> = request
+        .receipt_targets
+        .iter()
+        .filter(|t| t.binding.is_some())
+        .collect();
+    let top_targets: Vec<&SeatId> = request
         .invited_recipients
         .iter()
+        .chain(
+            request
+                .receipt_targets
+                .iter()
+                .filter(|t| t.binding.is_none())
+                .map(|t| &t.seat),
+        )
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect();
+    // Validate explicit Session(B) targets and reject overlapping TopLevelOfSeat + Session(B_top)
+    // on the same seat or self-targeting.
+    let caller_binding = super::bindings::match_claim_or_registered_child(
+        &tx,
+        &super::bindings::BindingKey::from_claim(&request.claim),
+    )?;
+    for target in &session_targets {
+        let ep = crate::protocol::ids::SessionEndpoint {
+            seat: target.seat.clone(),
+            binding: target.binding.clone(),
+        };
+        super::control::direct_session::validate_session_target_live(&tx, &instance, &ep)?;
+        if let Some(ref cb) = caller_binding
+            && target.binding.as_ref() == Some(&cb.binding_id)
+        {
+            return Err(api_error(
+                ErrorCode::InvalidRequest,
+                "cannot request an ACK from your own session",
+            ));
+        }
+        if top_targets.contains(&&target.seat)
+            && let Some(ref b_id) = target.binding
+            && super::bindings::get(&tx, b_id)?.is_some_and(|b| {
+                b.role == super::bindings::BindingRole::TopLevel && !b.auxiliary_session
+            })
+        {
+            return Err(api_error(
+                ErrorCode::InvalidRequest,
+                "cannot combine a pane target and its own primary top-level session target on one send",
+            ));
+        }
+        let target_member = schema::effective_membership_state(&tx, &request.thread, &target.seat)?
+            .as_ref()
+            .is_some_and(|v| matches!(v.state.as_str(), "invited" | "joined"))
+            || crate::store::control::pending_auto_join(&tx, &request.thread, &target.seat)?;
+        if !target_member {
+            return Err(api_error(
+                ErrorCode::InvalidRequest,
+                "explicit recipient invalid or retired",
+            ));
+        }
+    }
+    let explicit: Vec<_> = top_targets
+        .iter()
+        .copied()
         .chain(request.direct_recipient.iter())
         .collect::<BTreeSet<_>>()
         .into_iter()
         .collect();
-    let ack: Vec<_> = request
-        .invited_recipients
-        .iter()
-        .collect::<BTreeSet<_>>()
-        .into_iter()
-        .collect();
+    let ack: Vec<_> = top_targets.clone();
+    let sender_is_subagent = request.claim.is_subagent()
+        || super::bindings::match_claim_or_registered_child(
+            &tx,
+            &super::bindings::BindingKey::from_claim(&request.claim),
+        )?
+        .is_some_and(|b| b.role == super::bindings::BindingRole::Subagent);
     let walk = AudienceWalk {
         prep_id: &prep_id,
         instance: &instance,
@@ -456,6 +644,7 @@ fn prepare_send_step_impl(
         ack: &ack,
         priority: resolved_priority(request),
         exclude: Some(&seat),
+        sender_sibling_wake_eligible: !sender_is_subagent,
         duration,
     };
     let end = walk_audience(
@@ -480,6 +669,47 @@ fn prepare_send_step_impl(
             ));
         }
     };
+    if complete {
+        // Stage explicit Session(B) targets and mark child-only seats' passive lazy copies with wake_eligible = 0.
+        for target in &session_targets {
+            stage_session_receipt(
+                &tx,
+                &prep_id,
+                &instance,
+                &request.thread,
+                target.seat.as_str(),
+                target.binding_key(),
+                duration,
+                &mut count,
+                &mut warning_count,
+            )?;
+        }
+        // Any seat that has ONLY child/auxiliary Session(B) ACK targets (no TopLevelOfSeat or
+        // primary top-level Session target) gets wake_eligible = 0 on its passive lazy copy so
+        // the parent seat is never woken by child-only obligations at any threshold.
+        for target in &session_targets {
+            let has_top_target = top_targets.contains(&&target.seat)
+                || session_targets.iter().any(|other| {
+                    other.seat == target.seat
+                        && other.binding.as_ref().is_some_and(|b| {
+                            super::bindings::get(&tx, b)
+                                .ok()
+                                .flatten()
+                                .is_some_and(|row| {
+                                    row.role == super::bindings::BindingRole::TopLevel
+                                        && !row.auxiliary_session
+                                })
+                        })
+                });
+            if !has_top_target {
+                tx.execute(
+                    "UPDATE lazy_recipients SET wake_eligible=0 WHERE preparation_id=?1 AND seat_id=?2",
+                    params![prep_id, target.seat.as_str()],
+                )
+                .map_err(store_error)?;
+            }
+        }
+    }
     tx.execute("UPDATE send_preparations SET recipient_cursor=?1,recipient_count=?2,warning_count=?3,status=?4,prepared_at=?6 WHERE id=?5",
         params![cursor,count,warning_count,if complete {"sealed"} else {"building"},prep_id,context.clock().utc_now().0]).map_err(store_error)?;
     tx.commit().map_err(store_error)?;
@@ -533,6 +763,9 @@ pub(super) struct AudienceWalk<'a> {
     /// The sender, excluded from the signed audience and ACK set; its local
     /// passive row serves only sibling bindings. `None` for a service author.
     pub exclude: Option<&'a SeatId>,
+    /// Whether the sender seat's node-local sibling copy is wake-eligible (`false` when a
+    /// subagent sends on a shared thread so child-authored traffic never wakes its parent).
+    pub sender_sibling_wake_eligible: bool,
     pub duration: i64,
 }
 
@@ -592,7 +825,7 @@ pub(super) fn walk_audience(
                         .exclude
                         .is_some_and(|sender| recipient == sender.as_str())
                 {
-                    super::lazy_delivery::stage_recipient(
+                    super::lazy_delivery::stage_recipient_with_wake(
                         tx,
                         walk.prep_id,
                         &MessageId::new(send_message_id_for_preparation(walk.prep_id).ok_or_else(
@@ -601,6 +834,7 @@ pub(super) fn walk_audience(
                         walk.thread,
                         &SeatId::new(&recipient),
                         walk.priority,
+                        walk.sender_sibling_wake_eligible,
                     )?;
                 }
                 // An explicit recipient is staged by the explicit pass, once.
@@ -845,6 +1079,67 @@ pub(super) fn stage_recipient(
     Ok(())
 }
 
+/// Stage one explicit `Session(B)` (or session-pair) `prepared_recipients` row with `target_binding_id`.
+#[allow(clippy::too_many_arguments)]
+fn stage_session_receipt(
+    tx: &Transaction<'_>,
+    prep_id: &str,
+    instance: &str,
+    thread: &ThreadId,
+    recipient: &str,
+    target_binding_id: &str,
+    duration: i64,
+    count: &mut i64,
+    warning_count: &mut i64,
+) -> Result<(), ApiError> {
+    let already: bool = tx
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM prepared_recipients WHERE preparation_id=?1 AND seat_id=?2 AND target_binding_id=?3)",
+            params![prep_id, recipient, target_binding_id],
+            |r| r.get(0),
+        )
+        .map_err(store_error)?;
+    if already {
+        return Ok(());
+    }
+    let remote = is_remote_seat(tx, recipient)?;
+    let (available, provenance) = if remote {
+        (true, Some("remote".to_owned()))
+    } else {
+        let provenance = schema::effective_registered_availability(tx, recipient, Some(instance))?;
+        let available = if target_binding_id.is_empty() {
+            provenance.is_some()
+        } else {
+            tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM occupant_bindings WHERE binding_id=?1 AND ended_at IS NULL AND liveness='connected')",
+                [target_binding_id],
+                |r| r.get::<_, bool>(0),
+            )
+            .map_err(store_error)?
+        };
+        (available, provenance)
+    };
+    *count = count
+        .checked_add(1)
+        .ok_or_else(|| api_error(ErrorCode::SequenceExhausted, "recipient ordinal exhausted"))?;
+    tx.execute(
+        "INSERT INTO prepared_recipients(preparation_id,thread_id,seat_id,target_binding_id,receipt_ordinal,frozen_duration_ms,eligible_at_snapshot,availability_provenance) VALUES (?1,?2,?3,?4,?5,?6,?7,?8)",
+        params![
+            prep_id,
+            thread.as_str(),
+            recipient,
+            target_binding_id,
+            *count,
+            duration,
+            available,
+            provenance
+        ],
+    )
+    .map_err(store_error)?;
+    let _ = warning_count;
+    Ok(())
+}
+
 /// Who a published ordinary message is attributed to, and when it was decided.
 ///
 /// Built from the `message.sent` payload (`decision_at` is its `sent_at`) with
@@ -1081,6 +1376,7 @@ pub(super) fn build_message_sent(
     tx: &Transaction<'_>,
     prep_id: &str,
     request: &SendMessage,
+    sender_binding: Option<BindingId>,
     sent_at: i64,
 ) -> Result<MessageSentPayload, ApiError> {
     let message = MessageId::new(
@@ -1182,12 +1478,13 @@ pub(super) fn build_message_sent(
         message,
         thread: request.thread.clone(),
         author: author.clone(),
+        sender_binding,
         body: request.body.clone(),
         author_role: author_role.and_then(crate::protocol::summary::AuthorRole::from_column),
         // The sealed preparation's priority (main's `resolved_priority`,
         // frozen in the intent digest) and main's recorded-mode rule.
         priority,
-        require_ack: !request.invited_recipients.is_empty(),
+        require_ack: !request.effective_receipt_targets().is_empty(),
         relays_user: request.relays_user,
         user_intent: request.user_intent,
         sent_at,
@@ -1519,7 +1816,10 @@ pub fn materialize_message(
         PublicationAuthor::Native {
             seat: &payload.author,
             observation: &attribution.observation,
-            binding: attribution.binding_id.as_deref(),
+            binding: attribution
+                .binding_id
+                .as_deref()
+                .or(payload.sender_binding.as_ref().map(BindingId::as_str)),
             author_role,
             author_role_backfilled,
             relays_user: payload.relays_user,
@@ -1543,6 +1843,621 @@ pub fn materialize_message(
             )?;
         }
     }
+    Ok(())
+}
+
+/// Build the `message.sent_session` v1 payload from the sealed send preparation.
+fn build_message_sent_session(
+    tx: &Transaction<'_>,
+    prep_id: &str,
+    request: &SendMessage,
+    sender_binding: Option<BindingId>,
+    binding_harness: &str,
+    session_pair_peer: Option<&crate::protocol::ids::SessionEndpoint>,
+    sent_at: i64,
+) -> Result<MessageSentSessionPayload, ApiError> {
+    let message = MessageId::new(
+        send_message_id_for_preparation(prep_id)
+            .ok_or_else(|| api_error(ErrorCode::StoreCorrupt, "invalid send preparation ID"))?,
+    );
+    let (high_water, priority): (i64, i64) = tx
+        .query_row(
+            "SELECT interval_high_water,priority FROM send_preparations WHERE id=?1",
+            [prep_id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .map_err(store_error)?;
+    let priority = u8::try_from(priority)
+        .map_err(|_| api_error(ErrorCode::StoreCorrupt, "stored priority out of range"))?;
+    let author = &request.claim.seat;
+    let mut seat_audience: std::collections::BTreeMap<String, RecipientSpec> = Default::default();
+    let mut session_audience: std::collections::BTreeMap<(String, String), SessionRecipientSpec> =
+        Default::default();
+    let none_seat = |seat: &str| RecipientSpec {
+        seat: SeatId::new(seat),
+        receipt: ReceiptObligation::None,
+        deadline_at: None,
+    };
+    let mut duration_ms = 0;
+
+    if let Some(peer) = session_pair_peer {
+        // `ds<10>` session-pair thread: audience is strictly the opposite endpoint.
+        match &peer.binding {
+            None => {
+                seat_audience.insert(peer.seat.as_str().to_owned(), none_seat(peer.seat.as_str()));
+            }
+            Some(b) => {
+                session_audience.insert(
+                    (peer.seat.as_str().to_owned(), b.as_str().to_owned()),
+                    SessionRecipientSpec {
+                        seat: peer.seat.clone(),
+                        target_binding: b.clone(),
+                        receipt: ReceiptObligation::None,
+                        deadline_at: None,
+                    },
+                );
+            }
+        }
+    } else {
+        let mut stmt = tx
+            .prepare("SELECT mi.seat_id FROM membership_intervals mi JOIN seats s ON s.id=mi.seat_id WHERE mi.thread_id=?1 AND mi.ordinal<=?2 AND mi.left_seq IS NULL AND s.retired_seq IS NULL AND s.state!='retired'")
+            .map_err(store_error)?;
+        for seat in stmt
+            .query_map(params![request.thread.as_str(), high_water], |r| {
+                r.get::<_, String>(0)
+            })
+            .map_err(store_error)?
+        {
+            let seat = seat.map_err(store_error)?;
+            seat_audience.insert(seat.clone(), none_seat(&seat));
+        }
+        for seat in request
+            .invited_recipients
+            .iter()
+            .chain(request.direct_recipient.iter())
+        {
+            seat_audience.insert(seat.as_str().to_owned(), none_seat(seat.as_str()));
+        }
+        if let Some((a, b)) = crate::store::control::direct_pair(tx, &request.thread)? {
+            let other = if &a == author { &b } else { &a };
+            if other != author
+                && crate::store::control::pending_auto_join(tx, &request.thread, other)?
+            {
+                seat_audience.insert(other.as_str().to_owned(), none_seat(other.as_str()));
+            }
+        }
+    }
+
+    let mut stmt = tx
+        .prepare("SELECT seat_id,target_binding_id,frozen_duration_ms,eligible_at_snapshot,receipt_ordinal FROM prepared_recipients WHERE preparation_id=?1")
+        .map_err(store_error)?;
+    for row in stmt
+        .query_map([prep_id], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, i64>(2)?,
+                r.get::<_, bool>(3)?,
+                r.get::<_, i64>(4)?,
+            ))
+        })
+        .map_err(store_error)?
+    {
+        let (seat, target_binding, frozen, eligible, ordinal) = row.map_err(store_error)?;
+        let deadline_at = if eligible {
+            Some(schema::checked_deadline(crate::protocol::time::UtcMillis(sent_at), frozen)?.0)
+        } else {
+            None
+        };
+        if ordinal == 1 {
+            duration_ms = frozen;
+        }
+        if target_binding.is_empty() {
+            seat_audience.insert(
+                seat.clone(),
+                RecipientSpec {
+                    seat: SeatId::new(seat),
+                    receipt: ReceiptObligation::Ack,
+                    deadline_at,
+                },
+            );
+        } else {
+            session_audience.insert(
+                (seat.clone(), target_binding.clone()),
+                SessionRecipientSpec {
+                    seat: SeatId::new(seat),
+                    target_binding: BindingId::new(target_binding),
+                    receipt: ReceiptObligation::Ack,
+                    deadline_at,
+                },
+            );
+        }
+    }
+    if session_pair_peer.is_none() {
+        seat_audience.remove(author.as_str());
+    }
+
+    let author_role = if binding_harness == crate::protocol::authority::HUMAN_HARNESS_STR {
+        Some(crate::protocol::summary::AuthorRole::Human)
+    } else {
+        Some(crate::protocol::summary::AuthorRole::Agent)
+    };
+    if request.user_intent.is_some()
+        && !(author_role == Some(crate::protocol::summary::AuthorRole::Human)
+            || (author_role == Some(crate::protocol::summary::AuthorRole::Agent)
+                && request.relays_user))
+    {
+        return Err(api_error(
+            ErrorCode::InvalidRequest,
+            "human input intent requires a human sender or an agent relaying user input",
+        ));
+    }
+    Ok(MessageSentSessionPayload {
+        message,
+        thread: request.thread.clone(),
+        author: author.clone(),
+        sender_binding,
+        body: request.body.clone(),
+        author_role,
+        priority,
+        require_ack: !request.effective_receipt_targets().is_empty(),
+        relays_user: request.relays_user,
+        user_intent: request.user_intent,
+        sent_at,
+        duration_ms,
+        seat_recipients: seat_audience.into_values().collect(),
+        session_receipts: session_audience.into_values().collect(),
+    })
+}
+
+/// Whether `binding_id` on a local seat is an eligible waking primary top-level binding.
+fn local_binding_wakes_seat(
+    tx: &Transaction<'_>,
+    seat: &SeatId,
+    binding: &str,
+) -> Result<bool, ApiError> {
+    let row: Option<(String, bool)> = tx
+        .query_row(
+            "SELECT role, auxiliary_session FROM occupant_bindings WHERE binding_id=?1 AND seat_id=?2 AND ended_at IS NULL",
+            params![binding, seat.as_str()],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()
+        .map_err(store_error)?;
+    match row {
+        Some((role, aux)) if role == "top_level" => {
+            if aux {
+                Ok(
+                    !super::control::direct_session::exists_connected_writable_non_aux_top_level(
+                        tx, seat,
+                    )?,
+                )
+            } else {
+                Ok(true)
+            }
+        }
+        _ => Ok(false),
+    }
+}
+
+/// Verify that a local-origin sealed preparation matches the authored `message.sent_session` payload.
+fn check_staged_session_audience(
+    tx: &Transaction<'_>,
+    prep_id: &str,
+    prep_thread: &str,
+    prep_mode: &str,
+    prep_priority: i64,
+    payload: &MessageSentSessionPayload,
+) -> Result<(), ApiError> {
+    if prep_thread != payload.thread.as_str()
+        || prep_mode != payload.recorded_mode()
+        || prep_priority != i64::from(payload.priority)
+    {
+        return Err(audience_mismatch());
+    }
+    let staged_ack: Vec<(String, String, i64, bool)> = {
+        let mut stmt = tx
+            .prepare("SELECT seat_id,target_binding_id,frozen_duration_ms,eligible_at_snapshot FROM prepared_recipients WHERE preparation_id=?1 ORDER BY seat_id, target_binding_id")
+            .map_err(store_error)?;
+        stmt.query_map([prep_id], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+        })
+        .map_err(store_error)?
+        .collect::<Result<_, _>>()
+        .map_err(store_error)?
+    };
+    let mut authored_ack: Vec<(&str, &str, Option<i64>)> = Vec::new();
+    for r in &payload.seat_recipients {
+        if r.receipt == ReceiptObligation::Ack {
+            authored_ack.push((r.seat.as_str(), "", r.deadline_at));
+        }
+    }
+    for r in &payload.session_receipts {
+        if r.receipt == ReceiptObligation::Ack {
+            authored_ack.push((r.seat.as_str(), r.target_binding.as_str(), r.deadline_at));
+        }
+    }
+    authored_ack.sort_by(|a, b| (a.0, a.1).cmp(&(b.0, b.1)));
+    if staged_ack.len() != authored_ack.len() {
+        return Err(audience_mismatch());
+    }
+    for ((seat, tb, frozen, eligible), (a_seat, a_tb, a_deadline)) in
+        staged_ack.iter().zip(&authored_ack)
+    {
+        let expected = eligible
+            .then(|| payload.sent_at.checked_add(*frozen))
+            .flatten();
+        if seat != a_seat
+            || tb != a_tb
+            || *a_deadline != expected
+            || (*eligible && expected.is_none())
+        {
+            return Err(audience_mismatch());
+        }
+    }
+    let staged_duration: i64 = tx
+        .query_row(
+            "SELECT COALESCE((SELECT frozen_duration_ms FROM prepared_recipients WHERE preparation_id=?1 AND receipt_ordinal=1),0)",
+            [prep_id],
+            |r| r.get(0),
+        )
+        .map_err(store_error)?;
+    if staged_duration != payload.duration_ms {
+        return Err(audience_mismatch());
+    }
+    let staged_lazy: Vec<String> = {
+        let mut stmt = tx
+            .prepare("SELECT seat_id FROM lazy_recipients WHERE preparation_id=?1 AND seat_id<>?2 ORDER BY seat_id")
+            .map_err(store_error)?;
+        stmt.query_map(params![prep_id, payload.author.as_str()], |r| r.get(0))
+            .map_err(store_error)?
+            .collect::<Result<_, _>>()
+            .map_err(store_error)?
+    };
+    let mut expected_lazy = std::collections::BTreeSet::new();
+    for r in &payload.seat_recipients {
+        if r.receipt == ReceiptObligation::None
+            && r.seat != payload.author
+            && !is_remote_seat(tx, r.seat.as_str())?
+        {
+            expected_lazy.insert(r.seat.as_str().to_owned());
+        }
+    }
+    for r in &payload.session_receipts {
+        if r.receipt == ReceiptObligation::None
+            && r.seat != payload.author
+            && !is_remote_seat(tx, r.seat.as_str())?
+        {
+            expected_lazy.insert(r.seat.as_str().to_owned());
+        }
+    }
+    if staged_lazy.iter().ne(expected_lazy.iter()) {
+        return Err(audience_mismatch());
+    }
+    Ok(())
+}
+
+/// Synthesize a `replicated` preparation from `message.sent_session` v1 on a receiving (or
+/// replay) node. Preserves `wake_eligible = 0` on passive parent copies for child-only shared-thread
+/// receipts and on subagent `ds<10>` delivery rows.
+fn synthesize_session_preparation(
+    tx: &Transaction<'_>,
+    m: &MaterializeInput<'_>,
+    prep_id: &str,
+    payload: &MessageSentSessionPayload,
+) -> Result<Vec<String>, ApiError> {
+    let digest = Sha256::digest(serde_json::to_vec(payload).map_err(|_| {
+        api_error(
+            ErrorCode::StoreCorrupt,
+            "message.sent_session payload encode",
+        )
+    })?);
+    let (high_water, membership, lifecycle, eligibility, timeline, config, scope): (
+        i64,
+        i64,
+        i64,
+        i64,
+        i64,
+        i64,
+        String,
+    ) = tx
+        .query_row(
+            "SELECT COALESCE((SELECT max(ordinal) FROM membership_intervals WHERE thread_id=t.id),0),t.membership_revision,(SELECT COALESCE(SUM(lifecycle_revision),0) FROM herdr_hosts WHERE node_id=n.id),n.send_eligibility_revision,t.timeline_revision,n.duration_config_revision,t.scope FROM threads t JOIN local_node n ON n.id=t.instance_id WHERE t.id=?1",
+            [payload.thread.as_str()],
+            |r| {
+                Ok((
+                    r.get(0)?,
+                    r.get(1)?,
+                    r.get(2)?,
+                    r.get(3)?,
+                    r.get(4)?,
+                    r.get(5)?,
+                    r.get(6)?,
+                ))
+            },
+        )
+        .map_err(store_error)?;
+    let ack_count = payload
+        .seat_recipients
+        .iter()
+        .filter(|r| r.receipt == ReceiptObligation::Ack)
+        .count()
+        + payload
+            .session_receipts
+            .iter()
+            .filter(|r| r.receipt == ReceiptObligation::Ack)
+            .count();
+    let ack_count = i64::try_from(ack_count)
+        .map_err(|_| api_error(ErrorCode::SequenceExhausted, "recipient ordinal exhausted"))?;
+    let mode = payload.recorded_mode();
+    let priority = payload.delivery_priority()?;
+    tx.execute(
+        "INSERT INTO send_preparations(id,instance_id,operation_scope,operation_key,digest,thread_id,captured_membership_revision,captured_lifecycle_revision,captured_eligibility_revision,captured_timeline_revision,captured_config_revision,interval_high_water,recipient_high_water,recipient_cursor,recipient_count,warning_count,status,prepared_at,delivery_mode,origin,priority) \
+         VALUES (?1,(SELECT id FROM local_node),?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?11,?12,?12,0,'building',?13,?14,'replicated',?15)",
+        params![
+            prep_id,
+            format!("replicated:{}", m.origin_node),
+            payload.message.as_str(),
+            digest.as_slice(),
+            payload.thread.as_str(),
+            membership,
+            lifecycle,
+            eligibility,
+            timeline,
+            config,
+            high_water,
+            ack_count,
+            payload.sent_at,
+            mode,
+            priority.get()
+        ],
+    )
+    .map_err(store_error)?;
+
+    let mut suppressed = Vec::new();
+    let mut ordinal = 0i64;
+    let is_session_pair = scope == "session_pair";
+
+    // Stage TopLevelOfSeat recipients (`target_binding_id = ''`) and passive seat copies.
+    for recipient in &payload.seat_recipients {
+        let seat = recipient.seat.as_str();
+        let is_local: Option<bool> = tx
+            .query_row("SELECT is_local FROM seats WHERE id=?1", [seat], |r| {
+                r.get(0)
+            })
+            .optional()
+            .map_err(store_error)?;
+        let Some(is_local) = is_local else {
+            return Err(api_error(
+                ErrorCode::Conflict,
+                "message.sent_session names an unknown seat",
+            ));
+        };
+        if recipient.receipt == ReceiptObligation::Ack {
+            ordinal += 1;
+            let (frozen, eligible) = match recipient.deadline_at {
+                Some(deadline) => (deadline.saturating_sub(payload.sent_at).max(1), 1),
+                None => (payload.duration_ms.max(1), 0),
+            };
+            tx.execute(
+                "INSERT INTO prepared_recipients(preparation_id,thread_id,seat_id,target_binding_id,receipt_ordinal,frozen_duration_ms,eligible_at_snapshot,availability_provenance) VALUES (?1,?2,?3,'',?4,?5,?6,'replicated')",
+                params![prep_id, payload.thread.as_str(), seat, ordinal, frozen, eligible],
+            )
+            .map_err(store_error)?;
+        }
+        if !is_local {
+            continue;
+        }
+        let key = receipt_settle_key(&payload.message, &recipient.seat)
+            .map_err(|e| api_error(ErrorCode::InvalidRequest, e.to_string()))?;
+        if (m.suppress)(tx, &key)? {
+            suppressed.push(seat.to_owned());
+        } else if recipient.receipt == ReceiptObligation::None {
+            // On a shared `'seat'` thread, if this local seat has explicit `session_receipts`
+            // targeting only non-primary bindings (subagent, auxiliary beside primary, or unknown
+            // binding), its passive copy MUST carry `wake_eligible = 0` so the parent seat never
+            // wakes at any threshold (`T = -1..9`, native/queue/channel/dormant).
+            let mut wake_eligible = true;
+            if !is_session_pair {
+                let seat_session_targets: Vec<&SessionRecipientSpec> = payload
+                    .session_receipts
+                    .iter()
+                    .filter(|s| s.seat == recipient.seat && s.receipt == ReceiptObligation::Ack)
+                    .collect();
+                if !seat_session_targets.is_empty() {
+                    let mut any_primary = false;
+                    for s in seat_session_targets {
+                        if local_binding_wakes_seat(tx, &s.seat, s.target_binding.as_str())? {
+                            any_primary = true;
+                            break;
+                        }
+                    }
+                    wake_eligible = any_primary;
+                }
+            }
+            super::lazy_delivery::stage_recipient_with_wake(
+                tx,
+                prep_id,
+                &payload.message,
+                &payload.thread,
+                &recipient.seat,
+                priority,
+                wake_eligible,
+            )?;
+        }
+    }
+
+    // Stage explicit concrete `Session(B)` recipients (`target_binding_id = b<id>`).
+    for recipient in &payload.session_receipts {
+        let seat = recipient.seat.as_str();
+        let binding = recipient.target_binding.as_str();
+        let is_local: Option<bool> = tx
+            .query_row("SELECT is_local FROM seats WHERE id=?1", [seat], |r| {
+                r.get(0)
+            })
+            .optional()
+            .map_err(store_error)?;
+        let Some(is_local) = is_local else {
+            return Err(api_error(
+                ErrorCode::Conflict,
+                "message.sent_session names an unknown session seat",
+            ));
+        };
+        if recipient.receipt == ReceiptObligation::Ack {
+            ordinal += 1;
+            let (frozen, eligible) = match recipient.deadline_at {
+                Some(deadline) => (deadline.saturating_sub(payload.sent_at).max(1), 1),
+                None => (payload.duration_ms.max(1), 0),
+            };
+            tx.execute(
+                "INSERT INTO prepared_recipients(preparation_id,thread_id,seat_id,target_binding_id,receipt_ordinal,frozen_duration_ms,eligible_at_snapshot,availability_provenance) VALUES (?1,?2,?3,?4,?5,?6,?7,'replicated')",
+                params![
+                    prep_id,
+                    payload.thread.as_str(),
+                    seat,
+                    binding,
+                    ordinal,
+                    frozen,
+                    eligible
+                ],
+            )
+            .map_err(store_error)?;
+        }
+        if !is_local {
+            continue;
+        }
+        let key = receipt_session_settle_key(
+            &payload.message,
+            &recipient.seat,
+            &recipient.target_binding,
+        )
+        .map_err(|e| api_error(ErrorCode::InvalidRequest, e.to_string()))?;
+        if (m.suppress)(tx, &key)? {
+            suppressed.push(format!("{seat}/{binding}"));
+        } else if recipient.receipt == ReceiptObligation::None {
+            let wake_eligible = local_binding_wakes_seat(tx, &recipient.seat, binding)?;
+            super::lazy_delivery::stage_recipient_with_wake(
+                tx,
+                prep_id,
+                &payload.message,
+                &payload.thread,
+                &recipient.seat,
+                priority,
+                wake_eligible,
+            )?;
+        }
+    }
+
+    tx.execute(
+        "UPDATE send_preparations SET status='sealed' WHERE id=?1",
+        [prep_id],
+    )
+    .map_err(store_error)?;
+    suppressed.sort();
+    suppressed.dedup();
+    Ok(suppressed)
+}
+
+/// The one materializer of a published session-scoped or `ds<10>` message (`message.sent_session`
+/// v1), shared by journaled replication and local-only same-seat `ds<10>` sends.
+pub fn materialize_session_message(
+    tx: &Transaction<'_>,
+    m: &MaterializeInput<'_>,
+    payload: &MessageSentSessionPayload,
+) -> Result<(), ApiError> {
+    let exists: bool = tx
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM messages WHERE id=?1)",
+            [payload.message.as_str()],
+            |r| r.get(0),
+        )
+        .map_err(store_error)?;
+    if exists {
+        return Ok(());
+    }
+    if let Some((ep_a, ep_b)) =
+        super::control::direct_session::direct_session_pair(tx, &payload.thread)?
+    {
+        if payload.author != ep_a.seat && payload.author != ep_b.seat {
+            return Err(api_error(
+                ErrorCode::Unauthorized,
+                "message.sent_session author is not an endpoint of session channel",
+            ));
+        }
+    } else if payload
+        .seat_recipients
+        .iter()
+        .any(|r| r.seat == payload.author)
+    {
+        return Err(api_error(
+            ErrorCode::InvalidRequest,
+            "message.sent_session seat_recipients cannot include author on seat thread",
+        ));
+    }
+    let prep_id = send_preparation_id_for_message(payload.message.as_str()).ok_or_else(|| {
+        api_error(
+            ErrorCode::InvalidRequest,
+            "message id is not a send message id",
+        )
+    })?;
+    let adopted = if m.local_origin {
+        adoptable_preparation(tx, &prep_id)?
+    } else {
+        None
+    };
+    let mut suppressed = Vec::new();
+    if let Some((prep_thread, prep_mode, prep_priority)) = adopted {
+        check_staged_session_audience(
+            tx,
+            &prep_id,
+            &prep_thread,
+            &prep_mode,
+            prep_priority,
+            payload,
+        )?;
+    } else {
+        let taken: bool = tx
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM send_preparations WHERE id=?1)",
+                [&prep_id],
+                |r| r.get(0),
+            )
+            .map_err(store_error)?;
+        if taken {
+            return Err(api_error(
+                ErrorCode::Conflict,
+                "send preparation exists but is not adoptable",
+            ));
+        }
+        suppressed = synthesize_session_preparation(tx, m, &prep_id, payload)?;
+    }
+    let attribution = attribution::take(tx, m, &attribution::send_key(payload.message.as_str()))?;
+    let (author_role, author_role_backfilled) = match payload.author_role {
+        Some(role) => (Some(role), false),
+        None => (Some(crate::protocol::summary::AuthorRole::Agent), true),
+    };
+    insert_publication_suppressing(
+        tx,
+        m,
+        &prep_id,
+        &payload.thread,
+        &payload.body,
+        PublicationAuthor::Native {
+            seat: &payload.author,
+            observation: &attribution.observation,
+            binding: attribution
+                .binding_id
+                .as_deref()
+                .or(payload.sender_binding.as_ref().map(BindingId::as_str)),
+            author_role,
+            author_role_backfilled,
+            relays_user: payload.relays_user,
+            user_intent: payload.user_intent,
+            decision_at: payload.sent_at,
+            deadline_node: None,
+        },
+        &suppressed,
+    )?;
     Ok(())
 }
 
@@ -1626,9 +2541,12 @@ pub fn publish_send(
                     "send preparation snapshot changed",
                 ));
             }
-            if schema::effective_membership_state(tx, &request.thread, &seat)?
-                .as_ref()
-                .is_none_or(|v| v.state != "joined")
+            let is_session_pair =
+                super::control::direct_session::direct_session_pair(tx, &request.thread)?.is_some();
+            if !is_session_pair
+                && schema::effective_membership_state(tx, &request.thread, &seat)?
+                    .as_ref()
+                    .is_none_or(|v| v.state != "joined")
             {
                 return Err(api_error(ErrorCode::Unauthorized, "sender is not joined"));
             }
@@ -1656,7 +2574,7 @@ pub fn publish_send(
                     |r| r.get(0),
                 )
                 .map_err(store_error)?;
-            let actor = super::control::decide_accountable(
+            let (actor, binding) = super::control::decide_accountable_for_session(
                 context,
                 tx,
                 decision,
@@ -1667,6 +2585,16 @@ pub fn publish_send(
                 &ObligationRef::Control(request.thread.clone()),
                 &digest,
             )?;
+            if binding.role == super::bindings::BindingRole::Subagent
+                && (request.relays_user || request.user_intent.is_some())
+            {
+                return Err(api_error(
+                    ErrorCode::TopLevelRequired,
+                    "subagent sends cannot set --relays-user or --user-intent",
+                ));
+            }
+            let session_pair_peer =
+                super::control::direct_session::validate_session_pair_send(tx, &binding, request)?;
             let revisions_match:bool=tx.query_row(
                 "SELECT p.captured_membership_revision=t.membership_revision AND p.captured_lifecycle_revision=(SELECT COALESCE(SUM(lifecycle_revision),0) FROM herdr_hosts WHERE node_id=n.id) AND p.captured_eligibility_revision=?4 AND (p.warning_count=0 OR p.captured_timeline_revision=t.timeline_revision) AND p.captured_config_revision=n.duration_config_revision AND t.archived=0 FROM send_preparations p JOIN threads t ON t.id=p.thread_id JOIN local_node n ON n.id=t.instance_id WHERE p.operation_scope=?1 AND p.operation_key=?2 AND p.digest=?3",
                 params![scope,request.operation.as_str(),digest.as_slice(),eligibility_before_author],|r|r.get(0),
@@ -1685,26 +2613,64 @@ pub fn publish_send(
                     |r| r.get(0),
                 )
                 .map_err(store_error)?;
-            let payload = build_message_sent(tx, &prep_id, request, decision.utc.0)?;
-            let route = send_route(tx, context, &request.thread)?;
-            if route == FactRoute::Journal {
-                payload.validate_for_author()?;
-            }
-            attribution::stage(
-                tx,
-                &attribution::send_key(payload.message.as_str()),
-                &actor,
-                &observation,
-            )?;
-            route.emit::<MessageSent>(
-                tx,
-                context,
-                decision,
-                &payload,
-                None,
-                materialize_message,
-            )?;
-            let id = payload.message;
+            let has_session_receipts = request.receipt_targets.iter().any(|t| t.binding.is_some());
+            let id = if session_pair_peer.is_some() || has_session_receipts {
+                let payload = build_message_sent_session(
+                    tx,
+                    &prep_id,
+                    request,
+                    Some(actor.binding_id.clone()),
+                    &binding.harness,
+                    session_pair_peer.as_ref(),
+                    decision.utc.0,
+                )?;
+                let route = send_route(tx, context, &request.thread)?;
+                if route == FactRoute::Journal {
+                    payload.validate_for_author()?;
+                }
+                attribution::stage(
+                    tx,
+                    &attribution::send_key(payload.message.as_str()),
+                    &actor,
+                    &observation,
+                )?;
+                route.emit::<MessageSentSession>(
+                    tx,
+                    context,
+                    decision,
+                    &payload,
+                    None,
+                    materialize_session_message,
+                )?;
+                payload.message
+            } else {
+                let payload = build_message_sent(
+                    tx,
+                    &prep_id,
+                    request,
+                    Some(actor.binding_id.clone()),
+                    decision.utc.0,
+                )?;
+                let route = send_route(tx, context, &request.thread)?;
+                if route == FactRoute::Journal {
+                    payload.validate_for_author()?;
+                }
+                attribution::stage(
+                    tx,
+                    &attribution::send_key(payload.message.as_str()),
+                    &actor,
+                    &observation,
+                )?;
+                route.emit::<MessageSent>(
+                    tx,
+                    context,
+                    decision,
+                    &payload,
+                    None,
+                    materialize_message,
+                )?;
+                payload.message
+            };
             failpoint!("send.before_commit", context.failpoint_scope());
             Ok(CommandResult::MessageSent(id))
         },

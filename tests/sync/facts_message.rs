@@ -66,6 +66,7 @@ pub fn sent(
         message: message.clone(),
         thread: thread.clone(),
         author: author.clone(),
+        sender_binding: None,
         body: "hello".into(),
         author_role: None,
         // The fixtures' two shapes under main's model: an ACK send (p0, explicit
@@ -281,6 +282,7 @@ fn round_trip() {
         message: MessageId::new("mAbc12345678"),
         thread: ThreadId::new("tAbc12345678"),
         author: SeatId::new("sAAAA12345678"),
+        sender_binding: None,
         body: "hi".into(),
         author_role: None,
         priority: 0,
@@ -988,9 +990,13 @@ impl Sender {
                 target: HostTargetId::new(self.author.as_str()),
                 agent_id: None,
                 liveness: Some(LivenessFingerprint::TEST),
+                expected_binding: None,
+                child_hint: false,
+                child_label: None,
             },
             relays_user: false,
             user_intent: None,
+            receipt_targets: Vec::new(),
         }
     }
 
@@ -1680,6 +1686,7 @@ mod handoff {
             &ObligationRef::Receipt {
                 message: message.clone(),
                 seat: seat.clone(),
+                target_binding: None,
             },
             &TimeBasis::Decision,
             UtcMillis(SENT_AT + FIVE_MIN + 1),

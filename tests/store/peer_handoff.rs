@@ -371,6 +371,9 @@ fn existing_pair_reused() {
         target: HostTargetId::new("w1:p1"),
         agent_id: None,
         liveness: None,
+        expected_binding: None,
+        child_hint: false,
+        child_label: None,
     };
     let (thread, created) = w
         .target
@@ -412,6 +415,9 @@ fn crossed_create_same_id() {
         target: HostTargetId::new("w1:p1"),
         agent_id: None,
         liveness: None,
+        expected_binding: None,
+        child_hint: false,
+        child_label: None,
     };
     let (sender_thread, created) = w
         .sender

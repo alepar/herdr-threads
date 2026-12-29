@@ -1286,6 +1286,7 @@ fn elected_public_new_tab_completes_one_native_create_and_start_then_replays_his
         claim: identity.claim.clone(),
         relays_user: false,
         user_intent: None,
+        receipt_targets: Vec::new(),
     });
     let current_invite = f.call(invite.clone()).unwrap();
     let current_send = f.call(send.clone()).unwrap();
@@ -1608,6 +1609,7 @@ fn elected_live_registered_phase_replays_recheck_current_caller_recipient_and_pa
         claim: identity.claim.clone(),
         relays_user: false,
         user_intent: None,
+        receipt_targets: Vec::new(),
     });
     registered_begin_create_replay_matrix(&f, &identity, &attachment, false);
     let original_invite = f.call(invite.clone()).unwrap();
@@ -2116,6 +2118,9 @@ fn current_main_registered_original_caller_preserves_bootstrap_and_delivery_clai
         liveness: Some(
             herdr_threads::test_support::isolation::stand_in_fingerprint("hermes", "session"),
         ),
+        expected_binding: None,
+        child_hint: false,
+        child_label: None,
     };
     let setup = f.cli(
         &["setup", "codex", "--harness-binary", "/usr/bin/true"],
@@ -2335,6 +2340,9 @@ fn elected_generic_refuses_fresh_and_saved_recovery_before_publication_or_effect
         target: HostTargetId::new("w4:p1"),
         agent_id: None,
         liveness: Some(herdr_threads::protocol::authority::LivenessFingerprint::TEST),
+        expected_binding: None,
+        child_hint: false,
+        child_label: None,
     };
     let payload = BootstrapPayload {
         directory_context: None,

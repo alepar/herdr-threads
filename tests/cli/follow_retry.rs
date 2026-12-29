@@ -452,6 +452,9 @@ impl CompletedRetryFixture {
             execution: ExecutionId::new("original-execution"),
             agent_id: None,
             liveness: None,
+            expected_binding: None,
+            child_hint: false,
+            child_label: None,
         };
         let plan = HandoffPlan {
             startup_input: None,

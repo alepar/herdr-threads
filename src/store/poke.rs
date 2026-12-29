@@ -119,14 +119,22 @@ fn collect(
         } else {
             concat!("NOT ", frozen_seat_sql!("receipts.seat_id"))
         };
+        let (target_col, target_filter) = if table == "receipt_state" {
+            (
+                "target_binding_id",
+                "AND (target_binding_id='' OR EXISTS(SELECT 1 FROM occupant_bindings pb WHERE pb.binding_id=receipt_state.target_binding_id AND pb.role='top_level' AND pb.auxiliary_session=0))",
+            )
+        } else {
+            ("''", "")
+        };
         let mut statement = conn
             .prepare_cached(&format!(
-                "SELECT message_id, seat_id FROM {table} INDEXED BY {index} \
+                "SELECT message_id, seat_id, {target_col} FROM {table} INDEXED BY {index} \
                  WHERE state='pending' AND ack_required=1 AND warning_message_id IS NULL \
                  AND deadline_at IS NOT NULL AND available_at IS NOT NULL \
                  AND soft_poked_at IS NULL AND (?3 IS NULL OR seat_id=?3) \
                  AND (?4 IS NULL OR (SELECT host_id FROM seats WHERE id=seat_id)=?4) AND {reservable} \
-                 AND {not_offline_named} AND {not_frozen} \
+                 AND {not_offline_named} AND {not_frozen} {target_filter} \
                  AND deadline_at - (1.0-?1)*(deadline_at-available_at) - 1.0 <= ?2 \
                  ORDER BY deadline_at, message_id, seat_id LIMIT {SCAN_ROWS}"
             ))
@@ -134,7 +142,13 @@ fn collect(
         let rows = statement
             .query_map(
                 params![settings.soft_fraction, now, seat_filter, host_filter],
-                |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
+                |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, String>(2)?,
+                    ))
+                },
             )
             .map_err(store_error)?;
         for row in rows {
@@ -142,16 +156,23 @@ fn collect(
         }
     }
     let mut by_seat: BTreeMap<String, Vec<PokeReceipt>> = BTreeMap::new();
-    for (message, seat_id) in keys {
-        let Some(receipt) = effective::effective_receipt(conn, &message, &seat_id)? else {
+    for (message, seat_id, target_binding_id) in keys {
+        let Some(receipt) =
+            effective::effective_receipt_for_target(conn, &message, &seat_id, &target_binding_id)?
+        else {
             continue;
         };
         if receipt.state != EffectiveReceiptState::Pending || receipt.warning_message_id.is_some() {
             continue;
         }
         // One physical row owns the mark: the effective receipt's own source.
-        if effective::receipt_soft_poked_at(conn, &message, &seat_id, receipt.source)?
-            != SoftPoked::Unpoked
+        if effective::receipt_soft_poked_at_for_target(
+            conn,
+            &message,
+            &seat_id,
+            &target_binding_id,
+            receipt.source,
+        )? != SoftPoked::Unpoked
         {
             continue;
         }
@@ -235,7 +256,7 @@ pub fn mark_soft_poked(
     for receipt in receipts {
         let sql = match receipt.source {
             PokeSource::ReceiptState => {
-                "UPDATE receipt_state SET soft_poked_at=?1 WHERE message_id=?2 AND seat_id=?3 AND soft_poked_at IS NULL"
+                "UPDATE receipt_state SET soft_poked_at=?1 WHERE message_id=?2 AND seat_id=?3 AND soft_poked_at IS NULL AND (target_binding_id='' OR EXISTS(SELECT 1 FROM occupant_bindings pb WHERE pb.binding_id=receipt_state.target_binding_id AND pb.role='top_level' AND pb.auxiliary_session=0))"
             }
             PokeSource::Receipts => {
                 "UPDATE receipts SET soft_poked_at=?1 WHERE message_id=?2 AND seat_id=?3 AND soft_poked_at IS NULL"

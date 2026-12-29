@@ -100,6 +100,9 @@ impl Rig {
             target: HostTargetId::new("pane-1"),
             agent_id: None,
             liveness: Some(LivenessFingerprint::TEST),
+            expected_binding: None,
+            child_hint: false,
+            child_label: None,
         }
     }
 

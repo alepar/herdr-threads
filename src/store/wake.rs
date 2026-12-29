@@ -145,7 +145,7 @@ impl WakeWork {
     ) -> Result<(), ApiError> {
         tx.execute(
             &format!(
-                "INSERT INTO wake_work(seat_id,reason_bits,attention_version) SELECT DISTINCT r.seat_id,1,1 FROM lazy_recipients r INDEXED BY lazy_recipients_preparation_ordinal JOIN seats s ON s.id=r.seat_id JOIN messages m ON m.id=r.message_id WHERE r.preparation_id=?1 AND s.is_local=1 AND {} AND (r.seat_id IS NOT m.actor_seat_id OR EXISTS(SELECT 1 FROM occupant_bindings b CROSS JOIN binding_pending p ON p.binding_id=b.binding_id AND p.ordinal=r.ordinal WHERE b.seat_id=r.seat_id AND b.binding_id IS NOT m.sender_binding_id AND b.ended_at IS NULL AND b.role='top_level' AND b.liveness='connected')) ON CONFLICT(seat_id) DO UPDATE SET reason_bits=reason_bits|1,attention_version=attention_version+1",
+                "INSERT INTO wake_work(seat_id,reason_bits,attention_version) SELECT DISTINCT r.seat_id,1,1 FROM lazy_recipients r INDEXED BY lazy_recipients_preparation_ordinal JOIN seats s ON s.id=r.seat_id JOIN messages m ON m.id=r.message_id WHERE r.preparation_id=?1 AND r.wake_eligible=1 AND s.is_local=1 AND {} AND (r.seat_id IS NOT m.actor_seat_id OR EXISTS(SELECT 1 FROM occupant_bindings b CROSS JOIN binding_pending p ON p.binding_id=b.binding_id AND p.ordinal=r.ordinal WHERE b.seat_id=r.seat_id AND b.binding_id IS NOT m.sender_binding_id AND b.ended_at IS NULL AND b.role='top_level' AND b.liveness='connected')) ON CONFLICT(seat_id) DO UPDATE SET reason_bits=reason_bits|1,attention_version=attention_version+1",
                 crate::store::seats::THRESHOLD_ADMITS_SQL
             ),
             [preparation],
@@ -1852,24 +1852,28 @@ fn oldest_ordinary_at(db: &Connection, seat: &str, through: i64) -> Result<Optio
     for (source, sql) in [
         (
             effective::ReceiptSource::Physical,
-            "SELECT message_id FROM receipts INDEXED BY receipts_required_seat_pending WHERE seat_id=?1 AND state='pending' AND ack_required=1 ORDER BY ordinal LIMIT ?2",
+            "SELECT message_id,'' FROM receipts INDEXED BY receipts_required_seat_pending WHERE seat_id=?1 AND state='pending' AND ack_required=1 ORDER BY ordinal LIMIT ?2",
         ),
         (
             effective::ReceiptSource::Manifest,
-            "SELECT sm.message_id FROM (SELECT preparation_id FROM digest_pending_manifest_receipts INDEXED BY digest_pending_manifest_receipts_seat WHERE seat_id=?1 AND decision_seq>0 ORDER BY decision_seq,ordinal LIMIT ?2) w JOIN send_manifests sm ON sm.preparation_id=w.preparation_id",
+            "SELECT sm.message_id,w.target_binding_id FROM (SELECT preparation_id,target_binding_id FROM digest_pending_manifest_receipts INDEXED BY digest_pending_manifest_receipts_seat WHERE seat_id=?1 AND decision_seq>0 AND (target_binding_id='' OR EXISTS(SELECT 1 FROM occupant_bindings ob WHERE ob.binding_id=target_binding_id AND ob.role='top_level' AND ob.auxiliary_session=0)) ORDER BY decision_seq,ordinal LIMIT ?2) w JOIN send_manifests sm ON sm.preparation_id=w.preparation_id",
         ),
         (
             effective::ReceiptSource::Manifest,
-            "SELECT sm.message_id FROM (SELECT preparation_id FROM digest_pending_manifest_receipts INDEXED BY digest_pending_manifest_receipts_seat WHERE seat_id=?1 AND decision_seq IS NULL ORDER BY ordinal LIMIT ?2) w JOIN send_manifests sm ON sm.preparation_id=w.preparation_id",
+            "SELECT sm.message_id,w.target_binding_id FROM (SELECT preparation_id,target_binding_id FROM digest_pending_manifest_receipts INDEXED BY digest_pending_manifest_receipts_seat WHERE seat_id=?1 AND decision_seq IS NULL AND (target_binding_id='' OR EXISTS(SELECT 1 FROM occupant_bindings ob WHERE ob.binding_id=target_binding_id AND ob.role='top_level' AND ob.auxiliary_session=0)) ORDER BY ordinal LIMIT ?2) w JOIN send_manifests sm ON sm.preparation_id=w.preparation_id",
         ),
     ] {
         let mut statement = db.prepare(sql).map_err(store_error)?;
         let messages = statement
-            .query_map(params![seat, cap], |r| r.get::<_, String>(0))
+            .query_map(params![seat, cap], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+            })
             .map_err(store_error)?;
-        for message in messages {
-            let message = message.map_err(store_error)?;
-            let Some(receipt) = effective::effective_receipt(db, &message, seat)? else {
+        for entry in messages {
+            let (message, target_binding) = entry.map_err(store_error)?;
+            let Some(receipt) =
+                effective::effective_receipt_for_target(db, &message, seat, &target_binding)?
+            else {
                 continue;
             };
             if receipt.source != source

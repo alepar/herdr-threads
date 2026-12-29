@@ -450,6 +450,9 @@ impl World {
                 pid: pid as u32,
                 start: start as u64,
             }),
+            expected_binding: None,
+            child_hint: false,
+            child_label: None,
         }
     }
     /// One `send` as `claim`, called in process: the same `SendMessage` the
@@ -490,6 +493,7 @@ impl World {
                 operation: OperationId::new(format!("in-process-send-{}", uuid::Uuid::new_v4())),
                 claim: claim.clone(),
                 relays_user,
+                receipt_targets: Vec::new(),
             }));
             attempt += 1;
             match sent {
@@ -520,6 +524,7 @@ impl World {
                 ..Default::default()
             },
             seat_alerts: false,
+            include_seat_mail: false,
         }))
         .unwrap()
     }

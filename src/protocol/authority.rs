@@ -32,10 +32,57 @@ pub struct CallerClaim {
     /// claim, read only by queue root selection (ht-z41e.21).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub auxiliary_session: bool,
+    /// Optional caller session fence (`--as <b_id>`). When set, the daemon verifies that the
+    /// resolved canonical `binding_id` matches this id and refuses mismatches with `CallerMismatch`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_binding: Option<BindingId>,
+    /// Cooperative child marker (`HERDR_THREADS_CHILD=1`). Strictly demoting (never promotes a
+    /// child to top-level); ignored when an open `managed_launch` placeholder exists for the
+    /// caller's harness.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub child_hint: bool,
+    /// Optional advisory child label (`HERDR_THREADS_CHILD_LABEL`, `1..=64` bytes
+    /// `[A-Za-z0-9._-]`). Stored on `subagent` bindings only; never authority.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub child_label: Option<String>,
 }
 
-/// The stable detail of `ErrorCode::SubagentReadOnly`.
+/// Canonical receipt obligation target.
+/// `binding == None` targets the seat's `TopLevelOfSeat` role (`target_binding_id = ""`).
+/// `binding == Some(b)` targets the exact session `b` on `seat`.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ReceiptTarget {
+    pub seat: SeatId,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub binding: Option<BindingId>,
+}
+
+impl ReceiptTarget {
+    pub fn top_level(seat: SeatId) -> Self {
+        Self {
+            seat,
+            binding: None,
+        }
+    }
+
+    pub fn session(seat: SeatId, binding: BindingId) -> Self {
+        Self {
+            seat,
+            binding: Some(binding),
+        }
+    }
+
+    pub fn binding_key(&self) -> &str {
+        self.binding.as_ref().map_or("", BindingId::as_str)
+    }
+}
+
+/// The stable detail of `ErrorCode::SubagentReadOnly` (historical).
 pub const SUBAGENT_READ_ONLY_DETAIL: &str = "subagent bindings are read-only: they may read, summarize and advance their own cursor, never ACK, send, accept, reject, leave, invite or check in for the seat";
+
+/// The stable detail of `ErrorCode::TopLevelRequired`.
+pub const TOP_LEVEL_REQUIRED_DETAIL: &str = "this command requires a top-level binding; subagents may read, send, ACK their own session receipts and run summary jobs, not modify seat-wide membership, threads or configuration";
 
 impl CallerClaim {
     /// A subagent claim (ht-54r.20): the declared role or any agent id. Cooperative recognition,
@@ -49,8 +96,22 @@ impl CallerClaim {
         if self.liveness.is_some_and(|f| f.pid == 0) {
             return Err("invalid liveness fingerprint pid");
         }
+        if let Some(label) = self.child_label.as_deref()
+            && !valid_child_label(label)
+        {
+            return Err("invalid child label");
+        }
         Ok(())
     }
+}
+
+/// Validates an advisory child binding label (`1..=64` ASCII `[A-Za-z0-9._-]`).
+pub fn valid_child_label(label: &str) -> bool {
+    !label.is_empty()
+        && label.len() <= 64
+        && label
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
 }
 
 /// Liveness fingerprint (spec §1, decision 9): the harness process's pid and its OS start
@@ -101,6 +162,9 @@ pub enum CallerRole {
 
 pub use crate::harness::registry::OccupantHarness as Harness;
 
+/// Canonical harness string for human occupants (`occupant_bindings.harness`).
+pub const HUMAN_HARNESS_STR: &str = "human";
+
 /// An agent's cooperative top-level claim (not native attestation).
 pub const COOPERATIVE_TOP_LEVEL_PROVENANCE: &str = "cooperative_top_level";
 /// TRUST-POLICY A3: the pane's top-level Claude session, through the bundled
@@ -121,6 +185,9 @@ pub const COOPERATIVE_HOOK_CONTEXT_PROVENANCE: &str = "cooperative_hook_context"
 /// TRUST-POLICY A3: a plain cooperative call enrolled its session's binding (and a Codex or
 /// Hermes subagent attached to its parent) from the harness environment, without a hook.
 pub const COOPERATIVE_ENV_SESSION_PROVENANCE: &str = "cooperative_env_session";
+/// TRUST-POLICY A3: a child binding classified as `subagent` via the cooperative
+/// `HERDR_THREADS_CHILD=1` environment marker (strictly demoting; exempted from named-seat M7).
+pub const COOPERATIVE_ENV_CHILD_PROVENANCE: &str = "cooperative_env_child";
 /// TRUST-POLICY A3: a Claude subagent's binding, attached from its hook-carried agent id.
 pub const COOPERATIVE_HOOK_AGENT_PROVENANCE: &str = "cooperative_hook_agent";
 /// TRUST-POLICY A3; defined, behaviour lands in later beads (ht-54r).
@@ -140,11 +207,12 @@ pub const OPERATOR_HUMAN_PROVENANCE: &str = "operator_human";
 /// C4: bindings a structural reconfirmation carries to a new host epoch;
 /// native `verified_current_target` bindings re-register instead. The planner
 /// predicate and the applier both read this one set.
-pub const CARRIED_BINDING_PROVENANCES: [&str; 4] = [
+pub const CARRIED_BINDING_PROVENANCES: [&str; 5] = [
     COOPERATIVE_TOP_LEVEL_PROVENANCE,
     OPERATOR_HUMAN_PROVENANCE,
     COOPERATIVE_ENV_SESSION_PROVENANCE,
     COOPERATIVE_HOOK_AGENT_PROVENANCE,
+    COOPERATIVE_ENV_CHILD_PROVENANCE,
 ];
 /// TRUST-POLICY A3/C1: a seat was reattached because a resumed harness
 /// session id matched an unresolved seat's last binding. Seat rebinds only
@@ -201,12 +269,13 @@ pub const MANAGED_LAUNCH_PLACEHOLDER_PREFIX: &str = "launch:";
 /// TRUST-POLICY A4: the open-binding provenances that are an agent's, which a
 /// person's `me init` never replaces without `--operator` and a second
 /// `launch` respects.
-pub const AGENT_BINDING_PROVENANCES: [&str; 5] = [
+pub const AGENT_BINDING_PROVENANCES: [&str; 6] = [
     COOPERATIVE_TOP_LEVEL_PROVENANCE,
     MANAGED_LAUNCH_PROVENANCE,
     COOPERATIVE_ENV_SESSION_PROVENANCE,
     COOPERATIVE_HOOK_AGENT_PROVENANCE,
     HOST_SESSION_CONTINUITY_PROVENANCE,
+    COOPERATIVE_ENV_CHILD_PROVENANCE,
 ];
 
 /// Obtained from the local socket kernel credential, never from JSON.
@@ -290,6 +359,7 @@ pub enum ObligationRef {
     Receipt {
         message: MessageId,
         seat: SeatId,
+        target_binding: Option<BindingId>,
     },
     CheckIn(SeatId),
     Control(ThreadId),
@@ -465,8 +535,7 @@ impl MutationPermit {
             return Err("known mapping invalidation");
         }
         let claim = &self.claim;
-        if claim.role != CallerRole::TopLevel
-            || claim.instance != fence.instance
+        if claim.instance != fence.instance
             || claim.host != fence.host
             || claim.seat != fence.seat
             || claim.target != fence.target
@@ -586,6 +655,9 @@ mod tests {
             target: HostTargetId::new("p"),
             agent_id: None,
             liveness: None,
+            expected_binding: None,
+            child_hint: false,
+            child_label: None,
         };
         let obligation = ObligationRef::CheckIn(claim.seat.clone());
         let mut permit = MutationPermit::cooperative(
@@ -664,6 +736,9 @@ mod tests {
             target: HostTargetId::new("p"),
             agent_id: None,
             liveness: None,
+            expected_binding: None,
+            child_hint: false,
+            child_label: None,
         }
     }
 
@@ -783,6 +858,7 @@ mod tests {
             .unwrap();
         for value in [
             COOPERATIVE_ENV_SESSION_PROVENANCE,
+            COOPERATIVE_ENV_CHILD_PROVENANCE,
             COOPERATIVE_HOOK_AGENT_PROVENANCE,
             LIVENESS_PROCESS_EXIT_PROVENANCE,
             LIVENESS_END_EVENT_PROVENANCE,

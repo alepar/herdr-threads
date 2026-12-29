@@ -96,6 +96,12 @@ field MessageSentPayload.require_ack
 field MessageSentPayload.sent_at
 field MessageSentPayload.thread
 field MessageSentPayload.user_intent
+field MessageSentSessionPayload.author
+field MessageSentSessionPayload.body
+field MessageSentSessionPayload.message
+field MessageSentSessionPayload.priority
+field MessageSentSessionPayload.sent_at
+field MessageSentSessionPayload.thread
 field OpaqueWire.counter
 field OpaqueWire.hash
 field OpaqueWire.inc
@@ -156,6 +162,11 @@ field PeerRow.stopped_reason
 field PeerRow.target_id
 field Predecessor.frozen_at
 field Predecessor.incarnation
+field ReceiptSessionSettledPayload.binding
+field ReceiptSessionSettledPayload.how
+field ReceiptSessionSettledPayload.message
+field ReceiptSessionSettledPayload.seat
+field ReceiptSessionSettledPayload.settled_at
 field ReceiptSettledPayload.batch
 field ReceiptSettledPayload.how
 field ReceiptSettledPayload.message
@@ -193,6 +204,8 @@ field SeatUnretiredPayload.seat
 field SeatUnretiredPayload.unretired_at
 field SeenAge.age_ms
 field SeenAge.node
+field SessionRecipientSpec.seat
+field SessionRecipientSpec.target_binding
 field SettleBatch.id
 field SettleBatch.last_in_thread
 field StatusReply.coordinator_unavailable
@@ -235,6 +248,10 @@ field ThreadDirectPayload.creator
 field ThreadDirectPayload.seat_hi
 field ThreadDirectPayload.seat_lo
 field ThreadDirectPayload.thread
+field ThreadDirectSessionPayload.creator_seat
+field ThreadDirectSessionPayload.seat_a
+field ThreadDirectSessionPayload.seat_b
+field ThreadDirectSessionPayload.thread
 field ThreadRegisterPayload.actor
 field ThreadRegisterPayload.field
 field ThreadRegisterPayload.thread

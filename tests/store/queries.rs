@@ -290,6 +290,7 @@ fn warnings_page_reaches_unprojected_warning_once() {
     let q = Command::Warnings(WarningsQuery {
         seat: SeatId::new("s"),
         page: page(None),
+        binding: None,
     });
     let CommandResult::Warnings(result) =
         query(&store, "34750f98bd59fcfc946da45aaabe933b", &q, &budget()).unwrap()
@@ -466,6 +467,7 @@ fn warning_cursor_survives_projection_without_duplicate() {
         &Command::Warnings(WarningsQuery {
             seat: SeatId::new("s"),
             page: request.clone(),
+            binding: None,
         }),
         &budget(),
     )
@@ -482,6 +484,7 @@ fn warning_cursor_survives_projection_without_duplicate() {
         &Command::Warnings(WarningsQuery {
             seat: SeatId::new("s"),
             page: request,
+            binding: None,
         }),
         &budget(),
     )
@@ -648,6 +651,7 @@ fn inbox_counts_published_warning_and_receipt_in_same_snapshot() {
         seat: Some(SeatId::new("s")),
         page: page(None),
         seat_alerts: false,
+        include_seat_mail: false,
     });
     let CommandResult::Inbox(result) =
         query(&store, "34750f98bd59fcfc946da45aaabe933b", &q, &budget()).unwrap()
@@ -676,6 +680,7 @@ fn invitation_relevance_inbox_supplies_canonical_goal_without_joining() {
             seat: Some(SeatId::new("s")),
             page: PageRequest::default(),
             seat_alerts: false,
+            include_seat_mail: false,
         }),
         &budget(),
     )
@@ -735,6 +740,7 @@ fn invitation_relevance_goal_yields_to_bounded_inspection_without_skipping() {
                     ..PageRequest::default()
                 },
                 seat_alerts: false,
+                include_seat_mail: false,
             }),
             &output,
             &budget(),
@@ -772,6 +778,7 @@ fn inbox_batch_displays_pending_body_and_only_complete_agent_receipt_is_candidat
             seat: Some(SeatId::new("s")),
             page: page(None),
             seat_alerts: false,
+            include_seat_mail: false,
         }),
         &budget(),
     )
@@ -837,6 +844,7 @@ fn inbox_v2_current_agent_counts_registered_harnesses_only() {
                 page: page(None),
                 claim: None,
                 seat_alerts: false,
+                include_seat_mail: false,
             }),
             &budget(),
         )
@@ -908,6 +916,7 @@ fn sender_label_is_the_name_locally_and_name_at_tag_remotely() {
             page: page(None),
             claim: None,
             seat_alerts: false,
+            include_seat_mail: false,
         }),
         &budget(),
     )
@@ -952,6 +961,7 @@ fn inbox_batch_partial_body_has_cursor_and_no_candidate_until_final_chunk() {
                 seat: Some(SeatId::new("s")),
                 page: request.clone(),
                 seat_alerts: false,
+                include_seat_mail: false,
             }),
             &budget(),
         )
@@ -1012,6 +1022,7 @@ fn inbox_batch_pages_101_receipts_without_acknowledging_or_skipping() {
                 seat: Some(SeatId::new("s")),
                 page: request.clone(),
                 seat_alerts: false,
+                include_seat_mail: false,
             }),
             &budget(),
         )
@@ -1065,6 +1076,7 @@ fn inbox_batch_defers_later_arrivals_to_next_traversal() {
             seat: Some(SeatId::new("s")),
             page: request.clone(),
             seat_alerts: false,
+            include_seat_mail: false,
         }),
         &budget(),
     )
@@ -1086,6 +1098,7 @@ fn inbox_batch_defers_later_arrivals_to_next_traversal() {
                 seat: Some(SeatId::new("s")),
                 page: request.clone(),
                 seat_alerts: false,
+                include_seat_mail: false,
             }),
             &budget(),
         )
@@ -1118,6 +1131,7 @@ fn inbox_batch_defers_later_arrivals_to_next_traversal() {
                 max_bytes: 65_536,
             },
             seat_alerts: false,
+            include_seat_mail: false,
         }),
         &budget(),
     )
@@ -1157,6 +1171,7 @@ fn inbox_batch_finds_unprojected_active_warning_for_frozen_member() {
             seat: Some(SeatId::new("s")),
             page: page(None),
             seat_alerts: false,
+            include_seat_mail: false,
         }),
         &budget(),
     )
@@ -1202,6 +1217,7 @@ fn inbox_batch_keeps_open_and_clear_transition_visible_before_recipient_projecti
             seat: Some(SeatId::new("s")),
             page: page(None),
             seat_alerts: false,
+            include_seat_mail: false,
         }),
         &budget(),
     )
@@ -1240,6 +1256,7 @@ fn inbox_batch_keeps_open_and_clear_transition_visible_before_recipient_projecti
                 seat: Some(SeatId::new("s")),
                 page: page(None),
                 seat_alerts: false,
+                include_seat_mail: false,
             }),
             &budget(),
         )
@@ -1388,6 +1405,7 @@ fn warning_continuations_keep_published_identity_during_projection() {
             seat: Some(SeatId::new("s")),
             page: inbox_page.clone(),
             seat_alerts: false,
+            include_seat_mail: false,
         }),
         &budget(),
     )
@@ -1432,6 +1450,7 @@ fn warning_continuations_keep_published_identity_during_projection() {
                 seat: Some(SeatId::new("s")),
                 page: inbox_page.clone(),
                 seat_alerts: false,
+                include_seat_mail: false,
             }),
             &budget(),
         )
@@ -1491,6 +1510,7 @@ fn queued_close_hides_active_condition_without_inventing_clear_and_allows_reopen
                 seat: Some(SeatId::new("s")),
                 page: page(None),
                 seat_alerts: false,
+                include_seat_mail: false,
             }),
             &budget(),
         )
@@ -1593,6 +1613,7 @@ fn inbox_clear_recipient_is_frozen_at_close_decision_before_projection() {
                 seat: Some(SeatId::new(seat)),
                 page: page(None),
                 seat_alerts: false,
+                include_seat_mail: false,
             }),
             &budget(),
         )
@@ -1638,6 +1659,7 @@ fn warnings_sparse_scan_continues_after_candidate_cap() {
             &Command::Warnings(WarningsQuery {
                 seat: SeatId::new("s"),
                 page: request.clone(),
+                binding: None,
             }),
             &budget(),
         )
@@ -1680,6 +1702,7 @@ fn warnings_pages_205_rows_without_duplication() {
             &Command::Warnings(WarningsQuery {
                 seat: SeatId::new("s"),
                 page: request.clone(),
+                binding: None,
             }),
             &budget(),
         )
@@ -1729,6 +1752,7 @@ fn inbox_pages_205_invited_threads_without_skipping() {
                 seat: Some(SeatId::new("s")),
                 page: request.clone(),
                 seat_alerts: false,
+                include_seat_mail: false,
             }),
             &budget(),
         )
@@ -1771,6 +1795,7 @@ fn inbox_continuation_stales_when_published_receipt_enters_examined_thread() {
             seat: Some(SeatId::new("s")),
             page: page(cursor),
             seat_alerts: false,
+            include_seat_mail: false,
         })
     };
     let CommandResult::Inbox(first) = query(
@@ -1821,6 +1846,7 @@ fn inbox_continuation_stales_on_new_invitation_in_examined_thread() {
             seat: Some(SeatId::new("s")),
             page: page(cursor),
             seat_alerts: false,
+            include_seat_mail: false,
         })
     };
     let CommandResult::Inbox(first) = query(
@@ -1862,6 +1888,7 @@ fn inbox_continuation_stales_at_committed_retirement_fence() {
             seat: Some(SeatId::new("s")),
             page: page(cursor),
             seat_alerts: false,
+            include_seat_mail: false,
         })
     };
     let CommandResult::Inbox(first) = query(
@@ -1917,6 +1944,7 @@ fn inbox_validation_pages_unrelated_publications_before_advancing() {
             seat: Some(SeatId::new("s")),
             page: page(cursor),
             seat_alerts: false,
+            include_seat_mail: false,
         })
     };
     let CommandResult::Inbox(first) = query(
@@ -2031,6 +2059,7 @@ fn inbox_continuation_survives_projection_of_already_published_receipt() {
             seat: Some(SeatId::new("s")),
             page,
             seat_alerts: false,
+            include_seat_mail: false,
         })
     };
     let CommandResult::Inbox(first) = query(
@@ -2076,6 +2105,7 @@ fn inbox_continuation_ignores_hidden_preparation_for_same_seat() {
             seat: Some(SeatId::new("s")),
             page: page(cursor),
             seat_alerts: false,
+            include_seat_mail: false,
         })
     };
     let CommandResult::Inbox(first) = query(
@@ -2135,6 +2165,7 @@ fn pending_cursor_finds_old_id_behind_250_settled_rows() {
         seat: Some(SeatId::new("s")),
         thread: None,
         page: page(None),
+        binding: None,
     });
     let CommandResult::PendingReceipts(result) =
         query(&store, "34750f98bd59fcfc946da45aaabe933b", &q, &budget()).unwrap()
@@ -2160,6 +2191,7 @@ fn pending_scan_stops_at_100_physical_visits_without_end_probe() {
             seat: Some(SeatId::new("s")),
             thread: None,
             page: page(cursor),
+            binding: None,
         })
     };
     let CommandResult::PendingReceipts(first) = query(
@@ -2199,6 +2231,7 @@ fn published_manifest_receipt_is_pending_before_projection() {
         seat: Some(SeatId::new("s")),
         thread: None,
         page: page(None),
+        binding: None,
     });
     let CommandResult::PendingReceipts(result) =
         query(&store, "34750f98bd59fcfc946da45aaabe933b", &q, &budget()).unwrap()
@@ -2868,6 +2901,7 @@ fn retired_seat_has_no_actionable_pending_invitation_before_cleanup() {
             seat: Some(SeatId::new("s")),
             page: page(None),
             seat_alerts: false,
+            include_seat_mail: false,
         }),
         &budget(),
     )
@@ -3094,6 +3128,7 @@ fn directory_stale_restart_keeps_selected_context_and_filters() {
             membership_filter: DirectoryMembership::All,
             topic_contains: Some("topic".into()),
             page,
+            include_session_threads: false,
         })
     };
     let CommandResult::Directory(first) = query_with_output(
@@ -3316,6 +3351,7 @@ fn directory_pages_205_threads_with_fixed_high_water() {
             membership_filter: DirectoryMembership::All,
             topic_contains: None,
             page: page(cursor),
+            include_session_threads: false,
         });
         let CommandResult::Directory(result) =
             query(&store, "34750f98bd59fcfc946da45aaabe933b", &q, &budget()).unwrap()
@@ -3388,6 +3424,7 @@ fn directory_default_pages_quiet_joined_invited_and_archived_memberships() {
                 limit: 1,
                 max_bytes: 16_384,
             },
+            include_session_threads: false,
         });
         let CommandResult::Directory(page) = query(
             &store,
@@ -3460,6 +3497,7 @@ fn directory_cursor_stales_only_on_relevant_member_revision() {
             membership_filter: DirectoryMembership::Joined,
             topic_contains: None,
             page: request,
+            include_session_threads: false,
         })
     };
     let CommandResult::Directory(first) = query(
@@ -3514,6 +3552,7 @@ fn directory_topic_filter_stales_after_topic_change() {
             membership_filter: DirectoryMembership::All,
             topic_contains: Some("topic".into()),
             page,
+            include_session_threads: false,
         })
     };
     let CommandResult::Directory(first) = query(
@@ -3562,6 +3601,7 @@ fn continuation_context_is_budgeted_and_round_trips_special_path() {
             limit: 1,
             max_bytes: 4000,
         },
+        include_session_threads: false,
     };
     let mut result = query_with_output(
         &store,
@@ -4261,6 +4301,7 @@ fn thread_pending_receipts_reaches_multiple_seats() {
             limit: 1,
             max_bytes: 65_536,
         },
+        binding: None,
     };
     let mut seats = Vec::new();
     loop {
@@ -4312,6 +4353,7 @@ fn pending_receipts_attribute_a_programmatic_sender() {
             limit: 10,
             max_bytes: 65_536,
         },
+        binding: None,
     };
     let CommandResult::PendingReceipts(result) = query(
         &store,
@@ -4916,6 +4958,7 @@ fn pending_for_s(
         seat: Some(SeatId::new("s")),
         thread: None,
         page: page(None),
+        binding: None,
     });
     let CommandResult::PendingReceipts(result) =
         query(store, "34750f98bd59fcfc946da45aaabe933b", &q, &budget()).unwrap()
@@ -5391,6 +5434,7 @@ fn recent_page(
                 limit,
                 max_bytes: 65536,
             },
+            include_session_threads: false,
         }),
         &budget(),
     )?;
@@ -5518,6 +5562,7 @@ fn recent_picker_committed_notices_update_activity_duplicates_and_rollback_do_no
         membership_filter: DirectoryMembership::All,
         topic_contains: None,
         page: page(None),
+        include_session_threads: false,
     };
     assert!(
         serde_json::to_value(query).unwrap().get("recent").is_none(),
@@ -5543,6 +5588,7 @@ fn adapter_inbox_batch_stale_generation_cannot_offer_display_ack() {
             seat: Some(SeatId::new("s")),
             page: page(None),
             seat_alerts: false,
+            include_seat_mail: false,
         }),
         &budget(),
     )
@@ -5602,6 +5648,7 @@ fn adapter_inbox_batch_candidates_require_canonical_registered_agent() {
                 seat: Some(SeatId::new("s")),
                 page: page(None),
                 seat_alerts: false,
+                include_seat_mail: false,
             }),
             &budget(),
         )
@@ -5710,6 +5757,7 @@ fn user_intent_inbox_canonical_claims_survive_full_and_chunked_output() {
                             seat: Some(SeatId::new("s")),
                             page: request.clone(),
                             seat_alerts: false,
+                            include_seat_mail: false,
                         }),
                         &budget(),
                     )
@@ -6224,6 +6272,7 @@ fn human_guidance_canonical_requesting_caller_before_page_fit() {
             ..page(None)
         },
         seat_alerts: false,
+        include_seat_mail: false,
     });
     for (caller, human) in [
         (None, false),
@@ -7383,6 +7432,7 @@ fn directory_name_or_topic_literal_matching_and_scopes() {
                 membership_filter: DirectoryMembership::All,
                 topic_contains: needle.map(str::to_owned),
                 page: page(None),
+                include_session_threads: false,
             });
             let CommandResult::Directory(result) = query(
                 &store,
@@ -7418,6 +7468,7 @@ fn directory_name_or_topic_literal_matching_and_scopes() {
                 membership_filter: scope,
                 topic_contains: Some("psa-global".into()),
                 page: page(None),
+                include_session_threads: false,
             });
             let CommandResult::Directory(result) = query(
                 &store,
@@ -7471,6 +7522,7 @@ fn directory_name_hit_after_empty_work_page_has_no_skips_or_duplicates() {
                 membership_filter: DirectoryMembership::All,
                 topic_contains: Some("psa-global".into()),
                 page: page(cursor),
+                include_session_threads: false,
             });
             let CommandResult::Directory(result) = query(
                 &store,
@@ -7529,6 +7581,7 @@ fn directory_filtered_name_revision_is_selected_and_rejects_legacy_keys() {
                     limit: 1,
                     max_bytes: 65536,
                 },
+                include_session_threads: false,
             })
         };
         let CommandResult::Directory(first) = query(
@@ -7622,6 +7675,7 @@ fn v2_invitation_goal_and_revision_fit_or_yield_to_usable_pending_inspection() {
                     ..PageRequest::default()
                 },
                 seat_alerts: false,
+                include_seat_mail: false,
             }),
             output,
             &budget(),

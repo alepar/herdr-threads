@@ -319,6 +319,10 @@ fn invitation_policy_lazy_hook_display_remains_recoverable_without_acceptance() 
             target: HostTargetId::new("w:p"),
             agent_id: None,
             liveness: None,
+            expected_binding: None,
+            child_hint: false,
+            child_label: None,
+
         },
         page: Page {
             items: vec![InboxBatchV2Item::Invitation {

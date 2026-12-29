@@ -915,6 +915,9 @@ fn claim(execution: &str, generation: u64) -> CallerClaim {
         target: HostTargetId::new("p"),
         agent_id: None,
         liveness: Some(crate::protocol::authority::LivenessFingerprint::TEST),
+        expected_binding: None,
+        child_hint: false,
+        child_label: None,
     }
 }
 
@@ -1236,6 +1239,7 @@ fn plain_inbox(f: &Store) -> Vec<String> {
                     seat: Some(seat("s")),
                     page: crate::protocol::pagination::PageRequest::default(),
                     seat_alerts: false,
+                    include_seat_mail: false,
                 },
             ),
             &ReadContext {

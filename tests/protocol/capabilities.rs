@@ -269,6 +269,7 @@ fn capability_constants_are_stable() {
     assert_eq!(PEER_MODELS_V1, "peer.models_v1");
     assert_eq!(OPERATOR_OPERATION_STATUS_V1, "operator.operation_status_v1");
     assert_eq!(SEAT_INSPECT_V2, "seat.inspect_v2");
+    assert_eq!(SESSION_MESSAGING_V1, "session.messaging_v1");
     assert_eq!(
         ADVERTISED,
         &[
@@ -280,6 +281,7 @@ fn capability_constants_are_stable() {
             "peer.models_v1",
             "operator.operation_status_v1",
             "seat.inspect_v2",
+            "session.messaging_v1",
         ]
     );
 }
@@ -311,6 +313,7 @@ fn every_advertised_capability_has_a_handler() {
             PEER_MODELS_V1 => probe_peer_models(),
             OPERATOR_OPERATION_STATUS_V1 => probe_operator_operation_status(),
             SEAT_INSPECT_V2 => probe_seat_inspect_v2(),
+            SESSION_MESSAGING_V1 => probe_session_messaging_v1(),
             other => panic!("{other} is advertised but has no handler probe here"),
         }
     }
@@ -371,6 +374,7 @@ fn v10_protocol_commands_validate_and_route() {
             seat: Some(crate::protocol::ids::SeatId::new("seat-probe")),
             page: Default::default(),
             seat_alerts: false,
+            include_seat_mail: false,
         });
         assert!(command.validate().is_ok());
         assert_eq!(
@@ -445,6 +449,9 @@ fn v10_protocol_commands_validate_and_route() {
                 target: crate::protocol::ids::HostTargetId::new("p"),
                 agent_id: None,
                 liveness: None,
+                expected_binding: None,
+                child_hint: false,
+                child_label: None,
             },
         });
         assert!(command.validate().is_ok());
@@ -841,6 +848,9 @@ fn v10_protocol_commands_validate_and_route() {
                 target: crate::protocol::ids::HostTargetId::new("p"),
                 agent_id: None,
                 liveness: None,
+                expected_binding: None,
+                child_hint: false,
+                child_label: None,
             },
             operation: crate::protocol::ids::OperationId::new("op"),
             displayed: vec![crate::protocol::ids::MessageId::new("m")],
@@ -872,6 +882,9 @@ fn v10_protocol_commands_validate_and_route() {
                 target: crate::protocol::ids::HostTargetId::new("p"),
                 agent_id: Some(crate::protocol::ids::AgentId::new("ag")),
                 liveness: None,
+                expected_binding: None,
+                child_hint: false,
+                child_label: None,
             }),
             cli_hint: false,
         });
@@ -1083,6 +1096,9 @@ fn probe_hook_context_receipts() {
             liveness: Some(crate::test_support::isolation::stand_in_fingerprint(
                 "codex", &session,
             )),
+            expected_binding: None,
+            child_hint: false,
+            child_label: None,
         };
         let CommandResult::CheckedIn(checked) = call(Command::CheckIn(CheckIn {
             readonly: false,
@@ -1126,6 +1142,7 @@ fn probe_hook_context_receipts() {
         claim: origin,
         relays_user: false,
         user_intent: None,
+        receipt_targets: Vec::new(),
     })) else {
         panic!("published requested receipt")
     };
@@ -1211,6 +1228,9 @@ fn probe_binding_cursors() {
             target: HostTargetId::new("p"),
             agent_id: Some(crate::protocol::ids::AgentId::new("ag")),
             liveness: None,
+            expected_binding: None,
+            child_hint: false,
+            child_label: None,
         },
         operation: OperationId::new("op"),
         displayed: vec![MessageId::new("m")],
@@ -1283,6 +1303,9 @@ fn probe_mod_watch(presentation_v2: bool) {
             target: HostTargetId::new("p"),
             agent_id: None,
             liveness: None,
+            expected_binding: None,
+            child_hint: false,
+            child_label: None,
         },
     };
     assert_eq!(
@@ -1963,6 +1986,9 @@ fn probe_invitation_reject() {
             target: HostTargetId::new("w1:p1"),
             agent_id: None,
             liveness: None,
+            expected_binding: None,
+            child_hint: false,
+            child_label: None,
         },
     });
     assert!(command.validate().is_ok());
@@ -2332,6 +2358,7 @@ fn v2_capability_is_negotiated_only_with_recorder() {
                     && **name != PEER_MODELS_V1
                     && **name != OPERATOR_OPERATION_STATUS_V1
                     && **name != SEAT_INSPECT_V2
+                    && **name != SESSION_MESSAGING_V1
             })
             .copied()
             .collect::<Vec<_>>()
@@ -2929,6 +2956,9 @@ fn probe_thread_join() {
             target: crate::protocol::ids::HostTargetId::new("w1:p1"),
             agent_id: None,
             liveness: None,
+            expected_binding: None,
+            child_hint: false,
+            child_label: None,
         },
     });
     assert!(command.validate().is_ok());
@@ -3108,6 +3138,9 @@ fn presentation_capability_routes_use_configured_domain() {
             liveness: Some(crate::test_support::isolation::stand_in_fingerprint(
                 "agy", &session,
             )),
+            expected_binding: None,
+            child_hint: false,
+            child_label: None,
         };
         let CommandResult::CheckedIn(checked) = call(Command::CheckIn(CheckIn {
             readonly: false,
@@ -3212,6 +3245,7 @@ fn probe_inbox_pushed_hold() {
         thread: None,
         pushed,
         seat_alerts: false,
+        include_seat_mail: false,
     };
     let pushed = Command::InboxBatchV2(query(true, None));
     assert!(pushed.validate().is_ok());
@@ -3241,6 +3275,7 @@ fn probe_inbox_seat_alerts() {
         thread: None,
         pushed: false,
         seat_alerts,
+        include_seat_mail: false,
     };
     let on = Command::InboxBatchV2(query(true));
     assert!(on.validate().is_ok());
@@ -3271,6 +3306,7 @@ fn probe_inbox_thread_scope() {
         claim: None,
         thread: thread.map(ThreadId::new),
         seat_alerts: false,
+        include_seat_mail: false,
     };
     let scoped = Command::InboxBatchV2(query(Some("t"), None));
     assert!(scoped.validate().is_ok());
@@ -3534,6 +3570,117 @@ fn probe_seat_inspect_v2() {
     assert_eq!(
         guarded
             .handle(probe, PeerIdentity::from_kernel(501), &budget())
+            .unwrap_err()
+            .code,
+        ErrorCode::NotFound
+    );
+}
+
+fn probe_session_messaging_v1() {
+    use crate::protocol::{
+        authority::{CallerClaim, CallerRole, Harness},
+        commands::{EnsureSessionDirectThread, SeatSessionsQuery},
+        ids::{
+            BindingId, ExecutionId, HostTargetId, NativeSessionId, OperationId, SeatId,
+            SessionEndpoint,
+        },
+    };
+    let sessions_probe = Command::SeatSessions(SeatSessionsQuery {
+        seat: Some(SeatId::new("sAbc12345678")),
+        binding: None,
+        include_ended: true,
+    });
+    assert!(sessions_probe.validate().is_ok());
+    assert_eq!(
+        serde_json::from_value::<Command>(serde_json::to_value(&sessions_probe).unwrap()).unwrap(),
+        sessions_probe
+    );
+    let ensure_probe = Command::EnsureSessionDirectThread(EnsureSessionDirectThread {
+        peer: SessionEndpoint::session(SeatId::new("sAbc12345678"), BindingId::new("bAbc12345678")),
+        operation: OperationId::new("probe-session-direct"),
+        claim: CallerClaim {
+            auxiliary_session: false,
+            host: crate::test_support::test_host_locator(),
+            instance: "34750f98bd59fcfc946da45aaabe933b".into(),
+            seat: SeatId::new("sDef12345678"),
+            binding_generation: 1,
+            role: CallerRole::TopLevel,
+            harness: Harness::Codex,
+            native_session: NativeSessionId::new("session-1"),
+            execution: ExecutionId::new("00000000-0000-4000-8000-000000000001"),
+            target: HostTargetId::new("w1:p1"),
+            agent_id: None,
+            liveness: None,
+            expected_binding: None,
+            child_hint: true,
+            child_label: Some("worker-1".into()),
+        },
+    });
+    assert!(ensure_probe.validate().is_ok());
+    assert_eq!(
+        serde_json::from_value::<Command>(serde_json::to_value(&ensure_probe).unwrap()).unwrap(),
+        ensure_probe
+    );
+
+    let instance = crate::node::NodeUuid::new_v4();
+    let boot = Uuid::new_v4();
+    let bare = daemon_handler(instance, boot);
+    let CommandResult::Capabilities(bare_caps) = bare
+        .handle(
+            Command::Capabilities,
+            PeerIdentity::from_kernel(501),
+            &budget(),
+        )
+        .unwrap()
+    else {
+        panic!("expected Capabilities result");
+    };
+    assert!(
+        !Capabilities::from_list(bare_caps.capabilities).supports(SESSION_MESSAGING_V1),
+        "unguarded NoDomain service must not advertise session.messaging_v1"
+    );
+
+    let isolation = crate::test_support::isolation::TestIsolation::new("probe-session-messaging");
+    let context = crate::store::connection::StoreContext::new(
+        isolation.path("store.db"),
+        Arc::new(FixedClock),
+    )
+    .with_test_host();
+    let store = Arc::new(
+        crate::store::SqliteStore::new(
+            context,
+            "34750f98bd59fcfc946da45aaabe933b",
+            Default::default(),
+        )
+        .unwrap(),
+    );
+    let domain = crate::service::dispatch::DomainService::new(
+        "34750f98bd59fcfc946da45aaabe933b".into(),
+        store,
+        Arc::new(FixedClock),
+    );
+    let guarded = ControlService::new_guarded(
+        StopController::new(instance, boot, Cancellation::default()),
+        move |_: &CallBudget| HealthInputs::unknown(instance, boot),
+        domain,
+    );
+    let CommandResult::Capabilities(advertised) = guarded
+        .handle(
+            Command::Capabilities,
+            PeerIdentity::from_kernel(501),
+            &budget(),
+        )
+        .unwrap()
+    else {
+        panic!("expected Capabilities result");
+    };
+    assert!(
+        Capabilities::from_list(advertised.capabilities).supports(SESSION_MESSAGING_V1),
+        "guarded DomainService daemon must advertise session.messaging_v1"
+    );
+    assert_eq!(
+        guarded
+            .handle(sessions_probe, PeerIdentity::from_kernel(501), &budget())
             .unwrap_err()
             .code,
         ErrorCode::NotFound

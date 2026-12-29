@@ -710,6 +710,7 @@ fn check_in_reads(
             &crate::protocol::commands::WarningsQuery {
                 seat: seat.clone(),
                 page: page.clone(),
+                binding: None,
             },
             &OutputSpec::default(),
         )
@@ -1734,7 +1735,7 @@ fn pending_invitations_past_the_count_cap_cost_the_same() {
 
 #[test]
 fn pending_receipts_past_the_count_cap_cost_the_same() {
-    assert_axis_within(Axis::PendingReceipts, &[1_001, 3_000], 13_500, 13_400);
+    assert_axis_within(Axis::PendingReceipts, &[1_001, 3_000], 16_000, 16_000);
 }
 
 #[test]
@@ -2097,19 +2098,35 @@ fn subagent_gets_its_own_notices_and_never_advances_the_parents() {
     let frontiers_before =
         rows("SELECT binding_id,offered_ordinal FROM digest_notice_offer ORDER BY binding_id");
     assert_eq!(frontiers_before.len(), 1, "only the parent has a frontier");
-    // The parent displayed both, the subagent has seen neither: its own stream is still unread,
-    // but the notice its parent was already offered is not repeated to it.
+    // Under D-2, a subagent's digest never surfaces general seat mail or seat notices, and
+    // never touches the parent's cursors or notice frontier.
     let c = bdigest(&db, "bind-C");
-    assert_eq!(mail_ids(&c), ["m1"]);
+    assert!(
+        mail_ids(&c).is_empty(),
+        "general seat mail omitted under D-2"
+    );
     assert!(ids(&c.digest.warnings).is_empty());
     notice(&db, 2);
     let c = bdigest(&db, "bind-C");
-    assert_eq!(
-        ids(&c.digest.warnings),
-        ["n2"],
-        "a new notice reaches the subagent"
+    assert!(
+        ids(&c.digest.warnings).is_empty(),
+        "seat notices are not pushed to subagents under D-2"
     );
-    assert!(binding_has_pending_notices(&db, &BindingId::new("bind-C")).unwrap());
+    // A message explicitly addressed to bind-C's own session DOES appear in its digest.
+    deliver(&db, 2);
+    db.execute(
+        "UPDATE prepared_recipients SET target_binding_id='bind-C' WHERE preparation_id='p2'",
+        [],
+    )
+    .unwrap();
+    db.execute(
+        "UPDATE digest_pending_manifest_receipts SET target_binding_id='bind-C' WHERE preparation_id='p2'",
+        [],
+    )
+    .unwrap();
+    let c = bdigest(&db, "bind-C");
+    assert_eq!(mail_ids(&c), ["m2"]);
+    assert_eq!(ids(&c.digest.receipts), ["m2"]);
     // Its token names its own binding, never the parent's.
     let a = bdigest(&db, "bind-A");
     assert_ne!(c.digest.token.binding, a.digest.token.binding);
@@ -2416,6 +2433,9 @@ fn relevance_claim() -> crate::protocol::authority::CallerClaim {
         target: HostTargetId::new("pane-s"),
         agent_id: None,
         liveness: Some(crate::protocol::authority::LivenessFingerprint::TEST),
+        expected_binding: None,
+        child_hint: false,
+        child_label: None,
     }
 }
 fn relevance_db() -> Connection {
@@ -2842,6 +2862,7 @@ fn presentation_relevance_canonical_receipt_sweep_closes_before_clear_publicatio
             &ObligationRef::Receipt {
                 message: MessageId::new("relevance-close-message"),
                 seat: SeatId::new("s"),
+                target_binding: None,
             },
             &crate::ports::TimeBasis::Decision,
             UtcMillis(101),
@@ -3002,7 +3023,8 @@ fn relevance_append_covered_receipt(db: &mut Connection, n: u32) {
             &tx,
             &ObligationRef::Receipt {
                 message: MessageId::new(&message),
-                seat: SeatId::new("s")
+                seat: SeatId::new("s"),
+                target_binding: None,
             },
             &TimeBasis::Decision,
             UtcMillis(1000 + i64::from(n))

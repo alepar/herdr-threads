@@ -23,6 +23,7 @@ fn overdue_warning_names_degraded_queue_without_changing_native_result() {
             &ObligationRef::Receipt {
                 message: MessageId::new("m"),
                 seat: SeatId::new("s"),
+                target_binding: None,
             },
             &TimeBasis::Decision,
             UtcMillis(1500),

@@ -44,6 +44,8 @@ Options:
           Exact workspace ID or label; omitted inherits the caller's live workspace, never focus
       --tab <TAB>
           Exact tab ID or label in the selected workspace; a tab ID supplies its workspace
+      --as <BINDING_ID>
+          Verify that the resolved calling session matches this binding ID (fails with caller_mismatch otherwise). Emitted on subagent ready commands to prevent parent misattribution
       --pane <PANE>
           Exact pane ID, label or live agent name in the selected tab. Omitted parents inherit the live caller; outside Herdr supply parents or a pane ID. Qualify duplicate names with --space/--tab or use an ID; conflicts never pick a pane
       --new-thread

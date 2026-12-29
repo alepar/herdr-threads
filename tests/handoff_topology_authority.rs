@@ -520,6 +520,7 @@ fn public_delivery_current_recipient_hold_refuses_live_begin_and_send_preparatio
         claim: request.claim.clone(),
         relays_user: false,
         user_intent: None,
+        receipt_targets: Vec::new(),
     });
     assert!(f.call(Command::HandoffDelivery(Box::new(request))).is_err());
     assert_eq!(
@@ -591,6 +592,7 @@ fn live_cached_replay(phase: &str) {
                 user_intent: None,
                 claim: request.claim.clone(),
                 operation: request.plan.payload.keys.send.clone(),
+                receipt_targets: Vec::new(),
             })
         };
         let historical = f
@@ -706,6 +708,7 @@ fn actual_main_delivery_phase_preserves_ordinary_and_rejects_lazy_mode() {
         claim: request.claim.clone(),
         relays_user: false,
         user_intent: None,
+        receipt_targets: Vec::new(),
     };
     request.action = DeliveryAction::Send(send.clone());
     request.validate().unwrap();
@@ -761,6 +764,7 @@ fn direct_marker_delivery_refuses_before_preparation_and_preserves_original_send
         claim: request.claim.clone(),
         relays_user: false,
         user_intent: None,
+        receipt_targets: Vec::new(),
     };
     let snapshot = || {
         ["send_preparations", "prepared_recipients", "operations"].map(|table| {
@@ -850,6 +854,7 @@ fn ordinary_unlinked_direct_ensure_send_reaches_selected_bootstrap_runtime() {
         claim: caller,
         relays_user: false,
         user_intent: None,
+        receipt_targets: Vec::new(),
     });
     assert!(matches!(
         f.call(send.clone()).unwrap(),
@@ -2397,6 +2402,7 @@ fn automatic_canonical_selected_runtime_keeps_active_unlinked_direct_send() {
         claim: request.claim,
         delivery_mode: DeliveryMode::Ordinary,
         relays_user: false,
+        receipt_targets: Vec::new(),
     };
     assert!(matches!(
         f.call(Command::SendMessage(send)).unwrap(),

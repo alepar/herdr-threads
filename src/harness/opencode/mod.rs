@@ -318,6 +318,9 @@ impl HarnessAdapter for OpencodeAdapter {
     fn binding_turn_delivery(&self, provenance: Option<&str>) -> bool {
         provenance == Some(crate::protocol::authority::COOPERATIVE_TOP_LEVEL_PROVENANCE)
     }
+    fn subagent_hook_stdout_acks(&self) -> bool {
+        false
+    }
 }
 
 #[cfg(test)]

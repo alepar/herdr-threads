@@ -1724,6 +1724,21 @@ impl StorePort for SqliteStore {
             |tx, at, ()| bindings::apply_liveness(tx, decisions, at.utc),
         )
     }
+    fn has_prunable_subagent_bindings(&self, budget: &CallBudget) -> Result<bool, ApiError> {
+        let db = self.context.open_query(budget.clone())?;
+        bindings::has_prunable_subagent_bindings(&db, self.context.clock().utc_now())
+    }
+    fn prune_subagent_bindings(
+        &self,
+        budget: &CallBudget,
+    ) -> Result<bindings::SubagentPruneStats, ApiError> {
+        let mut writer = self.writer(budget)?;
+        self.context.execute_decision(
+            &mut writer,
+            |_| Ok(()),
+            |tx, at, ()| bindings::prune_subagent_bindings(tx, at.utc),
+        )
+    }
     fn no_wake_reports_apply(
         &self,
         observer: &SeatId,
@@ -2122,6 +2137,13 @@ impl StorePort for SqliteStore {
                 &v,
                 permit,
                 self.settings.invitation_default_ms,
+            ),
+            PermitMutation::EnsureSessionDirectThread(v) => control::ensure_session_direct_thread(
+                &self.context,
+                &mut writer,
+                budget,
+                &v,
+                permit,
             ),
             PermitMutation::CreateThread(v) => {
                 control::create_thread(&self.context, &mut writer, budget, &v, permit)
@@ -4269,6 +4291,13 @@ pub fn cooperative_permit_request(
             v.operation.clone(),
             ObligationRef::CheckIn(v.claim.seat.clone()),
             control::cooperative_payload_hash("ensure_direct_thread", v)?,
+            None,
+        ),
+        PermitMutation::EnsureSessionDirectThread(v) => (
+            v.claim.clone(),
+            v.operation.clone(),
+            ObligationRef::CheckIn(v.claim.seat.clone()),
+            control::cooperative_payload_hash("ensure_session_direct_thread", v)?,
             None,
         ),
         PermitMutation::CreateThread(v) => (

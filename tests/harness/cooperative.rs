@@ -71,8 +71,9 @@ fn declared_child_never_dispatches_and_receipt_actions_stay_top_level() {
         true,
     )
     .unwrap();
-    assert!(text.contains("never check in"));
-    assert!(text.contains("Return message IDs"));
+    assert!(text.contains("Subagent session <b_id>:"));
+    assert!(text.contains("ACK only receipts addressed to your session"));
+    assert!(text.contains("require top-level"));
     let text = render_context(Role::TopLevel, &[], true).unwrap();
     assert!(text.contains("Complete hook/channel deliveries and default text inbox displays ACK eligible receipts automatically"));
     assert!(text.contains("Call inbox only for continuations or unavailable delivery"));
@@ -297,18 +298,20 @@ fn each_role_renders_one_child_restriction_and_only_top_level_receipt_instructio
     for role in [Role::TopLevel, Role::Subagent] {
         let text = render_context(role, &[], true).unwrap();
         assert_eq!(
-            text.matches("Subagents may discover, read and summarize;")
+            text.matches("Subagent session <b_id>: you may send messages")
                 .count(),
             1
         );
         assert_eq!(
-            text.matches("never check in for this seat, accept or ACK.")
+            text.matches("ACK only receipts addressed to your session.")
                 .count(),
             1
         );
         assert_eq!(
-            text.matches("Return message IDs and summaries to the top-level agent.")
-                .count(),
+            text.matches(
+                "Seat actions (join, leave, accept, reject, invite, config, retire, handoff, --relays-user) require top-level."
+            )
+            .count(),
             1
         );
         let top_level_count = usize::from(role == Role::TopLevel);
@@ -340,7 +343,7 @@ fn each_role_renders_one_child_restriction_and_only_top_level_receipt_instructio
                 "{role:?}: {instruction}"
             );
         }
-        assert!(text.contains("inbox --machine or --json are read-only too"));
+        assert!(text.contains("Complete hook/inbox deliveries auto-ACK your own receipts only."));
         // Demo-1 P4: no rows, no (always-empty) mail section.
         assert_eq!(text.matches("Mail data (JSON):").count(), 0);
         assert!(!text.contains("Mail data (JSON)"), "{text}");

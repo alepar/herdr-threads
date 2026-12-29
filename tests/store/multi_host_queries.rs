@@ -94,6 +94,7 @@ fn liveness_candidates_use_seat_host() {
             fingerprint: None,
             placement: &p,
             trigger: EnrollTrigger::Lifecycle,
+            label: None,
         };
         enroll_with_hooks(&db, &request, UtcMillis(5), &[]).unwrap();
     }

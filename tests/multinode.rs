@@ -257,3 +257,6 @@ mod remote_addresses;
 
 #[path = "multinode/handoff_atomic.rs"]
 mod handoff_atomic;
+
+#[path = "multinode/session_messaging_interop.rs"]
+mod session_messaging_interop;

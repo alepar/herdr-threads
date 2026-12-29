@@ -58,6 +58,7 @@ fn send_at(store: &SqliteStore, thread: &ThreadId, priority: u8, key: &str) {
         claim: claim("s1"),
         relays_user: false,
         user_intent: None,
+        receipt_targets: Vec::new(),
     };
     while let crate::ports::SendPreparationProgress::More { .. } = store
         .prepare_send_step(
@@ -470,6 +471,7 @@ fn ack_send_on_an_auto_joined_pair_has_a_receipt_and_no_invitation() {
         claim: claim("s1"),
         relays_user: false,
         user_intent: None,
+        receipt_targets: Vec::new(),
     };
     while let crate::ports::SendPreparationProgress::More { .. } = store
         .prepare_send_step(
@@ -673,6 +675,7 @@ fn run_unjoined_pair_retirement_scenario(with_other_membership: bool) -> (i64, i
         claim: claim("s1"),
         relays_user: false,
         user_intent: None,
+        receipt_targets: Vec::new(),
     };
     while let crate::ports::SendPreparationProgress::More { .. } = store
         .prepare_send_step(

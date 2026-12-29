@@ -66,6 +66,9 @@ fn claim(w: &World, who: usize) -> CallerClaim {
             pid: pid as u32,
             start: start as u64,
         }),
+        expected_binding: None,
+        child_hint: false,
+        child_label: None,
     }
 }
 

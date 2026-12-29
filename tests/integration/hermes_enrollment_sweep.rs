@@ -388,7 +388,7 @@ fn hermes_bare_cli_main_flow_enrolls_checks_in_keeps_seat_on_new_and_excludes_ch
     assert!(
         out["context"]
             .as_str()
-            .is_some_and(|c| c.contains("Subagents may discover")),
+            .is_some_and(|c| c.contains("Subagent session <b_id>:")),
         "first child pre_llm_call must render subagent guidance: {out}"
     );
     let mut subagent_start = sweep.envelope("empty_platform_start", "sweep-child", "start-child");

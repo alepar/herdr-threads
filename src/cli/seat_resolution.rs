@@ -37,8 +37,8 @@ use crate::{
     host::observation::HostTopology,
     ports::LocalClient,
     protocol::{
-        commands::{Command, SeatFilter, SeatInspectQuery, SeatsQuery},
-        ids::{HostLocator, HostTargetId, NAMED_HOST_LOCATOR, SeatId},
+        commands::{Command, SeatFilter, SeatInspectQuery, SeatSessionsQuery, SeatsQuery},
+        ids::{BindingId, HostLocator, HostTargetId, NAMED_HOST_LOCATOR, SeatId},
         pagination::PageRequest,
         results::{
             ApiError, CommandResult, ContinuityStatus, ErrorCode, HostPaneLabels, SeatInspection,
@@ -193,10 +193,15 @@ where
     hc: OnceCell<(Vec<HcCore>, HashMap<String, HostLocator>)>,
 }
 
-/// One slot's pass-1 outcome: a frozen seat, or a pane whose seat is allocated in pass 2.
+/// One slot's pass-1 outcome: a frozen seat, an explicit session `(seat, binding)`, or a pane
+/// whose seat is allocated in pass 2.
 #[derive(Clone)]
 enum Resolved {
     Seat(SeatId),
+    Session {
+        seat: SeatId,
+        binding: BindingId,
+    },
     Pane {
         pane: HostTargetId,
         /// The core a herdr-core terminal lives on; `None` for the caller's own host.
@@ -304,6 +309,10 @@ where
         }
         match resolved {
             Resolved::Seat(seat) => arg.slot.set(&mut parsed.action, seat).map_err(run_error)?,
+            Resolved::Session { seat, binding } => arg
+                .slot
+                .set_session(&mut parsed.action, seat, binding)
+                .map_err(run_error)?,
             Resolved::Pane { pane, host, line } => {
                 deferred_slot[index] = true;
                 entries.push(Deferred {
@@ -379,6 +388,18 @@ where
         let same = match (target, recipient) {
             (Resolved::Seat(a), Resolved::Seat(b)) => a == b,
             (
+                Resolved::Session {
+                    seat: sa,
+                    binding: ba,
+                },
+                Resolved::Session {
+                    seat: sb,
+                    binding: bb,
+                },
+            ) => sa == sb && ba == bb,
+            (Resolved::Session { seat: a, .. }, Resolved::Seat(b))
+            | (Resolved::Seat(a), Resolved::Session { seat: b, .. }) => a == b,
+            (
                 Resolved::Pane {
                     pane: a, host: ha, ..
                 },
@@ -386,8 +407,14 @@ where
                     pane: b, host: hb, ..
                 },
             ) => a == b && ha == hb,
-            (Resolved::Seat(seat), Resolved::Pane { pane, host, .. })
-            | (Resolved::Pane { pane, host, .. }, Resolved::Seat(seat)) => {
+            (
+                Resolved::Seat(seat) | Resolved::Session { seat, .. },
+                Resolved::Pane { pane, host, .. },
+            )
+            | (
+                Resolved::Pane { pane, host, .. },
+                Resolved::Seat(seat) | Resolved::Session { seat, .. },
+            ) => {
                 let (_, client) = connection.get()?;
                 super::pane_seat_on(client, &parsed.output, pane, host.clone(), clock.as_ref())?
                     .is_some_and(|existing| existing == *seat)
@@ -601,13 +628,53 @@ where
         Ok(())
     }
 
-    /// One slot's canonical seat (spec D2 order).
+    /// One slot's canonical seat or explicit session (spec D2 order + binding ID step 0).
     fn resolve_one(
         &mut self,
         parsed: &ParsedCli,
         slot: SeatSlot,
         raw: &str,
     ) -> Result<Resolved, RunError> {
+        // 0. Explicit session binding ID (`b<tag><8>` or legacy 32-hex): O(1) lookup by binding_id.
+        if crate::protocol::ids::is_binding_id(raw)
+            && let Ok(binding_id) = BindingId::parse(raw)
+        {
+            let (_, client) = self.connection.get()?;
+            let budget = super::cooperative_budget(self.clock.as_ref());
+            match client.call(
+                Command::SeatSessions(SeatSessionsQuery {
+                    seat: None,
+                    binding: Some(binding_id.clone()),
+                    include_ended: true,
+                }),
+                &budget,
+            ) {
+                Ok(CommandResult::SeatSessions(report)) => {
+                    return Ok(Resolved::Session {
+                        seat: report.seat,
+                        binding: binding_id,
+                    });
+                }
+                Err(error) if error.code == ErrorCode::NotFound => {
+                    // If `b<tag><8>` was not found locally, route to its home node via the embedded
+                    // 3-character node tag (`AddrTarget::Session`, cap `addr.session.v1`).
+                    if let Some((tag, _)) = crate::protocol::ids::public_id_parts(
+                        crate::protocol::ids::prefix::BINDING,
+                        raw,
+                    ) && let Some(resolved) =
+                        self.resolve_at(parsed, slot, raw, raw, &tag.to_string())?
+                    {
+                        return Ok(resolved);
+                    }
+                }
+                Err(error) => return Err(run_error(error)),
+                Ok(_) => {
+                    return Err(run_error(ApiError::store_corrupt(
+                        "unexpected seat sessions reply",
+                    )));
+                }
+            }
+        }
         // 1. Exact seat ID: only an existing seat takes this step.
         if let Ok(seat) = SeatId::parse(raw)
             && let Some(inspection) = self.inspect(&seat)?
@@ -739,6 +806,7 @@ where
                 write_resolved_line(self.stderr, &path, &candidate.pane, &seat, &tier)?;
                 Ok(Resolved::Seat(seat))
             }
+            Resolved::Session { seat, binding } => Ok(Resolved::Session { seat, binding }),
             Resolved::Pane { pane, host, .. } => Ok(Resolved::Pane {
                 pane,
                 host,
@@ -846,13 +914,20 @@ where
             ),
             cancellation: crate::protocol::time::Cancellation::default(),
         };
+        let target = if crate::protocol::ids::is_binding_id(location) {
+            AddrTarget::Session {
+                location: location.to_owned(),
+            }
+        } else {
+            AddrTarget::Seat {
+                location: location.to_owned(),
+            }
+        };
         Ok(
             match client.call(
                 Command::Sync(SyncCommand::ResolveAddress {
                     machine: machine.to_owned(),
-                    target: AddrTarget::Seat {
-                        location: location.to_owned(),
-                    },
+                    target,
                 }),
                 &budget,
             ) {
@@ -1039,6 +1114,45 @@ where
         let label = remote_error::machine_label(&node);
         let reason = match answer {
             RemoteAddress::Answered { outcome } => match outcome {
+                AddrOutcome::Session {
+                    seat,
+                    binding,
+                    liveness,
+                    role,
+                    ..
+                } => {
+                    let seat = SeatId::parse(&seat).map_err(|_| {
+                        run_error(ApiError::invalid_request(
+                            "machine answered a malformed session seat",
+                        ))
+                    })?;
+                    let binding = BindingId::parse(&binding).map_err(|_| {
+                        run_error(ApiError::invalid_request(
+                            "machine answered a malformed session id",
+                        ))
+                    })?;
+                    if liveness == "ended" {
+                        return Err(run_error(ApiError::new(
+                            ErrorCode::SessionDisconnected,
+                            format!(
+                                "session {} has ended; target parent seat {} instead",
+                                binding.as_str(),
+                                seat.as_str()
+                            ),
+                        )));
+                    }
+                    if role == "subagent" && liveness != "connected" {
+                        return Err(run_error(ApiError::new(
+                            ErrorCode::SessionDisconnected,
+                            format!(
+                                "subagent session {} is disconnected; target parent seat {} instead",
+                                binding.as_str(),
+                                seat.as_str()
+                            ),
+                        )));
+                    }
+                    return Ok(Some(Resolved::Session { seat, binding }));
+                }
                 AddrOutcome::Seat { seat, path, pane } => {
                     if hit {
                         return Err(run_error(remote_error::both_readings(
@@ -1147,10 +1261,22 @@ where
                 ),
                 None => format!("machine {label} is unreachable; pass an exact seat ID"),
             },
-            RemoteAddress::NoCap { version, .. } => format!(
-                "machine {label} cannot resolve names (needs addr.resolve.v1; version {})",
-                version.as_deref().unwrap_or("unknown")
-            ),
+            RemoteAddress::NoCap { version, cap } => {
+                let needed = if cap.is_empty() {
+                    "addr.resolve.v1"
+                } else {
+                    cap.as_str()
+                };
+                format!(
+                    "machine {label} cannot resolve {} (needs {needed}; version {})",
+                    if needed == crate::sync::frame::ADDR_SESSION_CAP {
+                        "sessions"
+                    } else {
+                        "names"
+                    },
+                    version.as_deref().unwrap_or("unknown")
+                )
+            }
             RemoteAddress::Timeout { secs } => {
                 format!("machine {label} did not answer in {secs}s; pass an exact seat ID")
             }
@@ -1425,7 +1551,13 @@ pub(crate) fn post_freeze_checks(action: &mut CliAction) -> Result<(), ApiError>
         CliAction::Mutation(MutationSpec::DirectSend(request)) => {
             check_direct_ack(&request.target, &mut request.require_ack)
         }
-        CliAction::Mutation(MutationSpec::Send { require_ack, .. }) => {
+        CliAction::Mutation(MutationSpec::Send {
+            require_ack,
+            receipt_targets,
+            ..
+        }) => {
+            let mut seen_targets = HashSet::new();
+            receipt_targets.retain(|target| seen_targets.insert(target.clone()));
             let mut seen = HashSet::new();
             require_ack.retain(|seat| seen.insert(seat.clone()));
             check_unique_recipients(require_ack)

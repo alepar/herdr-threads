@@ -44,6 +44,8 @@ Options:
           A new terminal on a herdr-core host, parented on the calling terminal (no app labels)
       --cwd <DIR>
           With --new-terminal --space @MACHINE: the absolute working directory on that machine
+      --as <BINDING_ID>
+          Verify that the resolved calling session matches this binding ID (fails with caller_mismatch otherwise). Emitted on subagent ready commands to prevent parent misattribution
   -h, --help
           Print help
 

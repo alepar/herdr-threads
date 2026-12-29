@@ -704,6 +704,7 @@ fn actual_main_linked_phase_preserves_ordinary_and_rejects_lazy_mode() {
         claim: id.claim.clone(),
         relays_user: false,
         user_intent: None,
+        receipt_targets: Vec::new(),
     };
     topology_handoff::validate_selected_child_phase(
         &db,
@@ -870,6 +871,7 @@ fn handoff_policy_linked_frozen_children_match_both_modes_and_reject_tampering()
             user_intent: None,
             operation: id.payload.handoff.keys.send.clone(),
             claim: id.claim.clone(),
+            receipt_targets: Vec::new(),
         };
         let validate = |mutation: &PermitMutation| {
             topology_handoff::validate_selected_child_phase(

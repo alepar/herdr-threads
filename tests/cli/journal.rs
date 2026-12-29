@@ -32,6 +32,9 @@ fn claim() -> CallerClaim {
         target: HostTargetId::new("target-secret"),
         agent_id: None,
         liveness: None,
+        expected_binding: None,
+        child_hint: false,
+        child_label: None,
     }
 }
 fn send() -> SemanticMutation {
@@ -45,6 +48,7 @@ fn send() -> SemanticMutation {
         deadline_millis: None,
         relays_user: false,
         user_intent: None,
+        receipt_targets: Vec::new(),
     }
 }
 fn scope() -> IntentScope {
@@ -871,6 +875,7 @@ fn invalid_semantic_batch_does_not_reserve_ordinal_or_publish_intent() {
                     deadline_millis: None,
                     relays_user: false,
                     user_intent: None,
+                    receipt_targets: Vec::new(),
                 },
                 2
             )
@@ -1436,6 +1441,7 @@ fn send_relays_user_is_journaled_only_when_set_and_old_intents_still_load() {
             deadline_millis,
             relays_user: true,
             user_intent,
+            receipt_targets: Vec::new(),
         },
         _ => unreachable!(),
     };
@@ -2240,7 +2246,9 @@ fn original_actor_rejects_scope_claim_contradictions() {
     };
     let malformed = SemanticMutation::Frozen {
         claim: child,
-        mutation: Box::new(send()),
+        mutation: Box::new(SemanticMutation::Accept {
+            thread: ThreadId::new("t"),
+        }),
     };
     assert!(classify_original_actor(&scope, &malformed).is_err());
     let continuity = SemanticMutation::ContinuityCheckIn {
@@ -2633,6 +2641,7 @@ fn priority_send(
             deadline_millis,
             relays_user,
             user_intent,
+            receipt_targets: Vec::new(),
         },
         _ => unreachable!(),
     }

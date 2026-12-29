@@ -63,6 +63,11 @@ const EXPECTED: &[(ErrorCode, Option<ErrorClass>)] = &[
     (ErrorCode::ManagedDaemonRefused, None),
     (ErrorCode::SeatNameInUse, None),
     (ErrorCode::InheritedSeatName, None),
+    (ErrorCode::TopLevelRequired, None),
+    (ErrorCode::ReceiptWrongSession, None),
+    (ErrorCode::SessionDisconnected, None),
+    (ErrorCode::CallerMismatch, None),
+    (ErrorCode::NoTopLevelParent, None),
 ];
 
 #[test]

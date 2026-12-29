@@ -653,9 +653,10 @@ pub fn check_in_digest(command: &CheckIn) -> Result<[u8; 32], ApiError> {
     }
 }
 
-// Allowed: one deciding mutation: transaction, permit, claim, mode and the obligation it proves.
+/// Same as `decide_cooperative`, permitting a `subagent` binding for session-scoped writes
+/// (send, own-session ACK, direct-session thread creation, own-session delivery completion).
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn decide_cooperative(
+pub(crate) fn decide_cooperative_for_session(
     ctx: &StoreContext,
     tx: &Transaction<'_>,
     at: DecisionInstant,
@@ -679,7 +680,7 @@ pub(crate) fn decide_cooperative(
         &mapping,
         None,
         false,
-        true,
+        false,
     )?;
     Ok((mapping, resolution))
 }
@@ -806,6 +807,28 @@ fn has_open_managed_launch_placeholder(
     .map_err(store_error)
 }
 
+/// True when `existing` replaced a `managed_launch` placeholder (recorded in `lineage_from` by
+/// `launch_placeholder_replace`), so subsequent calls from that launched top-level session keep
+/// `managed_launch` precedence over any inherited `HERDR_THREADS_CHILD=1`.
+fn originated_from_managed_launch(
+    tx: &Connection,
+    existing: &bindings::BindingRow,
+) -> Result<bool, ApiError> {
+    let Some(predecessor) = existing.lineage_from.as_ref() else {
+        return Ok(false);
+    };
+    tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM occupant_bindings \
+         WHERE binding_id=?1 AND observation_provenance=?2)",
+        params![
+            predecessor.as_str(),
+            crate::protocol::authority::MANAGED_LAUNCH_PROVENANCE
+        ],
+        |r| r.get(0),
+    )
+    .map_err(store_error)
+}
+
 /// Daemon A2 occupancy classifier (TRUST-POLICY A4, Option C): decides against canonical binding
 /// state and live `/proc` whether `claim` may hold a top-level binding, must enroll/act only as a
 /// read-only `subagent` binding (`Child`), or collides with an unrelated holder on a named seat
@@ -827,15 +850,55 @@ pub(crate) fn classify_caller_occupancy(
                 parent: existing.parent_binding,
             });
         }
+        if claim.child_hint
+            && !has_open_managed_launch_placeholder(tx, &claim.seat, claim.harness.as_str())?
+            && !originated_from_managed_launch(tx, &existing)?
+        {
+            return Err(api_error(
+                ErrorCode::Conflict,
+                "cannot demote an existing top-level binding with a child hint",
+            ));
+        }
         if existing.liveness == bindings::Liveness::Connected {
             return Ok(CallerOccupancy::TopLevel);
         }
     }
-    // Trap #1: exempt a declared subagent only when its parent binding already exists; otherwise
-    // classify it so an unparented subagent cannot auto-enroll a top-level parent on an occupied
-    // pane or under an outer/non-interactive harness.
+    // Native subagents (`agent_id.is_some()`) whose immediate parent binding already exists
+    // attach to that parent with native subagent provenance before checking outer `child_hint`,
+    // so a worker's own subagent gets its own parent link and never steals `cooperative_env_child`.
     if claim.is_subagent() && bindings::resolve_parent(tx, claim)?.is_some() {
         return Ok(CallerOccupancy::TopLevel);
+    }
+    // Strictly demoting cooperative child hint (`HERDR_THREADS_CHILD=1`, provenance
+    // `cooperative_env_child`). Ignored when an open `managed_launch` placeholder exists for the
+    // caller's harness so an inherited env marker never demotes a freshly launched top-level
+    // pane. Bypass named-seat M7 (unlike unmarked unrelated live processes).
+    if claim.child_hint
+        && !has_open_managed_launch_placeholder(tx, &claim.seat, claim.harness.as_str())?
+    {
+        let mut stmt = tx
+            .prepare(
+                "SELECT binding_id FROM occupant_bindings \
+                 WHERE seat_id=?1 AND ended_at IS NULL AND liveness='connected' \
+                   AND role='top_level' AND auxiliary_session=0 AND readonly=0 \
+                   AND observation_provenance<>?2 AND harness<>?3 \
+                 ORDER BY ordinal DESC LIMIT 2",
+            )
+            .map_err(store_error)?;
+        let primaries: Vec<String> = stmt
+            .query_map(
+                params![
+                    claim.seat.as_str(),
+                    crate::protocol::authority::MANAGED_LAUNCH_PROVENANCE,
+                    crate::protocol::authority::HUMAN_HARNESS_STR,
+                ],
+                |r| r.get(0),
+            )
+            .map_err(store_error)?
+            .collect::<Result<_, _>>()
+            .map_err(store_error)?;
+        let parent = (primaries.len() == 1).then(|| BindingId::new(&primaries[0]));
+        return Ok(CallerOccupancy::Child { parent });
     }
     let Some(caller) = claim.liveness else {
         return Ok(CallerOccupancy::TopLevel);
@@ -1041,8 +1104,8 @@ fn resolve_cooperative_checked(
         CallerOccupancy::Child { parent } => {
             if require_top_level {
                 return Err(api_error(
-                    ErrorCode::SubagentReadOnly,
-                    crate::protocol::authority::SUBAGENT_READ_ONLY_DETAIL,
+                    ErrorCode::TopLevelRequired,
+                    crate::protocol::authority::TOP_LEVEL_REQUIRED_DETAIL,
                 ));
             }
             bindings::OccupancyClass::Child { parent }
@@ -1588,6 +1651,7 @@ pub fn record_managed_launch(
                     fingerprint: Some(command.fingerprint),
                     placement: &placement,
                     trigger: bindings::EnrollTrigger::Lifecycle,
+                    label: None,
                 },
                 at.utc,
             )?;
@@ -1732,11 +1796,54 @@ fn mod_seat_view_mode(
     let attention_version = u64::try_from(attention_version)
         .map_err(|_| api_error(ErrorCode::StoreCorrupt, "negative attention version"))?;
     if !legacy_digest {
-        let receipts = super::super::attention::pending_receipts(db, seat.as_str(), None)?;
-        let pending_receipts = receipts.count().0;
-        let max_pending_ordinal = receipts.items.first().map_or(0, |item| item.key.0);
-        let (lazy_pending, max_lazy_rowid) =
-            match binding.as_ref().filter(|held| held.holds_channel()) {
+        let subagent_binding = binding
+            .as_ref()
+            .filter(|b| !b.top_level && b.connected && b.ended_at.is_none());
+        let (
+            attention_version,
+            pending_receipts,
+            max_pending_ordinal,
+            lazy_pending,
+            max_lazy_rowid,
+            other_pending,
+        ) = if let Some(sub) = subagent_binding {
+            // D-2: a subagent's presentation fingerprint reflects strictly its own
+            // Session(self) receipts and own ds<10> lazy rows (never seat-level wake state).
+            let receipts = super::super::attention::pending_receipts_for_binding(
+                db,
+                seat.as_str(),
+                None,
+                Some(&sub.binding_id),
+            )?;
+            let pending_receipts = receipts.count().0;
+            let max_pending_ordinal = receipts.items.first().map_or(0, |item| item.key.0);
+            let lazy = super::super::attention::binding_pending_lazy(
+                db,
+                instance,
+                &sub.binding_id,
+                i64::MAX,
+            )?;
+            let lazy_pending = lazy.count().0;
+            let max_lazy_rowid = lazy.items.first().map_or(0, |item| item.key.0);
+            let sub_attention = attention_version
+                .saturating_add(u64::try_from(max_pending_ordinal.max(0)).unwrap_or(0))
+                .saturating_add(u64::try_from(max_lazy_rowid.max(0)).unwrap_or(0));
+            (
+                sub_attention,
+                pending_receipts,
+                max_pending_ordinal,
+                lazy_pending,
+                max_lazy_rowid,
+                0,
+            )
+        } else {
+            let receipts = super::super::attention::pending_receipts(db, seat.as_str(), None)?;
+            let pending_receipts = receipts.count().0;
+            let max_pending_ordinal = receipts.items.first().map_or(0, |item| item.key.0);
+            let (lazy_pending, max_lazy_rowid) = match binding
+                .as_ref()
+                .filter(|held| held.holds_channel())
+            {
                 Some(_) => {
                     let threshold = super::nudge_threshold(db, seat)?;
                     match super::super::lazy_delivery::wake_frontier(db, seat.as_str(), threshold)?
@@ -1747,14 +1854,23 @@ fn mod_seat_view_mode(
                 }
                 None => (0, 0),
             };
-        let other_pending = seat_invitations_and_alerts(db, seat.as_str())?
-            + super::super::attention::open_origin_warnings(db, seat.as_str())?
-                .count()
-                .0
-            + u64::from(super::super::attention::seat_has_pending_wake_notices(
-                db,
-                seat.as_str(),
-            )?);
+            let other_pending = seat_invitations_and_alerts(db, seat.as_str())?
+                + super::super::attention::open_origin_warnings(db, seat.as_str())?
+                    .count()
+                    .0
+                + u64::from(super::super::attention::seat_has_pending_wake_notices(
+                    db,
+                    seat.as_str(),
+                )?);
+            (
+                attention_version,
+                pending_receipts,
+                max_pending_ordinal,
+                lazy_pending,
+                max_lazy_rowid,
+                other_pending,
+            )
+        };
         return Ok(Some(ModSeatView {
             seat: seat.clone(),
             retired: state == "retired",

@@ -661,22 +661,43 @@ pub fn subagent_rewrite_output(input_bytes: &[u8], existing_stdout: &[u8]) -> Op
     if command.len() > 65536 {
         return None;
     }
-    let rewritten = super::claude_rewrite::rewrite_command(command, &agent)?;
-    tool_input.insert("command".into(), Value::String(rewritten));
+    let outcome = super::claude_rewrite::rewrite_or_classify(command, &agent);
     let mut output = if existing_stdout.is_empty() {
         json!({})
     } else {
         serde_json::from_slice::<Value>(existing_stdout).ok()?
     };
     let root = output.as_object_mut()?;
-    let specific = root
-        .entry("hookSpecificOutput")
-        .or_insert_with(|| json!({}))
-        .as_object_mut()?;
-    specific
-        .entry("hookEventName")
-        .or_insert_with(|| json!("PreToolUse"));
-    specific.insert("updatedInput".into(), Value::Object(tool_input));
+    match outcome {
+        super::claude_rewrite::RewriteOutcome::Unchanged => return None,
+        super::claude_rewrite::RewriteOutcome::Rewritten(rewritten) => {
+            tool_input.insert("command".into(), Value::String(rewritten));
+            let specific = root
+                .entry("hookSpecificOutput")
+                .or_insert_with(|| json!({}))
+                .as_object_mut()?;
+            specific
+                .entry("hookEventName")
+                .or_insert_with(|| json!("PreToolUse"));
+            specific.insert("updatedInput".into(), Value::Object(tool_input));
+        }
+        super::claude_rewrite::RewriteOutcome::UnrewritableReference => {
+            let specific = root
+                .entry("hookSpecificOutput")
+                .or_insert_with(|| json!({}))
+                .as_object_mut()?;
+            specific
+                .entry("hookEventName")
+                .or_insert_with(|| json!("PreToolUse"));
+            specific.insert("permissionDecision".into(), json!("deny"));
+            specific.insert(
+                "permissionDecisionReason".into(),
+                json!(
+                    "herdr-threads: invoke herdr-threads/ht as a direct simple command in subagent Bash calls (no eval, bash -c, subshell, or quoted/path binary) so attribution can be rewritten safely"
+                ),
+            );
+        }
+    }
     serde_json::to_vec(&output).ok()
 }
 

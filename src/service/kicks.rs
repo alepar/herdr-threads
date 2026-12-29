@@ -170,6 +170,8 @@ pub const KNOWN_UNMAPPED: &[&str] = &[
     "handoff_obligations",
     // Pair identity is passive; its ordinary invitation/membership writes kick their own lanes.
     "direct_threads",
+    // Session-pair identity is passive; its messages kick their own lanes.
+    "direct_session_threads",
     // Transient attribution staged and taken inside one writer transaction (ht-5fr.4.15).
     "fact_attribution_staging",
     // Fork repair state (ht-5fr.6.4): freezes kick Lane::Sync through the sync_logs mapping.

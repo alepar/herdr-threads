@@ -441,6 +441,10 @@ pub struct ContextJournal {
     host: Option<crate::protocol::ids::HostLocator>,
     /// The continuity key this handle's check-ins present ([`Self::with_continuity_key`]).
     continuity_key: Option<crate::protocol::ids::ContinuityKey>,
+    /// Cooperative child env hints (`HERDR_THREADS_CHILD`, `HERDR_THREADS_CHILD_LABEL`), passed
+    /// explicitly by hook/CLI callers from `CallerEnv` (never read directly from process env here).
+    child_hint: bool,
+    child_label: Option<String>,
 }
 /// The calling agent session, from the harness environment or hook payload (spec §1, decision
 /// 15). It replaces the journal's saved `current` context: an agent's identity is never read
@@ -506,6 +510,8 @@ impl ContextJournal {
             agent: None,
             host: None,
             continuity_key: None,
+            child_hint: false,
+            child_label: None,
         })
     }
     /// Check-ins through this handle present `key`; the caller decided it may be sent.
@@ -514,6 +520,12 @@ impl ContextJournal {
         key: Option<crate::protocol::ids::ContinuityKey>,
     ) -> Self {
         self.continuity_key = key;
+        self
+    }
+    /// Claims built through this handle carry the caller's cooperative child env hints.
+    pub(crate) fn with_child_env(mut self, child_hint: bool, child_label: Option<String>) -> Self {
+        self.child_hint = child_hint;
+        self.child_label = child_label;
         self
     }
     pub(crate) fn continuity_key(&self) -> Option<&crate::protocol::ids::ContinuityKey> {
@@ -565,6 +577,12 @@ impl ContextJournal {
             && context.harness == agent.current.harness
         {
             claim.liveness = Some(agent.liveness);
+        }
+        if self.child_hint {
+            claim.child_hint = true;
+        }
+        if !claim.is_subagent() && self.child_label.is_some() {
+            claim.child_label = self.child_label.clone();
         }
         Ok(claim)
     }

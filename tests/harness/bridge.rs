@@ -557,11 +557,13 @@ fn hook_emits_compact_instructions_without_ack_and_child_emits_only_summary_guid
     let mut out = vec![];
     run_hook_event(&j, &cj, &event, None, 2, &client, &Clock, &mut out).unwrap();
     assert_eq!(client.calls.lock().unwrap().len(), 2);
-    assert!(
-        String::from_utf8(out)
-            .unwrap()
-            .contains("never check in for this seat, accept or ACK")
-    );
+    let child_text = String::from_utf8(out).unwrap();
+    assert!(child_text.contains(
+        "Subagent session <b_id>: you may send messages (--parent or --seat for 1:1; pass --as <b_id>) and ACK only receipts addressed to your session. Complete hook/inbox deliveries auto-ACK your own receipts only. Seat actions (join, leave, accept, reject, invite, config, retire, handoff, --relays-user) require top-level. Use 1:1 only for replies you will wait on."
+    ));
+    assert!(!child_text.contains(
+        "Complete hook/channel deliveries and default text inbox displays ACK eligible receipts automatically"
+    ));
     fs::remove_dir_all(root).unwrap();
 }
 #[test]
@@ -1443,6 +1445,11 @@ fn cooperative_typed_rejection_discards_intent_but_transport_failure_keeps_it() 
         ErrorCode::InvalidRequest,
         ErrorCode::Unauthorized,
         ErrorCode::SubagentReadOnly,
+        ErrorCode::TopLevelRequired,
+        ErrorCode::ReceiptWrongSession,
+        ErrorCode::SessionDisconnected,
+        ErrorCode::CallerMismatch,
+        ErrorCode::NoTopLevelParent,
         ErrorCode::Archived,
         ErrorCode::Conflict,
         ErrorCode::OperationPayloadMismatch,

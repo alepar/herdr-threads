@@ -258,6 +258,9 @@ fn claim() -> crate::protocol::authority::CallerClaim {
         target: HostTargetId::new("p1"),
         agent_id: None,
         liveness: None,
+        expected_binding: None,
+        child_hint: false,
+        child_label: None,
     }
 }
 
@@ -277,6 +280,7 @@ fn send_message_priority_is_omitted_when_absent_and_round_trips() {
         operation: OperationId::new("op1"),
         claim: claim(),
         relays_user: false,
+        receipt_targets: Vec::new(),
     };
     let absent = serde_json::to_value(&send).unwrap();
     assert!(absent.get("priority").is_none());

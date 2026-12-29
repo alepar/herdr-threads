@@ -53,6 +53,9 @@ fn claim(role: CallerRole, generation: u64) -> CallerClaim {
         target: HostTargetId::new("ps"),
         agent_id: None,
         liveness: Some(crate::protocol::authority::LivenessFingerprint::TEST),
+        expected_binding: None,
+        child_hint: false,
+        child_label: None,
     }
 }
 fn command(value: WakeOn, operation: &str) -> SetWakeOn {
@@ -245,12 +248,12 @@ fn threshold_setter_refuses_a_subagent_with_its_own_detail() {
     let mut subagent = threshold_command(5, "op1");
     subagent.claim = claim(CallerRole::Subagent, 1);
     let error = set_threshold(&context, &mut conn, &subagent).unwrap_err();
-    assert_eq!(error.code, ErrorCode::InvalidRequest);
+    assert_eq!(error.code, ErrorCode::TopLevelRequired);
     assert!(error.detail.contains("nudge threshold"), "{error:?}");
     let mut legacy = command(WakeOn::All, "op2");
     legacy.claim = claim(CallerRole::Subagent, 1);
     let error = set(&context, &mut conn, &legacy).unwrap_err();
-    assert_eq!(error.code, ErrorCode::InvalidRequest);
+    assert_eq!(error.code, ErrorCode::TopLevelRequired);
     assert!(error.detail.contains("wake_on"), "{error:?}");
     assert_eq!(threshold(&conn), 0);
     let mut stale = threshold_command(5, "op3");
@@ -278,7 +281,7 @@ fn declared_subagent_is_refused() {
     let mut subagent = command(WakeOn::All, "op1");
     subagent.claim = claim(CallerRole::Subagent, 1);
     let error = set(&context, &mut conn, &subagent).unwrap_err();
-    assert_eq!(error.code, ErrorCode::InvalidRequest);
+    assert_eq!(error.code, ErrorCode::TopLevelRequired);
     assert_eq!(seats::wake_on(&conn, &seat()).unwrap(), WakeOn::Nudge);
 }
 

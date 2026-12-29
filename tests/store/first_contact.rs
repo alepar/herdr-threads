@@ -533,6 +533,7 @@ fn page_of(store: &crate::store::SqliteStore, claim: &CallerClaim) -> Vec<(Strin
                 cursor: None,
             },
             seat_alerts: false,
+            include_seat_mail: false,
         }),
         &OutputSpec::default(),
         &budget(),
@@ -619,6 +620,33 @@ fn subagent_fast_forward_never_settles() {
         Some(1),
         "it starts at the seat maximum, behind the backlog"
     );
+    // D-2: general seat-addressed receipts (`target_binding_id = ''`) never count toward a
+    // subagent's own unread backlog, so seat mail alone does not fast-forward the subagent.
+    assert!(
+        fast_forward(&conn, &sub).unwrap().is_none(),
+        "seat-level receipts must not fast-forward a subagent under D-2"
+    );
+    assert_eq!(
+        crate::store::read_cursors::cursor_for(&conn, &sub, &ThreadId::new("t")).unwrap(),
+        Some(1)
+    );
+    // Stage a page-exceeding backlog of `Session(sub)` receipts (`target_binding_id = sub`).
+    let body = "x".repeat(300);
+    let base_seq =
+        crate::store::read_cursors::thread_head(&conn, &ThreadId::new("t")).unwrap() as i64;
+    let mut own_ids = Vec::new();
+    for offset in 1..=60_i64 {
+        let seq = base_seq + offset;
+        let id = message(&conn, "t", seq, By::Agent, seq * 10, &body);
+        conn.execute_batch(&format!(
+            "INSERT INTO send_preparations(id,instance_id,operation_scope,operation_key,digest,thread_id,captured_membership_revision,captured_lifecycle_revision,captured_eligibility_revision,captured_timeline_revision,captured_config_revision,interval_high_water,recipient_high_water,status) VALUES ('p-{id}','34750f98bd59fcfc946da45aaabe933b','actor','{id}',zeroblob(32),'t',0,0,0,0,0,0,1,'sealed');
+             INSERT INTO prepared_recipients(preparation_id,thread_id,seat_id,target_binding_id,receipt_ordinal,frozen_duration_ms,eligible_at_snapshot) VALUES ('p-{id}','t','s','{}',1,300,1);
+             INSERT INTO send_manifests(preparation_id,message_id,instance_id,thread_id,decision_seq,decision_at,base_sequence,interval_high_water,recipient_count,warning_count) SELECT 'p-{id}','{id}','34750f98bd59fcfc946da45aaabe933b','t',decision_seq,decision_at,{seq},0,1,0 FROM messages WHERE id='{id}';",
+            sub.as_str()
+        ))
+        .unwrap();
+        own_ids.push(id);
+    }
     let receipts = |conn: &Connection| -> (i64, i64) {
         conn.query_row(
             "SELECT (SELECT count(*) FROM receipts),(SELECT count(*) FROM receipt_state)",
@@ -630,8 +658,8 @@ fn subagent_fast_forward_never_settles() {
     let before = receipts(&conn);
     let ff = fast_forward(&conn, &sub)
         .unwrap()
-        .expect("the subagent's own backlog is over a page");
-    assert_eq!(ff.skipped as usize, ids.len());
+        .expect("the subagent's own session backlog is over a page");
+    assert_eq!(ff.skipped as usize, ids.len() + own_ids.len());
     let head = crate::store::read_cursors::thread_head(&conn, &ThreadId::new("t")).unwrap();
     assert_eq!(
         crate::store::read_cursors::cursor_for(&conn, &sub, &ThreadId::new("t")).unwrap(),
@@ -645,7 +673,19 @@ fn subagent_fast_forward_never_settles() {
             crate::store::effective::effective_receipt(&conn, id, "s")
                 .unwrap()
                 .is_some_and(|r| r.state == crate::store::effective::EffectiveReceiptState::Pending),
-            "{id} still pending"
+            "{id} seat receipt still pending"
+        );
+    }
+    for id in &own_ids {
+        assert!(
+            crate::store::effective::effective_receipts_for_seat(&conn, id, "s")
+                .unwrap()
+                .iter()
+                .any(|r| {
+                    r.target_binding_id == sub.as_str()
+                        && r.state == crate::store::effective::EffectiveReceiptState::Pending
+                }),
+            "{id} subagent session receipt still pending"
         );
     }
     let _ = first;
@@ -759,6 +799,7 @@ fn v2_items(
                 cursor: None,
             },
             seat_alerts: false,
+            include_seat_mail: false,
         }),
         &OutputSpec::default(),
         &budget(),
@@ -872,6 +913,7 @@ fn alert_page(
                 cursor: None,
             },
             seat_alerts,
+            include_seat_mail: false,
         }),
         &OutputSpec::default(),
         &budget(),

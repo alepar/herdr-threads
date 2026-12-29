@@ -179,6 +179,9 @@ pub(crate) fn native_report(
             target: r.target.clone(),
             agent_id: None,
             liveness: Some(p.target.scope.process),
+            expected_binding: None,
+            child_hint: false,
+            child_label: None,
         },
         edge,
         tmux_hint: None,
@@ -247,6 +250,9 @@ pub(crate) fn enroll_payload(
         target: HostTargetId::new("pane"),
         agent_id: None,
         liveness: Some(LivenessFingerprint { pid, start: 1 }),
+        expected_binding: None,
+        child_hint: false,
+        child_label: None,
     };
     let mode = match (event.kind, event.kind.mode()) {
         (EventKind::Fork, _) => CheckInMode::Fork {

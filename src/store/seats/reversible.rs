@@ -437,6 +437,7 @@ fn settle_expired(
             &ObligationRef::Receipt {
                 message: message.clone(),
                 seat: seat.clone(),
+                target_binding: None,
             },
             &basis,
             decided,
@@ -448,27 +449,33 @@ fn settle_expired(
         .map_err(store_error)?;
         schema::clear_warning_conditions_for_receipts(tx, &thread, seat.as_str(), decided)?;
     }
-    type Logical = (String, String);
+    type Logical = (String, String, String);
     let logical: Vec<Logical> = {
         let mut statement = tx
             .prepare(
-                "SELECT sm.message_id,pr.thread_id FROM prepared_recipients pr \
+                "SELECT sm.message_id,pr.thread_id,pr.target_binding_id FROM prepared_recipients pr \
                  JOIN send_manifests sm ON sm.preparation_id=pr.preparation_id \
-                 LEFT JOIN receipt_state rs ON rs.message_id=sm.message_id AND rs.seat_id=pr.seat_id \
+                 LEFT JOIN receipt_state rs ON rs.message_id=sm.message_id AND rs.seat_id=pr.seat_id AND rs.target_binding_id=pr.target_binding_id \
                  WHERE pr.seat_id=?1 AND pr.ack_required=1 AND sm.decision_at<=?2 \
                  AND (rs.state IS NULL OR rs.state='pending') ORDER BY pr.ordinal",
             )
             .map_err(store_error)?;
         let rows = statement
             .query_map(params![seat.as_str(), expired_at], |r| {
-                Ok((r.get(0)?, r.get(1)?))
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?))
             })
             .map_err(store_error)?;
         rows.collect::<Result<_, _>>().map_err(store_error)?
     };
-    for (message, thread) in logical {
+    for (message, thread, target_binding) in logical {
         let message = MessageId::new(message);
-        let Some(receipt) = effective_receipt(tx, message.as_str(), seat.as_str())? else {
+        let Some(receipt) = crate::store::effective::effective_receipt_for_target(
+            tx,
+            message.as_str(),
+            seat.as_str(),
+            &target_binding,
+        )?
+        else {
             continue;
         };
         if receipt.state == EffectiveReceiptState::NotRequired {
@@ -479,17 +486,25 @@ fn settle_expired(
             &ObligationRef::Receipt {
                 message: message.clone(),
                 seat: seat.clone(),
+                target_binding: (!target_binding.is_empty())
+                    .then(|| crate::protocol::ids::BindingId::new(&target_binding)),
             },
             &basis,
             decided,
         )?;
         tx.execute(
-            "INSERT INTO receipt_state(message_id,seat_id,state,available_at,deadline_at,retired_at) VALUES (?1,?2,'recipient_retired',?3,?4,?5) \
-             ON CONFLICT(message_id,seat_id) DO UPDATE SET state='recipient_retired',available_at=COALESCE(receipt_state.available_at,excluded.available_at),deadline_at=COALESCE(receipt_state.deadline_at,excluded.deadline_at),retired_at=excluded.retired_at WHERE receipt_state.state='pending'",
-            params![message.as_str(), seat.as_str(), receipt.available_at, receipt.deadline_at, retired_at],
+            "INSERT INTO receipt_state(message_id,seat_id,target_binding_id,state,available_at,deadline_at,retired_at) VALUES (?1,?2,?6,'recipient_retired',?3,?4,?5) \
+             ON CONFLICT(message_id,seat_id,target_binding_id) DO UPDATE SET state='recipient_retired',available_at=COALESCE(receipt_state.available_at,excluded.available_at),deadline_at=COALESCE(receipt_state.deadline_at,excluded.deadline_at),retired_at=excluded.retired_at WHERE receipt_state.state='pending'",
+            params![message.as_str(), seat.as_str(), receipt.available_at, receipt.deadline_at, retired_at, target_binding],
         )
         .map_err(store_error)?;
-        schema::clear_warning_conditions_for_receipts(tx, &thread, seat.as_str(), decided)?;
+        schema::clear_warning_conditions_for_receipts_target(
+            tx,
+            &thread,
+            seat.as_str(),
+            &target_binding,
+            decided,
+        )?;
     }
     Ok(())
 }
@@ -989,12 +1004,12 @@ pub(crate) fn shift_pending_deadlines(
     // spelling of `effective_receipt_with_key_deadline` for a pending, unretired seat.
     conn.execute(
         &format!(
-            "INSERT INTO receipt_state(message_id,seat_id,state,available_at,deadline_at) \
-             SELECT sm.message_id,pr.seat_id,'pending',{LOGICAL_PENDING_AVAILABLE_AT_SQL},{LOGICAL_PENDING_DEADLINE_SQL}+{} \
+            "INSERT INTO receipt_state(message_id,seat_id,target_binding_id,state,available_at,deadline_at) \
+             SELECT sm.message_id,pr.seat_id,pr.target_binding_id,'pending',{LOGICAL_PENDING_AVAILABLE_AT_SQL},{LOGICAL_PENDING_DEADLINE_SQL}+{} \
              FROM prepared_recipients pr JOIN send_manifests sm ON sm.preparation_id=pr.preparation_id \
              LEFT JOIN receipt_send_time_cutovers cut ON cut.instance_id=sm.instance_id \
              WHERE pr.seat_id=?1 AND pr.ack_required=1 AND sm.decision_at<=?3 \
-             ON CONFLICT(message_id,seat_id) DO UPDATE SET deadline_at=excluded.deadline_at \
+             ON CONFLICT(message_id,seat_id,target_binding_id) DO UPDATE SET deadline_at=excluded.deadline_at \
              WHERE receipt_state.state='pending' AND receipt_state.deadline_at IS NULL",
             frozen_in_window_sql("?2", "?3", "sm.decision_at")
         ),

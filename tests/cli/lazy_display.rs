@@ -39,6 +39,9 @@ impl Fixture {
                 target: HostTargetId::new("pane"),
                 agent_id: None,
                 liveness: None,
+                expected_binding: None,
+                child_hint: false,
+                child_label: None,
             },
         }
     }
@@ -426,6 +429,9 @@ fn lazy_display_default_text_routes_v2_settles_complete_body() {
             target: HostTargetId::new("pane"),
             agent_id: None,
             liveness: None,
+            expected_binding: None,
+            child_hint: false,
+            child_label: None,
         }
     );
 }

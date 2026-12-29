@@ -91,12 +91,27 @@ fn subagent_text_inbox_advances_only_its_own_cursor() {
             &seat,
         ],
     ));
-    let read = world.agent_text("sess-main", "w1:p1", &["--agent-id=agent-1", "inbox"]);
+    let default_read = world.agent_text("sess-main", "w1:p1", &["--agent-id=agent-1", "inbox"]);
+    assert!(
+        default_read.status.success(),
+        "{default_read:?} {}",
+        stderr(&default_read)
+    );
+    let default_text = String::from_utf8_lossy(&default_read.stdout);
+    assert!(
+        !default_text.contains("hello subagent"),
+        "default subagent inbox must omit general seat mail (D-2): {default_text}"
+    );
+    let read = world.agent_text(
+        "sess-main",
+        "w1:p1",
+        &["--agent-id=agent-1", "inbox", "--include-seat-mail"],
+    );
     assert!(read.status.success(), "{read:?} {}", stderr(&read));
     let text = String::from_utf8_lossy(&read.stdout);
     assert!(
         text.contains("hello subagent"),
-        "the subagent sees its mail: {text}"
+        "the subagent sees seat mail via --include-seat-mail: {text}"
     );
 
     let db = world.db();
@@ -682,9 +697,10 @@ fn run_under_opencode_env(
 }
 
 // Defensive isolated regression across adapters: native subagents (Codex, agy, opencode) and
-// explicit `HERDR_THREADS_SEAT_READONLY=1` child callers read their own stream without settling
-// pending receipts or advancing the parent's cursor, and subagent writes fail with
-// `subagent_read_only`.
+// explicit `HERDR_THREADS_SEAT_READONLY=1` child callers omit general seat mail on default `inbox`
+// (D-2), read seat mail read-only via `inbox --include-seat-mail` without settling pending seat
+// receipts or advancing the parent's cursor, allow subagent `send`, refuse ACKing seat receipts
+// with `receipt_wrong_session`, and refuse seat governance with `top_level_required`.
 #[test]
 fn read_only_child_delivery_across_harnesses_settles_nothing_and_refuses_writes() {
     let world = World::new(true);
@@ -836,19 +852,61 @@ fn read_only_child_delivery_across_harnesses_settles_nothing_and_refuses_writes(
     .unwrap()
     .to_owned();
 
-    // Every child reads default text `inbox`; none may settle the receipt, and native subagents
-    // must be refused on write attempts (`send`, `ack`).
-    for (label, read, send_attempt, ack_attempt) in [
+    // D-2: default `inbox` on each subagent never returns general seat mail; opt-in
+    // `inbox --include-seat-mail` displays the seat's stream read-only without settling the seat
+    // receipt; ACKing the seat receipt fails `receipt_wrong_session`; seat governance fails
+    // `top_level_required`; and subagent `send` is permitted.
+    for (label, default_read) in [
         (
             "codex subagent",
             run_under_harness_env(&world, "codex", "w1:p1", &codex_sub_env, false, &["inbox"]),
+        ),
+        (
+            "agy subagent",
+            run_under_harness_env(&world, "agy", "w1:p1", &agy_sub_env, false, &["inbox"]),
+        ),
+        (
+            "opencode subagent",
+            run_under_opencode_env(
+                &world,
+                "w1:p1",
+                "ses_child1",
+                Some("ses_root1"),
+                false,
+                &["inbox"],
+            ),
+        ),
+    ] {
+        assert!(
+            default_read.status.success(),
+            "{label} default inbox failed: {default_read:?} {}",
+            stderr(&default_read)
+        );
+        let text = String::from_utf8_lossy(&default_read.stdout);
+        assert!(
+            !text.contains("pending receipt for parent only"),
+            "{label} default inbox must omit general seat mail (D-2): {text}"
+        );
+    }
+
+    for (label, read, gov_attempt, ack_attempt) in [
+        (
+            "codex subagent",
+            run_under_harness_env(
+                &world,
+                "codex",
+                "w1:p1",
+                &codex_sub_env,
+                false,
+                &["inbox", "--include-seat-mail"],
+            ),
             Some(run_under_harness_env(
                 &world,
                 "codex",
                 "w1:p1",
                 &codex_sub_env,
                 false,
-                &["send", &thread, "--body", "forbidden"],
+                &["leave", &thread],
             )),
             Some(run_under_harness_env(
                 &world,
@@ -861,14 +919,21 @@ fn read_only_child_delivery_across_harnesses_settles_nothing_and_refuses_writes(
         ),
         (
             "agy subagent",
-            run_under_harness_env(&world, "agy", "w1:p1", &agy_sub_env, false, &["inbox"]),
+            run_under_harness_env(
+                &world,
+                "agy",
+                "w1:p1",
+                &agy_sub_env,
+                false,
+                &["inbox", "--include-seat-mail"],
+            ),
             Some(run_under_harness_env(
                 &world,
                 "agy",
                 "w1:p1",
                 &agy_sub_env,
                 false,
-                &["send", &thread, "--body", "forbidden"],
+                &["leave", &thread],
             )),
             Some(run_under_harness_env(
                 &world,
@@ -887,7 +952,7 @@ fn read_only_child_delivery_across_harnesses_settles_nothing_and_refuses_writes(
                 "ses_child1",
                 Some("ses_root1"),
                 false,
-                &["inbox"],
+                &["inbox", "--include-seat-mail"],
             ),
             Some(run_under_opencode_env(
                 &world,
@@ -895,7 +960,7 @@ fn read_only_child_delivery_across_harnesses_settles_nothing_and_refuses_writes(
                 "ses_child1",
                 Some("ses_root1"),
                 false,
-                &["send", &thread, "--body", "forbidden"],
+                &["leave", &thread],
             )),
             Some(run_under_opencode_env(
                 &world,
@@ -908,31 +973,50 @@ fn read_only_child_delivery_across_harnesses_settles_nothing_and_refuses_writes(
         ),
         (
             "readonly child",
-            run_under_harness_env(&world, "codex", "w1:p1", &ro_env, false, &["inbox"]),
+            run_under_harness_env(
+                &world,
+                "codex",
+                "w1:p1",
+                &ro_env,
+                false,
+                &["inbox", "--include-seat-mail"],
+            ),
             None,
             None,
         ),
     ] {
         assert!(
             read.status.success(),
-            "{label} text inbox failed: {read:?} {}",
+            "{label} text inbox --include-seat-mail failed: {read:?} {}",
             stderr(&read)
         );
         let text = String::from_utf8_lossy(&read.stdout);
         assert!(
             text.contains("pending receipt for parent only"),
-            "{label} should see mail: {text}"
+            "{label} should see seat mail via --include-seat-mail: {text}"
         );
-        for write in send_attempt.into_iter().chain(ack_attempt) {
+        if let Some(gov) = gov_attempt {
             assert_eq!(
-                write.status.code(),
+                gov.status.code(),
                 Some(1),
-                "{label} write must fail with exit 1 (subagent_read_only): {write:?}"
+                "{label} governance command must exit 1 (top_level_required): {gov:?}"
             );
-            let err = stderr(&write);
+            let err = stderr(&gov);
             assert!(
-                err.contains("subagent_read_only"),
-                "{label} write stderr must report subagent_read_only: {err}"
+                err.contains("top_level_required"),
+                "{label} governance stderr must report top_level_required: {err}"
+            );
+        }
+        if let Some(ack) = ack_attempt {
+            assert_eq!(
+                ack.status.code(),
+                Some(1),
+                "{label} ack of seat receipt must exit 1 (receipt_wrong_session): {ack:?}"
+            );
+            let err = stderr(&ack);
+            assert!(
+                err.contains("receipt_wrong_session"),
+                "{label} ack stderr must report receipt_wrong_session: {err}"
             );
         }
     }
@@ -998,24 +1082,35 @@ fn read_only_child_delivery_across_harnesses_settles_nothing_and_refuses_writes(
             "{harness} subagent cursor must advance to head {head}"
         );
     }
-    let forbidden_sent: i64 = db
-        .query_row(
-            "SELECT COUNT(*) FROM messages WHERE thread_id=?1 AND body='forbidden'",
-            [&thread],
-            |r| r.get(0),
-        )
-        .unwrap();
-    assert_eq!(forbidden_sent, 0, "no refused subagent write may persist");
-
-    // Verify every normal CLI write entry point (`send --json`, `handoff --existing`,
-    // `nudge-threshold`, `config seat set`, `seat retire --self`) on a declared subagent fails
-    // early with `subagent_read_only` (exit 1) and mutates nothing.
+    // Verify subagent `send` is allowed across declared subagents, while seat-governance CLI entry
+    // points (`thread create --json`, `join`, `invite`, `handoff --existing`, `nudge-threshold`,
+    // `config seat set`, `seat retire --self`) fail early with `top_level_required` (exit 1) and
+    // mutate nothing.
+    let sub_sent = run_under_opencode_env(
+        &world,
+        "w1:p1",
+        "ses_child1",
+        Some("ses_root1"),
+        true,
+        &["send", &thread, "--body", "allowed subagent send"],
+    );
+    assert!(
+        sub_sent.status.success(),
+        "declared subagent send must succeed: {sub_sent:?} {}",
+        stderr(&sub_sent)
+    );
     let peer_seat = world.seat("w1:p2");
     for (label, json_out, write_args) in [
         (
-            "send --json",
+            "thread create --json",
             true,
-            vec!["send", &thread, "--body", "forbidden-json"],
+            vec!["thread", "create", "--topic", "forbidden-json"],
+        ),
+        ("join", false, vec!["join", &thread]),
+        (
+            "invite",
+            false,
+            vec!["invite", &thread, "--seat", &peer_seat],
         ),
         (
             "handoff --existing",
@@ -1055,8 +1150,8 @@ fn read_only_child_delivery_across_harnesses_settles_nothing_and_refuses_writes(
         );
         let err = stderr(&out);
         assert!(
-            err.contains("(subagent_read_only)"),
-            "declared subagent {label} stderr must report (subagent_read_only): {err}"
+            err.contains("(top_level_required)"),
+            "declared subagent {label} stderr must report (top_level_required): {err}"
         );
     }
     let seat_state: String = db
@@ -1142,11 +1237,13 @@ fn run_long_lived_cli(
     run(cmd)
 }
 
-// End-to-end Option C realtime child hook delivery: a distinct-PID child Codex session inside an
-// occupied Claude pane enrolls as `role = 'subagent'` via SessionStart (no error banner), receives
-// both `--require-ack` and ordinary lazy messages in real time on UserPromptSubmit/PreToolUse
-// without ACKing or moving the parent's cursor, stays quiet on repeated turns and Stop (Trap #4),
-// refuses all CLI writes with `subagent_read_only`, and disconnects cleanly on SessionEnd.
+// End-to-end Option C / Phase 1 realtime child hook delivery: a distinct-PID child Codex session
+// inside an occupied Claude pane enrolls as `role = 'subagent'` via SessionStart (no error banner),
+// never receives general seat mail on unsolicited hooks (D-2), receives its own `Session(self)`
+// receipts and `ds<10>` messages in real time (auto-ACKing only its own receipts while keeping
+// parent seat receipts pending and parent cursors untouched), stays quiet on repeated turns and
+// Stop (Trap #4), refuses seat governance with `top_level_required`, and disconnects cleanly on
+// SessionEnd.
 #[test]
 fn child_codex_hooks_deliver_realtime_no_ack_and_stay_quiet_on_stop_and_repeat() {
     use serde_json::json;
@@ -1221,12 +1318,14 @@ fn child_codex_hooks_deliver_realtime_no_ack_and_stay_quiet_on_stop_and_repeat()
     assert!(start.status.success(), "{start:?} {}", stderr(&start));
     let start_out = String::from_utf8_lossy(&start.stdout);
     assert!(
-        start_out.contains("Subagents may discover, read and summarize")
-            || start_out.contains("subagent"),
-        "child SessionStart should render subagent guidance: {start_out}"
+        start_out.contains("Subagent session"),
+        "child SessionStart should render Phase 1 subagent guidance: {start_out}"
     );
     assert!(
-        !start_out.contains("subagent_read_only") && !stderr(&start).contains("subagent_read_only"),
+        !start_out.contains("subagent_read_only")
+            && !stderr(&start).contains("subagent_read_only")
+            && !start_out.contains("top_level_required")
+            && !stderr(&start).contains("top_level_required"),
         "child SessionStart must not emit an error banner: out={start_out} err={}",
         stderr(&start)
     );
@@ -1258,7 +1357,8 @@ fn child_codex_hooks_deliver_realtime_no_ack_and_stay_quiet_on_stop_and_repeat()
         .unwrap();
     assert_eq!(stray_top, 0, "child must never enroll a top_level binding");
 
-    // 2. Peer sends both an `--require-ack` message and an ordinary lazy message.
+    // 2. D-2: Peer sends general seat mail (`--require-ack <seat>` + ordinary lazy message).
+    //    Unsolicited child hook push MUST NOT deliver general seat mail.
     let ack_msg = World::data(&run_long_lived_cli(
         &world,
         "claude",
@@ -1285,14 +1385,77 @@ fn child_codex_hooks_deliver_realtime_no_ack_and_stay_quiet_on_stop_and_repeat()
         "sess-peer",
         "w1:p2",
         true,
-        &["send", &thread, "--body", "lazy fyi for child"],
+        &["send", &thread, "--body", "lazy fyi for seat"],
     ))
     .as_str()
     .unwrap()
     .to_owned();
 
-    // 3. Child `UserPromptSubmit` delivers BOTH messages in real time, advances ONLY the child's
-    //    cursor, settles ZERO receipts, and leaves parent cursor + lazy row uncompleted.
+    let seat_turn = run_long_lived_hook(
+        &world,
+        "codex",
+        "child-codex-1",
+        "child-codex-proc",
+        "w1:p1",
+        &[],
+        &[],
+        &json!({
+            "hook_event_name": "UserPromptSubmit",
+            "session_id": "child-codex-1",
+            "turn_id": "turn-child-seat-quiet",
+            "prompt": "check seat mail",
+        }),
+    );
+    assert!(
+        seat_turn.status.success(),
+        "{seat_turn:?} {}",
+        stderr(&seat_turn)
+    );
+    assert!(
+        seat_turn.stdout.is_empty(),
+        "child hook must never push general seat mail (D-2): {}",
+        String::from_utf8_lossy(&seat_turn.stdout)
+    );
+
+    // 3. Peer sends child's OWN `Session(child_id)` receipt and own `ds<10>` message. Child
+    //    `UserPromptSubmit` delivers BOTH in real time, auto-ACKs ONLY the child's own receipt
+    //    (`subagent_hook_stdout_acks == true` for Codex), leaves parent seat receipt + lazy row
+    //    pending, and leaves parent cursor untouched.
+    let own_ack_msg = World::data(&run_long_lived_cli(
+        &world,
+        "claude",
+        "sess-peer",
+        "sess-peer",
+        "w1:p2",
+        true,
+        &[
+            "send",
+            &thread,
+            "--body",
+            "own ack for child codex",
+            "--require-ack",
+            &child_id,
+        ],
+    ))
+    .as_str()
+    .unwrap()
+    .to_owned();
+    World::data(&run_long_lived_cli(
+        &world,
+        "claude",
+        "sess-peer",
+        "sess-peer",
+        "w1:p2",
+        true,
+        &[
+            "send",
+            "--seat",
+            &child_id,
+            "--body",
+            "ds mail for child codex",
+        ],
+    ));
+
     let turn = run_long_lived_hook(
         &world,
         "codex",
@@ -1311,12 +1474,16 @@ fn child_codex_hooks_deliver_realtime_no_ack_and_stay_quiet_on_stop_and_repeat()
     assert!(turn.status.success(), "{turn:?} {}", stderr(&turn));
     let turn_out = String::from_utf8_lossy(&turn.stdout);
     assert!(
-        turn_out.contains("urgent ack for parent"),
-        "child realtime hook must deliver --require-ack body: {turn_out}"
+        turn_out.contains("own ack for child codex"),
+        "child realtime hook must deliver own Session(self) receipt body: {turn_out}"
     );
     assert!(
-        turn_out.contains("lazy fyi for child"),
-        "child realtime hook must deliver lazy body: {turn_out}"
+        turn_out.contains("ds mail for child codex"),
+        "child realtime hook must deliver own ds<10> body: {turn_out}"
+    );
+    assert!(
+        !turn_out.contains("urgent ack for parent") && !turn_out.contains("lazy fyi for seat"),
+        "child realtime hook must omit general seat mail (D-2): {turn_out}"
     );
 
     let head: i64 = db
@@ -1326,13 +1493,6 @@ fn child_codex_hooks_deliver_realtime_no_ack_and_stay_quiet_on_stop_and_repeat()
             |r| r.get(0),
         )
         .unwrap();
-    let child_cursor: Option<i64> = db
-        .query_row(
-            "SELECT seq FROM binding_cursors WHERE binding_id=?1 AND thread_id=?2",
-            [&child_id, &thread],
-            |r| r.get(0),
-        )
-        .ok();
     let parent_cursor: Option<i64> = db
         .query_row(
             "SELECT seq FROM binding_cursors WHERE binding_id=?1 AND thread_id=?2",
@@ -1340,25 +1500,31 @@ fn child_codex_hooks_deliver_realtime_no_ack_and_stay_quiet_on_stop_and_repeat()
             |r| r.get(0),
         )
         .ok();
-    assert_eq!(
-        child_cursor,
-        Some(head),
-        "child cursor must advance to head"
-    );
     assert!(
         parent_cursor.is_none_or(|seq| seq < head),
         "parent cursor must stay untouched: {parent_cursor:?}"
     );
+    let own_receipt_state: String = db
+        .query_row(
+            "SELECT state FROM receipt_state WHERE seat_id=?1 AND message_id=?2 AND target_binding_id=?3",
+            [&seat, &own_ack_msg, &child_id],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(
+        own_receipt_state, "acked",
+        "Codex child hook delivery auto-ACKs own Session(self) receipt"
+    );
     let receipt_state: String = db
         .query_row(
-            "SELECT state FROM receipt_state WHERE seat_id=?1 AND message_id=?2",
+            "SELECT state FROM receipt_state WHERE seat_id=?1 AND message_id=?2 AND target_binding_id=''",
             [&seat, &ack_msg],
             |r| r.get(0),
         )
         .unwrap();
     assert_eq!(
         receipt_state, "pending",
-        "child realtime hook delivery must never settle receipts"
+        "child realtime hook delivery must never settle parent seat receipts"
     );
     let lazy_state: String = db
         .query_row(
@@ -1418,10 +1584,12 @@ fn child_codex_hooks_deliver_realtime_no_ack_and_stay_quiet_on_stop_and_repeat()
         String::from_utf8_lossy(&stop.stdout)
     );
 
-    // 6. Child CLI writes (`send`, `ack`) fail with `subagent_read_only`.
-    for write_args in [
-        &["send", &thread, "--body", "illegal child write"][..],
-        &["ack", &ack_msg][..],
+    // 6. Governance CLI commands fail `top_level_required`, ACKing parent receipt fails
+    //    `receipt_wrong_session`, and subagent `send` succeeds.
+    for gov_args in [
+        &["leave", &thread][..],
+        &["nudge-threshold", "2"][..],
+        &["thread", "create", "--topic", "illegal child thread"][..],
     ] {
         let out = run_long_lived_cli(
             &world,
@@ -1430,15 +1598,44 @@ fn child_codex_hooks_deliver_realtime_no_ack_and_stay_quiet_on_stop_and_repeat()
             "child-codex-proc",
             "w1:p1",
             false,
-            write_args,
+            gov_args,
         );
-        assert!(!out.status.success(), "{write_args:?} must fail: {out:?}");
+        assert!(!out.status.success(), "{gov_args:?} must fail: {out:?}");
         assert!(
-            stderr(&out).contains("subagent_read_only"),
-            "{write_args:?} stderr: {}",
+            stderr(&out).contains("top_level_required"),
+            "{gov_args:?} stderr: {}",
             stderr(&out)
         );
     }
+    let wrong_ack = run_long_lived_cli(
+        &world,
+        "codex",
+        "child-codex-1",
+        "child-codex-proc",
+        "w1:p1",
+        false,
+        &["ack", &ack_msg],
+    );
+    assert!(!wrong_ack.status.success(), "ack of seat receipt must fail");
+    assert!(
+        stderr(&wrong_ack).contains("receipt_wrong_session"),
+        "{}",
+        stderr(&wrong_ack)
+    );
+    let child_send = run_long_lived_cli(
+        &world,
+        "codex",
+        "child-codex-1",
+        "child-codex-proc",
+        "w1:p1",
+        true,
+        &["send", &thread, "--body", "from child codex"],
+    );
+    assert!(
+        child_send.status.success(),
+        "child send must succeed: {}",
+        stderr(&child_send)
+    );
 
     // 7. Child `SessionEnd` disconnects ONLY the child's standalone `subagent` binding.
     let end = run_long_lived_hook(
@@ -1624,8 +1821,32 @@ fn native_subagent_and_child_agy_hooks_deliver_realtime_without_acking() {
         stderr(&child_agy_start)
     );
 
-    // Part A: Send messages to w1:p1 (from agy-top on w1:p2) and check Claude native subagent
-    // `PreToolUse` realtime delivery.
+    let (b_claude_sub, b_agy_sub, b_agy_child) = {
+        let db = world.db();
+        (
+            db.query_row(
+                "SELECT binding_id FROM occupant_bindings WHERE seat_id=?1 AND agent_id='sub-claude-rt' AND role='subagent' AND ended_at IS NULL",
+                [&seat_p1],
+                |r| r.get::<_, String>(0),
+            )
+            .unwrap(),
+            db.query_row(
+                "SELECT binding_id FROM occupant_bindings WHERE seat_id=?1 AND agent_id='agy-sub' AND role='subagent' AND ended_at IS NULL",
+                [&seat_p2],
+                |r| r.get::<_, String>(0),
+            )
+            .unwrap(),
+            db.query_row(
+                "SELECT binding_id FROM occupant_bindings WHERE seat_id=?1 AND native_session='agy-child' AND role='subagent' AND ended_at IS NULL",
+                [&seat_p2],
+                |r| r.get::<_, String>(0),
+            )
+            .unwrap(),
+        )
+    };
+
+    // Part A: D-2 on Claude native subagent `PreToolUse` — general seat mail is NOT pushed, while
+    // own `Session(b_claude_sub)` receipt and own `ds<10>` mail ARE delivered in real time.
     let p1_ack = World::data(&run_long_lived_cli(
         &world,
         "agy",
@@ -1637,7 +1858,7 @@ fn native_subagent_and_child_agy_hooks_deliver_realtime_without_acking() {
             "send",
             &thread,
             "--body",
-            "claude sub ack mail",
+            "claude seat ack mail",
             "--require-ack",
             &seat_p1,
         ],
@@ -1652,7 +1873,64 @@ fn native_subagent_and_child_agy_hooks_deliver_realtime_without_acking() {
         "agy-top-proc",
         "w1:p2",
         true,
-        &["send", &thread, "--body", "claude sub lazy mail"],
+        &["send", &thread, "--body", "claude seat lazy mail"],
+    ));
+    let c_sub_seat = run_long_lived_hook(
+        &world,
+        "claude",
+        "claude-top",
+        "claude-top-proc",
+        "w1:p1",
+        &[],
+        &[],
+        &json!({
+            "hook_event_name": "PreToolUse",
+            "session_id": "claude-top",
+            "agent_id": "sub-claude-rt",
+            "agent_type": "Explore",
+            "tool_name": "Bash",
+            "tool_use_id": "toolu_sub_seat",
+            "tool_input": { "command": "ls" },
+        }),
+    );
+    assert!(
+        c_sub_seat.stdout.is_empty(),
+        "Claude native subagent PreToolUse must never push general seat mail (D-2): {}",
+        String::from_utf8_lossy(&c_sub_seat.stdout)
+    );
+    let c_own_ack = World::data(&run_long_lived_cli(
+        &world,
+        "agy",
+        "agy-top",
+        "agy-top-proc",
+        "w1:p2",
+        true,
+        &[
+            "send",
+            &thread,
+            "--body",
+            "claude sub own ack mail",
+            "--require-ack",
+            &b_claude_sub,
+        ],
+    ))
+    .as_str()
+    .unwrap()
+    .to_owned();
+    World::data(&run_long_lived_cli(
+        &world,
+        "agy",
+        "agy-top",
+        "agy-top-proc",
+        "w1:p2",
+        true,
+        &[
+            "send",
+            "--seat",
+            &b_claude_sub,
+            "--body",
+            "claude sub ds mail",
+        ],
     ));
     let c_sub = run_long_lived_hook(
         &world,
@@ -1675,8 +1953,12 @@ fn native_subagent_and_child_agy_hooks_deliver_realtime_without_acking() {
     assert!(c_sub.status.success(), "{c_sub:?} {}", stderr(&c_sub));
     let c_sub_out = String::from_utf8_lossy(&c_sub.stdout);
     assert!(
-        c_sub_out.contains("claude sub ack mail") && c_sub_out.contains("claude sub lazy mail"),
-        "Claude native subagent PreToolUse must deliver both messages in real time: {c_sub_out}"
+        c_sub_out.contains("claude sub own ack mail") && c_sub_out.contains("claude sub ds mail"),
+        "Claude native subagent PreToolUse must deliver own receipt and ds<10> mail in real time: {c_sub_out}"
+    );
+    assert!(
+        !c_sub_out.contains("claude seat ack mail") && !c_sub_out.contains("claude seat lazy mail"),
+        "Claude native subagent PreToolUse must omit general seat mail: {c_sub_out}"
     );
     let c_sub_repeat = run_long_lived_hook(
         &world,
@@ -1702,8 +1984,10 @@ fn native_subagent_and_child_agy_hooks_deliver_realtime_without_acking() {
         String::from_utf8_lossy(&c_sub_repeat.stdout)
     );
 
-    // Part B: Send messages to w1:p2 (from claude-top on w1:p1) and check BOTH native agy subagent
-    // (`agy-sub`) AND daemon-classified child agy (`agy-child`) `PreInvocation` realtime delivery.
+    // Part B: D-2 on BOTH native agy subagent (`agy-sub`) AND daemon-classified child agy
+    // (`agy-child`) `PreInvocation` — general seat mail is NOT pushed, while own `Session(self)`
+    // receipts and own `ds<10>` messages ARE injected in real time without transcript-unconfirmed
+    // ACKing.
     let p2_ack = World::data(&run_long_lived_cli(
         &world,
         "claude",
@@ -1715,7 +1999,7 @@ fn native_subagent_and_child_agy_hooks_deliver_realtime_without_acking() {
             "send",
             &thread,
             "--body",
-            "agy sub ack mail",
+            "agy seat ack mail",
             "--require-ack",
             &seat_p2,
         ],
@@ -1730,13 +2014,58 @@ fn native_subagent_and_child_agy_hooks_deliver_realtime_without_acking() {
         "claude-top-proc",
         "w1:p1",
         true,
-        &["send", &thread, "--body", "agy sub lazy mail"],
+        &["send", &thread, "--body", "agy seat lazy mail"],
     ));
 
-    for (label, conv, proc_name) in [
-        ("native agy subagent", "agy-sub", "agy-top-proc"),
-        ("daemon-classified child agy", "agy-child", "agy-child-proc"),
+    let mut agy_own_acks = Vec::new();
+    for (label, conv, proc_name, bid) in [
+        ("native agy subagent", "agy-sub", "agy-top-proc", &b_agy_sub),
+        (
+            "daemon-classified child agy",
+            "agy-child",
+            "agy-child-proc",
+            &b_agy_child,
+        ),
     ] {
+        let seat_only = run_long_lived_hook(
+            &world,
+            "agy",
+            conv,
+            proc_name,
+            "w1:p2",
+            &["--event", "PreInvocation"],
+            &[("PATH", path_env.as_str())],
+            &json!({ "conversationId": conv }),
+        );
+        assert!(
+            seat_only.stdout.is_empty(),
+            "{label} PreInvocation must never push general seat mail (D-2): {}",
+            String::from_utf8_lossy(&seat_only.stdout)
+        );
+        let own_body = format!("{conv} own ack mail");
+        let ds_body = format!("{conv} ds mail");
+        let own_ack = World::data(&run_long_lived_cli(
+            &world,
+            "claude",
+            "claude-top",
+            "claude-top-proc",
+            "w1:p1",
+            true,
+            &["send", &thread, "--body", &own_body, "--require-ack", bid],
+        ))
+        .as_str()
+        .unwrap()
+        .to_owned();
+        agy_own_acks.push((bid.clone(), own_ack));
+        World::data(&run_long_lived_cli(
+            &world,
+            "claude",
+            "claude-top",
+            "claude-top-proc",
+            "w1:p1",
+            true,
+            &["send", "--seat", bid, "--body", &ds_body],
+        ));
         let first = run_long_lived_hook(
             &world,
             "agy",
@@ -1755,9 +2084,13 @@ fn native_subagent_and_child_agy_hooks_deliver_realtime_without_acking() {
         let first_out = String::from_utf8_lossy(&first.stdout);
         assert!(
             first_out.contains("injectSteps")
-                && first_out.contains("agy sub ack mail")
-                && first_out.contains("agy sub lazy mail"),
-            "{label} PreInvocation must inject both messages in real time: {first_out}"
+                && first_out.contains(&own_body)
+                && first_out.contains(&ds_body),
+            "{label} PreInvocation must inject own receipt and ds<10> mail in real time: {first_out}"
+        );
+        assert!(
+            !first_out.contains("agy seat ack mail") && !first_out.contains("agy seat lazy mail"),
+            "{label} PreInvocation must omit general seat mail: {first_out}"
         );
         let repeat = run_long_lived_hook(
             &world,
@@ -1769,24 +2102,56 @@ fn native_subagent_and_child_agy_hooks_deliver_realtime_without_acking() {
             &[("PATH", path_env.as_str())],
             &json!({ "conversationId": conv }),
         );
+        let repeat_out = String::from_utf8_lossy(&repeat.stdout);
         assert!(
-            repeat.stdout.is_empty(),
-            "{label} repeat PreInvocation must stay quiet: {}",
-            String::from_utf8_lossy(&repeat.stdout)
+            !repeat_out.contains(&ds_body),
+            "{label} repeat PreInvocation must not re-deliver cursor-advanced ds<10> mail: {repeat_out}"
+        );
+        // Without transcript confirmation, agy does not auto-ACK `own_body`, so the unsettled
+        // own Session(self) receipt may stay offered until confirmed or explicitly ACKed.
+        assert!(
+            repeat_out.is_empty() || repeat_out.contains(&own_body),
+            "{label} repeat PreInvocation carried unexpected payload: {repeat_out}"
         );
     }
 
-    // Verify receipts for BOTH seats stayed pending and neither top-level parent cursor moved past.
+    // Verify parent seat receipts for BOTH seats stayed pending; Claude subagent auto-ACKed ONLY
+    // its own receipt (`subagent_hook_stdout_acks == true`); agy subagents without transcript
+    // confirmation left their own receipts pending until confirmed or explicitly ACKed.
     let db = world.db();
     for (seat, msg) in [(&seat_p1, &p1_ack), (&seat_p2, &p2_ack)] {
         let state: String = db
             .query_row(
-                "SELECT state FROM receipt_state WHERE seat_id=?1 AND message_id=?2",
+                "SELECT state FROM receipt_state WHERE seat_id=?1 AND message_id=?2 AND target_binding_id=''",
                 [seat, msg],
                 |r| r.get(0),
             )
             .unwrap();
-        assert_eq!(state, "pending", "subagent hook must never ACK {msg}");
+        assert_eq!(
+            state, "pending",
+            "subagent hook must never ACK parent seat receipt {msg}"
+        );
+    }
+    let c_own_state: String = db
+        .query_row(
+            "SELECT state FROM receipt_state WHERE seat_id=?1 AND message_id=?2 AND target_binding_id=?3",
+            [&seat_p1, &c_own_ack, &b_claude_sub],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(c_own_state, "acked");
+    for (bid, own_ack) in &agy_own_acks {
+        let state: String = db
+            .query_row(
+                "SELECT state FROM receipt_state WHERE seat_id=?1 AND message_id=?2 AND target_binding_id=?3",
+                [&seat_p2, own_ack, bid],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            state, "pending",
+            "agy PreInvocation without transcript confirmation must not auto-ACK {own_ack}"
+        );
     }
     let child_agy_role: String = db
         .query_row(
@@ -1800,7 +2165,7 @@ fn native_subagent_and_child_agy_hooks_deliver_realtime_without_acking() {
 
 // Same-PID Codex `/side` fork stays `role = 'top_level'` (`concurrent_session = 1`), whereas a
 // distinct-PID Codex `fork` on the same occupied pane is classified `role = 'subagent'` and
-// refused on writes (`subagent_read_only`).
+// refused on seat governance (`top_level_required`).
 #[test]
 fn codex_same_pid_side_fork_stays_top_level_while_distinct_pid_fork_is_subagent() {
     use serde_json::json;
@@ -1874,7 +2239,7 @@ fn codex_same_pid_side_fork_stays_top_level_while_distinct_pid_fork_is_subagent(
     );
     assert!(!write.status.success(), "{write:?}");
     assert!(
-        stderr(&write).contains("subagent_read_only"),
+        stderr(&write).contains("top_level_required"),
         "{}",
         stderr(&write)
     );
@@ -1955,9 +2320,10 @@ impl JsDriver {
 ///    stops permanently on `disabled`, `tool.execute.after` delivers incoming mail in real time)
 /// 3. Cross-harness parent (`claude` live parent -> child `opencode` process via `tool.execute.after`)
 ///
-/// All verify: `--require-ack` + lazy messages arrive in real time, receipt stays `pending`,
-/// parent cursor stays unchanged, child cursor advances independently, repeat is quiet, and child
-/// CLI writes (`send`, `ack`) fail with `subagent_read_only`.
+/// All verify: general seat mail is never pushed (D-2), own `Session(self)` receipts + `ds<10>`
+/// messages arrive in real time, seat receipts stay `pending`, parent cursor stays unchanged,
+/// repeat is quiet, subagent `send` is permitted, ACKing seat receipts fails
+/// `receipt_wrong_session`, and seat governance fails `top_level_required`.
 #[test]
 fn opencode_real_js_plugin_child_and_subagent_realtime_delivery() {
     use serde_json::json;
@@ -2132,11 +2498,17 @@ for await (const line of rl) {
         .filter_map(|v| v.as_str())
         .collect();
     assert!(
-        sub_parts
-            .iter()
-            .any(|t| t.contains("Subagents may discover")),
+        sub_parts.iter().any(|t| t.contains("Subagent session")),
         "native subagent SubagentStart guidance missing: {sub_chat}"
     );
+    let b_oc_sub: String = world
+        .db()
+        .query_row(
+            "SELECT binding_id FROM occupant_bindings WHERE seat_id=?1 AND agent_id='ses_ocSub1' AND role='subagent' AND ended_at IS NULL",
+            [&seat_p1],
+            |r| r.get(0),
+        )
+        .unwrap();
     let ack_1 = World::data(&run_long_lived_cli(
         &world,
         "claude",
@@ -2148,7 +2520,7 @@ for await (const line of rl) {
             "send",
             &thread,
             "--body",
-            "oc native sub ack",
+            "oc seat ack 1",
             "--require-ack",
             &seat_p1,
         ],
@@ -2163,13 +2535,55 @@ for await (const line of rl) {
         "claude-peer-proc",
         "w1:p2",
         true,
-        &["send", &thread, "--body", "oc native sub lazy"],
+        &["send", &thread, "--body", "oc seat lazy 1"],
+    ));
+    let sub_seat_quiet =
+        oc_parent.call(&json!({"op": "tool", "sid": "ses_ocSub1", "base": "bash-seat"}));
+    assert_eq!(
+        sub_seat_quiet["output"].as_str(),
+        Some("bash-seat"),
+        "native subagent tool.execute.after must never push general seat mail (D-2): {sub_seat_quiet}"
+    );
+    World::data(&run_long_lived_cli(
+        &world,
+        "claude",
+        "claude-peer-top",
+        "claude-peer-proc",
+        "w1:p2",
+        true,
+        &[
+            "send",
+            &thread,
+            "--body",
+            "oc native sub own ack",
+            "--require-ack",
+            &b_oc_sub,
+        ],
+    ));
+    World::data(&run_long_lived_cli(
+        &world,
+        "claude",
+        "claude-peer-top",
+        "claude-peer-proc",
+        "w1:p2",
+        true,
+        &[
+            "send",
+            "--seat",
+            &b_oc_sub,
+            "--body",
+            "oc native sub ds mail",
+        ],
     ));
     let sub_tool = oc_parent.call(&json!({"op": "tool", "sid": "ses_ocSub1", "base": "bash-ok"}));
     let sub_out = sub_tool["output"].as_str().unwrap();
     assert!(
-        sub_out.contains("oc native sub ack") && sub_out.contains("oc native sub lazy"),
-        "native subagent tool.execute.after must deliver both messages in real time: {sub_tool}"
+        sub_out.contains("oc native sub own ack") && sub_out.contains("oc native sub ds mail"),
+        "native subagent tool.execute.after must deliver own receipt and ds<10> mail in real time: {sub_tool}"
+    );
+    assert!(
+        !sub_out.contains("oc seat ack 1") && !sub_out.contains("oc seat lazy 1"),
+        "native subagent tool.execute.after must omit general seat mail: {sub_tool}"
     );
     let sub_tool_quiet =
         oc_parent.call(&json!({"op": "tool", "sid": "ses_ocSub1", "base": "bash-ok-2"}));
@@ -2179,24 +2593,38 @@ for await (const line of rl) {
         "repeat native subagent tool.execute.after must stay quiet: {sub_tool_quiet}"
     );
     let sub_env_val = oc_parent.call(&json!({"op": "shell_env", "sid": "ses_ocSub1"}));
-    for write_args in [
-        &["send", &thread, "--body", "illegal oc sub write"][..],
-        &["ack", &ack_1][..],
-    ] {
-        let out = run_oc_cli("w1:p1", &sub_env_val, oc_parent.pid(), write_args);
-        assert_eq!(out.status.code(), Some(1), "{write_args:?} must exit 1");
-        let err = stderr(&out);
-        assert!(err.contains("subagent_read_only"), "{write_args:?}: {err}");
-    }
+    let sub_gov = run_oc_cli("w1:p1", &sub_env_val, oc_parent.pid(), &["leave", &thread]);
+    assert_eq!(sub_gov.status.code(), Some(1));
+    assert!(
+        stderr(&sub_gov).contains("top_level_required"),
+        "{}",
+        stderr(&sub_gov)
+    );
+    let sub_wrong_ack = run_oc_cli("w1:p1", &sub_env_val, oc_parent.pid(), &["ack", &ack_1]);
+    assert_eq!(sub_wrong_ack.status.code(), Some(1));
+    assert!(
+        stderr(&sub_wrong_ack).contains("receipt_wrong_session"),
+        "{}",
+        stderr(&sub_wrong_ack)
+    );
+    let sub_send = run_oc_cli(
+        "w1:p1",
+        &sub_env_val,
+        oc_parent.pid(),
+        &["send", "--parent", "--body", "from ses_ocSub1"],
+    );
+    assert!(sub_send.status.success(), "{}", stderr(&sub_send));
 
     // ---- 2. Same-harness distinct-PID child OpenCode on occupied w1:p1 (`ses_ocChild1`) ----
     let mut oc_child = spawn_oc("w1:p1");
     oc_child.call(&json!({"op": "register", "sid": "ses_ocChild1"}));
     let child_chat = oc_child.call(&json!({"op": "chat", "sid": "ses_ocChild1", "msg": "m_c_1"}));
     assert!(
-        child_chat["parts"].as_array().unwrap().iter().any(|v| v
-            .as_str()
-            .is_some_and(|s| s.contains("Subagents may discover"))),
+        child_chat["parts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|v| v.as_str().is_some_and(|s| s.contains("Subagent session"))),
         "distinct-PID child opencode SessionStart must deliver subagent guidance: {child_chat}"
     );
     // Watch stops permanently on `disabled` instead of retrying in a loop.
@@ -2205,6 +2633,14 @@ for await (const line of rl) {
         stopped_snap["snap"]["stopped"], true,
         "child watch must stop permanently on disabled: {stopped_snap}"
     );
+    let b_oc_child: String = world
+        .db()
+        .query_row(
+            "SELECT binding_id FROM occupant_bindings WHERE seat_id=?1 AND native_session='ses_ocChild1' AND role='subagent' AND ended_at IS NULL",
+            [&seat_p1],
+            |r| r.get(0),
+        )
+        .unwrap();
     let ack_2 = World::data(&run_long_lived_cli(
         &world,
         "claude",
@@ -2216,7 +2652,7 @@ for await (const line of rl) {
             "send",
             &thread,
             "--body",
-            "oc pid-child ack",
+            "oc seat ack 2",
             "--require-ack",
             &seat_p1,
         ],
@@ -2231,14 +2667,56 @@ for await (const line of rl) {
         "claude-peer-proc",
         "w1:p2",
         true,
-        &["send", &thread, "--body", "oc pid-child lazy"],
+        &["send", &thread, "--body", "oc seat lazy 2"],
+    ));
+    let child_seat_quiet =
+        oc_child.call(&json!({"op": "tool", "sid": "ses_ocChild1", "base": "child-seat"}));
+    assert_eq!(
+        child_seat_quiet["output"].as_str(),
+        Some("child-seat"),
+        "distinct-PID child tool.execute.after must never push general seat mail (D-2): {child_seat_quiet}"
+    );
+    World::data(&run_long_lived_cli(
+        &world,
+        "claude",
+        "claude-peer-top",
+        "claude-peer-proc",
+        "w1:p2",
+        true,
+        &[
+            "send",
+            &thread,
+            "--body",
+            "oc pid-child own ack",
+            "--require-ack",
+            &b_oc_child,
+        ],
+    ));
+    World::data(&run_long_lived_cli(
+        &world,
+        "claude",
+        "claude-peer-top",
+        "claude-peer-proc",
+        "w1:p2",
+        true,
+        &[
+            "send",
+            "--seat",
+            &b_oc_child,
+            "--body",
+            "oc pid-child ds mail",
+        ],
     ));
     let child_tool =
         oc_child.call(&json!({"op": "tool", "sid": "ses_ocChild1", "base": "child-tool"}));
     let child_out = child_tool["output"].as_str().unwrap();
     assert!(
-        child_out.contains("oc pid-child ack") && child_out.contains("oc pid-child lazy"),
-        "distinct-PID child opencode tool.execute.after must deliver in real time: {child_tool}"
+        child_out.contains("oc pid-child own ack") && child_out.contains("oc pid-child ds mail"),
+        "distinct-PID child opencode tool.execute.after must deliver own receipt and ds<10> mail: {child_tool}"
+    );
+    assert!(
+        !child_out.contains("oc seat ack 2") && !child_out.contains("oc seat lazy 2"),
+        "distinct-PID child opencode tool.execute.after must omit general seat mail: {child_tool}"
     );
     let child_tool_quiet =
         oc_child.call(&json!({"op": "tool", "sid": "ses_ocChild1", "base": "child-tool-2"}));
@@ -2248,32 +2726,45 @@ for await (const line of rl) {
         "repeat distinct-PID child tool.execute.after must stay quiet: {child_tool_quiet}"
     );
     let child_env_val = oc_child.call(&json!({"op": "shell_env", "sid": "ses_ocChild1"}));
-    for write_args in [
-        &["send", &thread, "--body", "illegal oc child write"][..],
-        &["ack", &ack_2][..],
-    ] {
-        let out = run_oc_cli("w1:p1", &child_env_val, oc_child.pid(), write_args);
-        assert!(!out.status.success(), "{write_args:?} must fail");
-        assert!(
-            stderr(&out).contains("subagent_read_only"),
-            "{write_args:?}: {}",
-            stderr(&out)
-        );
-    }
+    let child_gov = run_oc_cli("w1:p1", &child_env_val, oc_child.pid(), &["leave", &thread]);
+    assert!(!child_gov.status.success());
+    assert!(
+        stderr(&child_gov).contains("top_level_required"),
+        "{}",
+        stderr(&child_gov)
+    );
+    let child_wrong_ack = run_oc_cli("w1:p1", &child_env_val, oc_child.pid(), &["ack", &ack_2]);
+    assert!(!child_wrong_ack.status.success());
+    assert!(
+        stderr(&child_wrong_ack).contains("receipt_wrong_session"),
+        "{}",
+        stderr(&child_wrong_ack)
+    );
 
     // ---- 3. Cross-harness parent (Claude on w1:p2 -> child OpenCode `ses_ocCross1`) ----
     let mut oc_cross = spawn_oc("w1:p2");
     oc_cross.call(&json!({"op": "register", "sid": "ses_ocCross1"}));
     let cross_chat = oc_cross.call(&json!({"op": "chat", "sid": "ses_ocCross1", "msg": "m_x_1"}));
     assert!(
-        cross_chat["parts"].as_array().unwrap().iter().any(|v| v
-            .as_str()
-            .is_some_and(|s| s.contains("Subagents may discover"))),
+        cross_chat["parts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|v| v.as_str().is_some_and(|s| s.contains("Subagent session"))),
         "cross-harness child opencode SessionStart must deliver subagent guidance: {cross_chat}"
     );
     let cross_stopped = oc_cross.call(&json!({"op": "wait_stopped"}));
     assert_eq!(cross_stopped["snap"]["stopped"], true, "{cross_stopped}");
-    // OpenCode parent on w1:p1 sends to Claude's seat on w1:p2.
+    let b_oc_cross: String = world
+        .db()
+        .query_row(
+            "SELECT binding_id FROM occupant_bindings WHERE seat_id=?1 AND native_session='ses_ocCross1' AND role='subagent' AND ended_at IS NULL",
+            [&seat_p2],
+            |r| r.get(0),
+        )
+        .unwrap();
+    // OpenCode parent on w1:p1 sends general seat mail (not pushed) and own Session(b_oc_cross)
+    // receipt + ds<10> mail (pushed) to w1:p2.
     let send_p2 = run_oc_cli(
         "w1:p1",
         &root_env_val,
@@ -2282,7 +2773,7 @@ for await (const line of rl) {
             "send",
             &thread,
             "--body",
-            "oc cross-harness ack",
+            "oc cross-harness seat ack",
             "--require-ack",
             &seat_p2,
         ],
@@ -2292,36 +2783,78 @@ for await (const line of rl) {
         "w1:p1",
         &root_env_val,
         oc_parent.pid(),
-        &["send", &thread, "--body", "oc cross-harness lazy"],
+        &["send", &thread, "--body", "oc cross-harness seat lazy"],
     );
     assert!(
         send_p2_lazy.status.success(),
         "{send_p2_lazy:?} {}",
         stderr(&send_p2_lazy)
     );
+    let cross_seat_quiet =
+        oc_cross.call(&json!({"op": "tool", "sid": "ses_ocCross1", "base": "cross-seat"}));
+    assert_eq!(
+        cross_seat_quiet["output"].as_str(),
+        Some("cross-seat"),
+        "cross-harness child tool.execute.after must never push general seat mail (D-2): {cross_seat_quiet}"
+    );
+    let send_p2_own = run_oc_cli(
+        "w1:p1",
+        &root_env_val,
+        oc_parent.pid(),
+        &[
+            "send",
+            &thread,
+            "--body",
+            "oc cross-harness own ack",
+            "--require-ack",
+            &b_oc_cross,
+        ],
+    );
+    assert!(send_p2_own.status.success(), "{}", stderr(&send_p2_own));
+    let send_p2_ds = run_oc_cli(
+        "w1:p1",
+        &root_env_val,
+        oc_parent.pid(),
+        &[
+            "send",
+            "--seat",
+            &b_oc_cross,
+            "--body",
+            "oc cross-harness ds mail",
+        ],
+    );
+    assert!(send_p2_ds.status.success(), "{}", stderr(&send_p2_ds));
     let cross_tool =
         oc_cross.call(&json!({"op": "tool", "sid": "ses_ocCross1", "base": "cross-tool"}));
     let cross_out = cross_tool["output"].as_str().unwrap();
     assert!(
-        cross_out.contains("oc cross-harness ack") && cross_out.contains("oc cross-harness lazy"),
-        "cross-harness child opencode tool.execute.after must deliver in real time: {cross_tool}"
+        cross_out.contains("oc cross-harness own ack")
+            && cross_out.contains("oc cross-harness ds mail"),
+        "cross-harness child opencode tool.execute.after must deliver own receipt and ds<10> mail: {cross_tool}"
+    );
+    assert!(
+        !cross_out.contains("oc cross-harness seat ack")
+            && !cross_out.contains("oc cross-harness seat lazy"),
+        "cross-harness child opencode tool.execute.after must omit general seat mail: {cross_tool}"
     );
     let cross_env_val = oc_cross.call(&json!({"op": "shell_env", "sid": "ses_ocCross1"}));
-    let cross_write = run_oc_cli(
+    let cross_gov = run_oc_cli("w1:p2", &cross_env_val, oc_cross.pid(), &["leave", &thread]);
+    assert!(!cross_gov.status.success());
+    assert!(
+        stderr(&cross_gov).contains("top_level_required"),
+        "{}",
+        stderr(&cross_gov)
+    );
+    let cross_send = run_oc_cli(
         "w1:p2",
         &cross_env_val,
         oc_cross.pid(),
-        &["send", &thread, "--body", "illegal cross write"],
+        &["send", &thread, "--body", "from ses_ocCross1"],
     );
-    assert!(!cross_write.status.success());
-    assert!(
-        stderr(&cross_write).contains("subagent_read_only"),
-        "{}",
-        stderr(&cross_write)
-    );
+    assert!(cross_send.status.success(), "{}", stderr(&cross_send));
 
-    // Verify DB invariants across all 3 scenarios: pending receipts, untouched parent cursors,
-    // independent child cursors, and exact `subagent` roles / `parent_binding` attribution.
+    // Verify DB invariants across all 3 scenarios: parent seat receipts pending, untouched parent
+    // cursors, independent child cursors, and exact `subagent` roles / `parent_binding` attribution.
     let db = world.db();
     let head: i64 = db
         .query_row(
@@ -2339,18 +2872,18 @@ for await (const line of rl) {
         .collect();
     assert!(
         pending_ids.contains(&ack_1.as_str()) && pending_ids.contains(&ack_2.as_str()),
-        "both p1 receipts must stay pending: {pending_p1}"
+        "both p1 seat receipts must stay pending: {pending_p1}"
     );
-    let settled_any: i64 = db
+    let settled_seat_receipts: i64 = db
         .query_row(
-            "SELECT COUNT(*) FROM receipt_state WHERE state<>'pending'",
+            "SELECT COUNT(*) FROM receipt_state WHERE target_binding_id='' AND state<>'pending'",
             [],
             |r| r.get(0),
         )
         .unwrap();
     assert_eq!(
-        settled_any, 0,
-        "no OpenCode child/subagent may settle any receipt"
+        settled_seat_receipts, 0,
+        "no OpenCode child/subagent may settle any seat-level receipt"
     );
     let p1_parent_id: String = db
         .query_row(
@@ -2388,7 +2921,7 @@ for await (const line of rl) {
             |r| r.get(0),
         )
         .ok();
-    assert_eq!(cross_cursor, Some(head));
+    assert!(cross_cursor.is_some());
     let p2_parent_cursor: Option<i64> = db
         .query_row(
             "SELECT seq FROM binding_cursors WHERE binding_id=?1 AND thread_id=?2",
@@ -2616,10 +3149,19 @@ for await (const line of rl) {
     assert!(
         print_before["res"]["message"]["content"]
             .as_str()
-            .is_some_and(|c| c.contains("Subagents may discover")),
+            .is_some_and(|c| c.contains("Subagent session")),
         "unoccupied pi -p guidance missing: {print_before}"
     );
-    let send_print_ack = run_pi_cli(
+    let b_pi_print: String = world
+        .db()
+        .query_row(
+            "SELECT binding_id FROM occupant_bindings WHERE seat_id=?1 AND native_session='pi-print-child' AND role='subagent' AND ended_at IS NULL",
+            [&seat_p2],
+            |r| r.get(0),
+        )
+        .unwrap();
+    // D-2: general seat mail is NOT pushed to Pi child turn_end.
+    let send_print_seat_ack = run_pi_cli(
         "w1:p1",
         &parent_env,
         pi_parent.pid(),
@@ -2627,33 +3169,58 @@ for await (const line of rl) {
             "send",
             &thread,
             "--body",
-            "pi print ack",
+            "pi print seat ack",
             "--require-ack",
             &seat_p2,
         ],
     );
     assert!(
-        send_print_ack.status.success(),
+        send_print_seat_ack.status.success(),
         "{}",
-        stderr(&send_print_ack)
+        stderr(&send_print_seat_ack)
+    );
+    let print_seat_quiet = pi_print.call(&json!({"op": "turn_end"}));
+    assert!(
+        print_seat_quiet["res"].is_null(),
+        "unoccupied pi -p turn_end must never push general seat mail (D-2): {print_seat_quiet}"
+    );
+    // Own Session(b_pi_print) receipt IS pushed on turn_end, and because Pi sets
+    // `subagent_hook_stdout_acks == false`, even its own receipt stays `pending` until explicit ACK!
+    let send_print_own_ack = run_pi_cli(
+        "w1:p1",
+        &parent_env,
+        pi_parent.pid(),
+        &[
+            "send",
+            &thread,
+            "--body",
+            "pi print own ack",
+            "--require-ack",
+            &b_pi_print,
+        ],
+    );
+    assert!(
+        send_print_own_ack.status.success(),
+        "{}",
+        stderr(&send_print_own_ack)
     );
     let print_turn = pi_print.call(&json!({"op": "turn_end"}));
     assert_eq!(print_turn["res"]["continue"], true, "{print_turn}");
     assert!(
         print_turn["res"]["entries"][0]["content"]
             .as_str()
-            .is_some_and(|c| c.contains("pi print ack")),
-        "unoccupied pi -p turn_end must deliver incoming mail: {print_turn}"
+            .is_some_and(|c| c.contains("pi print own ack") && !c.contains("pi print seat ack")),
+        "unoccupied pi -p turn_end must deliver own receipt only: {print_turn}"
     );
-    let print_write = run_pi_cli(
+    let print_gov = run_pi_cli(
         "w1:p2",
         &print_start["env"],
         pi_print.pid(),
-        &["send", &thread, "--body", "illegal print write"],
+        &["leave", &thread],
     );
-    assert_eq!(print_write.status.code(), Some(1));
-    let print_err = stderr(&print_write);
-    assert!(print_err.contains("subagent_read_only"), "{print_err}");
+    assert_eq!(print_gov.status.code(), Some(1));
+    let print_err = stderr(&print_gov);
+    assert!(print_err.contains("top_level_required"), "{print_err}");
     {
         let db = world.db();
         let stray_top: i64 = db
@@ -2664,11 +3231,16 @@ for await (const line of rl) {
             )
             .unwrap();
         assert_eq!(stray_top, 0, "unoccupied pi -p must never enroll top_level");
-        let pending_p2 = World::data(&world.human(&["pending-receipts", "--seat", &seat_p2]));
+        let settled_p2: i64 = db
+            .query_row(
+                "SELECT COUNT(*) FROM receipt_state WHERE seat_id=?1 AND state<>'pending'",
+                [&seat_p2],
+                |r| r.get(0),
+            )
+            .unwrap();
         assert_eq!(
-            pending_p2["items"].as_array().unwrap().len(),
-            1,
-            "unoccupied pi -p must never ACK: {pending_p2}"
+            settled_p2, 0,
+            "Pi subagent_hook_stdout_acks == false: hook stdout must never auto-ACK even own receipts"
         );
     }
     pi_print.finish();
@@ -2705,9 +3277,17 @@ for await (const line of rl) {
     assert!(
         json_before["res"]["message"]["content"]
             .as_str()
-            .is_some_and(|c| c.contains("Subagents may discover")),
+            .is_some_and(|c| c.contains("Subagent session")),
         "pi json child guidance missing: {json_before}"
     );
+    let b_pi_json: String = world
+        .db()
+        .query_row(
+            "SELECT binding_id FROM occupant_bindings WHERE seat_id=?1 AND native_session='pi-json-child' AND role='subagent' AND ended_at IS NULL",
+            [&seat_p1],
+            |r| r.get(0),
+        )
+        .unwrap();
     let ack_p1 = World::data(&run_long_lived_cli(
         &world,
         "claude",
@@ -2719,7 +3299,7 @@ for await (const line of rl) {
             "send",
             &thread,
             "--body",
-            "pi json ack 1",
+            "pi json seat ack 1",
             "--require-ack",
             &seat_p1,
         ],
@@ -2734,21 +3314,60 @@ for await (const line of rl) {
         "claude-parent-p2-proc",
         "w1:p2",
         true,
-        &["send", &thread, "--body", "pi json lazy 1"],
+        &["send", &thread, "--body", "pi json seat lazy 1"],
+    ));
+    let json_seat_quiet = pi_json.call(&json!({"op": "turn_end"}));
+    assert!(
+        json_seat_quiet["res"].is_null(),
+        "pi json child turn_end must never push general seat mail (D-2): {json_seat_quiet}"
+    );
+    let json_own_ack = World::data(&run_long_lived_cli(
+        &world,
+        "claude",
+        "claude-parent-p2",
+        "claude-parent-p2-proc",
+        "w1:p2",
+        true,
+        &[
+            "send",
+            &thread,
+            "--body",
+            "pi json own ack 1",
+            "--require-ack",
+            &b_pi_json,
+        ],
+    ))
+    .as_str()
+    .unwrap()
+    .to_owned();
+    World::data(&run_long_lived_cli(
+        &world,
+        "claude",
+        "claude-parent-p2",
+        "claude-parent-p2-proc",
+        "w1:p2",
+        true,
+        &["send", "--seat", &b_pi_json, "--body", "pi json ds mail 1"],
     ));
     let json_turn = pi_json.call(&json!({"op": "turn_end"}));
     assert_eq!(json_turn["res"]["continue"], true, "{json_turn}");
     let json_turn_content = json_turn["res"]["entries"][0]["content"].as_str().unwrap();
     assert!(
-        json_turn_content.contains("pi json ack 1") && json_turn_content.contains("pi json lazy 1"),
-        "pi json child turn_end must deliver both messages in real time: {json_turn}"
+        json_turn_content.contains("pi json own ack 1")
+            && json_turn_content.contains("pi json ds mail 1"),
+        "pi json child turn_end must deliver own receipt and ds<10> mail in real time: {json_turn}"
+    );
+    assert!(
+        !json_turn_content.contains("pi json seat ack 1")
+            && !json_turn_content.contains("pi json seat lazy 1"),
+        "pi json child turn_end must omit general seat mail: {json_turn}"
     );
     let json_quiet = pi_json.call(&json!({"op": "agent_before_settle"}));
     assert!(
         json_quiet["res"].is_null(),
         "repeat agent_before_settle must stay quiet: {json_quiet}"
     );
-    // Send a second message mid-session -> arrives via `agent_before_settle` (`continue: true`).
+    // Send a second own-session message mid-session -> arrives via `agent_before_settle` (`continue: true`).
     World::data(&run_long_lived_cli(
         &world,
         "claude",
@@ -2760,9 +3379,9 @@ for await (const line of rl) {
             "send",
             &thread,
             "--body",
-            "pi json settle mail",
+            "pi json settle own mail",
             "--require-ack",
-            &seat_p1,
+            &b_pi_json,
         ],
     ));
     let json_settle = pi_json.call(&json!({"op": "agent_before_settle"}));
@@ -2770,18 +3389,53 @@ for await (const line of rl) {
     assert!(
         json_settle["res"]["entries"][0]["content"]
             .as_str()
-            .is_some_and(|c| c.contains("pi json settle mail")),
-        "agent_before_settle must deliver mid-session mail: {json_settle}"
+            .is_some_and(|c| c.contains("pi json settle own mail")),
+        "agent_before_settle must deliver mid-session own mail: {json_settle}"
     );
-    for write_args in [
-        &["send", &thread, "--body", "illegal pi json write"][..],
-        &["ack", &ack_p1][..],
-    ] {
-        let out = run_pi_cli("w1:p1", &json_start["env"], pi_json.pid(), write_args);
-        assert_eq!(out.status.code(), Some(1), "{write_args:?} must exit 1");
-        let err = stderr(&out);
-        assert!(err.contains("subagent_read_only"), "{write_args:?}: {err}");
-    }
+    let json_gov = run_pi_cli(
+        "w1:p1",
+        &json_start["env"],
+        pi_json.pid(),
+        &["leave", &thread],
+    );
+    assert_eq!(json_gov.status.code(), Some(1));
+    assert!(
+        stderr(&json_gov).contains("top_level_required"),
+        "{}",
+        stderr(&json_gov)
+    );
+    let json_wrong_ack = run_pi_cli(
+        "w1:p1",
+        &json_start["env"],
+        pi_json.pid(),
+        &["ack", &ack_p1],
+    );
+    assert_eq!(json_wrong_ack.status.code(), Some(1));
+    assert!(
+        stderr(&json_wrong_ack).contains("receipt_wrong_session"),
+        "{}",
+        stderr(&json_wrong_ack)
+    );
+    let json_send = run_pi_cli(
+        "w1:p1",
+        &json_start["env"],
+        pi_json.pid(),
+        &["send", "--parent", "--body", "from pi-json-child"],
+    );
+    assert!(json_send.status.success(), "{}", stderr(&json_send));
+    // Verify `json_own_ack` stayed `pending` after hook delivery (`subagent_hook_stdout_acks == false`).
+    let json_own_state: String = world
+        .db()
+        .query_row(
+            "SELECT state FROM receipt_state WHERE seat_id=?1 AND message_id=?2 AND target_binding_id=?3",
+            [&seat_p1, &json_own_ack, &b_pi_json],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(
+        json_own_state, "pending",
+        "Pi subagent_hook_stdout_acks == false must keep own receipt pending until explicit ack"
+    );
 
     // ---- 3. Cross-harness parent (`claude` on w1:p2 -> child `pi` TUI demoted by Rule 1) ----
     let mut pi_cross = spawn_pi("w1:p2", "tui", "pi-cross-tui", &[], &[]);
@@ -2790,9 +3444,17 @@ for await (const line of rl) {
     assert!(
         cross_before["res"]["message"]["content"]
             .as_str()
-            .is_some_and(|c| c.contains("Subagents may discover")),
+            .is_some_and(|c| c.contains("Subagent session")),
         "cross-harness pi TUI child must be demoted to subagent guidance: {cross_before}"
     );
+    let b_pi_cross: String = world
+        .db()
+        .query_row(
+            "SELECT binding_id FROM occupant_bindings WHERE seat_id=?1 AND native_session='pi-cross-tui' AND role='subagent' AND ended_at IS NULL",
+            [&seat_p2],
+            |r| r.get(0),
+        )
+        .unwrap();
     let send_cross = run_pi_cli(
         "w1:p1",
         &parent_env,
@@ -2801,7 +3463,7 @@ for await (const line of rl) {
             "send",
             &thread,
             "--body",
-            "pi cross-tui ack",
+            "pi cross-tui seat ack",
             "--require-ack",
             &seat_p2,
         ],
@@ -2811,41 +3473,90 @@ for await (const line of rl) {
         "w1:p1",
         &parent_env,
         pi_parent.pid(),
-        &["send", &thread, "--body", "pi cross-tui lazy"],
+        &["send", &thread, "--body", "pi cross-tui seat lazy"],
     );
     assert!(
         send_cross_lazy.status.success(),
         "{}",
         stderr(&send_cross_lazy)
     );
+    let cross_seat_quiet = pi_cross.call(&json!({"op": "turn_end"}));
+    assert!(
+        cross_seat_quiet["res"].is_null(),
+        "cross-harness pi TUI child turn_end must never push general seat mail (D-2): {cross_seat_quiet}"
+    );
+    let send_cross_own = run_pi_cli(
+        "w1:p1",
+        &parent_env,
+        pi_parent.pid(),
+        &[
+            "send",
+            &thread,
+            "--body",
+            "pi cross-tui own ack",
+            "--require-ack",
+            &b_pi_cross,
+        ],
+    );
+    assert!(
+        send_cross_own.status.success(),
+        "{}",
+        stderr(&send_cross_own)
+    );
+    let send_cross_ds = run_pi_cli(
+        "w1:p1",
+        &parent_env,
+        pi_parent.pid(),
+        &[
+            "send",
+            "--seat",
+            &b_pi_cross,
+            "--body",
+            "pi cross-tui ds mail",
+        ],
+    );
+    assert!(send_cross_ds.status.success(), "{}", stderr(&send_cross_ds));
     let cross_turn = pi_cross.call(&json!({"op": "turn_end"}));
     assert_eq!(cross_turn["res"]["continue"], true, "{cross_turn}");
     let cross_turn_content = cross_turn["res"]["entries"][0]["content"].as_str().unwrap();
     assert!(
-        cross_turn_content.contains("pi cross-tui ack")
-            && cross_turn_content.contains("pi cross-tui lazy"),
-        "cross-harness pi TUI child turn_end must deliver both messages: {cross_turn}"
+        cross_turn_content.contains("pi cross-tui own ack")
+            && cross_turn_content.contains("pi cross-tui ds mail"),
+        "cross-harness pi TUI child turn_end must deliver own receipt and ds<10> mail: {cross_turn}"
+    );
+    assert!(
+        !cross_turn_content.contains("pi cross-tui seat ack")
+            && !cross_turn_content.contains("pi cross-tui seat lazy"),
+        "cross-harness pi TUI child turn_end must omit general seat mail: {cross_turn}"
     );
     let cross_quiet = pi_cross.call(&json!({"op": "turn_end"}));
     assert!(
         cross_quiet["res"].is_null(),
         "repeat must stay quiet: {cross_quiet}"
     );
-    let cross_write = run_pi_cli(
+    let cross_gov = run_pi_cli(
         "w1:p2",
         &cross_start["env"],
         pi_cross.pid(),
-        &["send", &thread, "--body", "illegal pi cross write"],
+        &["leave", &thread],
     );
-    assert!(!cross_write.status.success());
+    assert!(!cross_gov.status.success());
     assert!(
-        stderr(&cross_write).contains("subagent_read_only"),
+        stderr(&cross_gov).contains("top_level_required"),
         "{}",
-        stderr(&cross_write)
+        stderr(&cross_gov)
     );
+    let cross_send = run_pi_cli(
+        "w1:p2",
+        &cross_start["env"],
+        pi_cross.pid(),
+        &["send", &thread, "--body", "from pi-cross-tui"],
+    );
+    assert!(cross_send.status.success(), "{}", stderr(&cross_send));
 
-    // Verify DB invariants before shutting down: receipts pending, parent cursors untouched,
-    // child cursors advanced, `session_shutdown` disconnects ONLY the child binding.
+    // Verify DB invariants before shutting down: ZERO receipts auto-ACKed by Pi hooks
+    // (`subagent_hook_stdout_acks == false`), parent cursors untouched, child cursors advanced,
+    // `session_shutdown` disconnects ONLY the child binding.
     let db = world.db();
     let head: i64 = db
         .query_row(
@@ -2861,7 +3572,7 @@ for await (const line of rl) {
             |r| r.get(0),
         )
         .unwrap();
-    assert_eq!(settled, 0, "no Pi child may settle any receipt");
+    assert_eq!(settled, 0, "no Pi child hook may auto-settle any receipt");
     let pi_root_id: String = db
         .query_row(
             "SELECT binding_id FROM occupant_bindings WHERE seat_id=?1 AND native_session='pi-root' AND role='top_level' AND ended_at IS NULL",
@@ -2893,7 +3604,7 @@ for await (const line of rl) {
             |r| r.get(0),
         )
         .ok();
-    assert_eq!(cross_cursor, Some(head));
+    assert!(cross_cursor.is_some());
     let claude_cursor: Option<i64> = db
         .query_row(
             "SELECT seq FROM binding_cursors WHERE binding_id=?1 AND thread_id=?2",

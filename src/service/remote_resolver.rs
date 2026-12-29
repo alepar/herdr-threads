@@ -77,7 +77,9 @@ impl RemoteResolver {
             AddrTarget::Pane { space, tab, pane } => {
                 address::resolve_parts(topology, space.as_deref(), tab.as_deref(), pane.as_deref())
             }
-            AddrTarget::Check { .. } | AddrTarget::Unknown => Outcome::NoMatch,
+            AddrTarget::Check { .. } | AddrTarget::Session { .. } | AddrTarget::Unknown => {
+                Outcome::NoMatch
+            }
         }
     }
 
@@ -109,9 +111,91 @@ impl RemoteResolver {
         }
     }
 
+    /// Resolve a concrete session binding (`b<tag><8>`) hosted on this node.
+    fn exact_session(&self, location: &str) -> AddrOutcome {
+        use rusqlite::OptionalExtension;
+        let binding = match crate::protocol::ids::BindingId::parse(location) {
+            Ok(id) => id,
+            Err(_) => {
+                return AddrOutcome::Refused {
+                    detail: format!("invalid session id {location}"),
+                };
+            }
+        };
+        let lookup = self.store.sync_read(&self.budget(), |conn, _| {
+            conn.query_row(
+                "SELECT ob.seat_id, ob.binding_id, ob.harness, ob.role, ob.label, ob.liveness, \
+                        ob.ended_at IS NOT NULL, ob.disconnect_reason, s.state, s.is_local \
+                 FROM occupant_bindings ob JOIN seats s ON s.id=ob.seat_id \
+                 WHERE ob.binding_id=?1",
+                [binding.as_str()],
+                |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, String>(2)?,
+                        r.get::<_, String>(3)?,
+                        r.get::<_, Option<String>>(4)?,
+                        r.get::<_, String>(5)?,
+                        r.get::<_, bool>(6)?,
+                        r.get::<_, Option<String>>(7)?,
+                        r.get::<_, String>(8)?,
+                        r.get::<_, bool>(9)?,
+                    ))
+                },
+            )
+            .optional()
+            .map_err(crate::store::connection::store_error)
+        });
+        match lookup {
+            Err(error) => AddrOutcome::Unavailable {
+                reason: format!("session lookup failed: {}", error.detail),
+            },
+            Ok(None) => AddrOutcome::NoMatch,
+            Ok(Some((
+                seat,
+                binding,
+                harness,
+                role,
+                label,
+                liveness,
+                ended,
+                disconnect_reason,
+                seat_state,
+                is_local,
+            ))) => {
+                if !is_local {
+                    return AddrOutcome::NoMatch;
+                }
+                if seat_state == "retired" {
+                    return AddrOutcome::Ineligible {
+                        reason: format!("seat {seat} is retired"),
+                    };
+                }
+                let effective_liveness =
+                    if ended && disconnect_reason.as_deref() != Some("seat_unresolved") {
+                        "ended".to_owned()
+                    } else {
+                        liveness
+                    };
+                AddrOutcome::Session {
+                    seat,
+                    binding,
+                    harness,
+                    role,
+                    label,
+                    liveness: effective_liveness,
+                }
+            }
+        }
+    }
+
     fn answer(&self, target: &AddrTarget) -> AddrOutcome {
         if let AddrTarget::Check { seat } = target {
             return self.check(seat);
+        }
+        if let AddrTarget::Session { location } = target {
+            return self.exact_session(location);
         }
         if let AddrTarget::Seat { location } = target
             && let Some(outcome) = self.exact_seat(location)

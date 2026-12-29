@@ -612,6 +612,7 @@ impl<C: LocalClient + ?Sized> HandoffReader for C {
                     max_bytes: crate::protocol::pagination::MAX_PAGE_BYTES,
                 },
                 seat_alerts: false,
+                include_seat_mail: false,
             }),
             budget,
         )?;

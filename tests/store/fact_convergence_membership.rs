@@ -438,6 +438,9 @@ fn open_direct(node: &Node, caller: &SeatId, recipient: &SeatId) -> (ThreadId, b
         target: HostTargetId::new("w1:p1"),
         agent_id: None,
         liveness: None,
+        expected_binding: None,
+        child_hint: false,
+        child_label: None,
     };
     node.run(|tx, d| {
         herdr_threads::store::control::resolve_direct_pair(
