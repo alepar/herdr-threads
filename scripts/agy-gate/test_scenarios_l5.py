@@ -86,10 +86,13 @@ class L5ScenarioTests(unittest.TestCase):
         source = (HERE.parents[1] / "src" / "harness" / "mod.rs").read_text()
         self.assertIn(module.STARTUP_MARK, source)
         self.assertIn(module.CHILD_MARK, source)
+        self.assertIn(f'pub const CHILD_RESTRICTION: &str = "{module.CHILD_MARK}', source)
         request = {"system_messages": [module.STARTUP_MARK + " tail"]}
         self.assertTrue(module.has_startup(request))
         self.assertEqual(module.startup_count({"system_messages": [module.STARTUP_MARK] * 2}), 2)
         self.assertFalse(module.has_startup({"system_messages": ["other"]}))
+        self.assertTrue(module.has_child_restriction({"system_messages": [module.CHILD_MARK + " tail"]}))
+        self.assertFalse(module.has_child_restriction({"system_messages": [module.STARTUP_MARK]}))
 
 
 class L5QueryTests(unittest.TestCase):

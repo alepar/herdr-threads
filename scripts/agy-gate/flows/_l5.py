@@ -21,7 +21,7 @@ import observe  # noqa: E402
 # Opening words of ``harness::TOP_LEVEL_INSTRUCTION``: the startup check-in a top-level SessionStart injects.
 STARTUP_MARK = "Complete hook/channel deliveries and default text inbox displays ACK"
 # Opening words of ``harness::CHILD_RESTRICTION``: the restriction every role's context carries.
-CHILD_MARK = "Subagents may discover, read and summarize"
+CHILD_MARK = "Subagent session <b_id>: you may send messages"
 SKILL_PATH = "skills/herdr-threads/SKILL.md"
 
 # Session-keyed bindings (spec §1): a seat keeps one row per native session, so a binding is "live" when it
