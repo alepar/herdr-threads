@@ -1,5 +1,17 @@
 # Changelog
 
+## v6.0.0
+
+### Breaking changes
+
+- Local protocol 11 requires matching `herdr-threads` clients and daemon. Node schema 25 is a one-way upgrade. Linked v5.0.0 nodes can still exchange ordinary seat messages and retain new session facts for replay after upgrade (ht-aulh).
+
+### Added
+
+- Address exact harness sessions for direct messages and shared-thread ACK requests. Child sessions can send and ACK mail addressed to them. Their mail uses separate cursors and does not wake or settle receipts for the parent. A missed ACK still notifies the sender (ht-aulh).
+- Detached workflow workers on occupied Herdr panes can enroll as children without a separate named seat. Named seats and Hermes coordinators can use the explicit child marker. `doctor --json` exposes `session.messaging_v1` for workflow capability detection (ht-aulh).
+- Local handoff startup prompts show the sender's space, tab and pane when those labels identify the sender. Ambiguous labels include the seat ID (ht-dst1).
+
 ## v5.0.0
 
 ### Breaking changes
