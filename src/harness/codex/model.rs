@@ -6,21 +6,24 @@
 //! when offline or unauthenticated.
 
 use crate::harness::{
-    adapter::{ExecutableLookup, SetupEnvironment},
+    adapter::{ExecutableLookup, ModelApplyContext, RemoteModelSelection, SetupEnvironment},
     launch::PaneShellProbe,
     models::{
         CATALOG_FRESHNESS_MS, CatalogAuthority, CatalogModel, FUTURE_SKEW_TOLERANCE_MS,
         ModelCatalog, ModelCatalogOutcome, ModelCatalogPolicy, ModelCatalogRequest,
-        ModelValidation, ModelValidationRequest, parse_rfc3339_utc_millis, resolve_selected_binary,
-        suggest_models,
+        ModelValidation, ModelValidationRequest, cmp_version_parts, environment_with_profile_dir,
+        parse_rfc3339_utc_millis, parse_version_segment, resolve_profile_dir_with_aisw,
+        resolve_selected_binary, suggest_models,
     },
 };
 use crate::protocol::{
     results::{ApiError, ErrorCode},
-    time::CallBudget,
+    time::{CallBudget, Cancellation, MonoInstant},
 };
 use serde_json::Value;
 use std::{
+    cmp::Ordering,
+    collections::BTreeMap,
     fs,
     io::Read,
     path::{Path, PathBuf},
@@ -31,9 +34,15 @@ const MAX_CACHE_BYTES: u64 = 8 * 1024 * 1024;
 const MAX_CONFIG_BYTES: u64 = 1024 * 1024;
 const MAX_AUTH_BYTES: u64 = 256 * 1024;
 
-pub(super) const MODELS_NOTES: &str = "codex: reads $CODEX_HOME/models_cache.json, auth.json and config.toml read-only without starting app-server or touching profile databases. Fresh ChatGPT OAuth caches are authoritative (preflight refuses unlisted slugs and unsupported model_reasoning_effort values); stale caches and custom model_provider/API-key configurations degrade to non_exhaustive or stale (unverified in preflight).";
+pub(super) const MODELS_NOTES: &str = "codex: reads $CODEX_HOME/models_cache.json, auth.json and config.toml read-only (honoring --profile-dir, pane shell CODEX_HOME, explicit CODEX_HOME, or active isolated AISW profile) without starting app-server or touching profile databases. Fresh ChatGPT OAuth caches are authoritative: unversioned family aliases (e.g. astra, sol) resolve to the newest selectable version in that profile, and preflight refuses unlisted slugs and unsupported model_reasoning_effort values. Stale caches and custom model_provider/API-key configurations degrade to stale or non_exhaustive (explicit full IDs proceed unverified; unversioned family aliases refuse rather than asserting latest).";
 
-const ENV_INPUTS: &[&str] = &["OPENAI_API_KEY", "OPENAI_BASE_URL"];
+const ENV_INPUTS: &[&str] = &[
+    "OPENAI_API_KEY",
+    "OPENAI_BASE_URL",
+    "AISW",
+    "AISW_HOME",
+    "AISW_RESOLVED_CODEX_HOME",
+];
 
 fn invalid(detail: impl Into<String>) -> ApiError {
     ApiError::new(ErrorCode::InvalidRequest, detail)
@@ -58,23 +67,263 @@ fn resolve_codex_home(
     probe: &dyn PaneShellProbe,
     budget: &CallBudget,
 ) -> Option<PathBuf> {
-    if let Some(dir) = &environment.explicit_profile_directory {
-        return Some(dir.clone());
-    }
-    if let Some(pane_dir) = probe
-        .pane_shell_env_bounded("CODEX_HOME", environment.clock.as_ref(), budget)
-        .map(PathBuf::from)
-        .filter(|p| p.is_absolute())
-    {
-        return Some(pane_dir);
-    }
-    if let Some(dir) = environment.config_roots.get("codex") {
-        return Some(dir.clone());
-    }
-    super::setup::codex_home_from(
-        environment.declared.get("CODEX_HOME").cloned(),
-        environment.home.clone(),
+    resolve_profile_dir_with_aisw(
+        environment,
+        probe,
+        budget,
+        "codex",
+        "CODEX_HOME",
+        "AISW_RESOLVED_CODEX_HOME",
+        ".codex",
+        super::setup::codex_home_from,
     )
+}
+
+/// Pure ASCII-alphabetic selector (such as `astra`, `sol`, `terra`, `luna`) treated as an
+/// unversioned Codex model family alias. Versioned slugs (`gpt-6.3-astra`, `o3`), compound names,
+/// and strings with non-alphabetic characters pass through unchanged.
+pub(super) fn is_family_alias(model: &str) -> bool {
+    !model.is_empty() && model.bytes().all(|b| b.is_ascii_alphabetic())
+}
+
+/// Extract `(version_parts, family)` from a versioned Codex slug such as:
+/// - `gpt-6.3-astra` -> `([6, 3], "astra")`
+/// - `gpt-6-astra` -> `([6], "astra")`
+/// - `gpt-6-3-astra` -> `([6, 3], "astra")`
+/// - `gpt-5.3-codex` -> `([5, 3], "codex")`
+///
+/// Returns `None` for unversioned slugs (`gpt-reserve`, `codex-auto-review`) or version-terminated
+/// slugs (`gpt-5.4`).
+pub(super) fn split_version_family(slug: &str) -> Option<(Vec<u64>, &str)> {
+    let segs: Vec<&str> = slug.split('-').collect();
+    if segs.len() < 3 {
+        return None;
+    }
+    let family = *segs.last()?;
+    if family.is_empty() || !family.bytes().all(|b| b.is_ascii_alphabetic()) {
+        return None;
+    }
+    let mut version_segs: Vec<Vec<u64>> = Vec::new();
+    let mut idx = segs.len() - 2;
+    while idx > 0 {
+        if let Some(parts) = parse_version_segment(segs[idx]) {
+            version_segs.push(parts);
+            idx -= 1;
+        } else {
+            break;
+        }
+    }
+    if version_segs.is_empty() {
+        return None;
+    }
+    version_segs.reverse();
+    let version: Vec<u64> = version_segs.into_iter().flatten().collect();
+    Some((version, family))
+}
+
+/// Attach derived `<family>` aliases to the newest selectable visible model per family.
+/// Called only for fresh authoritative catalogs so stale or non-exhaustive catalogs never claim a
+/// cached entry is latest.
+fn attach_authoritative_family_aliases(models: &mut [CatalogModel], priorities: &[i64]) {
+    let mut winners: BTreeMap<String, (Vec<u64>, i64, usize)> = BTreeMap::new();
+    for (idx, model) in models.iter().enumerate() {
+        if model.hidden || model.disabled {
+            continue;
+        }
+        let Some((version, family)) = split_version_family(&model.id) else {
+            continue;
+        };
+        let key = family.to_ascii_lowercase();
+        let prio = priorities.get(idx).copied().unwrap_or(i64::MAX);
+        let replace = match winners.get(&key) {
+            None => true,
+            Some((best_ver, best_prio, best_idx)) => match cmp_version_parts(&version, best_ver) {
+                Ordering::Greater => true,
+                Ordering::Less => false,
+                Ordering::Equal => (prio, idx) < (*best_prio, *best_idx),
+            },
+        };
+        if replace {
+            winners.insert(key, (version, prio, idx));
+        }
+    }
+    for (family, (_, _, idx)) in winners {
+        let model = &mut models[idx];
+        if model.id != family
+            && !model
+                .aliases
+                .iter()
+                .any(|a| a.eq_ignore_ascii_case(&family))
+        {
+            model.aliases.push(family);
+        }
+    }
+}
+
+fn hint_command_for(explicit_profile: Option<&Path>) -> String {
+    if let Some(dir) = explicit_profile {
+        format!(
+            "herdr-threads models --kind codex --profile-dir {}",
+            crate::harness::shell_word(&dir.to_string_lossy())
+        )
+    } else {
+        "herdr-threads models --kind codex".to_owned()
+    }
+}
+
+pub(super) fn prepare_remote_model(
+    caller: Vec<String>,
+    model: &str,
+) -> Result<RemoteModelSelection, ApiError> {
+    if is_family_alias(model) {
+        Ok(RemoteModelSelection::Deferred(model.to_owned()))
+    } else {
+        Ok(RemoteModelSelection::Folded(
+            ["-m".into(), model.to_owned()]
+                .into_iter()
+                .chain(caller)
+                .collect(),
+        ))
+    }
+}
+
+pub(super) fn apply_model_in_context(
+    caller: Vec<String>,
+    model: &str,
+    context: &ModelApplyContext<'_>,
+) -> Result<Vec<String>, ApiError> {
+    if !is_family_alias(model) {
+        return Ok(["-m".into(), model.to_owned()]
+            .into_iter()
+            .chain(caller)
+            .collect());
+    }
+    let registry = crate::harness::registry::builtins();
+    let mut env = match context.environment {
+        Some(existing) => existing.clone(),
+        None => crate::cli::models::capture_models_environment(registry, None),
+    };
+    if let Some(dir) = context.profile_dir
+        && env.explicit_profile_directory.as_deref() != Some(dir)
+    {
+        let id = registry
+            .agent("codex")
+            .map_err(|e| invalid(e.to_string()))?;
+        let registration = registry.by_id(id).map_err(|e| invalid(e.to_string()))?;
+        env = environment_with_profile_dir(registration, &env, Some(dir))?;
+    }
+    let budget = CallBudget {
+        deadline: MonoInstant(
+            env.clock
+                .monotonic_now()
+                .0
+                .saturating_add(crate::cli::models::MODELS_BUDGET_MS),
+        ),
+        cancellation: Cancellation::default(),
+    };
+    let system_probe;
+    let no_probe = crate::cli::models::NoShellProbe;
+    let probe: &dyn PaneShellProbe =
+        if context.environment.is_none() && env.explicit_profile_directory.is_none() {
+            system_probe = crate::harness::launch::SystemShellProbe::from_process();
+            &system_probe
+        } else {
+            &no_probe
+        };
+    let codex_home = resolve_codex_home(&env, probe, &budget);
+    let auth = inspect_auth(codex_home.as_deref());
+    let cfg = parse_effective_codex_config(codex_home.as_deref(), &caller, &env);
+    let custom_provider = cfg.custom_provider || auth.api_key_active;
+    let now_ms = env.clock.utc_now().0;
+    let outcome = load_codex_catalog(codex_home.clone(), None, custom_provider, &auth, now_ms);
+    let hint_cmd = hint_command_for(env.explicit_profile_directory.as_deref());
+    let scope_label = codex_home
+        .as_ref()
+        .map(|p| p.display().to_string())
+        .unwrap_or_else(|| "default".into());
+
+    match outcome {
+        ModelCatalogOutcome::Available(catalog) => {
+            if let Some(exact) = catalog.models.iter().find(|m| m.id == model && !m.disabled) {
+                return Ok(["-m".into(), exact.id.clone()]
+                    .into_iter()
+                    .chain(caller)
+                    .collect());
+            }
+            if catalog.authority == CatalogAuthority::Authoritative {
+                if let Some(entry) = catalog.models.iter().find(|m| {
+                    !m.hidden
+                        && !m.disabled
+                        && m.aliases.iter().any(|a| a.eq_ignore_ascii_case(model))
+                }) {
+                    return Ok(["-m".into(), entry.id.clone()]
+                        .into_iter()
+                        .chain(caller)
+                        .collect());
+                }
+                let suggestions = suggest_models(&catalog.models, model, 8);
+                let detail = if suggestions.is_empty() {
+                    format!(
+                        "unknown codex model family '{model}' for profile {scope_label}; list selectable models with `{hint_cmd}`"
+                    )
+                } else {
+                    format!(
+                        "unknown codex model family '{model}' for profile {scope_label} (selectable: {}; full list: `{hint_cmd}`)",
+                        suggestions.join(", ")
+                    )
+                };
+                return Err(invalid(detail));
+            }
+            let status = catalog.authority.as_str();
+            let reason = catalog
+                .note
+                .as_deref()
+                .unwrap_or("catalog cannot verify latest version");
+            let fetched = catalog
+                .fetched_at
+                .as_deref()
+                .map(|ts| format!("; fetched_at={ts}"))
+                .unwrap_or_default();
+            let cached_family: Vec<&str> = catalog
+                .models
+                .iter()
+                .filter(|m| {
+                    !m.hidden
+                        && !m.disabled
+                        && split_version_family(&m.id)
+                            .is_some_and(|(_, fam)| fam.eq_ignore_ascii_case(model))
+                })
+                .map(|m| m.id.as_str())
+                .take(4)
+                .collect();
+            let cached_ref = if cached_family.is_empty() {
+                String::new()
+            } else {
+                format!(
+                    "; unverified cached candidates: {}",
+                    cached_family.join(", ")
+                )
+            };
+            let profile_hint = if env.explicit_profile_directory.is_some() {
+                ""
+            } else {
+                ", pass --profile-dir DIR"
+            };
+            Err(invalid(format!(
+                "cannot resolve codex model family '{model}' for profile {scope_label}: catalog is {status} ({reason}{fetched}{cached_ref}); refresh codex in that profile{profile_hint}, or pass an explicit full model id (inspect with `{hint_cmd}`)"
+            )))
+        }
+        ModelCatalogOutcome::Unavailable { reason, .. } => {
+            let profile_hint = if env.explicit_profile_directory.is_some() {
+                ""
+            } else {
+                ", pass --profile-dir DIR"
+            };
+            Err(invalid(format!(
+                "cannot resolve codex model family '{model}' for profile {scope_label}: {reason} (latest version cannot be verified); refresh codex in that profile{profile_hint}, or pass an explicit full model id"
+            )))
+        }
+    }
 }
 
 fn non_empty_declared(environment: &SetupEnvironment, key: &str) -> bool {
@@ -476,8 +725,8 @@ fn load_codex_catalog(
             reason: format!("{} contains no models array", cache_path.display()),
         };
     };
-    let mut models = Vec::new();
-    for item in raw_models {
+    let mut rows: Vec<(i64, usize, CatalogModel)> = Vec::new();
+    for (idx, item) in raw_models.iter().enumerate() {
         let Some(slug) = item
             .get("slug")
             .and_then(Value::as_str)
@@ -485,6 +734,10 @@ fn load_codex_catalog(
         else {
             continue;
         };
+        let priority = item
+            .get("priority")
+            .and_then(Value::as_i64)
+            .unwrap_or(i64::MAX);
         let visibility = item
             .get("visibility")
             .and_then(Value::as_str)
@@ -517,18 +770,22 @@ fn load_codex_catalog(
             })
             .unwrap_or_default();
         let thinking = Some(!efforts.is_empty());
-        models.push(CatalogModel {
-            id: slug.to_owned(),
-            display_name,
-            aliases: Vec::new(),
-            default_effort,
-            efforts,
-            thinking,
-            hidden,
-            disabled,
-        });
+        rows.push((
+            priority,
+            idx,
+            CatalogModel {
+                id: slug.to_owned(),
+                display_name,
+                aliases: Vec::new(),
+                default_effort,
+                efforts,
+                thinking,
+                hidden,
+                disabled,
+            },
+        ));
     }
-    if models.is_empty() {
+    if rows.is_empty() {
         return ModelCatalogOutcome::Unavailable {
             harness: "codex".into(),
             source: Some("codex_models_cache".into()),
@@ -537,6 +794,9 @@ fn load_codex_catalog(
             reason: format!("{} lists no models", cache_path.display()),
         };
     }
+    rows.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+    let priorities: Vec<i64> = rows.iter().map(|(p, _, _)| *p).collect();
+    let mut models: Vec<CatalogModel> = rows.into_iter().map(|(_, _, m)| m).collect();
     let fetched_at = doc
         .get("fetched_at")
         .and_then(Value::as_str)
@@ -592,6 +852,10 @@ fn load_codex_catalog(
             Some(_) => (CatalogAuthority::Authoritative, None),
         }
     };
+
+    if authority == CatalogAuthority::Authoritative {
+        attach_authoritative_family_aliases(&mut models, &priorities);
+    }
 
     ModelCatalogOutcome::Available(ModelCatalog {
         harness: "codex".into(),
@@ -705,6 +969,18 @@ impl ModelCatalogPolicy for CodexModelCatalog {
                 .iter()
                 .find(|m| m.id == *model_id && !m.disabled)
             else {
+                if let Some(aliased) = catalog.models.iter().find(|m| {
+                    !m.hidden
+                        && !m.disabled
+                        && m.aliases
+                            .iter()
+                            .any(|alias| alias.eq_ignore_ascii_case(model_id))
+                }) {
+                    return Err(invalid(format!(
+                        "unsupported codex native -m '{model_id}' for profile {scope_label} (family alias resolves to '{}'; pass `--model {model_id}` or `--model {}`, or run `{hint_cmd}`)",
+                        aliased.id, aliased.id
+                    )));
+                }
                 let suggestions = suggest_models(&catalog.models, model_id, 8);
                 let detail = if suggestions.is_empty() {
                     format!(

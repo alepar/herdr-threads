@@ -61,12 +61,14 @@ The public `plan_claude` proposal (private `--settings` JSON) composes hook grou
 
 `herdr-threads models --kind claude [--profile-dir DIR] [--harness-binary PATH] [--include-hidden] [--json]`
 reads `$CLAUDE_CONFIG_DIR/cache/model-catalog/<orgUuid>-<sha256(accountUuid)[..12]>-cc.json`
-read-only when present, falling back to an isolated scratch SDK `initialize` control request (zero
-network calls, zero writes to user configuration) for built-in tier aliases. Because Claude Code
-also accepts dated snapshot IDs, `[1m]` context suffixes and third-party gateway models, the
-catalog is `non_exhaustive` (`stale` when older than 24 hours): fresh launches and launching
-handoffs refuse account-disabled entries and incompatible `--effort` levels before creating tabs,
-terminals, seats or messages while allowing unlisted custom IDs through `unverified`.
+(honoring `--profile-dir`, pane shell `CLAUDE_CONFIG_DIR`, explicit `CLAUDE_CONFIG_DIR`, or the
+active isolated AISW profile) read-only when present, falling back to an isolated scratch SDK
+`initialize` control request (zero network calls, zero writes to user configuration) for built-in
+tier aliases. Because Claude Code also accepts dated snapshot IDs, `[1m]` context suffixes and
+third-party gateway models, the catalog is `non_exhaustive` (`stale` when older than 24 hours; stale
+caches omit aliases so outdated entries are not mistaken for current tier targets): fresh launches
+and launching handoffs refuse account-disabled entries and incompatible `--effort` levels before
+creating tabs, terminals, seats or messages while allowing unlisted custom IDs through `unverified`.
 
 ## Prompt suggestions
 

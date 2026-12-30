@@ -858,7 +858,9 @@ fn run_remote_timed<C: crate::ports::LocalClient + ?Sized, W: Write>(
                             "machine {label} cannot take a handoff (needs {cap}; version \
                              {version}); upgrade it to 3.0.0 or later"
                         )
-                    } else if cap == crate::sync::frame::PEER_LAUNCH_MODEL_CAP {
+                    } else if cap == crate::sync::frame::PEER_LAUNCH_MODEL_CAP
+                        || cap == crate::sync::frame::PEER_LAUNCH_MODEL_FAMILY_CAP
+                    {
                         format!(
                             "machine {label} cannot resolve remote --model aliases (needs {cap}; \
                              version {version}); pass a full model id or upgrade it"

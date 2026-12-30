@@ -685,6 +685,213 @@ pub fn environment_with_profile_dir(
     Ok(env)
 }
 
+/// Parse a numeric version segment such as `"6"`, `"6.3"`, `"5.6"`, or `"v2.1"`.
+pub(crate) fn parse_version_segment(seg: &str) -> Option<Vec<u64>> {
+    let rest = seg
+        .strip_prefix('v')
+        .or_else(|| seg.strip_prefix('V'))
+        .unwrap_or(seg);
+    if rest.is_empty() {
+        return None;
+    }
+    let mut parts = Vec::new();
+    for piece in rest.split('.') {
+        if piece.is_empty() || !piece.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        parts.push(piece.parse::<u64>().ok()?);
+    }
+    Some(parts)
+}
+
+/// Compare two numeric version tuples (`[6, 3] > [6, 2] > [6] == [6, 0] > [5, 6]`).
+pub(crate) fn cmp_version_parts(a: &[u64], b: &[u64]) -> std::cmp::Ordering {
+    let len = a.len().max(b.len());
+    for i in 0..len {
+        let va = a.get(i).copied().unwrap_or(0);
+        let vb = b.get(i).copied().unwrap_or(0);
+        match va.cmp(&vb) {
+            std::cmp::Ordering::Equal => continue,
+            ord => return ord,
+        }
+    }
+    std::cmp::Ordering::Equal
+}
+
+const MAX_AISW_CONFIG_BYTES: u64 = 256 * 1024;
+
+/// Whether AISW isolated-profile resolution is explicitly disabled in `environment` (`AISW=false`).
+pub(crate) fn aisw_disabled(environment: &SetupEnvironment) -> bool {
+    environment
+        .declared
+        .get("AISW")
+        .and_then(|v| v.to_str())
+        .is_some_and(|s| s.trim().eq_ignore_ascii_case("false"))
+}
+
+/// Read-only resolution of the active isolated AISW profile directory for `tool`
+/// (`${AISW_HOME:-$HOME/.aisw}/config.json` -> `profiles/<tool>/<active>`).
+/// Never opens credentials, never writes, and rejects symlinks along the path.
+pub(crate) fn resolve_aisw_isolated_profile(
+    environment: &SetupEnvironment,
+    tool: &str,
+) -> Option<PathBuf> {
+    if aisw_disabled(environment) {
+        return None;
+    }
+    let aisw_home = environment
+        .declared
+        .get("AISW_HOME")
+        .filter(|v| !v.is_empty())
+        .map(|v| {
+            let p = PathBuf::from(v);
+            if p.is_absolute() {
+                p
+            } else {
+                environment.cwd.join(p)
+            }
+        })
+        .or_else(|| {
+            environment
+                .home
+                .as_deref()
+                .map(|h| Path::new(h).join(".aisw"))
+        })?;
+    let home_meta = std::fs::symlink_metadata(&aisw_home).ok()?;
+    if home_meta.file_type().is_symlink() || !home_meta.is_dir() {
+        return None;
+    }
+    let cfg_path = aisw_home.join("config.json");
+    let cfg_meta = std::fs::symlink_metadata(&cfg_path).ok()?;
+    if cfg_meta.file_type().is_symlink()
+        || !cfg_meta.is_file()
+        || cfg_meta.len() > MAX_AISW_CONFIG_BYTES
+    {
+        return None;
+    }
+    let mut file = std::fs::File::open(&cfg_path).ok()?;
+    let mut bytes = Vec::new();
+    (&mut file)
+        .take(MAX_AISW_CONFIG_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .ok()?;
+    if (bytes.len() as u64) > MAX_AISW_CONFIG_BYTES {
+        return None;
+    }
+    let doc: serde_json::Value = serde_json::from_slice(&bytes).ok()?;
+    if doc.get("version").and_then(serde_json::Value::as_u64) != Some(2) {
+        return None;
+    }
+    let mode = doc
+        .get("settings")
+        .and_then(serde_json::Value::as_object)
+        .and_then(|s| s.get(tool))
+        .and_then(serde_json::Value::as_object)
+        .and_then(|t| t.get("state_mode"))
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("isolated");
+    if mode != "isolated" {
+        return None;
+    }
+    let selected = doc
+        .get("active")
+        .and_then(serde_json::Value::as_object)
+        .and_then(|a| a.get(tool))
+        .and_then(serde_json::Value::as_str)?;
+    if selected.is_empty()
+        || selected == "."
+        || selected == ".."
+        || !selected
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+    {
+        return None;
+    }
+    let registered = doc
+        .get("profiles")
+        .and_then(serde_json::Value::as_object)
+        .and_then(|p| p.get(tool))
+        .and_then(serde_json::Value::as_object)
+        .and_then(|t| t.get(selected))
+        .is_some_and(serde_json::Value::is_object);
+    if !registered {
+        return None;
+    }
+    let profiles_dir = aisw_home.join("profiles");
+    let tool_dir = profiles_dir.join(tool);
+    let profile_dir = tool_dir.join(selected);
+    for dir in [&profiles_dir, &tool_dir, &profile_dir] {
+        let meta = std::fs::symlink_metadata(dir).ok()?;
+        if meta.file_type().is_symlink() || !meta.is_dir() {
+            return None;
+        }
+    }
+    Some(profile_dir)
+}
+
+/// Resolve a harness's destination profile directory with full precedence:
+/// 1. Explicit `--profile-dir` (`environment.explicit_profile_directory`)
+/// 2. Interactive pane shell export (`probe.pane_shell_env_bounded(env_var)`)
+/// 3. Explicit caller env override (`env_var` set and distinct from `resolved_marker`)
+/// 4. Explicit non-default `environment.config_roots[tool]` (when distinct from `$HOME/<default_rel>` and `resolved_marker`)
+/// 5. Active isolated AISW profile (`resolve_aisw_isolated_profile(environment, tool)`)
+/// 6. Default `$HOME/<default_rel>` (or `environment.config_roots[tool]` when AISW is not disabled)
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn resolve_profile_dir_with_aisw(
+    environment: &SetupEnvironment,
+    probe: &dyn PaneShellProbe,
+    budget: &CallBudget,
+    tool: &str,
+    env_var: &str,
+    resolved_marker: &str,
+    default_rel: &str,
+    from_env_or_home: impl Fn(Option<OsString>, Option<OsString>) -> Option<PathBuf>,
+) -> Option<PathBuf> {
+    if let Some(dir) = &environment.explicit_profile_directory {
+        return Some(dir.clone());
+    }
+    if let Some(pane_dir) = probe
+        .pane_shell_env_bounded(env_var, environment.clock.as_ref(), budget)
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute())
+    {
+        return Some(pane_dir);
+    }
+    let declared_val = environment.declared.get(env_var).filter(|v| !v.is_empty());
+    let marker_val = environment
+        .declared
+        .get(resolved_marker)
+        .filter(|v| !v.is_empty());
+    let disabled = aisw_disabled(environment);
+    let explicit_env = (!disabled)
+        .then(|| declared_val.filter(|v| marker_val != Some(*v)))
+        .flatten();
+    if let Some(val) = explicit_env {
+        return from_env_or_home(Some(val.clone()), environment.home.clone());
+    }
+    let default_home = environment
+        .home
+        .as_deref()
+        .map(|h| Path::new(h).join(default_rel));
+    if !disabled
+        && let Some(root) = environment.config_roots.get(tool)
+        && Some(root) != default_home.as_ref()
+        && marker_val.is_none_or(|m| root.as_os_str() != m)
+    {
+        return Some(root.clone());
+    }
+    if let Some(aisw_dir) = resolve_aisw_isolated_profile(environment, tool) {
+        return Some(aisw_dir);
+    }
+    if disabled {
+        return from_env_or_home(None, environment.home.clone());
+    }
+    if let Some(root) = environment.config_roots.get(tool) {
+        return Some(root.clone());
+    }
+    from_env_or_home(declared_val.cloned(), environment.home.clone())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -98,12 +98,16 @@ fn bounded(text: &str) -> String {
 const MAX_HANDOFF_BODY_BYTES: usize = 65_536;
 
 /// Whether a link advertising `caps` takes `plan`: a handoff plan needs
-/// [`PEER_HANDOFF_CAP`] and a deferred `model` needs [`PEER_LAUNCH_MODEL_CAP`] besides the base
-/// launch cap.
+/// [`PEER_HANDOFF_CAP`] and a deferred `model` needs [`PEER_LAUNCH_MODEL_CAP`] plus any stricter
+/// capability from [`LaunchPlan::deferred_model_cap`] besides the base launch cap.
 fn link_takes(caps: &[String], plan: &crate::sync::frame::LaunchPlan) -> bool {
     caps.iter().any(|c| c == PEER_LAUNCH_CAP)
         && (plan.handoff().is_none() || caps.iter().any(|c| c == PEER_HANDOFF_CAP))
-        && (plan.model.is_none() || caps.iter().any(|c| c == PEER_LAUNCH_MODEL_CAP))
+        && (plan.model.is_none()
+            || (caps.iter().any(|c| c == PEER_LAUNCH_MODEL_CAP)
+                && plan
+                    .deferred_model_cap()
+                    .is_none_or(|cap| caps.iter().any(|c| c == cap))))
 }
 
 /// Why `request` cannot be taken as sent, if it cannot.
@@ -159,9 +163,10 @@ fn malformed(request: &LaunchRequest) -> Option<&'static str> {
 }
 
 /// The capability `caps` lacks for `plan`, if any: the base [`PEER_LAUNCH_CAP`] first, then what
-/// [`LaunchPlan::required_cap`] adds, and [`PEER_LAUNCH_MODEL_CAP`] when `plan.model.is_some()`.
-/// A plan is sent only to a peer that advertised it: an older peer would read a new terminal
-/// target as `unknown`, drop a handoff's message, or ignore a deferred `model`.
+/// [`LaunchPlan::required_cap`] adds, and [`PEER_LAUNCH_MODEL_CAP`] plus
+/// [`LaunchPlan::deferred_model_cap`] when `plan.model.is_some()`. A plan is sent only to a peer
+/// that advertised it: an older peer would read a new terminal target as `unknown`, drop a
+/// handoff's message, ignore a deferred `model`, or launch with an unresolved family alias.
 fn missing_cap(caps: &[String], plan: &LaunchPlan) -> Option<&'static str> {
     let has = |cap: &str| caps.iter().any(|c| c == cap);
     if !has(PEER_LAUNCH_CAP) {
@@ -171,8 +176,15 @@ fn missing_cap(caps: &[String], plan: &LaunchPlan) -> Option<&'static str> {
     if !has(needed) {
         return Some(needed);
     }
-    if plan.model.is_some() && !has(PEER_LAUNCH_MODEL_CAP) {
-        return Some(PEER_LAUNCH_MODEL_CAP);
+    if plan.model.is_some() {
+        if !has(PEER_LAUNCH_MODEL_CAP) {
+            return Some(PEER_LAUNCH_MODEL_CAP);
+        }
+        if let Some(model_cap) = plan.deferred_model_cap()
+            && !has(model_cap)
+        {
+            return Some(model_cap);
+        }
     }
     None
 }
@@ -399,7 +411,9 @@ mod tests {
     // terminal that stops needing its own.
     #[test]
     fn missing_cap_follows_the_plan() {
-        use crate::sync::frame::{PEER_HANDOFF_CAP, PEER_LAUNCH_TERMINAL_CAP};
+        use crate::sync::frame::{
+            PEER_HANDOFF_CAP, PEER_LAUNCH_MODEL_FAMILY_CAP, PEER_LAUNCH_TERMINAL_CAP,
+        };
         let pane = request(LaunchTarget::Pane {
             space: None,
             tab: None,
@@ -428,23 +442,46 @@ mod tests {
             Some(PEER_LAUNCH_TERMINAL_CAP)
         );
 
-        let mut deferred_pane = pane.clone();
-        deferred_pane.plan.model = Some("neon".into());
+        let mut deferred_agy = pane.clone();
+        deferred_agy.plan.kind = "agy".into();
+        deferred_agy.plan.model = Some("neon".into());
         assert_eq!(
-            missing_cap(&launch_only, &deferred_pane.plan),
+            missing_cap(&launch_only, &deferred_agy.plan),
             Some(PEER_LAUNCH_MODEL_CAP)
         );
         let with_model = caps(&[PEER_LAUNCH_CAP, PEER_LAUNCH_MODEL_CAP]);
-        assert_eq!(missing_cap(&with_model, &deferred_pane.plan), None);
+        assert_eq!(missing_cap(&with_model, &deferred_agy.plan), None);
 
-        let mut deferred_handoff = handoff.clone();
-        deferred_handoff.plan.model = Some("neon:xhigh".into());
+        let mut deferred_agy_handoff = handoff.clone();
+        deferred_agy_handoff.plan.kind = "agy".into();
+        deferred_agy_handoff.plan.model = Some("neon:xhigh".into());
         assert_eq!(
-            missing_cap(&with_handoff, &deferred_handoff.plan),
+            missing_cap(&with_handoff, &deferred_agy_handoff.plan),
             Some(PEER_LAUNCH_MODEL_CAP)
         );
-        let with_all = caps(&[PEER_LAUNCH_CAP, PEER_HANDOFF_CAP, PEER_LAUNCH_MODEL_CAP]);
-        assert_eq!(missing_cap(&with_all, &deferred_handoff.plan), None);
+        let with_all_v600 = caps(&[PEER_LAUNCH_CAP, PEER_HANDOFF_CAP, PEER_LAUNCH_MODEL_CAP]);
+        assert_eq!(
+            missing_cap(&with_all_v600, &deferred_agy_handoff.plan),
+            None
+        );
+
+        let mut deferred_codex_handoff = handoff.clone();
+        deferred_codex_handoff.plan.kind = "codex".into();
+        deferred_codex_handoff.plan.model = Some("astra".into());
+        assert_eq!(
+            missing_cap(&with_all_v600, &deferred_codex_handoff.plan),
+            Some(PEER_LAUNCH_MODEL_FAMILY_CAP)
+        );
+        let with_family = caps(&[
+            PEER_LAUNCH_CAP,
+            PEER_HANDOFF_CAP,
+            PEER_LAUNCH_MODEL_CAP,
+            PEER_LAUNCH_MODEL_FAMILY_CAP,
+        ]);
+        assert_eq!(
+            missing_cap(&with_family, &deferred_codex_handoff.plan),
+            None
+        );
     }
 
     #[test]
@@ -551,12 +588,29 @@ mod tests {
             !link_takes(&caps(&[PEER_HANDOFF_CAP]), &plain),
             "launch cap still required"
         );
-        let mut deferred = plain.clone();
-        deferred.model = Some("neon".into());
-        assert!(!link_takes(&launch_only, &deferred));
+        let mut deferred_agy = plain.clone();
+        deferred_agy.kind = "agy".into();
+        deferred_agy.model = Some("neon".into());
+        assert!(!link_takes(&launch_only, &deferred_agy));
         assert!(link_takes(
             &caps(&[PEER_LAUNCH_CAP, PEER_LAUNCH_MODEL_CAP]),
-            &deferred
+            &deferred_agy
+        ));
+
+        let mut deferred_codex = plain.clone();
+        deferred_codex.kind = "codex".into();
+        deferred_codex.model = Some("astra".into());
+        assert!(!link_takes(
+            &caps(&[PEER_LAUNCH_CAP, PEER_LAUNCH_MODEL_CAP]),
+            &deferred_codex
+        ));
+        assert!(link_takes(
+            &caps(&[
+                PEER_LAUNCH_CAP,
+                PEER_LAUNCH_MODEL_CAP,
+                crate::sync::frame::PEER_LAUNCH_MODEL_FAMILY_CAP,
+            ]),
+            &deferred_codex
         ));
     }
 }

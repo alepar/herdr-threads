@@ -2787,6 +2787,7 @@ fn model_argv(
     model: Option<String>,
     argv: Vec<String>,
     harness_binary: Option<&str>,
+    profile_dir: Option<&std::path::Path>,
     registry: &crate::harness::registry::Registry,
 ) -> Result<Vec<String>, ApiError> {
     let Some(model) = model else {
@@ -2799,7 +2800,15 @@ fn model_argv(
     crate::harness::launch::launch_registration(registry, harness.occupant())?
         .launch_policy()
         .expect("checked provider")
-        .apply_model_with_binary(argv, &model, harness_binary)
+        .apply_model_in_context(
+            argv,
+            &model,
+            &crate::harness::adapter::ModelApplyContext {
+                harness_binary,
+                profile_dir,
+                environment: None,
+            },
+        )
         .map_err(|mut error| {
             error.detail = format!("--model: {}", error.detail);
             error
@@ -4362,6 +4371,7 @@ fn parse_cli_in_registry(
                 args.model,
                 args.agent_args,
                 args.harness_binary.as_deref(),
+                None,
                 registry,
             )?;
             CliAction::LaunchNew(Box::new(super::launch_new::LaunchNew {
@@ -4421,6 +4431,7 @@ fn parse_cli_in_registry(
                 args.model,
                 args.agent_args,
                 args.harness_binary.as_deref(),
+                None,
                 registry,
             )?;
             CliAction::Launch(super::launch::LaunchRequest {
@@ -4619,6 +4630,7 @@ fn parse_cli_in_registry(
                         args.model.take(),
                         std::mem::take(&mut args.agent_args),
                         args.harness_binary.as_deref(),
+                        args.profile_dir.as_deref(),
                         registry,
                     )?;
                 }

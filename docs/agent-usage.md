@@ -395,12 +395,18 @@ bytes), never native argv. Repeat `--agent-arg=OPTION` for native launch options
 `HERDR_THREADS_CODEX_OPTS` / `HERDR_THREADS_CLAUDE_OPTS` prepend arguments using
 shell-style quotes and escapes without variable or command expansion; unset or
 empty adds nothing. Launch handoff freezes the combined argv before preflight,
-and retry uses those saved arguments even if the environment changes. Run
-`herdr-threads models --kind HARNESS` (adding `--space @MACHINE` or `--on MACHINE`
+and retry uses those saved arguments even if the environment changes. Run `herdr-threads models --kind HARNESS` (adding `--space @MACHINE` or `--on MACHINE`
 to query another linked machine, `--profile-dir DIR` or `--harness-binary PATH`
 where applicable, and `--json` for structured output) to inspect exact selectable
 model IDs, aliases and reasoning efforts without modifying user configuration
-(local queries never contact the daemon). Fresh launches and
+(local queries never contact the daemon; Codex and Claude honor `--profile-dir`,
+explicit env overrides, and active isolated AISW profiles when present). For an
+unversioned model-family request, pass the family alias (`--model astra` on Codex
+resolves to the newest selectable version from a fresh authoritative destination
+catalog and refuses stale/unavailable catalogs rather than asserting latest;
+Claude takes native tier aliases like `fable`/`opus`; agy resolves `<family>[:<effort>]`
+to the newest version via `agy models`), pass full IDs for explicit version pins,
+and omit `--model` for the normal profile default. Fresh launches and
 launching handoffs (`--new-tab`, `--new-terminal`, `--pane`, and remote
 `@MACHINE` destinations on the destination node) validate the effective model
 and effort selector after

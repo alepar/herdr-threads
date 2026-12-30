@@ -201,6 +201,8 @@ fn codex_models_authoritative_profile_isolation_hidden_filtering_and_zero_writes
         .map(|m| m["id"].as_str().unwrap())
         .collect();
     assert_eq!(ids, ["gpt-6.3-astra", "gpt-5.4"]);
+    assert_eq!(doc["models"][0]["aliases"], json!(["astra"]));
+    assert!(doc["models"][1].get("aliases").is_none());
     assert_eq!(doc["models"][0]["default_effort"], "xhigh");
     assert_eq!(
         doc["models"][0]["efforts"],
@@ -242,7 +244,7 @@ fn codex_models_authoritative_profile_isolation_hidden_filtering_and_zero_writes
     let text_b = String::from_utf8(out_b.stdout).unwrap();
     assert!(text_b.contains("status=authoritative"), "{text_b}");
     assert!(
-        text_b.contains("gpt-5.4-mini effort=medium(low,medium)"),
+        text_b.contains("gpt-5.4-mini aliases=mini effort=medium(low,medium)"),
         "{text_b}"
     );
     assert!(!text_b.contains("gpt-6.3-astra"), "{text_b}");
@@ -274,6 +276,14 @@ fn codex_models_authoritative_profile_isolation_hidden_filtering_and_zero_writes
     );
     let stale_doc: Value = serde_json::from_slice(&stale_out.stdout).unwrap();
     assert_eq!(stale_doc["status"], "stale");
+    assert!(
+        stale_doc["models"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|m| m.get("aliases").is_none()),
+        "stale codex cache must not claim family aliases: {stale_doc}"
+    );
 
     let custom_prof = env.root.join("codex-custom");
     seed_codex_catalog(
@@ -660,5 +670,223 @@ fn remote_models_cli_flag_validation_and_conflicts() {
         String::from_utf8_lossy(&rel_prof.stderr).contains("must name absolute"),
         "{}",
         String::from_utf8_lossy(&rel_prof.stderr)
+    );
+}
+
+#[test]
+fn codex_and_claude_models_honor_aisw_isolated_profiles_version_order_and_stale_alias_clearing() {
+    let env = IsolatedModelsEnv::new("aisw-family");
+    env.write_exec("codex", "#!/bin/sh\nexit 99\n");
+
+    // 1. Seed stale `$HOME/.codex` (listing only `gpt-6.2-astra`) and stale `$HOME/.claude`
+    //    (listing only `claude-fable-5-1` with a stale `fable` alias).
+    let default_codex = env.home.join(".codex");
+    seed_codex_catalog(
+        &default_codex,
+        CodexCatalogFreshness::OffsetFromNowMs(-72 * 3600 * 1000),
+        true,
+        None,
+        json!([
+            {"slug": "gpt-6.2-astra", "visibility": "list", "priority": 1}
+        ]),
+    );
+
+    let default_claude = env.home.join(".claude");
+    let default_claude_cache = default_claude.join("cache/model-catalog");
+    fs::create_dir_all(&default_claude_cache).unwrap();
+    let stale_ms = now_utc_ms() - 72 * 3600 * 1000;
+    fs::write(
+        default_claude_cache.join("org-default-cc.json"),
+        serde_json::to_vec(&json!({
+            "version": 2,
+            "fetchedAt": stale_ms,
+            "catalog": {
+                "config": {
+                    "provider_alias_targets": {
+                        "fable": {"default": "claude-fable-5-1"}
+                    },
+                    "models": [
+                        {
+                            "id": "claude-fable-5-1",
+                            "name": "Fable 5.1",
+                            "section": "main",
+                            "disabled": false,
+                            "thinking": {"type": "effort"},
+                            "runtime": {"effort_levels": ["low", "medium", "high"]}
+                        }
+                    ]
+                }
+            }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    // 2. Seed AISW isolated profiles:
+    //    - `codex-1` (active): `gpt-6.2-astra` listed BEFORE `gpt-6.3-astra` in JSON array, plus
+    //      a hidden `gpt-7-astra` that must never win the `astra` alias.
+    //    - `codex-2` (inactive): only `gpt-6-luna`.
+    //    - `claude-1` (active): fresh `claude-fable-5-2` (`aliases=fable`) + `claude-fable-5-1`.
+    let aisw_home = env.home.join(".aisw");
+    let codex_1 = aisw_home.join("profiles/codex/codex-1");
+    let codex_2 = aisw_home.join("profiles/codex/codex-2");
+    let claude_1 = aisw_home.join("profiles/claude/claude-1");
+    seed_codex_catalog(
+        &codex_1,
+        CodexCatalogFreshness::Fresh,
+        true,
+        None,
+        json!([
+            {"slug": "gpt-6.2-astra", "visibility": "list", "priority": 2, "supported_reasoning_levels": [{"effort": "low"}, {"effort": "high"}]},
+            {"slug": "gpt-7-astra", "visibility": "hide", "priority": 0},
+            {"slug": "gpt-6.3-astra", "visibility": "list", "priority": 1, "default_reasoning_level": "medium", "supported_reasoning_levels": [{"effort": "low"}, {"effort": "medium"}, {"effort": "high"}]},
+            {"slug": "gpt-6-astra", "visibility": "list", "priority": 5}
+        ]),
+    );
+    seed_codex_catalog(
+        &codex_2,
+        CodexCatalogFreshness::Fresh,
+        true,
+        None,
+        json!([
+            {"slug": "gpt-6-luna", "visibility": "list", "priority": 1}
+        ]),
+    );
+
+    let claude_1_cache = claude_1.join("cache/model-catalog");
+    fs::create_dir_all(&claude_1_cache).unwrap();
+    fs::write(
+        claude_1_cache.join("org-active-cc.json"),
+        serde_json::to_vec(&json!({
+            "version": 2,
+            "fetchedAt": now_utc_ms(),
+            "catalog": {
+                "config": {
+                    "provider_alias_targets": {
+                        "fable": {"default": "claude-fable-5-2"}
+                    },
+                    "models": [
+                        {
+                            "id": "claude-fable-5-2",
+                            "name": "Fable 5.2",
+                            "section": "main",
+                            "disabled": false,
+                            "thinking": {"type": "effort"},
+                            "runtime": {"effort_levels": ["low", "medium", "high", "xhigh", "max"], "default_effort": "medium"}
+                        },
+                        {
+                            "id": "claude-fable-5-1",
+                            "name": "Fable 5.1",
+                            "section": "overflow",
+                            "disabled": false,
+                            "thinking": {"type": "effort"},
+                            "runtime": {"effort_levels": ["low", "medium", "high"], "default_effort": "high"}
+                        }
+                    ]
+                }
+            }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    fs::write(
+        aisw_home.join("config.json"),
+        serde_json::to_vec(&json!({
+            "version": 2,
+            "active": {"codex": "codex-1", "claude": "claude-1"},
+            "settings": {
+                "codex": {"state_mode": "isolated"},
+                "claude": {"state_mode": "isolated"}
+            },
+            "profiles": {
+                "codex": {"codex-1": {}, "codex-2": {}},
+                "claude": {"claude-1": {}}
+            }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    // Default `models --kind codex` (cross-harness, no CODEX_HOME) resolves active `codex-1`,
+    // orders by priority, and attaches `aliases=["astra"]` only to `gpt-6.3-astra` (not 6.2 or hidden 7).
+    let codex_out = env.run(&["models", "--kind", "codex", "--json"], &[]);
+    assert!(codex_out.status.success());
+    let codex_doc: Value = serde_json::from_slice(&codex_out.stdout).unwrap();
+    assert_eq!(codex_doc["status"], "authoritative");
+    assert_eq!(codex_doc["scope"], codex_1.display().to_string());
+    let codex_models = codex_doc["models"].as_array().unwrap();
+    assert_eq!(codex_models[0]["id"], "gpt-6.3-astra");
+    assert_eq!(codex_models[0]["aliases"], json!(["astra"]));
+    assert_eq!(codex_models[1]["id"], "gpt-6.2-astra");
+    assert!(codex_models[1].get("aliases").is_none());
+
+    // Inherited AISW-resolved child marker (`CODEX_HOME == AISW_RESOLVED_CODEX_HOME == codex-2`)
+    // yields to the active AISW profile (`codex-1`), while an explicit `CODEX_HOME=codex-2`
+    // (without matching marker) or explicit `--profile-dir` honors `codex-2`.
+    let marker_out = env.run(
+        &["models", "--kind", "codex", "--json"],
+        &[
+            ("CODEX_HOME", &codex_2),
+            ("AISW_RESOLVED_CODEX_HOME", &codex_2),
+        ],
+    );
+    let marker_doc: Value = serde_json::from_slice(&marker_out.stdout).unwrap();
+    assert_eq!(marker_doc["scope"], codex_1.display().to_string());
+
+    let explicit_env_out = env.run(
+        &["models", "--kind", "codex", "--json"],
+        &[("CODEX_HOME", &codex_2)],
+    );
+    let explicit_env_doc: Value = serde_json::from_slice(&explicit_env_out.stdout).unwrap();
+    assert_eq!(explicit_env_doc["scope"], codex_2.display().to_string());
+    assert_eq!(explicit_env_doc["models"][0]["id"], "gpt-6-luna");
+    assert_eq!(explicit_env_doc["models"][0]["aliases"], json!(["luna"]));
+
+    // `AISW=false` bypasses `~/.aisw/config.json` and reads `$HOME/.codex` (stale).
+    let disabled_out = env.run(
+        &["models", "--kind", "codex", "--json"],
+        &[("AISW", Path::new("false"))],
+    );
+    let disabled_doc: Value = serde_json::from_slice(&disabled_out.stdout).unwrap();
+    assert_eq!(disabled_doc["scope"], default_codex.display().to_string());
+    assert_eq!(disabled_doc["status"], "stale");
+
+    // Default `models --kind claude` (cross-harness, no CLAUDE_CONFIG_DIR) resolves active
+    // `claude-1` with fresh `claude-fable-5-2` (`aliases=["fable"]`).
+    let claude_out = env.run(&["models", "--kind", "claude", "--json"], &[]);
+    assert!(claude_out.status.success());
+    let claude_doc: Value = serde_json::from_slice(&claude_out.stdout).unwrap();
+    assert_eq!(claude_doc["status"], "non_exhaustive");
+    assert_eq!(claude_doc["scope"], claude_1.display().to_string());
+    assert_eq!(claude_doc["models"][0]["id"], "claude-fable-5-2");
+    assert_eq!(claude_doc["models"][0]["aliases"], json!(["fable"]));
+
+    // Explicitly querying stale `$HOME/.claude` returns `status=stale`, clears stale aliases so
+    // `claude-fable-5-1` is not advertised as `fable`, and warns in `note`.
+    let stale_claude_out = env.run(
+        &[
+            "models",
+            "--kind",
+            "claude",
+            "--profile-dir",
+            default_claude.to_str().unwrap(),
+            "--json",
+        ],
+        &[],
+    );
+    let stale_claude_doc: Value = serde_json::from_slice(&stale_claude_out.stdout).unwrap();
+    assert_eq!(stale_claude_doc["status"], "stale");
+    assert_eq!(stale_claude_doc["models"][0]["id"], "claude-fable-5-1");
+    assert!(
+        stale_claude_doc["models"][0].get("aliases").is_none(),
+        "stale claude cache must not advertise stale aliases: {stale_claude_doc}"
+    );
+    assert!(
+        stale_claude_doc["note"]
+            .as_str()
+            .unwrap()
+            .contains("cannot verify latest family versions"),
+        "{stale_claude_doc}"
     );
 }

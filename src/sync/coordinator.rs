@@ -880,6 +880,9 @@ pub struct CoordinatorOptions {
     /// Advertise [`crate::sync::frame::PEER_LAUNCH_MODEL_CAP`] (default; only with
     /// `advertise_peer_launch`).
     pub advertise_peer_launch_model: bool,
+    /// Advertise [`crate::sync::frame::PEER_LAUNCH_MODEL_FAMILY_CAP`] (default; only with
+    /// `advertise_peer_launch_model`).
+    pub advertise_peer_launch_model_family: bool,
     /// Advertise [`crate::sync::frame::PEER_MODELS_CAP`] (default; only with
     /// `advertise_addr_resolve`).
     pub advertise_peer_models: bool,
@@ -902,6 +905,7 @@ impl Default for CoordinatorOptions {
             advertise_peer_launch_terminal: true,
             advertise_peer_handoff: true,
             advertise_peer_launch_model: true,
+            advertise_peer_launch_model_family: true,
             advertise_peer_models: true,
             advertise_session_messaging: true,
             advertise_addr_session: true,
@@ -942,8 +946,8 @@ impl CoordinatorOptions {
     fn caps(&self) -> Vec<String> {
         use crate::sync::frame::{
             ADDR_CHECK_CAP, ADDR_RESOLVE_CAP, ADDR_SESSION_CAP, PEER_HANDOFF_CAP, PEER_LAUNCH_CAP,
-            PEER_LAUNCH_MODEL_CAP, PEER_LAUNCH_TERMINAL_CAP, PEER_MODELS_CAP,
-            SESSION_MESSAGING_CAP,
+            PEER_LAUNCH_MODEL_CAP, PEER_LAUNCH_MODEL_FAMILY_CAP, PEER_LAUNCH_TERMINAL_CAP,
+            PEER_MODELS_CAP, SESSION_MESSAGING_CAP,
         };
         let mut caps = vec![FORK_CAP];
         if self.advertise_opaque {
@@ -966,6 +970,9 @@ impl CoordinatorOptions {
                 }
                 if self.advertise_peer_launch_model {
                     caps.push(PEER_LAUNCH_MODEL_CAP);
+                    if self.advertise_peer_launch_model_family {
+                        caps.push(PEER_LAUNCH_MODEL_FAMILY_CAP);
+                    }
                 }
             }
             if self.advertise_peer_models {
@@ -1004,6 +1011,9 @@ impl CoordinatorOptions {
         }
         if has(crate::sync::frame::PEER_LAUNCH_MODEL_CAP) {
             self.advertise_peer_launch_model = false;
+        }
+        if has(crate::sync::frame::PEER_LAUNCH_MODEL_FAMILY_CAP) {
+            self.advertise_peer_launch_model_family = false;
         }
         if has(crate::sync::frame::PEER_MODELS_CAP) {
             self.advertise_peer_models = false;
@@ -3269,18 +3279,25 @@ mod tests {
     #[cfg(feature = "test-support")]
     #[test]
     fn advertises_handoff_cap() {
-        use crate::sync::frame::{PEER_HANDOFF_CAP, PEER_LAUNCH_CAP, PEER_LAUNCH_MODEL_CAP};
+        use crate::sync::frame::{
+            PEER_HANDOFF_CAP, PEER_LAUNCH_CAP, PEER_LAUNCH_MODEL_CAP, PEER_LAUNCH_MODEL_FAMILY_CAP,
+        };
         let has = |options: &CoordinatorOptions, cap: &str| options.caps().iter().any(|c| c == cap);
         let mut options = CoordinatorOptions::default();
         assert!(has(&options, PEER_HANDOFF_CAP));
         assert!(has(&options, PEER_LAUNCH_CAP));
         assert!(has(&options, PEER_LAUNCH_MODEL_CAP));
+        assert!(has(&options, PEER_LAUNCH_MODEL_FAMILY_CAP));
         options.withhold("peer.handoff.v1");
         assert!(!has(&options, PEER_HANDOFF_CAP));
         assert!(
             has(&options, PEER_LAUNCH_CAP),
             "only the named cap is withheld"
         );
+        assert!(has(&options, PEER_LAUNCH_MODEL_CAP));
+        assert!(has(&options, PEER_LAUNCH_MODEL_FAMILY_CAP));
+        options.withhold("peer.launch.model_family.v1");
+        assert!(!has(&options, PEER_LAUNCH_MODEL_FAMILY_CAP));
         assert!(has(&options, PEER_LAUNCH_MODEL_CAP));
         options.withhold("peer.launch.model.v1");
         assert!(!has(&options, PEER_LAUNCH_MODEL_CAP));
@@ -3292,6 +3309,10 @@ mod tests {
         assert!(
             !has(&older, PEER_LAUNCH_MODEL_CAP),
             "no model cap without launch"
+        );
+        assert!(
+            !has(&older, PEER_LAUNCH_MODEL_FAMILY_CAP),
+            "no model family cap without launch"
         );
     }
 

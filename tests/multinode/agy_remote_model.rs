@@ -2,7 +2,7 @@
 
 use crate::remote_addresses::{LAUNCH_STUB, calls};
 use crate::support::{self, P1, P2, P3};
-use herdr_threads::sync::frame::PEER_LAUNCH_MODEL_CAP;
+use herdr_threads::sync::frame::{PEER_LAUNCH_MODEL_CAP, PEER_LAUNCH_MODEL_FAMILY_CAP};
 use herdr_threads::test_support::fake_hc::FakeHc;
 use herdr_threads::test_support::multinode::{Cluster, ClusterOptions, Seat};
 use std::path::PathBuf;
@@ -832,6 +832,86 @@ fn remote_handoff_validates_destination_catalog_for_agy_full_id_and_codex_profil
         "expected -m gpt-6.3-astra in remote codex launch record, got: {argv:?}"
     );
 
+    // 4b. Remote Codex unversioned family alias `--model astra` defers to the destination node and
+    //     resolves against `--profile-dir <dest_codex_prof>` to `gpt-6.3-astra` (not a stale or
+    //     sender-side model), while a stale destination profile refuses without asserting latest.
+    let _ = std::fs::remove_file(fx.log.join("launch-record"));
+    let (code, stdout, stderr) = fx.run_with_sender_path(
+        &[
+            "handoff",
+            "--new-tab",
+            "dest-alias-codex",
+            "--space",
+            &space,
+            "--cwd",
+            "/tmp",
+            "--kind",
+            "codex",
+            "--profile-dir",
+            dest_codex_prof.to_str().unwrap(),
+            "--model",
+            "astra",
+            "--summary",
+            "remote codex family alias",
+            "--",
+            "resolves on destination",
+        ],
+        true,
+    );
+    assert_eq!(code, 0, "{stdout}{stderr}");
+    assert!(
+        !stderr.contains("unverified"),
+        "verified destination codex alias must not print unverified note: {stderr}"
+    );
+    let record: serde_json::Value =
+        fx.cluster
+            .wait_until("codex alias launch record", crate::WAIT, || {
+                std::fs::read_to_string(fx.log.join("launch-record"))
+                    .ok()
+                    .and_then(|t| serde_json::from_str(&t).ok())
+            });
+    let argv: Vec<String> = serde_json::from_value(record["argv"].clone()).unwrap();
+    assert!(
+        argv.windows(2).any(|w| w == ["-m", "gpt-6.3-astra"]),
+        "expected destination-resolved -m gpt-6.3-astra, got: {argv:?}"
+    );
+
+    let dest_stale_prof = fx.root.join("dest-stale-codex-profile");
+    herdr_threads::test_support::seed_codex_catalog(
+        &dest_stale_prof,
+        herdr_threads::test_support::CodexCatalogFreshness::OffsetFromNowMs(-72 * 3600 * 1000),
+        true,
+        None,
+        serde_json::json!([{"slug": "gpt-6.2-astra", "visibility": "list"}]),
+    );
+    let (code, _, stderr) = fx.run_with_sender_path(
+        &[
+            "handoff",
+            "--new-tab",
+            "dest-stale-alias-codex",
+            "--space",
+            &space,
+            "--cwd",
+            "/tmp",
+            "--kind",
+            "codex",
+            "--profile-dir",
+            dest_stale_prof.to_str().unwrap(),
+            "--model",
+            "astra",
+            "--summary",
+            "stale remote codex family alias",
+            "--",
+            "must refuse on stale destination",
+        ],
+        true,
+    );
+    assert_ne!(code, 0);
+    assert!(
+        stderr.contains("stale") && stderr.contains("gpt-6.2-astra"),
+        "expected stale destination alias refusal, got: {stderr}"
+    );
+
     // 5. Destination Codex profile with missing `models_cache.json`:
     //    - explicit `--model gpt-future-remote` succeeds and surfaces `unverified` at the invoking CLI;
     //    - no-selection remote handoff succeeds without any `unverified` note.
@@ -1303,4 +1383,673 @@ fn remote_models_refuses_cleanly_without_side_effects_when_older_peer_withholds_
 
     let _ = std::fs::remove_dir_all(&fx.root);
     let _ = std::fs::remove_file(&probed_marker);
+}
+
+#[test]
+fn remote_family_handoff_without_profile_dir_uses_destination_aisw_over_stale_default_and_sender() {
+    use herdr_threads::test_support::{CodexCatalogFreshness, seed_codex_catalog};
+    use std::os::unix::fs::PermissionsExt;
+
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as i64;
+    let stale_ms = now_ms - 72 * 3600 * 1000;
+
+    // Isolated destination HOME (node 1) with NO `CODEX_HOME` or `CLAUDE_CONFIG_DIR`:
+    // - stale `$HOME/.codex` (72h old) whose only Astra is `gpt-6.2-astra`;
+    // - stale `$HOME/.claude` (72h old) whose only Fable is `claude-fable-5-1` with stale alias;
+    // - active AISW isolated profiles (`codex-1` fresh `gpt-6.3-astra` listed after `gpt-6.2-astra`
+    //   plus hidden `gpt-7-astra`; `claude-1` fresh `claude-fable-5-2` with `aliases=fable`).
+    let dest_home = herdr_threads::test_support::scratch::temp_path(format!(
+        "ht-remote-aisw-dest-home-{}",
+        uuid::Uuid::new_v4().simple()
+    ));
+    seed_codex_catalog(
+        &dest_home.join(".codex"),
+        CodexCatalogFreshness::OffsetFromNowMs(-72 * 3600 * 1000),
+        true,
+        None,
+        serde_json::json!([
+            {"slug": "gpt-6.2-astra", "visibility": "list", "priority": 1}
+        ]),
+    );
+    let dest_default_claude_cache = dest_home.join(".claude/cache/model-catalog");
+    std::fs::create_dir_all(&dest_default_claude_cache).unwrap();
+    std::fs::write(
+        dest_default_claude_cache.join("org-default-cc.json"),
+        serde_json::to_vec(&serde_json::json!({
+            "version": 2,
+            "fetchedAt": stale_ms,
+            "catalog": {
+                "config": {
+                    "provider_alias_targets": {
+                        "fable": {"default": "claude-fable-5-1"}
+                    },
+                    "models": [
+                        {
+                            "id": "claude-fable-5-1",
+                            "name": "Fable 5.1",
+                            "section": "main",
+                            "disabled": false,
+                            "thinking": {"type": "effort"},
+                            "runtime": {"effort_levels": ["low", "medium", "high"]}
+                        }
+                    ]
+                }
+            }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    let dest_aisw = dest_home.join(".aisw");
+    let dest_codex_1 = dest_aisw.join("profiles/codex/codex-1");
+    let dest_codex_stale = dest_aisw.join("profiles/codex/codex-3");
+    let dest_claude_1 = dest_aisw.join("profiles/claude/claude-1");
+    seed_codex_catalog(
+        &dest_codex_1,
+        CodexCatalogFreshness::Fresh,
+        true,
+        None,
+        serde_json::json!([
+            {
+                "slug": "gpt-6.2-astra",
+                "visibility": "list",
+                "priority": 2,
+                "default_reasoning_level": "high",
+                "supported_reasoning_levels": [{"effort": "low"}, {"effort": "high"}]
+            },
+            {
+                "slug": "gpt-7-astra",
+                "visibility": "hide",
+                "priority": 0
+            },
+            {
+                "slug": "gpt-6.3-astra",
+                "visibility": "list",
+                "priority": 1,
+                "default_reasoning_level": "medium",
+                "supported_reasoning_levels": [
+                    {"effort": "low"},
+                    {"effort": "medium"},
+                    {"effort": "high"}
+                ]
+            }
+        ]),
+    );
+    seed_codex_catalog(
+        &dest_codex_stale,
+        CodexCatalogFreshness::OffsetFromNowMs(-72 * 3600 * 1000),
+        true,
+        None,
+        serde_json::json!([
+            {"slug": "gpt-6.2-astra", "visibility": "list", "priority": 1}
+        ]),
+    );
+    let dest_claude_1_cache = dest_claude_1.join("cache/model-catalog");
+    std::fs::create_dir_all(&dest_claude_1_cache).unwrap();
+    std::fs::write(
+        dest_claude_1_cache.join("org-active-cc.json"),
+        serde_json::to_vec(&serde_json::json!({
+            "version": 2,
+            "fetchedAt": now_ms,
+            "catalog": {
+                "config": {
+                    "provider_alias_targets": {
+                        "fable": {"default": "claude-fable-5-2"}
+                    },
+                    "models": [
+                        {
+                            "id": "claude-fable-5-2",
+                            "name": "Fable 5.2",
+                            "section": "main",
+                            "disabled": false,
+                            "thinking": {"type": "effort"},
+                            "runtime": {
+                                "effort_levels": ["low", "medium", "high", "xhigh", "max"],
+                                "default_effort": "medium"
+                            }
+                        },
+                        {
+                            "id": "claude-fable-5-1",
+                            "name": "Fable 5.1",
+                            "section": "overflow",
+                            "disabled": false,
+                            "thinking": {"type": "effort"},
+                            "runtime": {
+                                "effort_levels": ["low", "medium", "high"],
+                                "default_effort": "high"
+                            }
+                        }
+                    ]
+                }
+            }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let aisw_cfg = dest_aisw.join("config.json");
+    std::fs::write(
+        &aisw_cfg,
+        serde_json::to_vec(&serde_json::json!({
+            "version": 2,
+            "active": {"codex": "codex-1", "claude": "claude-1"},
+            "settings": {
+                "codex": {"state_mode": "isolated"},
+                "claude": {"state_mode": "isolated"}
+            },
+            "profiles": {
+                "codex": {"codex-1": {}, "codex-3": {}},
+                "claude": {"claude-1": {}}
+            }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    let target_script = models_script(TARGET_CATALOG);
+    let fx = AgyCluster::start(
+        "mn-remote-aisw-default",
+        "gemini-4-neon-high\n",
+        Some(&target_script),
+        vec![(1, "HOME".to_owned(), dest_home.display().to_string())],
+    );
+
+    for bin in ["codex", "claude"] {
+        let p = fx.root.join("target-bin").join(bin);
+        std::fs::write(&p, "#!/bin/sh\nexit 0\n").unwrap();
+        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
+
+    // Distinct sender-side catalogs (`gpt-6.1-astra` and `claude-fable-5-1` only) so any leak of
+    // sender catalog data into the remote launch is immediately caught.
+    let sender_codex = fx.root.join("sender-codex");
+    seed_codex_catalog(
+        &sender_codex,
+        CodexCatalogFreshness::Fresh,
+        true,
+        None,
+        serde_json::json!([
+            {"slug": "gpt-6.1-astra", "visibility": "list", "priority": 1}
+        ]),
+    );
+    let sender_claude = fx.root.join("sender-claude");
+    let sender_claude_cache = sender_claude.join("cache/model-catalog");
+    std::fs::create_dir_all(&sender_claude_cache).unwrap();
+    std::fs::write(
+        sender_claude_cache.join("org-sender-cc.json"),
+        serde_json::to_vec(&serde_json::json!({
+            "version": 2,
+            "fetchedAt": now_ms,
+            "catalog": {
+                "config": {
+                    "provider_alias_targets": {
+                        "fable": {"default": "claude-fable-5-1"}
+                    },
+                    "models": [
+                        {
+                            "id": "claude-fable-5-1",
+                            "name": "Fable 5.1",
+                            "section": "main",
+                            "disabled": false,
+                            "thinking": {"type": "effort"},
+                            "runtime": {"effort_levels": ["low", "medium", "high"]}
+                        }
+                    ]
+                }
+            }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    let run_sender = |args: &[&str]| -> (i32, String, String) {
+        let path = fx.sender_path(true);
+        fx.cluster.text_as_env(
+            Some(&fx.sender),
+            0,
+            args,
+            &[
+                ("PATH", path.as_str()),
+                ("CODEX_HOME", sender_codex.to_str().unwrap()),
+                ("CLAUDE_CONFIG_DIR", sender_claude.to_str().unwrap()),
+                ("HT_TEST_REMOTE_LAUNCH_TIMEOUT_MS", "30000"),
+            ],
+        )
+    };
+
+    let canonical_dest_codex_1 = dest_codex_1
+        .canonicalize()
+        .unwrap_or_else(|_| dest_codex_1.clone());
+    let canonical_dest_claude_1 = dest_claude_1
+        .canonicalize()
+        .unwrap_or_else(|_| dest_claude_1.clone());
+    let space = format!("w1@{}", fx.tag);
+
+    // 1. Remote Codex family handoff `--model astra` with NO `--profile-dir`: resolves on
+    //    destination against active AISW `codex-1` -> `-m gpt-6.3-astra` (not sender's
+    //    `gpt-6.1-astra` and not destination stale default `gpt-6.2-astra`), with zero `unverified`.
+    let _ = std::fs::remove_file(fx.log.join("launch-record"));
+    let (code, stdout, stderr) = run_sender(&[
+        "handoff",
+        "--new-tab",
+        "remote-default-astra",
+        "--space",
+        &space,
+        "--cwd",
+        "/tmp",
+        "--kind",
+        "codex",
+        "--model",
+        "astra",
+        "--summary",
+        "remote codex family without profile-dir",
+        "--",
+        "resolves against destination active AISW codex-1",
+    ]);
+    assert_eq!(code, 0, "{stdout}{stderr}");
+    assert!(
+        !stderr.contains("unverified"),
+        "verified destination AISW codex-1 must not warn unverified: {stderr}"
+    );
+    let record: serde_json::Value =
+        fx.cluster
+            .wait_until("remote default codex astra record", crate::WAIT, || {
+                std::fs::read_to_string(fx.log.join("launch-record"))
+                    .ok()
+                    .and_then(|t| serde_json::from_str(&t).ok())
+            });
+    let argv: Vec<String> = serde_json::from_value(record["argv"].clone()).unwrap();
+    assert!(
+        argv.windows(2).any(|w| w == ["-m", "gpt-6.3-astra"]),
+        "expected destination-resolved -m gpt-6.3-astra, got: {argv:?}"
+    );
+
+    // 2. Remote Claude family handoff `--model fable --agent-arg=--effort --agent-arg=high` with
+    //    NO `--profile-dir`: validates cleanly against destination active AISW `claude-1` (no
+    //    `unverified` warning from stale `~/.claude`) and preserves `--model fable --effort high`.
+    let _ = std::fs::remove_file(fx.log.join("launch-record"));
+    let (code, stdout, stderr) = run_sender(&[
+        "handoff",
+        "--new-tab",
+        "remote-default-fable",
+        "--space",
+        &space,
+        "--cwd",
+        "/tmp",
+        "--kind",
+        "claude",
+        "--model",
+        "fable",
+        "--agent-arg=--effort",
+        "--agent-arg=high",
+        "--summary",
+        "remote claude family without profile-dir",
+        "--",
+        "validates against destination active AISW claude-1",
+    ]);
+    assert_eq!(code, 0, "{stdout}{stderr}");
+    assert!(
+        !stderr.contains("unverified"),
+        "verified destination AISW claude-1 must not warn unverified: {stderr}"
+    );
+    let record: serde_json::Value =
+        fx.cluster
+            .wait_until("remote default claude fable record", crate::WAIT, || {
+                std::fs::read_to_string(fx.log.join("launch-record"))
+                    .ok()
+                    .and_then(|t| serde_json::from_str(&t).ok())
+            });
+    let argv: Vec<String> = serde_json::from_value(record["argv"].clone()).unwrap();
+    assert!(
+        argv.windows(2).any(|w| w == ["--model", "fable"])
+            && argv.windows(2).any(|w| w == ["--effort", "high"]),
+        "expected --model fable and --effort high, got: {argv:?}"
+    );
+
+    // 3. Remote `models --kind codex --on <dest>` with NO `--profile-dir` resolves destination's
+    //    active AISW `codex-1` (`gpt-6.3-astra` with `astra` alias), not stale `~/.codex`.
+    let (code, stdout, stderr) =
+        run_sender(&["models", "--kind", "codex", "--on", &fx.tag, "--json"]);
+    assert_eq!(code, 0, "{stdout}{stderr}");
+    let codex_doc: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+    assert_eq!(codex_doc["status"], "authoritative", "{codex_doc}");
+    assert_eq!(
+        codex_doc["scope"].as_str(),
+        Some(canonical_dest_codex_1.to_str().unwrap()),
+        "{codex_doc}"
+    );
+    assert_eq!(codex_doc["models"][0]["id"], "gpt-6.3-astra", "{codex_doc}");
+    assert_eq!(
+        codex_doc["models"][0]["aliases"],
+        serde_json::json!(["astra"]),
+        "{codex_doc}"
+    );
+
+    // 4. Remote `models --kind claude --on <dest>` with NO `--profile-dir` resolves destination's
+    //    active AISW `claude-1` (`claude-fable-5-2` with `fable` alias), not stale `~/.claude`.
+    let (code, stdout, stderr) =
+        run_sender(&["models", "--kind", "claude", "--on", &fx.tag, "--json"]);
+    assert_eq!(code, 0, "{stdout}{stderr}");
+    let claude_doc: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+    assert_eq!(claude_doc["status"], "non_exhaustive", "{claude_doc}");
+    assert_eq!(
+        claude_doc["scope"].as_str(),
+        Some(canonical_dest_claude_1.to_str().unwrap()),
+        "{claude_doc}"
+    );
+    let fable_52 = claude_doc["models"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|m| m["id"] == "claude-fable-5-2")
+        .expect("destination active claude-1 must expose claude-fable-5-2");
+    assert_eq!(fable_52["aliases"], serde_json::json!(["fable"]));
+
+    // 5. Remote explicit version pin (`--model gpt-6.2-astra`) and omitted `--model` with NO
+    //    `--profile-dir` both honor their requested selection against destination `codex-1`.
+    let _ = std::fs::remove_file(fx.log.join("launch-record"));
+    let (code, stdout, stderr) = run_sender(&[
+        "handoff",
+        "--new-tab",
+        "remote-default-pin",
+        "--space",
+        &space,
+        "--cwd",
+        "/tmp",
+        "--kind",
+        "codex",
+        "--model",
+        "gpt-6.2-astra",
+        "--summary",
+        "remote explicit version pin",
+        "--",
+        "keeps pinned gpt-6.2-astra",
+    ]);
+    assert_eq!(code, 0, "{stdout}{stderr}");
+    assert!(!stderr.contains("unverified"), "{stderr}");
+    let record: serde_json::Value =
+        fx.cluster
+            .wait_until("remote default pin record", crate::WAIT, || {
+                std::fs::read_to_string(fx.log.join("launch-record"))
+                    .ok()
+                    .and_then(|t| serde_json::from_str(&t).ok())
+            });
+    let argv: Vec<String> = serde_json::from_value(record["argv"].clone()).unwrap();
+    assert!(
+        argv.windows(2).any(|w| w == ["-m", "gpt-6.2-astra"]),
+        "expected pinned -m gpt-6.2-astra, got: {argv:?}"
+    );
+
+    let _ = std::fs::remove_file(fx.log.join("launch-record"));
+    let (code, stdout, stderr) = run_sender(&[
+        "handoff",
+        "--new-tab",
+        "remote-default-omitted",
+        "--space",
+        &space,
+        "--cwd",
+        "/tmp",
+        "--kind",
+        "codex",
+        "--summary",
+        "remote omitted model",
+        "--",
+        "uses destination profile default",
+    ]);
+    assert_eq!(code, 0, "{stdout}{stderr}");
+    let record: serde_json::Value =
+        fx.cluster
+            .wait_until("remote omitted model record", crate::WAIT, || {
+                std::fs::read_to_string(fx.log.join("launch-record"))
+                    .ok()
+                    .and_then(|t| serde_json::from_str(&t).ok())
+            });
+    let argv: Vec<String> = serde_json::from_value(record["argv"].clone()).unwrap();
+    assert!(
+        !argv.iter().any(|a| a == "-m" || a == "--model"),
+        "omitted --model must not pass -m/--model, got: {argv:?}"
+    );
+
+    // 6. When destination's active AISW Codex profile is stale (`codex-3`, 72h old), remote
+    //    `--model astra` with NO `--profile-dir` refuses before creating any tab/message/seat on
+    //    destination (never asserting latest or borrowing sender's fresh catalog).
+    std::fs::write(
+        &aisw_cfg,
+        serde_json::to_vec(&serde_json::json!({
+            "version": 2,
+            "active": {"codex": "codex-3", "claude": "claude-1"},
+            "settings": {
+                "codex": {"state_mode": "isolated"},
+                "claude": {"state_mode": "isolated"}
+            },
+            "profiles": {
+                "codex": {"codex-1": {}, "codex-3": {}},
+                "claude": {"claude-1": {}}
+            }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let before_stale = (fx.cluster.kinds(0), fx.cluster.kinds(1));
+    let _ = std::fs::remove_file(fx.log.join("launch-record"));
+    let (code, _, stderr) = run_sender(&[
+        "handoff",
+        "--new-tab",
+        "remote-default-stale",
+        "--space",
+        &space,
+        "--cwd",
+        "/tmp",
+        "--kind",
+        "codex",
+        "--model",
+        "astra",
+        "--summary",
+        "remote stale active AISW profile",
+        "--",
+        "must refuse without asserting latest",
+    ]);
+    assert_ne!(code, 0);
+    assert!(
+        stderr.contains("stale") && stderr.contains("codex-3") && stderr.contains("gpt-6.2-astra"),
+        "expected stale destination codex-3 refusal, got: {stderr}"
+    );
+    assert!(!fx.log.join("launch-record").exists());
+    assert_eq!((fx.cluster.kinds(0), fx.cluster.kinds(1)), before_stale);
+
+    let _ = std::fs::remove_dir_all(&fx.root);
+    let _ = std::fs::remove_dir_all(&dest_home);
+}
+
+#[test]
+fn mixed_version_v600_peer_without_model_family_cap_refuses_codex_family_before_effects_and_allows_codex_id_and_agy_alias()
+ {
+    use herdr_threads::test_support::{CodexCatalogFreshness, seed_codex_catalog};
+    use std::os::unix::fs::PermissionsExt;
+
+    let dest_home = herdr_threads::test_support::scratch::temp_path(format!(
+        "ht-mixed-v600-dest-home-{}",
+        uuid::Uuid::new_v4().simple()
+    ));
+    // Stale default `$HOME/.codex` on destination (mimicking v6.0.0 without AISW resolution).
+    seed_codex_catalog(
+        &dest_home.join(".codex"),
+        CodexCatalogFreshness::OffsetFromNowMs(-72 * 3600 * 1000),
+        true,
+        None,
+        serde_json::json!([
+            {"slug": "gpt-6.2-astra", "visibility": "list", "priority": 1}
+        ]),
+    );
+
+    let target_script = models_script(TARGET_CATALOG);
+    let fx = AgyCluster::start(
+        "mn-mixed-v600-family-cap",
+        "gemini-4-neon-high\n",
+        Some(&target_script),
+        vec![
+            (1, "HOME".to_owned(), dest_home.display().to_string()),
+            // Advertise `peer.launch.v1`, `peer.handoff.v1`, `peer.launch.model.v1`, and
+            // `peer.models.v1` (the v6.0.0 set), withholding only `peer.launch.model_family.v1`.
+            (
+                1,
+                "HT_TEST_WITHHOLD_CAPS".to_owned(),
+                PEER_LAUNCH_MODEL_FAMILY_CAP.to_owned(),
+            ),
+        ],
+    );
+
+    let target_codex = fx.root.join("target-bin/codex");
+    std::fs::write(&target_codex, "#!/bin/sh\nexit 0\n").unwrap();
+    std::fs::set_permissions(&target_codex, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+    let before = (fx.cluster.kinds(0), fx.cluster.kinds(1));
+    let space = format!("w1@{}", fx.tag);
+
+    // 1. Codex family alias `--model astra` with no `--profile-dir` against stale destination
+    //    catalog must refuse BEFORE side effects (no tab, no seat, no message, no raw `-m astra`).
+    let (code, _, stderr) = fx.run_with_sender_path(
+        &[
+            "handoff",
+            "--new-tab",
+            "v600-stale-astra",
+            "--space",
+            &space,
+            "--cwd",
+            "/tmp",
+            "--kind",
+            "codex",
+            "--model",
+            "astra",
+            "--summary",
+            "mixed v6.0.0 stale codex alias",
+            "--",
+            "must refuse before effects",
+        ],
+        true,
+    );
+    assert_eq!(code, 4, "{stderr}");
+    assert!(
+        stderr.contains(PEER_LAUNCH_MODEL_FAMILY_CAP) && stderr.contains("pass a full model id"),
+        "{stderr}"
+    );
+    assert!(calls(&fx.log).is_empty());
+    assert!(!fx.log.join("launch-record").exists());
+    assert_eq!((fx.cluster.kinds(0), fx.cluster.kinds(1)), before);
+
+    // 2. With unavailable/absent destination Codex catalog, `--model astra` still refuses before
+    //    side effects.
+    let _ = std::fs::remove_dir_all(dest_home.join(".codex"));
+    let (code, _, stderr) = fx.run_with_sender_path(
+        &[
+            "handoff",
+            "--new-tab",
+            "v600-unavail-astra",
+            "--space",
+            &space,
+            "--cwd",
+            "/tmp",
+            "--kind",
+            "codex",
+            "--model",
+            "astra",
+            "--summary",
+            "mixed v6.0.0 unavailable codex alias",
+            "--",
+            "must refuse before effects",
+        ],
+        true,
+    );
+    assert_eq!(code, 4, "{stderr}");
+    assert!(
+        stderr.contains(PEER_LAUNCH_MODEL_FAMILY_CAP) && stderr.contains("pass a full model id"),
+        "{stderr}"
+    );
+    assert!(calls(&fx.log).is_empty());
+    assert!(!fx.log.join("launch-record").exists());
+    assert_eq!((fx.cluster.kinds(0), fx.cluster.kinds(1)), before);
+
+    // 3. Exact Codex full model ID (`gpt-6.3-astra`) folds on the sender and still works across
+    //    versions against the v6.0.0 capability set.
+    let _ = std::fs::remove_file(fx.log.join("launch-record"));
+    let (code, stdout, stderr) = fx.run_with_sender_path(
+        &[
+            "handoff",
+            "--new-tab",
+            "v600-exact-codex-id",
+            "--space",
+            &space,
+            "--cwd",
+            "/tmp",
+            "--kind",
+            "codex",
+            "--model",
+            "gpt-6.3-astra",
+            "--summary",
+            "mixed v6.0.0 exact codex id",
+            "--",
+            "folds on sender and runs on v6.0.0",
+        ],
+        true,
+    );
+    assert_eq!(code, 0, "{stdout}{stderr}");
+    let record: serde_json::Value =
+        fx.cluster
+            .wait_until("v600 exact codex id launch record", crate::WAIT, || {
+                std::fs::read_to_string(fx.log.join("launch-record"))
+                    .ok()
+                    .and_then(|t| serde_json::from_str(&t).ok())
+            });
+    let argv: Vec<String> = serde_json::from_value(record["argv"].clone()).unwrap();
+    assert!(
+        argv.windows(2).any(|w| w == ["-m", "gpt-6.3-astra"]),
+        "expected -m gpt-6.3-astra, got: {argv:?}"
+    );
+
+    // 4. Existing `agy` aliases (`neon`, `neon:xhigh`) only need `peer.launch.model.v1` and keep
+    //    resolving on the v6.0.0 peer.
+    for (label, model, expected) in [
+        ("v600-agy-neon", "neon", "gemini-5-neon-high"),
+        ("v600-agy-neon-xhigh", "neon:xhigh", "gemini-5-neon-xhigh"),
+    ] {
+        let _ = std::fs::remove_file(fx.log.join("launch-record"));
+        let (code, stdout, stderr) = fx.run_with_sender_path(
+            &[
+                "handoff",
+                "--new-tab",
+                label,
+                "--space",
+                &space,
+                "--cwd",
+                "/tmp",
+                "--kind",
+                "agy",
+                "--model",
+                model,
+                "--summary",
+                "mixed v6.0.0 agy alias",
+                "--",
+                "resolves on v6.0.0 via peer.launch.model.v1",
+            ],
+            true,
+        );
+        assert_eq!(code, 0, "model={model}: {stdout}{stderr}");
+        let record: serde_json::Value =
+            fx.cluster
+                .wait_until("v600 agy alias launch record", crate::WAIT, || {
+                    std::fs::read_to_string(fx.log.join("launch-record"))
+                        .ok()
+                        .and_then(|t| serde_json::from_str(&t).ok())
+                });
+        let argv: Vec<String> = serde_json::from_value(record["argv"].clone()).unwrap();
+        assert!(
+            argv.windows(2).any(|w| w == ["--model", expected]),
+            "model={model}: expected --model {expected}, got: {argv:?}"
+        );
+    }
+
+    let _ = std::fs::remove_dir_all(&fx.root);
+    let _ = std::fs::remove_dir_all(&dest_home);
 }

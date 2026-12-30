@@ -732,7 +732,11 @@ impl PeerLaunchService {
             .target_path
             .clone()
             .or_else(|| std::env::var_os("PATH"));
-        let resolved_plan = match resolve_plan_model(plan, target_path.as_deref()) {
+        let resolved_plan = match resolve_plan_model_with_clock(
+            plan,
+            target_path.as_deref(),
+            Arc::clone(&self.clock),
+        ) {
             Ok(resolved) => resolved,
             Err(detail) => return Ok(self.refuse(from, &row, &detail)),
         };
@@ -1006,6 +1010,14 @@ pub(crate) fn resolve_plan_model(
     plan: &crate::sync::frame::LaunchPlan,
     path: Option<&std::ffi::OsStr>,
 ) -> Result<crate::sync::frame::LaunchPlan, String> {
+    resolve_plan_model_with_clock(plan, path, Arc::new(crate::app::SystemClock::new()))
+}
+
+pub(crate) fn resolve_plan_model_with_clock(
+    plan: &crate::sync::frame::LaunchPlan,
+    path: Option<&std::ffi::OsStr>,
+    clock: Arc<dyn crate::protocol::time::Clock>,
+) -> Result<crate::sync::frame::LaunchPlan, String> {
     let Some(model) = plan.model.as_deref() else {
         return Ok(plan.clone());
     };
@@ -1020,13 +1032,44 @@ pub(crate) fn resolve_plan_model(
         }
         crate::harness::adapter::ExecutableLookup::Unsupported => None,
     };
+    let registry = crate::harness::registry::builtins();
+    let mut environment = crate::cli::models::capture_models_environment(
+        registry,
+        plan.cwd.as_deref().map(std::path::Path::new),
+    );
+    environment.clock = clock;
+    environment.path = path.map(std::ffi::OsStr::to_os_string);
+    environment.config_roots = crate::cli::setup::default_config_roots(registry, &environment);
+    let profile_dir = match plan.profile_dir.as_deref() {
+        Some(raw) => Some(
+            crate::cli::commands::normalize_handoff_directory(PathBuf::from(raw))
+                .map_err(|error| clamp_detail(&error.detail))?,
+        ),
+        None => None,
+    };
+    if let Some(ref dir) = profile_dir {
+        environment = crate::harness::models::environment_with_profile_dir(
+            registration,
+            &environment,
+            Some(dir.as_path()),
+        )
+        .map_err(|error| clamp_detail(&error.detail))?;
+    }
     // Pass a non-absolute placeholder when the executable is absent on `path`, so adapters degrade
     // to pass-through instead of probing the process's ambient PATH.
     let binary_arg = binary.as_deref().unwrap_or("");
     let resolved_argv = registration
         .launch_policy()
         .expect("launch_registration checked the policy")
-        .apply_model_with_binary(plan.argv.clone(), model, Some(binary_arg))
+        .apply_model_in_context(
+            plan.argv.clone(),
+            model,
+            &crate::harness::adapter::ModelApplyContext {
+                harness_binary: Some(binary_arg),
+                profile_dir: profile_dir.as_deref(),
+                environment: Some(&environment),
+            },
+        )
         .map_err(|error| clamp_detail(&format!("--model: {}", error.detail)))?;
     if resolved_argv.len() > crate::sync::frame::MAX_LAUNCH_ARGS
         || resolved_argv

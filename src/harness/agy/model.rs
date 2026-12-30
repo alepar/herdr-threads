@@ -118,6 +118,48 @@ fn is_version_segment(seg: &str) -> bool {
         && rest.bytes().all(|b| b.is_ascii_digit() || b == b'.')
 }
 
+/// Extracts numeric version parts from an agy model ID before its trailing effort segment:
+/// - `gemini-4-neon-high` -> `[4]`
+/// - `gemini-3.8-flash-medium` -> `[3, 8]`
+/// - `claude-opus-5-6-high` -> `[5, 6]`
+/// - `gemini-helium-high` -> `[]`
+fn extract_agy_version(id: &str) -> Vec<u64> {
+    let segs: Vec<&str> = id.split('-').collect();
+    if segs.len() < 3 {
+        return Vec::new();
+    }
+    let stem = &segs[..segs.len() - 1];
+    let mut version = Vec::new();
+    for seg in stem {
+        if let Some(parts) = crate::harness::models::parse_version_segment(seg) {
+            version.extend(parts);
+        }
+    }
+    version
+}
+
+/// Select the newest versioned candidate among `candidates`, preserving catalog order when versions
+/// tie or when either candidate carries no numeric version segment.
+fn pick_newest_agy<'a>(candidates: impl IntoIterator<Item = &'a str>) -> Option<&'a str> {
+    let mut best: Option<(&'a str, Vec<u64>)> = None;
+    for id in candidates {
+        let ver = extract_agy_version(id);
+        match &best {
+            None => best = Some((id, ver)),
+            Some((_, best_ver)) => {
+                if !ver.is_empty()
+                    && !best_ver.is_empty()
+                    && crate::harness::models::cmp_version_parts(&ver, best_ver)
+                        == std::cmp::Ordering::Greater
+                {
+                    best = Some((id, ver));
+                }
+            }
+        }
+    }
+    best.map(|(id, _)| id)
+}
+
 /// Extracts `(family, effort)` from a hyphenated agy model ID without hardcoding versions:
 /// - `gemini-4-neon-high` -> `("neon", "high")`
 /// - `gemini-3.8-flash-medium` -> `("flash", "medium")`
@@ -213,11 +255,13 @@ pub(super) fn resolve_with_loader(
         .collect();
 
     if let Some(req_effort) = effort {
-        if let Some((id, _)) = matches
-            .iter()
-            .find(|(_, id_effort)| id_effort.eq_ignore_ascii_case(&req_effort))
-        {
-            return Ok((*id).to_owned());
+        if let Some(id) = pick_newest_agy(
+            matches
+                .iter()
+                .filter(|(_, id_effort)| id_effort.eq_ignore_ascii_case(&req_effort))
+                .map(|(id, _)| *id),
+        ) {
+            return Ok(id.to_owned());
         }
         let mut available: Vec<&str> = Vec::new();
         for (_, id_effort) in &matches {
@@ -248,11 +292,13 @@ pub(super) fn resolve_with_loader(
         })
         .collect();
     for preferred in DEFAULT_EFFORT_ORDER {
-        if let Some((id, _)) = effort_matches
-            .iter()
-            .find(|(_, id_effort)| id_effort.eq_ignore_ascii_case(preferred))
-        {
-            return Ok((*id).to_owned());
+        if let Some(id) = pick_newest_agy(
+            effort_matches
+                .iter()
+                .filter(|(_, id_effort)| id_effort.eq_ignore_ascii_case(preferred))
+                .map(|(id, _)| *id),
+        ) {
+            return Ok(id.to_owned());
         }
     }
     // Unmatched bare word: pass through unchanged rather than blocking a native model name.

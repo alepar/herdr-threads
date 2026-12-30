@@ -1398,6 +1398,16 @@ pub enum RemoteModelSelection {
     Deferred(String),
 }
 
+/// Optional destination context for [`LaunchPolicy::apply_model_in_context`].
+#[derive(Debug, Default, Clone, Copy)]
+pub struct ModelApplyContext<'a> {
+    pub harness_binary: Option<&'a str>,
+    pub profile_dir: Option<&'a std::path::Path>,
+    /// Explicit destination environment (used when resolving deferred remote plans on a peer node).
+    /// When `None`, adapters that inspect profile catalogs read the invoking process environment.
+    pub environment: Option<&'a SetupEnvironment>,
+}
+
 pub trait LaunchPolicy: Send + Sync {
     /// Adapter-owned projection for an explicit canonical profile directory.
     /// Consumers validate the bounded projection with `LaunchDirectoryContext`.
@@ -1433,6 +1443,17 @@ pub trait LaunchPolicy: Send + Sync {
     ) -> Result<Vec<String>, crate::protocol::results::ApiError> {
         self.apply_model(caller, model)
     }
+    /// Like [`Self::apply_model_with_binary`], also carrying an explicit `--profile-dir` and/or
+    /// destination [`SetupEnvironment`] so adapters whose model catalogs are profile-scoped can
+    /// resolve unversioned family aliases against the destination profile.
+    fn apply_model_in_context(
+        &self,
+        caller: Vec<String>,
+        model: &str,
+        context: &ModelApplyContext<'_>,
+    ) -> Result<Vec<String>, crate::protocol::results::ApiError> {
+        self.apply_model_with_binary(caller, model, context.harness_binary)
+    }
     /// Prepares `--model` for a remote launch or handoff: adapters that resolve aliases from a
     /// local catalog may defer aliases to the target node while validating syntax and folding full
     /// model IDs immediately.
@@ -1443,6 +1464,14 @@ pub trait LaunchPolicy: Send + Sync {
     ) -> Result<RemoteModelSelection, crate::protocol::results::ApiError> {
         self.apply_model(caller, model)
             .map(RemoteModelSelection::Folded)
+    }
+    /// Peer capability required when [`Self::prepare_remote_model`] defers `--model` to the
+    /// destination node in `LaunchPlan.model`. Defaults to [`crate::sync::frame::PEER_LAUNCH_MODEL_CAP`];
+    /// adapters whose deferred aliases need destination profile-scoped family resolution override
+    /// this to [`crate::sync::frame::PEER_LAUNCH_MODEL_FAMILY_CAP`] so older peers refuse before
+    /// side effects instead of launching with an unresolved alias.
+    fn remote_model_cap(&self) -> &'static str {
+        crate::sync::frame::PEER_LAUNCH_MODEL_CAP
     }
     /// Optional pure original-caller grammar. Absence is honest unsupported handoff.
     fn prepare_startup_input(

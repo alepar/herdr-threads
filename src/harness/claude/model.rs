@@ -12,7 +12,7 @@ use crate::harness::{
         CATALOG_FRESHNESS_MS, CatalogAuthority, CatalogModel, EphemeralProbeDir,
         FUTURE_SKEW_TOLERANCE_MS, ModelCatalog, ModelCatalogOutcome, ModelCatalogPolicy,
         ModelCatalogRequest, ModelValidation, ModelValidationRequest, bounded_probe_output,
-        resolve_selected_binary, suggest_models,
+        resolve_profile_dir_with_aisw, resolve_selected_binary, suggest_models,
     },
 };
 use crate::protocol::{
@@ -39,6 +39,9 @@ const ENV_INPUTS: &[&str] = &[
     "CLAUDE_CODE_USE_BEDROCK",
     "CLAUDE_CODE_USE_VERTEX",
     "CLAUDE_CODE_USE_FOUNDRY",
+    "AISW",
+    "AISW_HOME",
+    "AISW_RESOLVED_CLAUDE_CONFIG_DIR",
 ];
 const THIRD_PARTY_ENV_KEYS: &[&str] = &[
     "ANTHROPIC_BASE_URL",
@@ -49,7 +52,7 @@ const THIRD_PARTY_ENV_KEYS: &[&str] = &[
 const SDK_INIT_REQUEST: &[u8] =
     b"{\"type\":\"control_request\",\"request_id\":\"1\",\"request\":{\"subtype\":\"initialize\"}}\n";
 
-pub(super) const MODELS_NOTES: &str = "claude: reads the account picker cache ($CLAUDE_CONFIG_DIR/cache/model-catalog/*-cc.json) read-only when present, falling back to an isolated SDK initialize probe for tier aliases. Catalogs are non_exhaustive because Claude CLI also accepts dated snapshots, [1m] context suffixes and gateway model IDs; preflight refuses account-disabled models and incompatible --effort levels.";
+pub(super) const MODELS_NOTES: &str = "claude: reads the account picker cache ($CLAUDE_CONFIG_DIR/cache/model-catalog/*-cc.json, honoring --profile-dir, pane shell CLAUDE_CONFIG_DIR, explicit CLAUDE_CONFIG_DIR, or active isolated AISW profile) read-only when present, falling back to an isolated SDK initialize probe for tier aliases. Catalogs are non_exhaustive because Claude CLI also accepts dated snapshots, [1m] context suffixes and gateway model IDs; preflight refuses account-disabled models and incompatible --effort levels.";
 
 fn invalid(detail: impl Into<String>) -> ApiError {
     ApiError::new(ErrorCode::InvalidRequest, detail)
@@ -74,22 +77,15 @@ fn resolve_claude_dir(
     probe: &dyn PaneShellProbe,
     budget: &CallBudget,
 ) -> Option<PathBuf> {
-    if let Some(dir) = &environment.explicit_profile_directory {
-        return Some(dir.clone());
-    }
-    if let Some(pane_dir) = probe
-        .pane_shell_env_bounded("CLAUDE_CONFIG_DIR", environment.clock.as_ref(), budget)
-        .map(PathBuf::from)
-        .filter(|p| p.is_absolute())
-    {
-        return Some(pane_dir);
-    }
-    if let Some(dir) = environment.config_roots.get("claude") {
-        return Some(dir.clone());
-    }
-    super::setup::claude_config_dir_from(
-        environment.declared.get("CLAUDE_CONFIG_DIR").cloned(),
-        environment.home.clone(),
+    resolve_profile_dir_with_aisw(
+        environment,
+        probe,
+        budget,
+        "claude",
+        "CLAUDE_CONFIG_DIR",
+        "AISW_RESOLVED_CLAUDE_CONFIG_DIR",
+        ".claude",
+        super::setup::claude_config_dir_from,
     )
 }
 
@@ -419,12 +415,18 @@ fn read_claude_cache(
             _ => (
                 CatalogAuthority::Stale,
                 Some(
-                    "model catalog cache is older than 24h or predates oauth-account.json"
+                    "model catalog cache is older than 24h or predates oauth-account.json; cached entries cannot verify latest family versions (prefer native tier aliases such as opus/fable/sonnet/haiku or start claude once in this profile to refresh)"
                         .to_owned(),
                 ),
             ),
         }
     };
+
+    if authority == CatalogAuthority::Stale {
+        for model in &mut models {
+            model.aliases.clear();
+        }
+    }
 
     Some(ModelCatalog {
         harness: "claude".into(),

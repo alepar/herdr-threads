@@ -177,16 +177,20 @@ mechanism, not a promise that every request will be allowed.
 ### Model discovery and preflight validation
 
 `herdr-threads models --kind codex [--profile-dir DIR] [--include-hidden] [--json]` reads
-`$CODEX_HOME/models_cache.json`, `auth.json` and `config.toml` read-only without starting
+`$CODEX_HOME/models_cache.json`, `auth.json` and `config.toml` read-only (honoring `--profile-dir`,
+pane shell `CODEX_HOME`, explicit `CODEX_HOME`, or the active isolated AISW profile) without starting
 `codex app-server`, mutating SQLite files or rotating OAuth tokens. When ChatGPT OAuth is active
 and `models_cache.json` is fresh (within 24 hours and not older than `auth.json`), the catalog is
-`authoritative`: fresh launches and launching handoffs validate the effective model and
+`authoritative`: `models` attaches derived `<family>` aliases (e.g. `astra`, `sol`) to the newest
+selectable visible version per family, `--model <family>` on fresh launches and launching handoffs
+resolves to that newest version against the destination profile (locally or on `@MACHINE`) while
+explicit versioned full IDs pass through verbatim, and preflight validates the effective model and
 `model_reasoning_effort` across `HERDR_THREADS_CODEX_OPTS`, `--model`, native args, `-c/--config`,
-`-p/--profile` and `config.toml` before creating tabs, terminals, seats, threads or messages (and
-on the destination node for remote `@MACHINE` targets). Caches older than 24 hours or predating
-`auth.json` report `stale`, custom `model_provider` / `base_url` / API-key configurations report
-`non_exhaustive`, and missing caches report `unavailable`; all three degrade to `unverified` during
-launch and handoff preflight.
+`-p/--profile` and `config.toml` before creating tabs, terminals, seats, threads or messages. Caches
+older than 24 hours or predating `auth.json` report `stale`, custom `model_provider` / `base_url` /
+API-key configurations report `non_exhaustive`, and missing caches report `unavailable`: explicit
+full IDs degrade to `unverified`, while unversioned family aliases refuse rather than asserting
+latest from inconclusive evidence.
 
 ## Troubleshooting
 

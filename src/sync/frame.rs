@@ -78,6 +78,10 @@ pub const PEER_HANDOFF_CAP: &str = "peer.handoff.v1";
 /// Capability: this node resolves deferred `--model` aliases carried in `LaunchPlan.model` on the
 /// target node instead of the caller (TRUST-POLICY N15).
 pub const PEER_LAUNCH_MODEL_CAP: &str = "peer.launch.model.v1";
+/// Capability: this node resolves profile-scoped deferred `--model` family aliases carried in
+/// `LaunchPlan.model` against the destination profile on the target node (TRUST-POLICY N15).
+/// Peers advertising only [`PEER_LAUNCH_MODEL_CAP`] resolve binary-scoped aliases only.
+pub const PEER_LAUNCH_MODEL_FAMILY_CAP: &str = "peer.launch.model_family.v1";
 /// Capability: this node answers [`PeerFrame::ModelsQuery`] with [`PeerFrame::ModelsReply`]
 /// (`models --kind HARNESS --space @MACHINE`).
 pub const PEER_MODELS_CAP: &str = "peer.models.v1";
@@ -661,6 +665,22 @@ impl LaunchPlan {
         } else {
             PEER_LAUNCH_CAP
         }
+    }
+
+    /// The peer capability required to resolve a deferred `self.model` on the receiving node, if
+    /// any. Resolved through the harness registry from `self.kind`, defaulting to
+    /// [`PEER_LAUNCH_MODEL_CAP`] when the kind is unregistered.
+    pub fn deferred_model_cap(&self) -> Option<&'static str> {
+        self.model.as_ref()?;
+        let registry = crate::harness::registry::builtins();
+        let cap = registry
+            .agent(&self.kind)
+            .and_then(|id| registry.by_id(id))
+            .ok()
+            .and_then(|reg| reg.launch_policy())
+            .map(|policy| policy.remote_model_cap())
+            .unwrap_or(PEER_LAUNCH_MODEL_CAP);
+        Some(cap)
     }
 }
 

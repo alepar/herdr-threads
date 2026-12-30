@@ -1573,6 +1573,7 @@ fn agy_handoff_and_launch_model_aliases_and_degradation() {
     {
         let f = Fixture::new();
         let codex_bin = f.iso.path("codex");
+        // Explicit full ID passes through on an uncached profile.
         let mut command = f.command();
         command
             .args([
@@ -1584,13 +1585,13 @@ fn agy_handoff_and_launch_model_aliases_and_degradation() {
                 "--harness-binary",
                 codex_bin.to_str().unwrap(),
                 "--model",
-                "astra",
+                "gpt-6.3-astra",
             ])
             .env("HERDR_THREADS_CODEX_OPTS", "");
         let out = successful(f.capture(command));
         assert_eq!(out["launch"]["outcome"], "started");
         let starts = f.host.requests("agent.start");
-        assert_eq!(starts[0]["params"]["args"], json!(["-m", "astra"]));
+        assert_eq!(starts[0]["params"]["args"], json!(["-m", "gpt-6.3-astra"]));
     }
     {
         let f = Fixture::new();
@@ -4137,4 +4138,366 @@ fn local_plain_launch_validates_effective_model_by_default_and_skips_absent_sele
         String::from_utf8_lossy(&stale_tab.stderr),
         "herdr-threads: note: codex model=gpt-future-unlisted unverified (stale: models_cache.json >24h old)\n"
     );
+}
+
+#[test]
+fn codex_family_alias_resolves_newest_honors_pins_effort_aisw_and_refuses_stale_without_effects() {
+    use herdr_threads::test_support::{CodexCatalogFreshness, seed_codex_catalog};
+
+    let seed_out_of_order_codex = |fx: &Fixture| {
+        fx.setup("codex");
+        let setup_cfg =
+            fs::read_to_string(fx.iso.path("codex-home").join("config.toml")).unwrap_or_default();
+        let cfg_with_default = format!("model = \"gpt-6.2-sol\"\n{setup_cfg}");
+        // Out-of-order models_cache.json: gpt-6.2-astra appears BEFORE gpt-6.3-astra, and hidden
+        // gpt-7-astra has priority 0. Unversioned `--model astra` must still pick `gpt-6.3-astra`.
+        seed_codex_catalog(
+            &fx.iso.path("codex-home"),
+            CodexCatalogFreshness::Fresh,
+            true,
+            Some(&cfg_with_default),
+            json!([
+                {
+                    "slug": "gpt-6.2-astra",
+                    "visibility": "list",
+                    "priority": 2,
+                    "default_reasoning_level": "low",
+                    "supported_reasoning_levels": [{"effort": "low"}, {"effort": "high"}]
+                },
+                {
+                    "slug": "gpt-7-astra",
+                    "visibility": "hide",
+                    "priority": 0,
+                    "supported_reasoning_levels": [{"effort": "high"}]
+                },
+                {
+                    "slug": "gpt-6.3-astra",
+                    "visibility": "list",
+                    "priority": 1,
+                    "default_reasoning_level": "medium",
+                    "supported_reasoning_levels": [{"effort": "low"}, {"effort": "medium"}, {"effort": "high"}, {"effort": "xhigh"}]
+                },
+                {
+                    "slug": "gpt-6.2-sol",
+                    "visibility": "list",
+                    "priority": 3,
+                    "default_reasoning_level": "medium",
+                    "supported_reasoning_levels": [{"effort": "low"}, {"effort": "medium"}, {"effort": "high"}]
+                }
+            ]),
+        );
+        setup_cfg
+    };
+
+    // 1. Unversioned `--model astra` + explicit effort resolves to `gpt-6.3-astra` and preserves effort.
+    {
+        let f = Fixture::new();
+        seed_out_of_order_codex(&f);
+        let bin = f.iso.path("codex");
+        let astra = f.run(
+            &[
+                "handoff",
+                "--new-tab",
+                "Astra",
+                "--summary",
+                "Astra newest",
+                "--kind",
+                "codex",
+                "--harness-binary",
+                bin.to_str().unwrap(),
+                "--model",
+                "astra",
+                "--agent-arg=-c",
+                "--agent-arg=model_reasoning_effort=xhigh",
+                "--",
+                BODY,
+            ],
+            "",
+        );
+        assert!(
+            astra.stderr.is_empty(),
+            "verified family alias must stay quiet: {}",
+            String::from_utf8_lossy(&astra.stderr)
+        );
+        assert_eq!(successful(astra)["bootstrap"]["outcome"], "started");
+        let last_start = f.host.requests("agent.start").pop().unwrap();
+        assert_eq!(
+            &last_start["params"]["args"].as_array().unwrap()[..4],
+            &[
+                json!("-m"),
+                json!("gpt-6.3-astra"),
+                json!("-c"),
+                json!("model_reasoning_effort=xhigh"),
+            ]
+        );
+    }
+
+    // 2. Explicit version pin `--model gpt-6.2-astra` is honored verbatim.
+    {
+        let f = Fixture::new();
+        seed_out_of_order_codex(&f);
+        let bin = f.iso.path("codex");
+        let pin = f.run(
+            &[
+                "handoff",
+                "--new-tab",
+                "AstraPin",
+                "--summary",
+                "Astra pin",
+                "--kind",
+                "codex",
+                "--harness-binary",
+                bin.to_str().unwrap(),
+                "--model",
+                "gpt-6.2-astra",
+                "--",
+                BODY,
+            ],
+            "",
+        );
+        assert_eq!(successful(pin)["bootstrap"]["outcome"], "started");
+        let last_start = f.host.requests("agent.start").pop().unwrap();
+        assert_eq!(
+            &last_start["params"]["args"].as_array().unwrap()[..2],
+            &[json!("-m"), json!("gpt-6.2-astra")]
+        );
+    }
+
+    // 3. No `--model` omits `-m` so Codex uses the normal profile default.
+    {
+        let f = Fixture::new();
+        seed_out_of_order_codex(&f);
+        let bin = f.iso.path("codex");
+        let default_run = f.run(
+            &[
+                "handoff",
+                "--new-tab",
+                "DefaultModel",
+                "--summary",
+                "Default model",
+                "--kind",
+                "codex",
+                "--harness-binary",
+                bin.to_str().unwrap(),
+                "--",
+                BODY,
+            ],
+            "",
+        );
+        assert_eq!(successful(default_run)["bootstrap"]["outcome"], "started");
+        let last_start = f.host.requests("agent.start").pop().unwrap();
+        let args = last_start["params"]["args"].as_array().unwrap();
+        assert!(!args.contains(&json!("-m")), "{args:?}");
+    }
+
+    // 4-6. Refusals (raw `-m astra`, missing family in `--profile-dir`, stale destination cache)
+    //      precede all effects, while an explicit pin on a stale cache still proceeds unverified.
+    {
+        let f = Fixture::new();
+        let setup_cfg = seed_out_of_order_codex(&f);
+        let prof_no_astra = f.iso.path("codex-no-astra");
+        seed_codex_catalog(
+            &prof_no_astra,
+            CodexCatalogFreshness::Fresh,
+            true,
+            Some(&setup_cfg),
+            json!([{"slug": "gpt-6-luna", "visibility": "list", "priority": 1}]),
+        );
+        let prof_stale = f.iso.path("codex-stale");
+        seed_codex_catalog(
+            &prof_stale,
+            CodexCatalogFreshness::OffsetFromNowMs(-48 * 3600 * 1000),
+            true,
+            Some(&setup_cfg),
+            json!([{"slug": "gpt-6.2-astra", "visibility": "list", "priority": 1}]),
+        );
+        let bin = f.iso.path("codex");
+        let bin_s = bin.to_str().unwrap();
+
+        let raw_alias = f.run(
+            &[
+                "handoff",
+                "--new-tab",
+                "RawAlias",
+                "--summary",
+                "Raw alias",
+                "--kind",
+                "codex",
+                "--harness-binary",
+                bin_s,
+                "--agent-arg=-m",
+                "--agent-arg=astra",
+                "--",
+                BODY,
+            ],
+            "",
+        );
+        assert!(!raw_alias.status.success());
+        let raw_err = String::from_utf8_lossy(&raw_alias.stderr);
+        assert!(
+            raw_err.contains("gpt-6.3-astra") && raw_err.contains("--model astra"),
+            "{raw_err}"
+        );
+        assert_eq!(f.effect_counts(), (0, 0, 0, 0));
+
+        let missing_family = f.run(
+            &[
+                "handoff",
+                "--new-tab",
+                "NoAstra",
+                "--summary",
+                "No astra",
+                "--kind",
+                "codex",
+                "--harness-binary",
+                bin_s,
+                "--profile-dir",
+                prof_no_astra.to_str().unwrap(),
+                "--model",
+                "astra",
+                "--",
+                BODY,
+            ],
+            "",
+        );
+        assert!(!missing_family.status.success());
+        let missing_err = String::from_utf8_lossy(&missing_family.stderr);
+        assert!(
+            missing_err.contains("unknown codex model family 'astra'")
+                && missing_err.contains("gpt-6-luna"),
+            "{missing_err}"
+        );
+        assert_eq!(f.effect_counts(), (0, 0, 0, 0));
+
+        let stale_alias = f.run(
+            &[
+                "handoff",
+                "--new-tab",
+                "StaleAstra",
+                "--summary",
+                "Stale astra",
+                "--kind",
+                "codex",
+                "--harness-binary",
+                bin_s,
+                "--profile-dir",
+                prof_stale.to_str().unwrap(),
+                "--model",
+                "astra",
+                "--",
+                BODY,
+            ],
+            "",
+        );
+        assert!(!stale_alias.status.success());
+        let stale_err = String::from_utf8_lossy(&stale_alias.stderr);
+        assert!(
+            stale_err.contains("stale")
+                && stale_err.contains("unverified cached candidates: gpt-6.2-astra"),
+            "{stale_err}"
+        );
+        assert_eq!(f.effect_counts(), (0, 0, 0, 0));
+
+        let stale_pin = f.run(
+            &[
+                "handoff",
+                "--new-tab",
+                "StalePin",
+                "--summary",
+                "Stale pin",
+                "--kind",
+                "codex",
+                "--harness-binary",
+                bin_s,
+                "--profile-dir",
+                prof_stale.to_str().unwrap(),
+                "--model",
+                "gpt-6.2-astra",
+                "--",
+                BODY,
+            ],
+            "",
+        );
+        assert!(
+            String::from_utf8_lossy(&stale_pin.stderr).contains("unverified"),
+            "{}",
+            String::from_utf8_lossy(&stale_pin.stderr)
+        );
+        assert_eq!(successful(stale_pin)["bootstrap"]["outcome"], "started");
+    }
+
+    // 7. Cross-profile AISW marker (`CODEX_HOME == AISW_RESOLVED_CODEX_HOME == codex-2`) resolves
+    //    `--model astra` against the active isolated AISW profile (`codex-1` -> `gpt-6.3-astra`),
+    //    even though caller's `codex-2` lacks Astra.
+    {
+        let f = Fixture::new();
+        f.setup("codex");
+        let setup_cfg =
+            fs::read_to_string(f.iso.path("codex-home").join("config.toml")).unwrap_or_default();
+        let aisw_home = f.iso.home().join(".aisw");
+        let codex_1 = aisw_home.join("profiles/codex/codex-1");
+        let codex_2 = aisw_home.join("profiles/codex/codex-2");
+        seed_codex_catalog(
+            &codex_1,
+            CodexCatalogFreshness::Fresh,
+            true,
+            Some(&setup_cfg),
+            json!([
+                {"slug": "gpt-6.3-astra", "visibility": "list", "priority": 1},
+                {"slug": "gpt-6.2-astra", "visibility": "list", "priority": 2}
+            ]),
+        );
+        seed_codex_catalog(
+            &codex_2,
+            CodexCatalogFreshness::Fresh,
+            true,
+            Some(&setup_cfg),
+            json!([{"slug": "gpt-6-luna", "visibility": "list", "priority": 1}]),
+        );
+        fs::write(
+            aisw_home.join("config.json"),
+            serde_json::to_vec(&json!({
+                "version": 2,
+                "active": {"codex": "codex-1"},
+                "settings": {"codex": {"state_mode": "isolated"}},
+                "profiles": {"codex": {"codex-1": {}, "codex-2": {}}}
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let bin = f.iso.path("codex");
+        let mut cmd = f.command();
+        cmd.args([
+            "handoff",
+            "--new-tab",
+            "AiswAstra",
+            "--summary",
+            "AISW active profile",
+            "--kind",
+            "codex",
+            "--harness-binary",
+            bin.to_str().unwrap(),
+            "--model",
+            "astra",
+            "--",
+            BODY,
+        ])
+        .env("HERDR_PANE_ID", "w4:p1")
+        .env("HERDR_ENV", "1")
+        .env("CODEX_HOME", &codex_2)
+        .env("AISW_RESOLVED_CODEX_HOME", &codex_2)
+        .env("HERDR_THREADS_CODEX_OPTS", "");
+        let out = f.capture(cmd);
+        assert!(
+            out.stderr.is_empty(),
+            "AISW active profile alias must verify cleanly: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_eq!(successful(out)["bootstrap"]["outcome"], "started");
+        let last_start = f.host.requests("agent.start").pop().unwrap();
+        assert_eq!(
+            &last_start["params"]["args"].as_array().unwrap()[..2],
+            &[json!("-m"), json!("gpt-6.3-astra")]
+        );
+    }
 }

@@ -846,6 +846,39 @@ fn model_aliases_resolve_families_efforts_and_future_ids_without_hardcoded_versi
         "neon"
     );
     assert_eq!(resolve("m"), "m");
+
+    // Multi-version out-of-order catalog picks the newest version for both bare and :effort aliases,
+    // while explicit full IDs still pass through unchanged.
+    let multi_ver = vec![
+        "gemini-3.5-neon-high".to_owned(),
+        "gemini-4-neon-high".to_owned(),
+        "gemini-3.5-neon-xhigh".to_owned(),
+        "gemini-4.2-neon-xhigh".to_owned(),
+        "claude-opus-5-5-high".to_owned(),
+        "claude-opus-5-6-high".to_owned(),
+    ];
+    assert_eq!(
+        crate::harness::agy::model::resolve_with_loader("neon", || Some(multi_ver.clone()))
+            .unwrap(),
+        "gemini-4-neon-high"
+    );
+    assert_eq!(
+        crate::harness::agy::model::resolve_with_loader("neon:xhigh", || Some(multi_ver.clone()))
+            .unwrap(),
+        "gemini-4.2-neon-xhigh"
+    );
+    assert_eq!(
+        crate::harness::agy::model::resolve_with_loader("opus", || Some(multi_ver.clone()))
+            .unwrap(),
+        "claude-opus-5-6-high"
+    );
+    assert_eq!(
+        crate::harness::agy::model::resolve_with_loader("gemini-3.5-neon-high", || {
+            panic!("explicit version pin must not invoke catalog")
+        })
+        .unwrap(),
+        "gemini-3.5-neon-high"
+    );
 }
 
 #[test]

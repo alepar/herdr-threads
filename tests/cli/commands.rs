@@ -5916,7 +5916,8 @@ fn agy_remote_model_defers_aliases_folds_full_ids_and_keeps_local_resolution() {
         }
     }
 
-    // Other harnesses keep folding `--model` on the caller (`plan.model == None`).
+    // Codex explicit/versioned IDs keep folding on the caller (`plan.model == None`), while
+    // bare unversioned family aliases defer to the destination node (`plan.model == Some(...)`).
     let super::CliAction::RemoteLaunch(codex_remote) = parse_argv([
         "herdr-threads", "handoff", "--pane", "p1@M", "--kind", "codex", "--model", "o3",
         "--summary", "s", "--", "task",
@@ -5928,6 +5929,18 @@ fn agy_remote_model_defers_aliases_folds_full_ids_and_keeps_local_resolution() {
     };
     assert_eq!(codex_remote.plan.model, None);
     assert_eq!(codex_remote.plan.argv, ["-m", "o3"]);
+
+    let super::CliAction::RemoteLaunch(codex_alias_remote) = parse_argv([
+        "herdr-threads", "handoff", "--new-tab", "lbl", "--space", "S@M", "--cwd", "/tmp",
+        "--kind", "codex", "--model", "astra", "--summary", "s", "--", "task",
+    ])
+    .unwrap()
+    .action
+    else {
+        panic!("expected RemoteLaunch");
+    };
+    assert_eq!(codex_alias_remote.plan.model.as_deref(), Some("astra"));
+    assert!(codex_alias_remote.plan.argv.is_empty());
 
     // Local launch & handoff still resolve via `--harness-binary` on the caller.
     let dir = crate::test_support::scratch::temp_path(format!(

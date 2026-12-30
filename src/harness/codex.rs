@@ -2446,10 +2446,25 @@ impl LaunchPolicy for CodexAdapter {
         caller: Vec<String>,
         model: &str,
     ) -> Result<Vec<String>, crate::protocol::results::ApiError> {
-        Ok(["-m".into(), model.into()]
-            .into_iter()
-            .chain(caller)
-            .collect())
+        model::apply_model_in_context(caller, model, &super::adapter::ModelApplyContext::default())
+    }
+    fn apply_model_in_context(
+        &self,
+        caller: Vec<String>,
+        model: &str,
+        context: &super::adapter::ModelApplyContext<'_>,
+    ) -> Result<Vec<String>, crate::protocol::results::ApiError> {
+        model::apply_model_in_context(caller, model, context)
+    }
+    fn prepare_remote_model(
+        &self,
+        caller: Vec<String>,
+        model: &str,
+    ) -> Result<super::adapter::RemoteModelSelection, crate::protocol::results::ApiError> {
+        model::prepare_remote_model(caller, model)
+    }
+    fn remote_model_cap(&self) -> &'static str {
+        crate::sync::frame::PEER_LAUNCH_MODEL_FAMILY_CAP
     }
     fn resolve_scope(
         &self,
