@@ -1,7 +1,7 @@
 {
   "schema_version": 2,
   "generated_from": "harness-canary 3a20b7997d68bbdea5576c511945acc54bb23be8",
-  "generated_at": "2026-12-29T15:05:35Z",
+  "generated_at": "2026-12-30T14:24:51Z",
   "latest_release": "6.0.0",
   "contracts": {
     "claude": "59c0d06240ed2ce9",
