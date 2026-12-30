@@ -1,5 +1,16 @@
 # Changelog
 
+## v6.1.0
+
+### Added
+
+- Codex accepts family names such as `--model astra` on `launch` and `handoff` and selects the newest visible version in the destination profile's fresh catalog. Exact model IDs and requested effort remain available. Omitting the model uses the profile default (ht-iimh).
+
+### Fixed
+
+- Model discovery and handoff preflight use the active destination profile in AISW isolated mode when no override applies. Stale Claude catalogs stop advertising family aliases, and agy chooses the newest matching version for the requested effort (ht-iimh).
+- Remote Codex family handoffs require the destination to advertise `peer.launch.model_family.v1`. Older peers still accept exact Codex IDs and existing agy aliases (ht-iimh).
+
 ## v6.0.0
 
 ### Breaking changes
