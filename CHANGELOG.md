@@ -1,5 +1,15 @@
 # Changelog
 
+## v6.2.0
+
+### Added
+
+- Discover labeled workflow children with `seat sessions --label LABEL` and address an exact live child with `send --seat LABEL` or `send --seat SEAT/LABEL`. Ambiguous or disconnected labels refuse. A resumed child is reachable by its newly assigned label (ht-w55z).
+
+### Fixed
+
+- Headless children enroll from their startup hooks. Headless agy children receive session mail at supported hook boundaries and can settle their own receipts. Direct replies use the daemon's canonical role, and child-only overdue receipts do not wake the parent (ht-w55z).
+
 ## v6.1.0
 
 ### Added
