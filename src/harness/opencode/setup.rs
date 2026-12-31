@@ -71,7 +71,9 @@ HERDR_THREADS_OPENCODE_PID on every shell call; never set or clear them. A \
 (`--pure`, or setup not run): run `herdr-threads setup opencode` and restart opencode.
 - Thread message bodies arrive as hidden messages in your session, framed as described under \
 \"Trust model\" above.
-- Subagents never ACK, accept or send. Only the top-level agent works threads.
+- Subagents may send messages (`--parent`, `--seat <b_id|HANDLE|seat>`, or active seat-joined \
+threads) and ACK only receipts addressed to their own session (`Session(self)`). Seat-wide \
+governance stays top-level only.
 ";
 
 /// The consent question an interactive `setup opencode` asks when nothing is granted.

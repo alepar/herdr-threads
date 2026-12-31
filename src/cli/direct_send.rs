@@ -45,8 +45,7 @@ use crate::{
     protocol::{
         authority::{CallerClaim, Harness},
         commands::{
-            Command, EnsureDirectThread, EnsureSessionDirectThread, SeatInspectQuery,
-            SeatSessionsQuery, SendMessage,
+            Command, EnsureDirectThread, EnsureSessionDirectThread, SeatInspectQuery, SendMessage,
         },
         handoff::HandoffNamespace,
         ids::{MessageId, OperationId, ThreadId},
@@ -242,21 +241,14 @@ fn inspect<C: LocalClient + ?Sized>(
     seat: &SeatId,
     recipient: bool,
 ) -> Result<crate::protocol::results::SeatInspection, RunError> {
-    let query = SeatInspectQuery {
+    let command = Command::SeatInspect(SeatInspectQuery {
         seat: seat.clone(),
         page: crate::protocol::pagination::PageRequest {
             cursor: None,
             limit: 1,
             max_bytes: crate::protocol::pagination::MAX_PAGE_BYTES,
         },
-    };
-    let command = if recipient {
-        Command::SeatInspect(query)
-    } else {
-        // Caller inspection needs `binding_details = true` so `native_session` and `provenance`
-        // are populated for canonical role / `managed_launch` routing (`d<10>` vs `ds<10>`).
-        Command::SeatInspectBindings(query)
-    };
+    });
     let result = client.call(command, &super::cooperative_budget(clock))?;
     let CommandResult::SeatInspect(v) = result else {
         return Err(super::invalid_request("missing direct seat inspection"));
@@ -305,82 +297,26 @@ pub(crate) fn start<C: LocalClient + ?Sized, W: Write>(
     writer: &mut W,
 ) -> Result<(), RunError> {
     if request.parent_target {
-        // Confirm the pane has an open or historical non-human, non-placeholder top-level agent
-        // session; the daemon's A2 check in `ensure_session_direct_thread` also canonically
-        // enforces `ErrorCode::NoTopLevelParent` and rejects top-level callers.
-        let sessions = client.call(
-            Command::SeatSessions(SeatSessionsQuery {
-                seat: Some(claim.seat.clone()),
-                binding: None,
-                include_ended: true,
-            }),
-            &super::cooperative_budget(clock),
-        )?;
-        let has_top_level_parent = matches!(
-            sessions,
-            CommandResult::SeatSessions(report)
-                if report.sessions.iter().any(|s| {
-                    s.role == "top_level"
-                        && s.harness != "human"
-                        && s.provenance != crate::protocol::authority::MANAGED_LAUNCH_PROVENANCE
-                })
-        );
-        if !has_top_level_parent {
-            return Err(super::RunError::Api(
-                crate::protocol::results::ApiError::no_top_level_parent(
-                    "pane has no top-level parent session",
-                ),
-            ));
-        }
+        // `ensure_session_direct_thread` canonically enforces `ErrorCode::NoTopLevelParent`
+        // (unbounded against `occupant_bindings`) and refuses top-level callers.
         request.target = claim.seat.clone();
         request.target_binding = None;
         request.session_pair = true;
-        if !request.require_ack.is_empty() {
-            request.require_ack = vec![claim.seat.clone()];
+        if request.require_ack.iter().any(|s| s != &claim.seat) {
+            return Err(super::invalid_request(
+                "direct ACK requests may name only the target seat",
+            ));
         }
     }
-    let caller = inspect(client, clock, &claim.seat, false)?;
-    // Determine canonical caller role before falling back to `claim.child_hint`, so a
-    // `managed_launch`-launched top-level session with an inherited `HERDR_THREADS_CHILD=1`
-    // routes ordinary 1:1 `send --seat <peer>` through `d<10>` rather than `ds<10>`.
-    let matched_binding = caller.summary.bindings.iter().find(|b| {
-        b.harness == claim.harness.as_str()
-            && b.native_session.as_ref() == Some(&claim.native_session)
-            && b.agent_id.as_deref().unwrap_or("")
-                == claim.agent_id.as_ref().map_or("", |a| a.as_str())
-    });
-    let has_managed_launch = caller.summary.bindings.iter().any(|b| {
-        b.harness == claim.harness.as_str()
-            && b.provenance.as_deref()
-                == Some(crate::protocol::authority::MANAGED_LAUNCH_PROVENANCE)
-    });
-    let caller_is_subagent = match matched_binding {
-        Some(b) => b.role == "subagent",
-        None => claim.is_subagent() || (claim.child_hint && !has_managed_launch),
-    };
     if !request.session_pair
-        && (caller_is_subagent || request.target_binding.is_some() || request.target == claim.seat)
+        && (claim.is_subagent() || request.target_binding.is_some() || request.target == claim.seat)
     {
         request.session_pair = true;
     }
-    // The daemon validates the shape of this policy and auto-joins the pair (D7). The policy's
-    // presence asks it for the `DirectThreadEnsured` selection reply that the output prints.
-    let p = Plan {
-        creation_policy: (!request.session_pair).then_some(
-            crate::protocol::commands::EnsureCreationPolicy {
-                confirmation: crate::protocol::commands::InvitationConfirmation::Lazy,
-                deadline_millis: None,
-            },
-        ),
-        namespace: namespace(&claim.instance, &output.context)?,
-        request,
-        ensure_key: OperationId::new(uuid::Uuid::new_v4().to_string()),
-        send_key: OperationId::new(uuid::Uuid::new_v4().to_string()),
-    };
-    p.validate_claim(&claim)?;
+    let caller = inspect(client, clock, &claim.seat, false)?;
     if caller.summary.generation != claim.binding_generation
         || caller.summary.target.as_ref() != Some(&claim.target)
-        || (!p.request.session_pair
+        || (claim.harness == Harness::Human
             && !caller
                 .open_binding
                 .as_ref()
@@ -388,17 +324,57 @@ pub(crate) fn start<C: LocalClient + ?Sized, W: Write>(
     {
         return Err(super::invalid_request("direct send caller binding differs"));
     }
-    if p.request.target != claim.seat {
-        inspect(client, clock, &p.request.target, true)?;
+    if request.target != claim.seat {
+        inspect(client, clock, &request.target, true)?;
     }
-    let scope = IntentScope::Cooperative {
-        instance: claim.instance.clone(),
-        host: claim.host.clone(),
-        seat: claim.seat.clone(),
+    let ns = namespace(&claim.instance, &output.context)?;
+    let run_once = |req: Request, writer: &mut W| -> Result<(), RunError> {
+        // The daemon validates the shape of this policy and auto-joins the pair (D7). The policy's
+        // presence asks it for the `DirectThreadEnsured` selection reply that the output prints.
+        let p = Plan {
+            creation_policy: (!req.session_pair).then_some(
+                crate::protocol::commands::EnsureCreationPolicy {
+                    confirmation: crate::protocol::commands::InvitationConfirmation::Lazy,
+                    deadline_millis: None,
+                },
+            ),
+            namespace: ns.clone(),
+            request: req,
+            ensure_key: OperationId::new(uuid::Uuid::new_v4().to_string()),
+            send_key: OperationId::new(uuid::Uuid::new_v4().to_string()),
+        };
+        p.validate_claim(&claim)?;
+        let scope = IntentScope::Cooperative {
+            instance: claim.instance.clone(),
+            host: claim.host.clone(),
+            seat: claim.seat.clone(),
+        };
+        let semantic =
+            SemanticMutation::freeze(SemanticMutation::DirectSend(Box::new(p)), claim.clone())?;
+        let reference = journal.record(scope, semantic, clock.utc_now().0)?;
+        execute(journal, &reference, client, clock, output, writer, true)
     };
-    let semantic = SemanticMutation::freeze(SemanticMutation::DirectSend(Box::new(p)), claim)?;
-    let reference = journal.record(scope, semantic, clock.utc_now().0)?;
-    execute(journal, &reference, client, clock, output, writer, true)
+    // Decide `d<10>` vs `ds<10>` strictly from daemon A2 (`classify_caller_occupancy`), never from
+    // CLI heuristics or truncated `SeatInspect` pages: an ordinary/same-process/Hermes-exception
+    // top-level caller commits `EnsureDirectThread` (`d<10>`) directly, while a daemon-classified
+    // subagent receives a deterministic pre-commit `TopLevelRequired` (zero DB/journal leftovers)
+    // and reroutes cleanly to a frozen `EnsureSessionDirectThread` (`ds<10>`) intent.
+    let can_reroute_to_session_pair = !request.session_pair
+        && claim.harness != Harness::Human
+        && !request.relays_user
+        && request.user_intent.is_none();
+    match run_once(request.clone(), writer) {
+        Ok(()) => Ok(()),
+        Err(RunError::Api(error))
+            if can_reroute_to_session_pair
+                && error.code == crate::protocol::results::ErrorCode::TopLevelRequired
+                && error.restart_argv.is_none() =>
+        {
+            request.session_pair = true;
+            run_once(request, writer)
+        }
+        Err(other) => Err(other),
+    }
 }
 fn recover(
     error: RunError,

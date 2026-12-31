@@ -51,6 +51,7 @@ impl HarnessAdapter for PiAdapter {
             process_names: &[],
             session_var: witness::SESSION,
             role: Some(witness::caller_session),
+            role_with_process: None,
             process_match: Some(witness::process_matches),
             validate_process_claim: Some(witness::validate_process),
             pid_var: None,

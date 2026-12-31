@@ -920,6 +920,7 @@ impl HarnessAdapter for HermesAdapter {
             process_names: &["hermes"],
             session_var: "HERMES_SESSION_ID",
             role: None,
+            role_with_process: None,
             process_match: Some(is_hermes_launcher),
             validate_process_claim: None,
             pid_var: None,

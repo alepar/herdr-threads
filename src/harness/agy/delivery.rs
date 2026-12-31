@@ -608,6 +608,15 @@ impl HookStep for AgyHookStep {
     ) -> bool {
         decoded.metadata.native_event == "PreInvocation"
     }
+    fn supports_subagent_observer_step(
+        &self,
+        decoded: &crate::harness::adapter::DecodedEvent,
+    ) -> bool {
+        matches!(
+            decoded.metadata.native_event.as_str(),
+            "PreInvocation" | "Stop"
+        )
+    }
     fn complete(
         &self,
         payload: &[u8],

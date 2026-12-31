@@ -146,6 +146,7 @@ impl HarnessAdapter for AgyAdapter {
             process_names: &["agy", "antigravity", "antigravity-cli"],
             session_var: "ANTIGRAVITY_CONVERSATION_ID",
             role: Some(witness::caller_session),
+            role_with_process: Some(witness::caller_session_with_process),
             process_match: None,
             validate_process_claim: None,
             pid_var: None,

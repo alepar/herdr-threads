@@ -3589,6 +3589,7 @@ fn probe_session_messaging_v1() {
         seat: Some(SeatId::new("sAbc12345678")),
         binding: None,
         include_ended: true,
+        label: None,
     });
     assert!(sessions_probe.validate().is_ok());
     assert_eq!(

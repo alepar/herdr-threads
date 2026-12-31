@@ -1582,6 +1582,7 @@ impl HarnessAdapter for CodexAdapter {
             process_names: &["codex"],
             session_var: "CODEX_SESSION_ID",
             role: Some(caller_session),
+            role_with_process: None,
             process_match: Some(is_codex_shape),
             validate_process_claim: None,
             pid_var: None,

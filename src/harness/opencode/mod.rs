@@ -110,6 +110,7 @@ impl HarnessAdapter for OpencodeAdapter {
             process_names: &["opencode"],
             session_var: witness::SESSION_VAR,
             role: Some(witness::caller_session),
+            role_with_process: None,
             process_match: None,
             validate_process_claim: None,
             pid_var: Some(witness::PID_VAR),

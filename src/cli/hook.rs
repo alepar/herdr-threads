@@ -2224,6 +2224,78 @@ fn hook_fingerprint(
     }
 }
 
+/// The nearest ancestor process record matching `harness` for this hook invocation.
+fn hook_harness_process(harness: Harness) -> Option<crate::ports::ProcessRecord> {
+    #[cfg(test)]
+    {
+        let _ = harness;
+        None
+    }
+    #[cfg(not(test))]
+    {
+        use crate::harness::caller_env::{EnvInputs, harness_process};
+        let env = |name: &str| std::env::var(name).ok();
+        let inputs = EnvInputs {
+            env: &env,
+            self_pid: std::process::id(),
+            agent_id: None,
+            processes: &crate::host::process_table::HostProcessTable,
+        };
+        harness_process(&inputs, harness.as_str())
+    }
+}
+
+/// Whether `seat` already holds an open standalone `subagent` binding (`agent_id = ""`) for
+/// `(harness, native)`, checking both the presence summary and `SeatInspectV2` history so seats
+/// whose presence summary exceeds 3,584 bytes never lose track of a child binding.
+fn seat_has_open_subagent_binding(
+    client: &LocalSocketClient,
+    seat: &SeatId,
+    harness: Harness,
+    native: &str,
+    budget: &CallBudget,
+) -> bool {
+    let page = PageRequest {
+        cursor: None,
+        limit: crate::protocol::pagination::MAX_PAGE_LIMIT,
+        max_bytes: crate::protocol::pagination::MAX_PAGE_BYTES,
+    };
+    let inspect_cmd =
+        if client.supports_capability(crate::protocol::capabilities::SEAT_INSPECT_V2, budget) {
+            Command::SeatInspectV2(crate::protocol::commands::SeatInspectV2Query {
+                seat: seat.clone(),
+                page,
+                binding_details: true,
+            })
+        } else {
+            Command::SeatInspectBindings(crate::protocol::commands::SeatInspectQuery {
+                seat: seat.clone(),
+                page,
+            })
+        };
+    let Ok(CommandResult::SeatInspect(insp)) = client.call(inspect_cmd, budget) else {
+        return false;
+    };
+    if insp.summary.bindings.iter().any(|b| {
+        b.role == "subagent"
+            && b.harness == harness.as_str()
+            && b.native_session.as_ref().map(|s| s.as_str()) == Some(native)
+            && b.agent_id.as_deref().unwrap_or("").is_empty()
+    }) {
+        return true;
+    }
+    insp.history.items.iter().any(|item| {
+        let crate::protocol::results::SeatHistoryItem::Binding(b) = item else {
+            return false;
+        };
+        b.ended_at.is_none()
+            && b.role.as_deref() == Some("subagent")
+            && b.harness.as_deref() == Some(harness.as_str())
+            && b.native_session.as_str() == native
+            && b.agent_id.as_deref().unwrap_or("").is_empty()
+    })
+}
+
 /// One hook invocation's connection to the daemon for one pane.
 struct PaneCall<'a> {
     context: &'a RuntimeContext,
@@ -3112,7 +3184,8 @@ impl PaneCall<'_> {
             claim.native_session.as_str(),
             claim.agent_id.as_ref().map(|a| a.as_str()),
         );
-        let first_qualified = qualified_turn && contexts.attention_mark(&mark_key).is_none();
+        let first_contact = contexts.attention_mark(&mark_key).is_none();
+        let first_qualified = qualified_turn && first_contact;
         let seen = bridge::subagent_boundary(
             &contexts,
             &claim,
@@ -3159,6 +3232,27 @@ impl PaneCall<'_> {
                 ))
             });
             (text, seen.summary, offer, mark)
+        } else if first_contact && claim.liveness.is_some() {
+            // Ensure first-contact subagents enroll even when their initial digest is empty,
+            // committing an empty mark so later quiet tool calls remain read-only.
+            let _ = self.client.call(
+                Command::AdvanceCursors(crate::protocol::commands::AdvanceCursors {
+                    claim: claim.clone(),
+                    operation: OperationId::new(uuid::Uuid::new_v4().to_string()),
+                    displayed: Vec::new(),
+                    in_turn: false,
+                    invitations: Vec::new(),
+                    alerts: Vec::new(),
+                }),
+                &budget(self.deadline, self.clock.as_ref()),
+            );
+            let mark = seen.mark.or_else(|| {
+                Some((
+                    mark_key,
+                    crate::protocol::attention::AttentionToken::default(),
+                ))
+            });
+            (Vec::new(), None, None, mark)
         } else {
             (Vec::new(), None, None, seen.mark)
         };
@@ -4033,11 +4127,13 @@ fn decode_refined(
             SessionReference::PluginContext(_) => None,
         })
     };
+    let harness_process = hook_harness_process(harness);
     let evidence = registration.local_evidence(&LocalEvidenceRequest {
         input,
         home: home.as_deref(),
         state_dir: state_dir.as_deref(),
         pane_session: &pane_session,
+        harness_process: harness_process.as_ref(),
         deadline,
     })?;
     evidence.refine(&mut decoded);
@@ -4136,12 +4232,12 @@ fn run_hook_step(
                 return None;
             };
             let host = runtime.claim_host().ok()?;
+            let harness_process = hook_harness_process(harness);
             let (session_id, agent_id, role) = if matches!(decoded.role, EventRole::Subagent) {
                 let lookup = |name: &str| std::env::var(name).ok();
                 match registration
                     .caller_env()
-                    .and_then(|shape| shape.role)
-                    .map(|witness| witness(native, &lookup))
+                    .and_then(|shape| shape.resolve_role(native, &lookup, harness_process.as_ref()))
                 {
                     Some(crate::harness::adapter::CallerSession::Subagent { parent }) => (
                         parent,
@@ -4156,49 +4252,40 @@ fn run_hook_step(
                     _ => (
                         native.to_owned(),
                         decoded.metadata.agent_id.clone(),
-                        crate::protocol::authority::CallerRole::Subagent,
+                        if decoded.metadata.agent_id.is_some() {
+                            crate::protocol::authority::CallerRole::Subagent
+                        } else {
+                            crate::protocol::authority::CallerRole::TopLevel
+                        },
                     ),
                 }
             } else {
-                // Only admit a non-matching TopLevel observer as a child HookStep when the
-                // daemon already holds an open subagent binding for it.
-                let inspect_budget = budget(deadline, clock);
-                let page = PageRequest {
-                    cursor: None,
-                    limit: 1,
-                    max_bytes: crate::protocol::pagination::MAX_PAGE_BYTES,
-                };
-                let inspect_cmd = if client.supports_capability(
-                    crate::protocol::capabilities::SEAT_INSPECT_V2,
-                    &inspect_budget,
-                ) {
-                    Command::SeatInspectV2(crate::protocol::commands::SeatInspectV2Query {
-                        seat: seat.clone(),
-                        page,
-                        binding_details: true,
-                    })
-                } else {
-                    Command::SeatInspectBindings(crate::protocol::commands::SeatInspectQuery {
-                        seat: seat.clone(),
-                        page,
-                    })
-                };
-                let is_subagent = matches!(
-                    client.call(inspect_cmd, &inspect_budget),
-                    Ok(CommandResult::SeatInspect(insp))
-                        if insp.summary.bindings.iter().any(|b| {
-                            b.role == "subagent"
-                                && b.harness == harness.as_str()
-                                && b.native_session.as_ref().map(|s| s.as_str()) == Some(native)
-                        })
-                );
-                if !is_subagent {
-                    return None;
+                // Admit a non-matching TopLevel observer as a child HookStep when the caller is
+                // non-interactive / child-marked or the daemon already holds an open subagent
+                // binding for it. Use `CallerRole::TopLevel` with `agent_id = None` (matching
+                // `claim_shape`); daemon A2 resolves and enforces the canonical `subagent` row.
+                let is_child_process = env.caller.child_hint()
+                    || registration
+                        .caller_env()
+                        .and_then(|shape| shape.non_interactive)
+                        .zip(harness_process.as_ref())
+                        .is_some_and(|(pred, proc)| pred(proc));
+                if !is_child_process {
+                    let inspect_budget = budget(deadline, clock);
+                    if !seat_has_open_subagent_binding(
+                        &client,
+                        &seat,
+                        harness,
+                        native,
+                        &inspect_budget,
+                    ) {
+                        return None;
+                    }
                 }
                 (
                     native.to_owned(),
                     None,
-                    crate::protocol::authority::CallerRole::Subagent,
+                    crate::protocol::authority::CallerRole::TopLevel,
                 )
             };
             let context = OccupantContext {
@@ -4225,9 +4312,10 @@ fn run_hook_step(
             if !claim.is_subagent() {
                 claim.child_label = env.caller.child_label();
             }
-            // Enroll/touch the subagent binding before DeliveryPullV2 runs so first-contact
-            // observer events create the subagent binding immediately.
-            if matches!(decoded.role, EventRole::Subagent) && claim.liveness.is_some() {
+            // Enroll/reconnect and refresh `child_label` before DeliveryPullV2 on delivery-bearing
+            // observer events (for example PreInvocation on first turn or `--resume` without
+            // SessionStart); skip on end-of-turn confirmation-only steps (Stop).
+            if step.supports_subagent_observer_delivery(decoded) && claim.liveness.is_some() {
                 let _ = client.call(
                     Command::AdvanceCursors(crate::protocol::commands::AdvanceCursors {
                         claim: claim.clone(),
@@ -4894,12 +4982,12 @@ fn run_subagent_observer_delivery(
         return HookOutcome::default();
     };
     let harness: Harness = crate::harness::registry::OccupantHarness::Agent(decoded.harness).into();
+    let harness_process = hook_harness_process(harness);
     let (session_id, agent_id, role) = if matches!(decoded.role, EventRole::Subagent) {
         let lookup = |name: &str| std::env::var(name).ok();
         match registration
             .caller_env()
-            .and_then(|shape| shape.role)
-            .map(|witness| witness(native, &lookup))
+            .and_then(|shape| shape.resolve_role(native, &lookup, harness_process.as_ref()))
         {
             Some(crate::harness::adapter::CallerSession::Subagent { parent }) => (
                 parent,
@@ -4925,37 +5013,7 @@ fn run_subagent_observer_delivery(
         // Top-level-shaped observer whose session does not match the pane's saved top-level
         // context: only proceed if daemon A2 already holds an open subagent binding for it.
         let inspect_budget = budget(deadline, clock.as_ref());
-        let page = PageRequest {
-            cursor: None,
-            limit: 1,
-            max_bytes: crate::protocol::pagination::MAX_PAGE_BYTES,
-        };
-        let inspect_cmd = if client.supports_capability(
-            crate::protocol::capabilities::SEAT_INSPECT_V2,
-            &inspect_budget,
-        ) {
-            Command::SeatInspectV2(crate::protocol::commands::SeatInspectV2Query {
-                seat: seat.clone(),
-                page,
-                binding_details: true,
-            })
-        } else {
-            Command::SeatInspectBindings(crate::protocol::commands::SeatInspectQuery {
-                seat: seat.clone(),
-                page,
-            })
-        };
-        let inspect = client.call(inspect_cmd, &inspect_budget);
-        let is_subagent = matches!(
-            inspect,
-            Ok(CommandResult::SeatInspect(insp))
-                if insp.summary.bindings.iter().any(|b| {
-                    b.role == "subagent"
-                        && b.harness == harness.as_str()
-                        && b.native_session.as_ref().map(|s| s.as_str()) == Some(native)
-                })
-        );
-        if !is_subagent {
+        if !seat_has_open_subagent_binding(&client, &seat, harness, native, &inspect_budget) {
             return HookOutcome::default();
         }
         (
@@ -5162,10 +5220,14 @@ fn admitted_hook_outcome(
             return (outcome, false);
         }
         if matches!(decoded.role, EventRole::Subagent)
-            && step.supports_subagent_observer_delivery(decoded)
+            && step.supports_subagent_observer_step(decoded)
         {
             let (outcome, resolved_claim) = run_hook_step(step, registration, decoded, input, call);
-            if resolved_claim || !outcome.stdout.is_empty() || outcome.step_completion.is_some() {
+            if resolved_claim
+                || !step.supports_subagent_observer_delivery(decoded)
+                || !outcome.stdout.is_empty()
+                || outcome.step_completion.is_some()
+            {
                 return (outcome, true);
             }
             return (
@@ -5268,6 +5330,13 @@ fn admitted_hook_outcome(
             suppress_turn_edge,
             effective_role,
         }) => {
+            if effective_role == Some(Role::Subagent)
+                && let (Some(step), Some(input)) = (registration.hook_step(), input)
+                && step.supports_subagent_observer_delivery(decoded)
+            {
+                let (outcome, _) = run_hook_step(step, registration, decoded, input, call);
+                return (outcome, true);
+            }
             let composition_event = LifecycleEvent {
                 kind: prepared_kind.unwrap_or(event.kind),
                 role: effective_role.unwrap_or(event.role),

@@ -165,7 +165,7 @@ fn skill_file_is_a_well_formed_concise_guide() {
         "send THREAD --body",
         "herdr-threads <command> --help",
         "Ready commands (run exactly as written, in this pane):",
-        "Delegated children (platform `subagent`) register as read-only subagent bindings",
+        "Delegated children (platform `subagent`) register as session-scoped subagent bindings",
         "## Sessions and the shared seat",
         "`top_level_required`",
         "applies to every session in the pane",

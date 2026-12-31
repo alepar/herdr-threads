@@ -2546,6 +2546,14 @@ pub fn seat_sessions(
     _budget: &CallBudget,
 ) -> Result<SeatSessionsReport, ApiError> {
     const MAX_SEAT_SESSIONS: usize = 128;
+    if let Some(label) = q.label.as_deref()
+        && !crate::protocol::authority::valid_child_label(label)
+    {
+        return Err(api_error(
+            ErrorCode::InvalidRequest,
+            "invalid child label filter (1-64 ASCII A-Za-z0-9._-)",
+        ));
+    }
     if let Some(binding_id) = &q.binding {
         let row: Option<(String, SeatSessionEntry)> = db
             .query_row(
@@ -2590,6 +2598,11 @@ pub fn seat_sessions(
         {
             return Err(api_error(ErrorCode::NotFound, "session binding not found"));
         }
+        if let Some(expected_label) = q.label.as_deref()
+            && entry.label.as_deref() != Some(expected_label)
+        {
+            return Err(api_error(ErrorCode::NotFound, "session binding not found"));
+        }
         return Ok(SeatSessionsReport {
             seat: SeatId::new(seat_id),
             sessions: vec![entry],
@@ -2612,46 +2625,73 @@ pub fn seat_sessions(
     if !exists {
         return Err(api_error(ErrorCode::NotFound, "seat not found"));
     }
-    let sql = if q.include_ended {
-        "SELECT binding_id,role,harness,liveness,ended_at,auxiliary_session,agent_id,label,observed_at,disconnected_at,disconnect_reason,observation_provenance \
-         FROM occupant_bindings WHERE seat_id=?1 \
-         ORDER BY (ended_at IS NULL AND liveness='connected') DESC, (ended_at IS NULL) DESC, (role='top_level') DESC, last_activity_at DESC, ordinal DESC"
-    } else {
-        "SELECT binding_id,role,harness,liveness,ended_at,auxiliary_session,agent_id,label,observed_at,disconnected_at,disconnect_reason,observation_provenance \
-         FROM occupant_bindings WHERE seat_id=?1 AND ended_at IS NULL \
-         ORDER BY (liveness='connected') DESC, (role='top_level') DESC, last_activity_at DESC, ordinal DESC"
+    let sql = match (q.include_ended, q.label.is_some()) {
+        (true, true) => {
+            "SELECT binding_id,role,harness,liveness,ended_at,auxiliary_session,agent_id,label,observed_at,disconnected_at,disconnect_reason,observation_provenance \
+             FROM occupant_bindings WHERE seat_id=?1 AND label=?2 \
+             ORDER BY (ended_at IS NULL AND liveness='connected') DESC, (ended_at IS NULL) DESC, (role='top_level') DESC, last_activity_at DESC, ordinal DESC"
+        }
+        (false, true) => {
+            "SELECT binding_id,role,harness,liveness,ended_at,auxiliary_session,agent_id,label,observed_at,disconnected_at,disconnect_reason,observation_provenance \
+             FROM occupant_bindings WHERE seat_id=?1 AND ended_at IS NULL AND label=?2 \
+             ORDER BY (liveness='connected') DESC, (role='top_level') DESC, last_activity_at DESC, ordinal DESC"
+        }
+        (true, false) => {
+            "SELECT binding_id,role,harness,liveness,ended_at,auxiliary_session,agent_id,label,observed_at,disconnected_at,disconnect_reason,observation_provenance \
+             FROM occupant_bindings WHERE seat_id=?1 \
+             ORDER BY (ended_at IS NULL AND liveness='connected') DESC, (ended_at IS NULL) DESC, (role='top_level') DESC, last_activity_at DESC, ordinal DESC"
+        }
+        (false, false) => {
+            "SELECT binding_id,role,harness,liveness,ended_at,auxiliary_session,agent_id,label,observed_at,disconnected_at,disconnect_reason,observation_provenance \
+             FROM occupant_bindings WHERE seat_id=?1 AND ended_at IS NULL \
+             ORDER BY (liveness='connected') DESC, (role='top_level') DESC, last_activity_at DESC, ordinal DESC"
+        }
     };
     let mut stmt = db.prepare_cached(sql).map_err(|e| db.map_error(e))?;
-    let rows = stmt
-        .query_map([seat.as_str()], |r| {
-            let role: String = r.get(1)?;
-            let liveness: String = r.get(3)?;
-            let ended_at: Option<i64> = r.get(4)?;
-            let auxiliary: i64 = r.get(5)?;
-            let agent_id: String = r.get(6)?;
-            Ok(SeatSessionEntry {
-                binding_id: BindingId::new(r.get::<_, String>(0)?),
-                connected: ended_at.is_none() && liveness == "connected",
-                harness: r.get(2)?,
-                liveness,
-                auxiliary: auxiliary != 0,
-                agent_id: (role == "subagent" && !agent_id.is_empty()).then_some(agent_id),
-                label: r.get(7)?,
-                observed_at: UtcMillis(r.get(8)?),
-                disconnected_at: r.get::<_, Option<i64>>(9)?.map(UtcMillis),
-                disconnect_reason: r.get(10)?,
-                provenance: r.get(11)?,
-                role,
-            })
+    let parse_row = |r: &rusqlite::Row<'_>| -> rusqlite::Result<SeatSessionEntry> {
+        let role: String = r.get(1)?;
+        let liveness: String = r.get(3)?;
+        let ended_at: Option<i64> = r.get(4)?;
+        let auxiliary: i64 = r.get(5)?;
+        let agent_id: String = r.get(6)?;
+        Ok(SeatSessionEntry {
+            binding_id: BindingId::new(r.get::<_, String>(0)?),
+            connected: ended_at.is_none() && liveness == "connected",
+            harness: r.get(2)?,
+            liveness,
+            auxiliary: auxiliary != 0,
+            agent_id: (role == "subagent" && !agent_id.is_empty()).then_some(agent_id),
+            label: r.get(7)?,
+            observed_at: UtcMillis(r.get(8)?),
+            disconnected_at: r.get::<_, Option<i64>>(9)?.map(UtcMillis),
+            disconnect_reason: r.get(10)?,
+            provenance: r.get(11)?,
+            role,
         })
-        .map_err(|e| db.map_error(e))?;
+    };
     let mut sessions = Vec::new();
     let mut total: u64 = 0;
-    for row in rows {
-        let entry = row.map_err(|e| db.map_error(e))?;
-        total += 1;
-        if sessions.len() < MAX_SEAT_SESSIONS {
-            sessions.push(entry);
+    if let Some(label) = q.label.as_deref() {
+        let rows = stmt
+            .query_map(params![seat.as_str(), label], parse_row)
+            .map_err(|e| db.map_error(e))?;
+        for row in rows {
+            let entry = row.map_err(|e| db.map_error(e))?;
+            total += 1;
+            if sessions.len() < MAX_SEAT_SESSIONS {
+                sessions.push(entry);
+            }
+        }
+    } else {
+        let rows = stmt
+            .query_map([seat.as_str()], parse_row)
+            .map_err(|e| db.map_error(e))?;
+        for row in rows {
+            let entry = row.map_err(|e| db.map_error(e))?;
+            total += 1;
+            if sessions.len() < MAX_SEAT_SESSIONS {
+                sessions.push(entry);
+            }
         }
     }
     let omitted = total.saturating_sub(sessions.len() as u64);

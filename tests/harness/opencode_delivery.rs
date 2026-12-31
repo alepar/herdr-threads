@@ -48,6 +48,7 @@ fn no_composer_no_local_witness_no_hook_step_no_turn_edge() {
         home: None,
         state_dir: None,
         pane_session: &|| None,
+        harness_process: None,
         deadline: std::time::Instant::now(),
     };
     assert_eq!(

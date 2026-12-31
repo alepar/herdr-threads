@@ -112,6 +112,7 @@ impl<'a> Case<'a> {
             home: self.home.map(Path::as_os_str),
             state_dir: self.state,
             pane_session: &pane_session,
+            harness_process: None,
             deadline: self.deadline,
         });
         (
@@ -515,4 +516,118 @@ fn caller_session_past_the_cap_is_unattributable_and_at_the_cap_finds_no_parent(
             "agy conversation has no presence lock and no parent listing".into()
         )
     );
+}
+
+#[test]
+fn non_interactive_agy_without_presence_lock_attributes_as_standalone_and_keeps_pre_invocation_observer()
+ {
+    use crate::harness::adapter::{CallerSession, EventRole};
+    use crate::ports::ProcessRecord;
+
+    let (_t, home) = home_with("top-level");
+    let env = |key: &str| (key == "HOME").then(|| home.display().to_string());
+    let headless_proc = ProcessRecord {
+        pid: 42_001,
+        parent: Some(1),
+        start: 100,
+        argv: vec![
+            "agy".into(),
+            "--no-server".into(),
+            "--new-project".into(),
+            "--output-format".into(),
+            "stream-json".into(),
+        ],
+    };
+    let interactive_proc = ProcessRecord {
+        pid: 42_002,
+        parent: Some(1),
+        start: 101,
+        argv: vec!["agy".into(), "--no-server".into(), "--new-project".into()],
+    };
+
+    // 1. CLI witness: standalone non-interactive agy without presence lock or parent listing
+    //    attributes as TopLevel (so daemon A2 Rules 1-3 classify it canonically), while
+    //    interactive agy without witnesses remains fail-closed Unattributable.
+    assert_eq!(
+        caller_session_with_process(CHILD, &env, Some(&headless_proc)),
+        CallerSession::TopLevel
+    );
+    assert_eq!(
+        caller_session_with_process(CHILD, &env, Some(&interactive_proc)),
+        CallerSession::Unattributable(
+            "agy conversation has no presence lock and no parent listing".into()
+        )
+    );
+
+    // 2. Hook local_evidence: headless agy SessionStart becomes TopLevel Lifecycle(Clear),
+    //    while PreInvocation(invocationNum = 0) stays TopLevel Observer (no lifecycle hijack)
+    //    and Stop stays TopLevel Observer.
+    let start_in = input("session-start-child", "SessionStart");
+    let pre_in = HookInput {
+        bytes: format!(
+            r#"{{"conversationId":"{CHILD}","invocationNum":0,"initialNumSteps":1,"transcriptPath":"/tmp/child.jsonl"}}"#
+        )
+        .into_bytes(),
+        registered_event: Some("PreInvocation".into()),
+    };
+    let stop_in = HookInput {
+        bytes: format!(
+            r#"{{"conversationId":"{CHILD}","terminationReason":"NO_TOOL_CALL","transcriptPath":"/tmp/child.jsonl"}}"#
+        )
+        .into_bytes(),
+        registered_event: Some("Stop".into()),
+    };
+    let refine_with = |hook_input: &HookInput, proc: Option<&ProcessRecord>| {
+        let mut decoded = AgyAdapter
+            .decode(
+                &crate::harness::adapter::ErasedAdmission::new(AgyAdmission {
+                    step: InjectionStep::SystemMessage,
+                }),
+                hook_input,
+            )
+            .unwrap();
+        let ev = local_evidence(&LocalEvidenceRequest {
+            input: hook_input,
+            home: Some(home.as_os_str()),
+            state_dir: None,
+            pane_session: &|| Some(TOP.to_owned()),
+            harness_process: proc,
+            deadline: Instant::now() + Duration::from_secs(30),
+        });
+        ev.refine(&mut decoded);
+        decoded
+    };
+
+    let start_decoded = refine_with(&start_in, Some(&headless_proc));
+    assert_eq!(start_decoded.role, EventRole::TopLevel);
+    assert_eq!(intent(&start_decoded), "lifecycle:Clear");
+
+    let pre_decoded = refine_with(&pre_in, Some(&headless_proc));
+    assert_eq!(pre_decoded.role, EventRole::TopLevel);
+    assert_eq!(intent(&pre_decoded), "observer");
+
+    let stop_decoded = refine_with(&stop_in, Some(&headless_proc));
+    assert_eq!(stop_decoded.role, EventRole::TopLevel);
+    assert_eq!(intent(&stop_decoded), "observer");
+
+    // 3. If a parent subagent listing exists under brain/<TOP>/.../subagents/<CHILD>.json,
+    //    both CLI and hook witnesses STILL classify CHILD as a native subagent even if the
+    //    process argv looks non-interactive.
+    let sub_dir = AgyRoots::from_home(&home)
+        .data
+        .join("brain")
+        .join(TOP)
+        .join(".system_generated")
+        .join("subagents");
+    std::fs::create_dir_all(&sub_dir).unwrap();
+    std::fs::write(sub_dir.join(format!("{CHILD}.json")), b"{}").unwrap();
+
+    assert_eq!(
+        caller_session_with_process(CHILD, &env, Some(&headless_proc)),
+        CallerSession::Subagent {
+            parent: TOP.to_owned()
+        }
+    );
+    let listed_start = refine_with(&start_in, Some(&headless_proc));
+    assert_eq!(listed_start.role, EventRole::Subagent);
 }

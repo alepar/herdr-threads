@@ -23,6 +23,7 @@
 
 use super::{
     LazyConnection, RunError,
+    caller_location::CallerLocator,
     commands::{
         CliAction, MutationSpec, ParsedCli, SEAT_SELECTOR_PLACEHOLDER, SeatMapping, SeatNarrowing,
         SeatSelectorArg, SeatSlot, check_direct_ack, check_unique_recipients,
@@ -47,6 +48,7 @@ use crate::{
         time::Clock,
     },
 };
+use remote_error::one_line;
 use std::{
     cell::{OnceCell, RefCell},
     collections::{HashMap, HashSet},
@@ -191,6 +193,8 @@ where
     narrowing: OnceCell<Narrowing>,
     /// The herdr-core cores and their host locators, read from the daemon on first use.
     hc: OnceCell<(Vec<HcCore>, HashMap<String, HostLocator>)>,
+    /// The caller's own local seat (read-only, never allocates), cached for bare handle lookups.
+    caller_seat: OnceCell<Option<SeatId>>,
 }
 
 /// One slot's pass-1 outcome: a frozen seat, an explicit session `(seat, binding)`, or a pane
@@ -287,13 +291,18 @@ where
         raw_narrowing: parsed.seat_narrowing.take(),
         narrowing: OnceCell::new(),
         hc: OnceCell::new(),
+        caller_seat: OnceCell::new(),
     };
-    let mut memo: HashMap<(String, SeatMapping), Resolved> = HashMap::new();
+    let mut memo: HashMap<(String, SeatMapping, bool), Resolved> = HashMap::new();
     let mut resolutions: Vec<(SeatSlot, Resolved)> = Vec::new();
     let mut entries: Vec<Deferred> = Vec::new();
     let mut deferred_slot = vec![false; slots.len()];
     for (index, arg) in slots.iter().enumerate() {
-        let key = (arg.raw.clone(), arg.slot.mapping());
+        let key = (
+            arg.raw.clone(),
+            arg.slot.mapping(),
+            accepts_session(arg.slot, &parsed.action),
+        );
         let (resolved, first) = match memo.get(&key) {
             Some(resolved) => (resolved.clone(), false),
             None => {
@@ -325,12 +334,12 @@ where
         }
     }
     check_unfrozen(&slots, &deferred_slot, &parsed.action)?;
+    check_direct_ack_before_allocation(parsed, &resolutions, connection, clock)?;
     if entries.is_empty() {
         return post_freeze_checks(&mut parsed.action)
             .map(|()| DeferredSeats::none())
             .map_err(run_error);
     }
-    check_direct_ack_before_allocation(parsed, &resolutions, connection, clock)?;
     Ok(DeferredSeats { entries, slots })
 }
 
@@ -369,10 +378,19 @@ where
     C: LocalClient,
     F: Fn() -> Result<(crate::node::NodeUuid, C), RunError>,
 {
-    if !matches!(
-        &parsed.action,
-        CliAction::Mutation(MutationSpec::DirectSend(_))
-    ) {
+    let CliAction::Mutation(MutationSpec::DirectSend(request)) = &parsed.action else {
+        return Ok(());
+    };
+    if request.parent_target {
+        for (slot, recipient) in resolutions {
+            if matches!(slot, SeatSlot::RequireAck(_))
+                && matches!(recipient, Resolved::Session { .. })
+            {
+                return Err(run_error(ApiError::invalid_request(
+                    "direct ACK requests for --parent may name only the parent seat, not a child session",
+                )));
+            }
+        }
         return Ok(());
     }
     let Some((_, target)) = resolutions
@@ -397,8 +415,10 @@ where
                     binding: bb,
                 },
             ) => sa == sb && ba == bb,
-            (Resolved::Session { seat: a, .. }, Resolved::Seat(b))
-            | (Resolved::Seat(a), Resolved::Session { seat: b, .. }) => a == b,
+            (Resolved::Session { .. }, Resolved::Seat(_))
+            | (Resolved::Seat(_), Resolved::Session { .. })
+            | (Resolved::Session { .. }, Resolved::Pane { .. })
+            | (Resolved::Pane { .. }, Resolved::Session { .. }) => false,
             (
                 Resolved::Pane {
                     pane: a, host: ha, ..
@@ -407,14 +427,8 @@ where
                     pane: b, host: hb, ..
                 },
             ) => a == b && ha == hb,
-            (
-                Resolved::Seat(seat) | Resolved::Session { seat, .. },
-                Resolved::Pane { pane, host, .. },
-            )
-            | (
-                Resolved::Pane { pane, host, .. },
-                Resolved::Seat(seat) | Resolved::Session { seat, .. },
-            ) => {
+            (Resolved::Seat(seat), Resolved::Pane { pane, host, .. })
+            | (Resolved::Pane { pane, host, .. }, Resolved::Seat(seat)) => {
                 let (_, client) = connection.get()?;
                 super::pane_seat_on(client, &parsed.output, pane, host.clone(), clock.as_ref())?
                     .is_some_and(|existing| existing == *seat)
@@ -526,6 +540,48 @@ fn write_resolved_text<W: Write>(
     #[cfg(test)]
     RESOLVED_LINES.with(|lines| lines.borrow_mut().push(line.clone()));
     stderr.write_all(line.as_bytes())
+}
+
+fn write_resolved_session_line<W: Write>(
+    stderr: &mut W,
+    raw: &str,
+    seat: &SeatId,
+    binding: &BindingId,
+    label: &str,
+) -> std::io::Result<()> {
+    let line = format!(
+        "resolved: {} -> {} ({} label={})\n",
+        one_line(raw),
+        binding.as_str(),
+        seat.as_str(),
+        one_line(label)
+    );
+    #[cfg(test)]
+    RESOLVED_LINES.with(|lines| lines.borrow_mut().push(line.clone()));
+    stderr.write_all(line.as_bytes())
+}
+
+/// Slots whose target may resolve to a concrete child session binding (`b<tag><8>` or handle).
+fn accepts_session(slot: SeatSlot, action: &CliAction) -> bool {
+    matches!(
+        (slot, action),
+        (
+            SeatSlot::DirectSendTarget,
+            CliAction::Mutation(MutationSpec::DirectSend(_))
+        ) | (
+            SeatSlot::RequireAck(_),
+            CliAction::Mutation(MutationSpec::Send { .. } | MutationSpec::DirectSend(_))
+        ) | (
+            SeatSlot::SeatSessions,
+            CliAction::Wire(crate::protocol::commands::Command::SeatSessions(_))
+        ) | (
+            SeatSlot::ReadSeat,
+            CliAction::Wire(
+                crate::protocol::commands::Command::PendingReceipts(_)
+                    | crate::protocol::commands::Command::Warnings(_)
+            )
+        )
+    )
 }
 
 impl<C, F, W, T, L> Stage<'_, C, F, W, T, L>
@@ -646,6 +702,7 @@ where
                     seat: None,
                     binding: Some(binding_id.clone()),
                     include_ended: true,
+                    label: None,
                 }),
                 &budget,
             ) {
@@ -704,6 +761,40 @@ where
         {
             self.verify_narrowed(raw, &seat, &inspection)?;
             return Ok(Resolved::Seat(seat));
+        }
+        // 1b. Explicit `<SEAT>/<HANDLE>`: resolve a connected child session by advisory label on
+        // an exact local seat (never collides with `PREFIX/SEAT_ID`, whose last segment is an
+        // existing seat).
+        if accepts_session(slot, &parsed.action)
+            && !raw.starts_with("path:")
+            && let Some((seat_part, label_part)) = raw.split_once('/')
+            && !label_part.contains('/')
+            && crate::protocol::authority::valid_child_label(label_part)
+            && let Ok(seat) = SeatId::parse(seat_part)
+            && let Some(inspection) = self.inspect(&seat)?
+        {
+            let label_is_existing_seat = match SeatId::parse(label_part) {
+                Ok(other) => self.inspect(&other)?.is_some(),
+                Err(_) => false,
+            };
+            if !label_is_existing_seat {
+                self.verify_narrowed(raw, &seat, &inspection)?;
+                return match self.resolve_child_label_on_seat(&seat, label_part)? {
+                    Some(Resolved::Session { seat, binding }) => {
+                        write_resolved_session_line(self.stderr, raw, &seat, &binding, label_part)?;
+                        Ok(Resolved::Session { seat, binding })
+                    }
+                    Some(other) => Ok(other),
+                    None => Err(run_error(ApiError::new(
+                        ErrorCode::NotFound,
+                        format!(
+                            "no child session with label {} on seat {}",
+                            one_line(label_part),
+                            seat.as_str()
+                        ),
+                    ))),
+                };
+            }
         }
         let selector = seat_selector::Selector::new(raw);
         // 2. Nickname PREFIX/SEAT_ID: the last part is an existing seat; the prefix must name
@@ -782,7 +873,12 @@ where
             return self.map_pane(parsed, slot, pane);
         }
         // 4. Name path against the live topology. A bare token that no pane path matches (or
-        // when no Herdr topology is reachable) may still name a seat of the named host (SA14).
+        // when no Herdr topology is reachable) may still name a seat of the named host (SA14) or
+        // a connected child handle (`child_label`) on the caller's own local seat.
+        let check_bare_child = accepts_session(slot, &parsed.action)
+            && self.raw_narrowing.is_none()
+            && !raw.starts_with("path:")
+            && crate::protocol::authority::valid_child_label(raw);
         let narrowing = self.narrowing().map_err(run_error)?.cloned();
         let narrowing = narrowing.unwrap_or_default();
         let outcome = match self.topology() {
@@ -790,12 +886,96 @@ where
                 let caller = self.caller().map_err(run_error)?;
                 selector.resolve_with(topology, caller, &narrowing, slot.tiering())
             }
-            Err(error) => match self.named_seat(parsed, raw, &seat_selector::Outcome::NoMatch)? {
-                Some(seat) => return Ok(Resolved::Seat(seat)),
-                None => return Err(run_error(error)),
-            },
+            Err(error) => {
+                let named = self.named_seat(parsed, raw, &seat_selector::Outcome::NoMatch)?;
+                if check_bare_child {
+                    match self.caller_seat_child_label(parsed, raw) {
+                        Ok(Some(Resolved::Session { seat, binding })) => {
+                            if let Some(named_seat) = named {
+                                return Err(run_error(ApiError::new(
+                                    ErrorCode::Conflict,
+                                    format!(
+                                        "ambiguous selector {}: matches both named seat {} and child session {} on seat {}; pass an exact seat or binding id",
+                                        one_line(raw),
+                                        named_seat.as_str(),
+                                        binding.as_str(),
+                                        seat.as_str()
+                                    ),
+                                )));
+                            }
+                            write_resolved_session_line(self.stderr, raw, &seat, &binding, raw)?;
+                            return Ok(Resolved::Session { seat, binding });
+                        }
+                        Ok(Some(other)) => return Ok(other),
+                        Ok(None) => {}
+                        Err(child_err) => {
+                            if named.is_none()
+                                || matches!(
+                                    &child_err,
+                                    RunError::Api(ApiError {
+                                        code: ErrorCode::Conflict,
+                                        ..
+                                    })
+                                )
+                            {
+                                return Err(child_err);
+                            }
+                        }
+                    }
+                }
+                return match named {
+                    Some(seat) => Ok(Resolved::Seat(seat)),
+                    None => Err(run_error(error)),
+                };
+            }
         };
-        if let Some(seat) = self.named_seat(parsed, raw, &outcome)? {
+        let named = self.named_seat(parsed, raw, &outcome)?;
+        let step4_has_match =
+            named.is_some() || !matches!(outcome, seat_selector::Outcome::NoMatch);
+        if check_bare_child {
+            match self.caller_seat_child_label(parsed, raw) {
+                Ok(Some(Resolved::Session { seat, binding })) => {
+                    if step4_has_match {
+                        let other_desc = if let Some(named_seat) = &named {
+                            format!("named seat {}", named_seat.as_str())
+                        } else {
+                            "a Herdr pane path".to_owned()
+                        };
+                        return Err(run_error(ApiError::new(
+                            ErrorCode::Conflict,
+                            format!(
+                                "ambiguous selector {}: matches both {other_desc} and child session {} on seat {}; pass an exact binding id or {}/{}",
+                                one_line(raw),
+                                binding.as_str(),
+                                seat.as_str(),
+                                seat.as_str(),
+                                one_line(raw)
+                            ),
+                        )));
+                    }
+                    write_resolved_session_line(self.stderr, raw, &seat, &binding, raw)?;
+                    return Ok(Resolved::Session { seat, binding });
+                }
+                Ok(Some(other)) => return Ok(other),
+                Ok(None) => {}
+                Err(child_err) => {
+                    // Propagate ambiguity conflicts always, and propagate `session_disconnected`
+                    // whenever no live pane or named seat matched the bare token.
+                    if !step4_has_match
+                        || matches!(
+                            &child_err,
+                            RunError::Api(ApiError {
+                                code: ErrorCode::Conflict,
+                                ..
+                            })
+                        )
+                    {
+                        return Err(child_err);
+                    }
+                }
+            }
+        }
+        if let Some(seat) = named {
             return Ok(Resolved::Seat(seat));
         }
         let candidate = self.candidate(outcome, raw)?;
@@ -812,6 +992,160 @@ where
                 host,
                 line: Some((path, tier)),
             }),
+        }
+    }
+
+    /// The caller's own local seat (read-only lookup, never allocates), cached for bare handle
+    /// resolution.
+    fn caller_seat(&self, parsed: &ParsedCli) -> Result<Option<SeatId>, RunError> {
+        if let Some(cached) = self.caller_seat.get() {
+            return Ok(cached.clone());
+        }
+        let (_, client) = self.connection.get()?;
+        let found = match parsed.caller_site.as_ref() {
+            Some(CallerLocator::Pane { id }) => super::pane_seat_on(
+                client,
+                &parsed.output,
+                &HostTargetId::new(id.as_str()),
+                None,
+                self.clock.as_ref(),
+            )?,
+            Some(CallerLocator::Terminal { socket, id }) => {
+                let locator = HostLocator::parse(socket.clone()).map_err(run_error)?;
+                super::pane_seat_on(
+                    client,
+                    &parsed.output,
+                    &HostTargetId::new(id.as_str()),
+                    Some(locator),
+                    self.clock.as_ref(),
+                )?
+            }
+            Some(CallerLocator::Named(name)) => {
+                let locator = HostLocator::parse(NAMED_HOST_LOCATOR).map_err(run_error)?;
+                super::pane_seat_on(
+                    client,
+                    &parsed.output,
+                    &HostTargetId::new(name.as_str()),
+                    Some(locator),
+                    self.clock.as_ref(),
+                )?
+            }
+            None => match self.caller() {
+                Ok(Some(pane)) => {
+                    super::pane_seat_on(client, &parsed.output, pane, None, self.clock.as_ref())?
+                }
+                Ok(None) | Err(_) => None,
+            },
+        };
+        let _ = self.caller_seat.set(found.clone());
+        Ok(found)
+    }
+
+    /// Resolve a bare advisory child handle on the caller's own local seat.
+    fn caller_seat_child_label(
+        &self,
+        parsed: &ParsedCli,
+        label: &str,
+    ) -> Result<Option<Resolved>, RunError> {
+        let Some(seat) = self.caller_seat(parsed)? else {
+            return Ok(None);
+        };
+        self.resolve_child_label_on_seat(&seat, label)
+    }
+
+    /// Resolve an advisory child `label` on `seat`:
+    /// - 1 connected `subagent` binding -> `Resolved::Session { seat, binding }`
+    /// - >=2 connected `subagent` bindings -> `ErrorCode::Conflict` naming the matching IDs
+    /// - 0 connected and >=1 disconnected/ended -> `ErrorCode::SessionDisconnected` naming parent
+    /// - 0 matching `subagent` bindings -> `Ok(None)`
+    fn resolve_child_label_on_seat(
+        &self,
+        seat: &SeatId,
+        label: &str,
+    ) -> Result<Option<Resolved>, RunError> {
+        let (_, client) = self.connection.get()?;
+        let budget = super::cooperative_budget(self.clock.as_ref());
+        let report = match client.call(
+            Command::SeatSessions(SeatSessionsQuery {
+                seat: Some(seat.clone()),
+                binding: None,
+                include_ended: true,
+                label: Some(label.to_owned()),
+            }),
+            &budget,
+        ) {
+            Ok(CommandResult::SeatSessions(report)) => report,
+            Err(error) if error.code == ErrorCode::NotFound => return Ok(None),
+            Err(error) => return Err(run_error(error)),
+            Ok(_) => {
+                return Err(run_error(ApiError::store_corrupt(
+                    "unexpected seat sessions reply",
+                )));
+            }
+        };
+        let mut connected = Vec::new();
+        let mut disconnected = Vec::new();
+        for entry in report.sessions {
+            if entry.role != "subagent" {
+                continue;
+            }
+            if entry.connected {
+                connected.push(entry.binding_id);
+            } else {
+                disconnected.push(entry.binding_id);
+            }
+        }
+        match connected.as_slice() {
+            [one] => Ok(Some(Resolved::Session {
+                seat: seat.clone(),
+                binding: one.clone(),
+            })),
+            [] if disconnected.is_empty() => Ok(None),
+            [] => {
+                const LIMIT: usize = 4;
+                let mut ids: Vec<&str> = disconnected
+                    .iter()
+                    .take(LIMIT)
+                    .map(BindingId::as_str)
+                    .collect();
+                let extra = disconnected.len().saturating_sub(LIMIT);
+                let suffix = if extra > 0 {
+                    format!(" (+{extra} more)")
+                } else {
+                    String::new()
+                };
+                ids.sort_unstable();
+                Err(run_error(ApiError::new(
+                    ErrorCode::SessionDisconnected,
+                    format!(
+                        "child session with label {} ({}{suffix}) is disconnected; target parent seat {} instead",
+                        one_line(label),
+                        ids.join(", "),
+                        seat.as_str()
+                    ),
+                )))
+            }
+            many => {
+                const LIMIT: usize = 8;
+                let mut ids: Vec<&str> = many.iter().take(LIMIT).map(BindingId::as_str).collect();
+                let extra = many.len().saturating_sub(LIMIT);
+                let suffix = if extra > 0 {
+                    format!(" (+{extra} more)")
+                } else {
+                    String::new()
+                };
+                ids.sort_unstable();
+                Err(run_error(ApiError::new(
+                    ErrorCode::Conflict,
+                    format!(
+                        "ambiguous child label {} on seat {}: {} connected sessions match ({}{suffix}); pass an exact binding id",
+                        one_line(label),
+                        seat.as_str(),
+                        many.len(),
+                        ids.join(", ")
+                    ),
+                )))
+            }
         }
     }
 
@@ -1549,7 +1883,13 @@ mod remote_error {
 pub(crate) fn post_freeze_checks(action: &mut CliAction) -> Result<(), ApiError> {
     match action {
         CliAction::Mutation(MutationSpec::DirectSend(request)) => {
-            check_direct_ack(&request.target, &mut request.require_ack)
+            if request.parent_target {
+                let mut seen = HashSet::new();
+                request.require_ack.retain(|seat| seen.insert(seat.clone()));
+                check_unique_recipients(&request.require_ack)
+            } else {
+                check_direct_ack(&request.target, &mut request.require_ack)
+            }
         }
         CliAction::Mutation(MutationSpec::Send {
             require_ack,
@@ -1717,6 +2057,7 @@ mod hc_selector_tests {
             raw_narrowing: None,
             narrowing: OnceCell::new(),
             hc: OnceCell::new(),
+            caller_seat: OnceCell::new(),
         };
         let calls = || {
             connection

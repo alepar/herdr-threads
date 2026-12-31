@@ -216,6 +216,22 @@ capabilities `session.msg.v1` + `addr.session.v1` (fast refusal vs `v5`/unlinked
 without authoring parked facts; whole-fact `parked_unknown` relay and upgrade convergence on `v5` peers); local
 capability `session.messaging_v1` (A1, A3, A4, A5, A8, N4, N5, N14, Pi).
 
+Amended 2026-12-30 for workflow child enrollment, `agy` child hook delivery, resume handle refresh, exact handle
+addressing, and child-overdue parent wake isolation (`ht-w55z`): standalone non-interactive `agy` processes
+(`-p`/`--print`/`--prompt`/`--output-format`/`--input-format`/`--json-schema`/`--print-timeout`/`acp`) without
+`presence/<conv>.lock` and confirmed absent from `brain/<parent>` subagent listings attribute as standalone sessions
+for daemon A2 Rules 1–3 classification (interactive witnessless `agy` remains fail-closed `Unattributable`);
+standalone child bindings (`role = 'subagent'`, `agent_id = ''`) reconnect on a new process fingerprint after
+`liveness_end_event` (same-PID late calls and `Superseded`/retired/unresolved rows stay disconnected) and refresh
+`occupant_bindings.label` to the newly presented `HERDR_THREADS_CHILD_LABEL` (clearing a stale label when a new
+process resumes without one); `PresentationConsumer::Hook` (`DeliveryPullV2` / `DeliveryConfirm`) decides subagent
+scope from the canonical binding row and admits child `Stop` confirmation (`AgyHookStep::supports_subagent_observer_step`);
+exact handle addressing (`<HANDLE>` on caller's local seat and `<SEAT>/<HANDLE>`) resolves uniquely connected child
+bindings to frozen `b<tag><8>` IDs, refusing ambiguity or pane/named-seat collisions (`conflict`) and disconnected
+handles (`session_disconnected`); and overdue `Session(B_child)` receipt conditions never wake the parent seat as
+`affected_seat_id` (`warning_wakes_seat`), while preserving sender overdue warnings. No new provenance, peer wire
+frame, or schema migration; local `SeatSessionsQuery` gains an additive `#[serde(default)] label` filter.
+
 ## Abstract
 
 herdr-threads gives coding agents in Herdr panes a durable mailbox: threads, invitations, messages that an
@@ -1121,9 +1137,14 @@ model open work, and summary closure never changes receipt state or installs glo
   3. **Rule 3 — Non-interactive invocation (unoccupied pane/`hc` seats only).** When the caller's
      process argv matches its adapter's declared `CallerEnvShape::non_interactive` predicate
      (`codex exec`/`e`/`review`/`app-server`/`exec-server`, `claude -p`/`--print`/`--bg`/`--background`,
-     `agy -p`/`--print`/`--prompt`/`acp`, `opencode run`/`serve`/`acp`, `pi -p`/`--print`/`--mode json|rpc`,
+     `agy -p`/`--print`/`--prompt`/`--output-format`/`--input-format`/`--json-schema`/`--print-timeout`/`acp`,
+     `opencode run`/`serve`/`acp`, `pi -p`/`--print`/`--mode json|rpc`,
      `hermes -z`/`--oneshot`/`acp`) and the seat has no open `managed_launch` placeholder for that
-     harness, daemon A2 classifies it as `role = 'subagent'` (`parent_binding = NULL`).
+     harness, daemon A2 classifies it as `role = 'subagent'` (`parent_binding = NULL`). For `agy`,
+     a standalone non-interactive process lacking `presence/<conv>.lock` and confirmed absent from
+     `brain/<parent>` subagent listings passes through as a standalone session so Rules 1–3 classify
+     it canonically (`subagent` on panes, `top_level` on unoccupied named seats); interactive `agy`
+     without witnesses remains fail-closed (`Unattributable`).
   4. **Enforce scoped subagent write allowlist, session-scoped receipts, realtime delivery, and lifecycle boundaries (`ht-aulh`).**
      - Seat-wide governance writes (`CheckIn`, `Join`, `Leave`, `Accept`, `Reject`, `AcceptRequired`,
        `Invite`, `CreateThread`, `SetTopic`, `SetThreadName`, `Archive`, `Reopen` of non-`ds<10>`
@@ -1141,9 +1162,11 @@ model open work, and summary closure never changes receipt state or installs glo
        Hook-context harnesses (Codex, Claude, Hermes) auto-ACK own `Session(self)` receipts via
        `CompleteInboxDelivery(via: HookContext)` after stdout flush; `agy` children confirm own
        `Session(self)` receipts via `DeliveryPullV2` + child `transcriptPath` verification +
-       `DeliveryConfirm`; `opencode` children settle only after confirmed non-disposed synthetic
+       `DeliveryConfirm` (including on child `Stop` hooks, with `PresentationConsumer::Hook`
+       deciding subagent scope from the canonical binding row); `opencode` children settle only after confirmed non-disposed synthetic
        injection; Pi children never auto-ACK from `TurnStart` stdout and use explicit `ack` or text
-       `inbox`. Child-only obligations and child-authored overdue warnings never wake the parent
+       `inbox`. Child-only obligations, child-targeted overdue receipt conditions (as `affected_seat_id`
+       on the parent seat; senders still receive their own overdue warnings), and child-authored overdue warnings never wake the parent
        seat at any threshold (`T = -1..9`), and `AwaitingReceipt` skips all subagent calls.
      - Unparented declared subagents (`claim.is_subagent()` when `resolve_parent` is `None`) go
        through the same occupancy classification and never auto-enroll a stray `top_level` parent
@@ -1158,11 +1181,18 @@ model open work, and summary closure never changes receipt state or installs glo
        receipt contact on refused or subagent calls, never shift parent/top-level cursor seeds
        (`read_cursors` filters `role = 'top_level'`), and never claim an unresolved pane via
        `ContinuityCheckIn` `pane_continuity`. A standalone child-harness `role = 'subagent'` binding
-       (`agent_id = ''`) disconnects with `liveness_end_event` on its `SessionEnd` (self-only).
+       (`agent_id = ''`) disconnects with `liveness_end_event` on its `SessionEnd` (self-only);
+       when a new process (`claim.liveness != existing.fingerprint`) later resumes the same native
+       session on a resolved seat, it reconnects without requiring top-level `CheckIn` (same-PID
+       late calls and `Superseded`/retired/unresolved rows stay disconnected) and refreshes
+       `occupant_bindings.label` to the newly presented `HERDR_THREADS_CHILD_LABEL` (clearing a
+       stale label if the new process omits one).
      - `herdr-threads` never resumes a stopped child for a receipt: sends targeting an already
-       disconnected/ended child are refused (`session_disconnected`, naming the parent seat);
-       in-flight receipts whose child stops before ACKing keep their ordinary missed-ACK deadline
-       and sender overdue notification (`wake=no_wake`).
+       disconnected/ended child (by `b<tag><8>`, `<HANDLE>`, or `<SEAT>/<HANDLE>`) are refused
+       (`session_disconnected`, naming the parent seat); in-flight receipts whose child stops before
+       ACKing keep their ordinary missed-ACK deadline and sender overdue notification
+       (`wake=no_wake`). Delivery to live child sessions occurs only at hook boundaries, never while
+       a tool call is executing.
      - **Accepted limit (A1):** once subagents can write, an indirect Claude subagent wrapper script
        that invokes `herdr-threads`/`ht` without `--as <b_id>` outside the PreToolUse Bash rewriter
        remains cooperatively attributed to the parent session; direct heredocs, shell control

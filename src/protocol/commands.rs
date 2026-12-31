@@ -531,6 +531,8 @@ pub struct SeatSessionsQuery {
     pub binding: Option<BindingId>,
     #[serde(default, skip_serializing_if = "is_false")]
     pub include_ended: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
 }
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]

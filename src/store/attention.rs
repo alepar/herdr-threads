@@ -2277,7 +2277,7 @@ pub fn warning_wakes_seat(
         return Ok(true);
     }
     db.query_row(
-        "SELECT CASE WHEN EXISTS(SELECT 1 FROM warning_conditions WHERE open_warning_id=?1) OR EXISTS(SELECT 1 FROM warning_conditions WHERE clear_warning_id=?1) THEN EXISTS(SELECT 1 FROM warning_conditions WHERE open_warning_id=?1 AND affected_seat_id=?2 AND clear_warning_id IS NULL) ELSE 1 END",
+        "SELECT CASE WHEN EXISTS(SELECT 1 FROM warning_conditions WHERE open_warning_id=?1) OR EXISTS(SELECT 1 FROM warning_conditions WHERE clear_warning_id=?1) THEN EXISTS(SELECT 1 FROM warning_conditions c WHERE c.open_warning_id=?1 AND c.affected_seat_id=?2 AND c.clear_warning_id IS NULL AND NOT (c.condition_kind='receipt' AND EXISTS(SELECT 1 FROM receipt_state rs JOIN occupant_bindings ob ON ob.binding_id=rs.target_binding_id WHERE rs.warning_message_id=?1 AND rs.seat_id=?2 AND rs.target_binding_id!='' AND ob.role='subagent') AND NOT EXISTS(SELECT 1 FROM receipt_state rs WHERE rs.warning_message_id=?1 AND rs.seat_id=?2 AND rs.target_binding_id=''))) ELSE 1 END",
         params![warning_id, seat_id],
         |r| r.get(0),
     )

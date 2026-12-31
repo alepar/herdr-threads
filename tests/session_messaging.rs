@@ -2609,6 +2609,7 @@ fn t10_scale_presence_index_pruning_and_child_hint_precedence() {
             seat: Some(SeatId::new("s-live")),
             binding: None,
             include_ended: false,
+            label: None,
         }))
         .expect("SeatSessions");
     assert!(matches!(sessions_res, CommandResult::SeatSessions(_)));
@@ -3583,14 +3584,14 @@ impl CliDaemonRig {
         cmd.env("PATH", &self.bin_dir)
             .arg("--state-dir")
             .arg(&self.state);
-        for (k, v) in extra_env {
-            cmd.env(k, v);
-        }
         if let Some((session, agent)) = session_and_agent {
             as_agent(&mut cmd, "claude", session);
             if let Some(agent_id) = agent {
                 cmd.arg(format!("--agent-id={agent_id}"));
             }
+        }
+        for (k, v) in extra_env {
+            cmd.env(k, v);
         }
         cmd.args(args)
             .stdout(Stdio::piped())
@@ -5193,5 +5194,1649 @@ fn t12_unmarked_detached_workers_normal_herdr_pane_hc_and_agy_rule3() {
     assert!(
         !agy_non_interactive(&agy_interactive),
         "plain agy --no-server --new-project must remain interactive"
+    );
+}
+
+#[test]
+fn t13_resume_reconnect_after_end_event_and_handle_label_refresh() {
+    let fx = Fixture::new("t13-resume-handle");
+    fx.add_pane_seat("s-coord", "p-coord");
+
+    let fp_parent = LivenessFingerprint::current_process();
+    let (_p_claim, _b_parent) = fx.enroll_top_level(
+        "s-coord",
+        "p-coord",
+        Harness::Claude,
+        "coord-sess",
+        fp_parent,
+    );
+
+    // 1. Enroll standalone child (marker-free on occupied pane) with initial handle wf-old.
+    let fp_run1 = LivenessFingerprint {
+        pid: 81_001,
+        start: 101,
+    };
+    let mut c_run1 = fx.make_claim(
+        "s-coord",
+        "p-coord",
+        Harness::Claude,
+        "worker-sess-1",
+        None,
+        fp_run1,
+    );
+    c_run1.child_label = Some("wf-old000000000001".into());
+    fx.call(Command::AdvanceCursors(AdvanceCursors {
+        claim: c_run1.clone(),
+        operation: fx.clock.next_op("t13-enroll-run1"),
+        displayed: Vec::new(),
+        in_turn: false,
+        invitations: Vec::new(),
+        alerts: Vec::new(),
+    }))
+    .expect("enroll standalone child run1");
+
+    let row1 = bindings::match_claim(&fx.db, &BindingKey::from_claim(&c_run1))
+        .unwrap()
+        .expect("child binding exists");
+    assert_eq!(row1.role, BindingRole::Subagent);
+    assert_eq!(row1.liveness, Liveness::Connected);
+    assert_eq!(row1.label.as_deref(), Some("wf-old000000000001"));
+
+    // 2. Disconnect via SessionEnd (`liveness_end_event`).
+    bindings::disconnect(
+        &fx.db,
+        &row1.binding_id,
+        DisconnectReason::EndEvent,
+        fx.clock.utc_now(),
+    )
+    .unwrap();
+
+    // 3. Same-PID late call after SessionEnd must NOT reconnect.
+    fx.call(Command::AdvanceCursors(AdvanceCursors {
+        claim: c_run1.clone(),
+        operation: fx.clock.next_op("t13-late-same-pid"),
+        displayed: Vec::new(),
+        in_turn: false,
+        invitations: Vec::new(),
+        alerts: Vec::new(),
+    }))
+    .expect("same-pid late call executes");
+    let after_same_pid = bindings::get(&fx.db, &row1.binding_id).unwrap().unwrap();
+    assert_eq!(
+        after_same_pid.liveness,
+        Liveness::Disconnected,
+        "same-PID call after SessionEnd must stay disconnected"
+    );
+
+    // 4. New-PID resume (`--resume worker-sess-1`) with fresh handle `wf-new000000000002`
+    //    reconnects and updates `occupant_bindings.label`.
+    let fp_run2 = LivenessFingerprint {
+        pid: 81_002,
+        start: 102,
+    };
+    let mut c_run2 = fx.make_claim(
+        "s-coord",
+        "p-coord",
+        Harness::Claude,
+        "worker-sess-1",
+        None,
+        fp_run2,
+    );
+    c_run2.child_label = Some("wf-new000000000002".into());
+    fx.call(Command::AdvanceCursors(AdvanceCursors {
+        claim: c_run2.clone(),
+        operation: fx.clock.next_op("t13-resume-run2"),
+        displayed: Vec::new(),
+        in_turn: false,
+        invitations: Vec::new(),
+        alerts: Vec::new(),
+    }))
+    .expect("resumed child run2 reconnects");
+    let after_run2 = bindings::get(&fx.db, &row1.binding_id).unwrap().unwrap();
+    assert_eq!(after_run2.liveness, Liveness::Connected);
+    assert_eq!(after_run2.label.as_deref(), Some("wf-new000000000002"));
+    assert_eq!(after_run2.fingerprint, Some(fp_run2));
+
+    // Old label matches nothing; new label matches the reconnected binding.
+    let CommandResult::SeatSessions(old_q) = fx
+        .call(Command::SeatSessions(SeatSessionsQuery {
+            seat: Some(SeatId::new("s-coord")),
+            binding: None,
+            include_ended: true,
+            label: Some("wf-old000000000001".into()),
+        }))
+        .unwrap()
+    else {
+        panic!("expected SeatSessions");
+    };
+    assert!(old_q.sessions.is_empty(), "old handle must no longer match");
+
+    let CommandResult::SeatSessions(new_q) = fx
+        .call(Command::SeatSessions(SeatSessionsQuery {
+            seat: Some(SeatId::new("s-coord")),
+            binding: None,
+            include_ended: false,
+            label: Some("wf-new000000000002".into()),
+        }))
+        .unwrap()
+    else {
+        panic!("expected SeatSessions");
+    };
+    assert_eq!(new_q.sessions.len(), 1);
+    assert_eq!(new_q.sessions[0].binding_id, row1.binding_id);
+    assert!(new_q.sessions[0].connected);
+
+    // 5. A third process resuming the same session WITHOUT HERDR_THREADS_CHILD_LABEL clears
+    //    the stale label so the old workflow handle never falsely matches it.
+    let fp_run3 = LivenessFingerprint {
+        pid: 81_003,
+        start: 103,
+    };
+    let c_run3 = fx.make_claim(
+        "s-coord",
+        "p-coord",
+        Harness::Claude,
+        "worker-sess-1",
+        None,
+        fp_run3,
+    );
+    fx.call(Command::AdvanceCursors(AdvanceCursors {
+        claim: c_run3,
+        operation: fx.clock.next_op("t13-resume-run3-nolabel"),
+        displayed: Vec::new(),
+        in_turn: false,
+        invitations: Vec::new(),
+        alerts: Vec::new(),
+    }))
+    .expect("run3 without label");
+    let after_run3 = bindings::get(&fx.db, &row1.binding_id).unwrap().unwrap();
+    assert_eq!(
+        after_run3.label, None,
+        "new PID without label must clear stale label"
+    );
+
+    // 6. Superseded child stays disconnected on new PID, and native subagent (`agent_id != ""`)
+    //    disconnected via EndEvent stays disconnected on new PID.
+    bindings::disconnect(
+        &fx.db,
+        &row1.binding_id,
+        DisconnectReason::Superseded,
+        fx.clock.utc_now(),
+    )
+    .unwrap();
+    let fp_run4 = LivenessFingerprint {
+        pid: 81_004,
+        start: 104,
+    };
+    let c_run4 = fx.make_claim(
+        "s-coord",
+        "p-coord",
+        Harness::Claude,
+        "worker-sess-1",
+        None,
+        fp_run4,
+    );
+    fx.call(Command::AdvanceCursors(AdvanceCursors {
+        claim: c_run4,
+        operation: fx.clock.next_op("t13-superseded-stay-disc"),
+        displayed: Vec::new(),
+        in_turn: false,
+        invitations: Vec::new(),
+        alerts: Vec::new(),
+    }))
+    .expect("superseded call");
+    assert_eq!(
+        bindings::get(&fx.db, &row1.binding_id)
+            .unwrap()
+            .unwrap()
+            .liveness,
+        Liveness::Disconnected
+    );
+
+    let (native_sub, b_native_sub) = fx.enroll_subagent(&_p_claim, "native-a1", None);
+    bindings::disconnect(
+        &fx.db,
+        &b_native_sub,
+        DisconnectReason::EndEvent,
+        fx.clock.utc_now(),
+    )
+    .unwrap();
+    let mut native_sub_new_pid = native_sub.clone();
+    native_sub_new_pid.liveness = Some(LivenessFingerprint {
+        pid: 81_005,
+        start: 105,
+    });
+    fx.call(Command::AdvanceCursors(AdvanceCursors {
+        claim: native_sub_new_pid,
+        operation: fx.clock.next_op("t13-native-sub-end"),
+        displayed: Vec::new(),
+        in_turn: false,
+        invitations: Vec::new(),
+        alerts: Vec::new(),
+    }))
+    .expect("native subagent after EndEvent");
+    assert_eq!(
+        bindings::get(&fx.db, &b_native_sub)
+            .unwrap()
+            .unwrap()
+            .liveness,
+        Liveness::Disconnected,
+        "native subagent with agent_id must not reconnect after EndEvent"
+    );
+
+    // 7. `SeatSessions` store-side `label` filter finds a handle beyond 128 other rows and
+    //    refuses invalid label filters with InvalidRequest.
+    for i in 0..135u32 {
+        let mut filler = fx.make_claim(
+            "s-coord",
+            "p-coord",
+            Harness::Claude,
+            &format!("filler-sess-{i}"),
+            None,
+            LivenessFingerprint {
+                pid: 82_000 + i,
+                start: 200 + u64::from(i),
+            },
+        );
+        filler.child_label = Some(format!("wf-filler{i:08}"));
+        fx.call(Command::AdvanceCursors(AdvanceCursors {
+            claim: filler,
+            operation: fx.clock.next_op(&format!("t13-filler-{i}")),
+            displayed: Vec::new(),
+            in_turn: false,
+            invitations: Vec::new(),
+            alerts: Vec::new(),
+        }))
+        .unwrap();
+    }
+    let mut needle = fx.make_claim(
+        "s-coord",
+        "p-coord",
+        Harness::Claude,
+        "needle-sess",
+        None,
+        LivenessFingerprint {
+            pid: 83_999,
+            start: 999,
+        },
+    );
+    needle.child_label = Some("wf-needle000000001".into());
+    fx.call(Command::AdvanceCursors(AdvanceCursors {
+        claim: needle,
+        operation: fx.clock.next_op("t13-needle"),
+        displayed: Vec::new(),
+        in_turn: false,
+        invitations: Vec::new(),
+        alerts: Vec::new(),
+    }))
+    .unwrap();
+    let CommandResult::SeatSessions(filtered) = fx
+        .call(Command::SeatSessions(SeatSessionsQuery {
+            seat: Some(SeatId::new("s-coord")),
+            binding: None,
+            include_ended: true,
+            label: Some("wf-needle000000001".into()),
+        }))
+        .unwrap()
+    else {
+        panic!("expected SeatSessions");
+    };
+    assert_eq!(filtered.sessions.len(), 1);
+    assert_eq!(filtered.omitted, 0);
+    assert_eq!(
+        filtered.sessions[0].label.as_deref(),
+        Some("wf-needle000000001")
+    );
+
+    let bad_label_err = fx
+        .call(Command::SeatSessions(SeatSessionsQuery {
+            seat: Some(SeatId::new("s-coord")),
+            binding: None,
+            include_ended: false,
+            label: Some("bad label!".into()),
+        }))
+        .expect_err("invalid label filter must fail");
+    assert_eq!(bad_label_err.code, ErrorCode::InvalidRequest);
+}
+
+#[test]
+fn t13_daemon_classified_agy_child_hook_pull_confirm_and_stop_support() {
+    use herdr_threads::harness::Capability;
+    use herdr_threads::harness::adapter::{
+        ContractDomain, DecodedEvent, DeliveryEligibility, EventIntent, EventMetadata, EventRole,
+        RuntimeAttribution,
+    };
+
+    // 1. Verify agy hook_step observer-step vs observer-delivery policy: PreInvocation supports
+    //    both delivery and step; Stop supports step (confirm) without delivery fallback.
+    let agy_id = builtins().agent("agy").expect("agy registered");
+    let agy_step = builtins()
+        .by_id(agy_id)
+        .expect("agy registration")
+        .hook_step()
+        .expect("agy hook_step");
+    let mk_decoded = |native_event: &str| DecodedEvent {
+        harness: agy_id,
+        role: EventRole::Subagent,
+        native_session: Some("11111111-1111-4111-8111-111111111111".into()),
+        event_id: "ev-1".into(),
+        intent: EventIntent::Observer,
+        metadata: EventMetadata {
+            native_turn_id: None,
+            turn_end: false,
+            auxiliary_session: false,
+            skill_pointer: false,
+            callback_deadline: None,
+            context_source: native_event.into(),
+            capability: Capability::ContractValidatedInput,
+            domain: ContractDomain::Native,
+            native_event: native_event.into(),
+            shape_fields: Vec::new(),
+            agent_id: None,
+            enrollment_witness: None,
+        },
+        delivery: DeliveryEligibility::ObserverOnly,
+        runtime: RuntimeAttribution::Unavailable {
+            diagnostic: "test".into(),
+        },
+        binding_event: None,
+    };
+    assert!(agy_step.supports_subagent_observer_delivery(&mk_decoded("PreInvocation")));
+    assert!(agy_step.supports_subagent_observer_step(&mk_decoded("PreInvocation")));
+    assert!(!agy_step.supports_subagent_observer_delivery(&mk_decoded("Stop")));
+    assert!(agy_step.supports_subagent_observer_step(&mk_decoded("Stop")));
+    assert!(!agy_step.supports_subagent_observer_step(&mk_decoded("SessionStart")));
+
+    // 2. Daemon-classified standalone `agy` child (`role = 'subagent'`, `agent_id = ""`) inside a
+    //    Claude coordinator pane: wire claims carry `(CallerRole::TopLevel, agent_id = None)`.
+    //    Verify `DeliveryPullV2(Hook)` delivers strictly the child's `ds<10>` message (never
+    //    parent mail), and `DeliveryConfirm` settles strictly `Session(b_child)` without touching
+    //    the coordinator's receipt, cursors, or wake state.
+    let fx = Fixture::new("t13-agy-child-pull");
+    fx.add_pane_seat("s-coord", "p-coord");
+    fx.add_pane_seat("s-peer", "p-peer");
+
+    let agy = Harness::Agent(agy_id);
+    let fp_coord = LivenessFingerprint::current_process();
+    let fp_child = LivenessFingerprint {
+        pid: 84_002,
+        start: 102,
+    };
+    let fp_peer = LivenessFingerprint {
+        pid: 84_003,
+        start: 103,
+    };
+    let (coord, _b_coord) = fx.enroll_top_level(
+        "s-coord",
+        "p-coord",
+        Harness::Claude,
+        "coord-root",
+        fp_coord,
+    );
+    let (peer, _b_peer) =
+        fx.enroll_top_level("s-peer", "p-peer", Harness::Codex, "peer-root", fp_peer);
+
+    // Marker-free standalone agy child enrolls on coordinator's occupied pane via 0-item AdvanceCursors.
+    let mut agy_child = fx.make_claim(
+        "s-coord",
+        "p-coord",
+        agy,
+        "22222222-2222-4222-8222-222222222222",
+        None,
+        fp_child,
+    );
+    agy_child.child_hint = false;
+    agy_child.child_label = Some("wf-agy000000000001".into());
+    fx.call(Command::AdvanceCursors(AdvanceCursors {
+        claim: agy_child.clone(),
+        operation: fx.clock.next_op("t13-agy-enroll"),
+        displayed: Vec::new(),
+        in_turn: false,
+        invitations: Vec::new(),
+        alerts: Vec::new(),
+    }))
+    .expect("enroll marker-free standalone agy child");
+    let b_child_row = bindings::match_claim(&fx.db, &BindingKey::from_claim(&agy_child))
+        .unwrap()
+        .expect("agy child binding");
+    assert_eq!(b_child_row.role, BindingRole::Subagent);
+    assert!(b_child_row.agent_id.is_empty());
+    assert_eq!(b_child_row.label.as_deref(), Some("wf-agy000000000001"));
+    let b_child = b_child_row.binding_id;
+
+    // Coordinator opens `ds<10>` to child and sends an ACK-required directive; peer sends a
+    // parent-only ACK-required message on a shared thread.
+    let shared = fx.create_joined_thread(&peer, &[&coord], "t13-parent-thread");
+    let m_parent = fx
+        .send_with_targets(
+            &peer,
+            &shared,
+            "parent-only message",
+            DeliveryPriority::p0(),
+            vec![ReceiptTarget::top_level(SeatId::new("s-coord"))],
+            None,
+        )
+        .expect("send parent-only message");
+
+    let ds = fx
+        .ensure_ds(
+            &coord,
+            SessionEndpoint::session(SeatId::new("s-coord"), b_child.clone()),
+        )
+        .expect("ensure coord<->agy child ds<10>");
+    let m_child = fx
+        .send_with_targets(
+            &coord,
+            &ds.thread,
+            "stop hung test and report",
+            DeliveryPriority::p0(),
+            vec![ReceiptTarget::session(
+                SeatId::new("s-coord"),
+                b_child.clone(),
+            )],
+            None,
+        )
+        .expect("send ds<10> message to agy child");
+
+    // Pull with the standalone child's `(TopLevel, agent_id=None)` claim.
+    let CommandResult::DeliveryPulledV2(DeliveryPullReplyV2::Page(page)) = fx
+        .call(Command::DeliveryPullV2(DeliveryPullV2 {
+            defer_notice_settlement: false,
+            render: PresentationRenderRequest::Hook {
+                confirmable_selector: 0,
+                passive_selector: 0,
+            },
+            claim: agy_child.clone(),
+            consumer: PresentationConsumer::Hook,
+            presentation_lease: None,
+            marker_prefix: Vec::new(),
+        }))
+        .expect("DeliveryPullV2 for daemon-classified agy child")
+    else {
+        panic!("expected DeliveryPullReplyV2::Page for standalone agy child");
+    };
+    assert_eq!(
+        page.offered,
+        vec![m_child.clone()],
+        "standalone agy child must receive strictly its own ds<10> message"
+    );
+    assert!(page.text.contains("stop hung test and report"));
+    assert!(!page.text.contains("parent-only message"));
+    assert_eq!(
+        receipt_state_of(&fx.db, &m_child, "s-coord", b_child.as_str()),
+        EffectiveReceiptState::Pending
+    );
+
+    // Confirm with the exact same `(TopLevel, agent_id=None)` claim (as PreInvocation/Stop does).
+    let CommandResult::DeliveryConfirmed(report) = fx
+        .call(Command::DeliveryConfirm(DeliveryConfirm {
+            claim: agy_child,
+            ids: vec![m_child.clone(), m_parent.clone()],
+            operation: fx.clock.next_op("t13-agy-confirm"),
+        }))
+        .expect("DeliveryConfirm for daemon-classified agy child")
+    else {
+        panic!("expected DeliveryConfirmed");
+    };
+    assert_eq!(report.results.len(), 2);
+    assert_eq!(report.results[0].id, m_child);
+    assert_eq!(report.results[0].result, DeliveryConfirmOutcome::Settled);
+    assert_eq!(report.results[1].id, m_parent);
+    assert_eq!(report.results[1].result, DeliveryConfirmOutcome::NotOffered);
+
+    assert_eq!(
+        receipt_state_of(&fx.db, &m_child, "s-coord", b_child.as_str()),
+        EffectiveReceiptState::Acknowledged
+    );
+    assert_eq!(
+        receipt_state_of(&fx.db, &m_parent, "s-coord", ""),
+        EffectiveReceiptState::Pending,
+        "parent receipt must remain Pending"
+    );
+}
+
+#[test]
+fn t13_child_overdue_receipt_never_wakes_parent_while_notifying_sender() {
+    let fx = Fixture::new("t13-child-overdue-wake");
+    fx.add_pane_seat("s-parent", "p-parent");
+    fx.add_pane_seat("s-peer", "p-peer");
+
+    let fp_parent = LivenessFingerprint {
+        pid: 85_001,
+        start: 101,
+    };
+    let fp_peer = LivenessFingerprint {
+        pid: 85_002,
+        start: 102,
+    };
+    let (parent, _b_parent) =
+        fx.enroll_top_level("s-parent", "p-parent", Harness::Claude, "p-root", fp_parent);
+    let (peer, _b_peer) =
+        fx.enroll_top_level("s-peer", "p-peer", Harness::Codex, "peer-root", fp_peer);
+    let (_child, b_child) = fx.enroll_subagent(&parent, "c-sub", Some("wf-overdue00000001"));
+
+    // 1. Peer sends `--require-ack <b_child> --deadline 5s` on `ds<10>` to child on `s-parent`.
+    let ds_peer = fx
+        .ensure_ds(
+            &peer,
+            SessionEndpoint::session(SeatId::new("s-parent"), b_child.clone()),
+        )
+        .unwrap();
+    let m_peer = fx
+        .send_with_targets(
+            &peer,
+            &ds_peer.thread,
+            "peer ack request to child",
+            DeliveryPriority::p0(),
+            vec![ReceiptTarget::session(
+                SeatId::new("s-parent"),
+                b_child.clone(),
+            )],
+            Some(5_000),
+        )
+        .unwrap();
+    fx.drain_background_work();
+
+    fx.clock.advance_ms(6_000);
+    let due = fx
+        .store
+        .due_obligations(
+            DueScanRequest {
+                state: DueScanState::default(),
+                max_candidates: 20,
+                run_invitations: false,
+                run_receipts: true,
+            },
+            &fx.budget(),
+        )
+        .unwrap();
+    assert_eq!(due.warnings_added, 1);
+    fx.drain_background_work();
+
+    let w_peer: String = fx
+        .db
+        .query_row(
+            "SELECT warning_message_id FROM receipt_state WHERE message_id=?1 AND seat_id='s-parent' AND target_binding_id=?2",
+            params![m_peer.as_str(), b_child.as_str()],
+            |r| r.get(0),
+        )
+        .unwrap();
+
+    // Parent seat must NOT wake as `affected_seat_id` for a child-only overdue receipt;
+    // the sender (`s-peer`) MUST still wake.
+    assert!(
+        !herdr_threads::store::attention::warning_wakes_seat(&fx.db, "s-parent", &w_peer).unwrap(),
+        "child-targeted overdue receipt must not wake parent seat as affected_seat_id"
+    );
+    assert!(
+        herdr_threads::store::attention::warning_wakes_seat(&fx.db, "s-peer", &w_peer).unwrap(),
+        "sender seat must still wake for its overdue ACK request to a child"
+    );
+
+    // 2. When `s-parent` itself is the SENDER of `--require-ack <b_child>`, `s-parent` DOES
+    //    wake via `receipt_warning_origins` (ordinary missed-ACK sender contract preserved).
+    let ds_self = fx
+        .ensure_ds(
+            &parent,
+            SessionEndpoint::session(SeatId::new("s-parent"), b_child.clone()),
+        )
+        .unwrap();
+    let m_self = fx
+        .send_with_targets(
+            &parent,
+            &ds_self.thread,
+            "coordinator ack request to own child",
+            DeliveryPriority::p0(),
+            vec![ReceiptTarget::session(
+                SeatId::new("s-parent"),
+                b_child.clone(),
+            )],
+            Some(5_000),
+        )
+        .unwrap();
+    fx.drain_background_work();
+
+    fx.clock.advance_ms(6_000);
+    let due2 = fx
+        .store
+        .due_obligations(
+            DueScanRequest {
+                state: DueScanState::default(),
+                max_candidates: 20,
+                run_invitations: false,
+                run_receipts: true,
+            },
+            &fx.budget(),
+        )
+        .unwrap();
+    assert_eq!(due2.warnings_added, 1);
+    fx.drain_background_work();
+
+    let w_self: String = fx
+        .db
+        .query_row(
+            "SELECT warning_message_id FROM receipt_state WHERE message_id=?1 AND seat_id='s-parent' AND target_binding_id=?2",
+            params![m_self.as_str(), b_child.as_str()],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert!(
+        herdr_threads::store::attention::warning_wakes_seat(&fx.db, "s-parent", &w_self).unwrap(),
+        "coordinator sender must still receive its own overdue ACK warning"
+    );
+}
+
+#[test]
+fn t13_handle_cli_addressing_ambiguity_disconnect_resume_and_direct_ack_guards() {
+    let rig = CliDaemonRig::start("t13-handle-cli");
+    let rig_paths = resolve_seeded(&rig.state);
+    let coord_env: &[(&str, &str)] = &[("HERDR_THREADS_SEAT_NAME", "coord-pane")];
+    let peer_env: &[(&str, &str)] = &[("HERDR_THREADS_SEAT_NAME", "peer-pane")];
+
+    // Helper: spawn a sleeper process so each distinct worker has a real, distinct live PID.
+    let spawn_sleeper = || {
+        let mut cmd = rig.isolation.command("sleep");
+        cmd.arg("60");
+        cmd.spawn_owned().expect("spawn sleeper")
+    };
+    let sleeper_parent = spawn_sleeper();
+    let sleeper_peer = spawn_sleeper();
+    let mut sleeper_w1 = spawn_sleeper();
+    let mut sleeper_w2 = spawn_sleeper();
+    let sleeper_w1_resume = spawn_sleeper();
+
+    let pid_parent = sleeper_parent.id().to_string();
+    let pid_peer = sleeper_peer.id().to_string();
+    let pid_w1 = sleeper_w1.id().to_string();
+    let pid_w2 = sleeper_w2.id().to_string();
+    let pid_w1_resume = sleeper_w1_resume.id().to_string();
+
+    // 1. Enroll coordinator and peer top-level seats.
+    let start_coord = br#"{"session_id":"coord-root","transcript_path":"/tmp/c.jsonl","cwd":"/tmp","hook_event_name":"SessionStart","source":"startup"}"#;
+    let (c, _, e) = rig.run_cli_env(
+        &[
+            ("HERDR_THREADS_SEAT_NAME", "coord-pane"),
+            ("HT_TEST_HARNESS_PID", &pid_parent),
+        ],
+        Some(("coord-root", None)),
+        &["hook", "claude"],
+        Some(start_coord),
+    );
+    assert_eq!(c, Some(0), "coord SessionStart: {e}");
+
+    let start_peer = br#"{"session_id":"peer-root","transcript_path":"/tmp/p.jsonl","cwd":"/tmp","hook_event_name":"SessionStart","source":"startup"}"#;
+    let (c, _, e) = rig.run_cli_env(
+        &[
+            ("HERDR_THREADS_SEAT_NAME", "peer-pane"),
+            ("HT_TEST_HARNESS_PID", &pid_peer),
+        ],
+        Some(("peer-root", None)),
+        &["hook", "claude"],
+        Some(start_peer),
+    );
+    assert_eq!(c, Some(0), "peer SessionStart: {e}");
+
+    // Read canonical seat IDs.
+    let (c, out, e) = rig.run_cli_env(
+        &[
+            ("HERDR_THREADS_SEAT_NAME", "coord-pane"),
+            ("HT_TEST_HARNESS_PID", &pid_parent),
+        ],
+        Some(("coord-root", None)),
+        &["--json", "seat", "sessions"],
+        None,
+    );
+    assert_eq!(c, Some(0), "coord seat sessions: {e}");
+    let coord_seat =
+        serde_json::from_str::<serde_json::Value>(&out).unwrap()["result"]["data"]["seat"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+
+    let (c, out, e) = rig.run_cli_env(
+        &[
+            ("HERDR_THREADS_SEAT_NAME", "peer-pane"),
+            ("HT_TEST_HARNESS_PID", &pid_peer),
+        ],
+        Some(("peer-root", None)),
+        &["--json", "seat", "sessions"],
+        None,
+    );
+    assert_eq!(c, Some(0), "peer seat sessions: {e}");
+    let peer_seat =
+        serde_json::from_str::<serde_json::Value>(&out).unwrap()["result"]["data"]["seat"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+
+    // 2. Enroll worker 1 eagerly via SessionStart hook BEFORE any manual CLI call, with handle
+    //    `wf-handle1111111111`. (Named seat uses HERDR_THREADS_CHILD=1; unmarked pane path is
+    //    covered in t12_unmarked_detached_workers_normal_herdr_pane_hc_and_agy_rule3 and t13
+    //    store tests.)
+    let start_w1 = br#"{"session_id":"worker-1","transcript_path":"/tmp/w1.jsonl","cwd":"/tmp","hook_event_name":"SessionStart","source":"startup"}"#;
+    let (c, _, e) = rig.run_cli_env(
+        &[
+            ("HERDR_THREADS_SEAT_NAME", "coord-pane"),
+            ("HERDR_THREADS_CHILD", "1"),
+            ("HERDR_THREADS_CHILD_LABEL", "wf-handle1111111111"),
+            ("HT_TEST_HARNESS_PID", &pid_w1),
+            ("CLAUDE_PID", &pid_w1),
+        ],
+        Some(("worker-1", None)),
+        &["hook", "claude"],
+        Some(start_w1),
+    );
+    assert_eq!(c, Some(0), "w1 SessionStart: {e}");
+
+    // 3. `seat sessions --label wf-handle1111111111` discovers exactly w1's binding.
+    let (c, out, e) = rig.run_cli_env(
+        &[
+            ("HERDR_THREADS_SEAT_NAME", "coord-pane"),
+            ("HT_TEST_HARNESS_PID", &pid_parent),
+        ],
+        Some(("coord-root", None)),
+        &[
+            "--json",
+            "seat",
+            "sessions",
+            "--label",
+            "wf-handle1111111111",
+        ],
+        None,
+    );
+    assert_eq!(c, Some(0), "seat sessions --label: {e}");
+    let sess_json = serde_json::from_str::<serde_json::Value>(&out).unwrap();
+    let sessions = sess_json["result"]["data"]["sessions"].as_array().unwrap();
+    assert_eq!(sessions.len(), 1);
+    let b_w1 = sessions[0]["binding_id"].as_str().unwrap().to_owned();
+    assert_eq!(sessions[0]["label"].as_str(), Some("wf-handle1111111111"));
+    assert_eq!(sessions[0]["connected"].as_bool(), Some(true));
+
+    // 4. Bare handle addressing from coordinator: `send --seat wf-handle1111111111 --require-ack wf-handle1111111111`.
+    let (c, out, e) = rig.run_cli_env(
+        &[
+            ("HERDR_THREADS_SEAT_NAME", "coord-pane"),
+            ("HT_TEST_HARNESS_PID", &pid_parent),
+        ],
+        Some(("coord-root", None)),
+        &[
+            "--json",
+            "send",
+            "--seat",
+            "wf-handle1111111111",
+            "--require-ack",
+            "wf-handle1111111111",
+            "--body",
+            "bare handle directive",
+        ],
+        None,
+    );
+    assert_eq!(
+        c,
+        Some(0),
+        "bare handle send failed: stdout={out} stderr={e}"
+    );
+    assert!(
+        e.contains(&format!("resolved: wf-handle1111111111 -> {b_w1}")),
+        "expected resolved: line on stderr, got: {e}"
+    );
+    let sent_json = serde_json::from_str::<serde_json::Value>(&out).unwrap();
+    let ds_thread = sent_json["result"]["thread"]
+        .as_str()
+        .unwrap_or_else(|| panic!("missing thread in send json: {out}"))
+        .to_owned();
+    assert!(
+        ds_thread.starts_with("ds"),
+        "expected ds<10> thread: {ds_thread}"
+    );
+
+    // 5. Explicit `<SEAT>/<HANDLE>` addressing from peer seat.
+    let qualified = format!("{coord_seat}/wf-handle1111111111");
+    let (c, out, e) = rig.run_cli_env(
+        &[
+            ("HERDR_THREADS_SEAT_NAME", "peer-pane"),
+            ("HT_TEST_HARNESS_PID", &pid_peer),
+        ],
+        Some(("peer-root", None)),
+        &[
+            "--json",
+            "send",
+            "--seat",
+            &qualified,
+            "--body",
+            "peer explicit seat/handle ping",
+        ],
+        None,
+    );
+    assert_eq!(
+        c,
+        Some(0),
+        "SEAT/HANDLE send failed: stdout={out} stderr={e}"
+    );
+    assert!(
+        e.contains(&format!("resolved: {qualified} -> {b_w1}")),
+        "expected resolved: line for SEAT/HANDLE: {e}"
+    );
+
+    // 6. DirectSend `--require-ack` mismatch guards:
+    //    - seat target + child session ACK must fail (no silent hijack!)
+    //    - child session target + seat ACK must fail
+    //    - `--parent --require-ack <coord_seat>` from child succeeds
+    //    - `--parent --require-ack <b_w1>` from child fails
+    let (c, _, e) = rig.run_cli_env(
+        &[
+            ("HERDR_THREADS_SEAT_NAME", "peer-pane"),
+            ("HT_TEST_HARNESS_PID", &pid_peer),
+        ],
+        Some(("peer-root", None)),
+        &[
+            "send",
+            "--seat",
+            &coord_seat,
+            "--require-ack",
+            &b_w1,
+            "--body",
+            "mismatch seat+session",
+        ],
+        None,
+    );
+    assert_ne!(c, Some(0), "seat target + session ACK must fail");
+    assert!(
+        e.contains("invalid_request"),
+        "expected invalid_request: {e}"
+    );
+
+    let (c, _, e) = rig.run_cli_env(
+        &[
+            ("HERDR_THREADS_SEAT_NAME", "peer-pane"),
+            ("HT_TEST_HARNESS_PID", &pid_peer),
+        ],
+        Some(("peer-root", None)),
+        &[
+            "send",
+            "--seat",
+            &b_w1,
+            "--require-ack",
+            &coord_seat,
+            "--body",
+            "mismatch session+seat",
+        ],
+        None,
+    );
+    assert_ne!(c, Some(0), "session target + seat ACK must fail");
+    assert!(
+        e.contains("invalid_request"),
+        "expected invalid_request: {e}"
+    );
+
+    let (c, out, e) = rig.run_cli_env(
+        &[
+            ("HERDR_THREADS_SEAT_NAME", "coord-pane"),
+            ("HERDR_THREADS_CHILD", "1"),
+            ("HERDR_THREADS_CHILD_LABEL", "wf-handle1111111111"),
+            ("HT_TEST_HARNESS_PID", &pid_w1),
+            ("CLAUDE_PID", &pid_w1),
+        ],
+        Some(("worker-1", None)),
+        &[
+            "--json",
+            "send",
+            "--parent",
+            "--require-ack",
+            &coord_seat,
+            "--body",
+            "child reply with parent ack",
+        ],
+        None,
+    );
+    assert_eq!(
+        c,
+        Some(0),
+        "--parent --require-ack <own_seat> failed: {out} {e}"
+    );
+
+    let (c, _, e) = rig.run_cli_env(
+        &[
+            ("HERDR_THREADS_SEAT_NAME", "coord-pane"),
+            ("HERDR_THREADS_CHILD", "1"),
+            ("HERDR_THREADS_CHILD_LABEL", "wf-handle1111111111"),
+            ("HT_TEST_HARNESS_PID", &pid_w1),
+            ("CLAUDE_PID", &pid_w1),
+        ],
+        Some(("worker-1", None)),
+        &[
+            "send",
+            "--parent",
+            "--require-ack",
+            &b_w1,
+            "--body",
+            "child parent ack to session must fail",
+        ],
+        None,
+    );
+    assert_ne!(c, Some(0), "--parent --require-ack <session> must fail");
+    assert!(
+        e.contains("invalid_request"),
+        "expected invalid_request: {e}"
+    );
+
+    // 7. Ambiguity refusal: enroll a second connected worker with the SAME handle -> Conflict
+    //    listing both binding IDs!
+    let start_w2 = br#"{"session_id":"worker-2","transcript_path":"/tmp/w2.jsonl","cwd":"/tmp","hook_event_name":"SessionStart","source":"startup"}"#;
+    let (c, _, e) = rig.run_cli_env(
+        &[
+            ("HERDR_THREADS_SEAT_NAME", "coord-pane"),
+            ("HERDR_THREADS_CHILD", "1"),
+            ("HERDR_THREADS_CHILD_LABEL", "wf-handle1111111111"),
+            ("HT_TEST_HARNESS_PID", &pid_w2),
+            ("CLAUDE_PID", &pid_w2),
+        ],
+        Some(("worker-2", None)),
+        &["hook", "claude"],
+        Some(start_w2),
+    );
+    assert_eq!(c, Some(0), "w2 SessionStart: {e}");
+
+    let (c, _, e) = rig.run_cli_env(
+        &[
+            ("HERDR_THREADS_SEAT_NAME", "coord-pane"),
+            ("HT_TEST_HARNESS_PID", &pid_parent),
+        ],
+        Some(("coord-root", None)),
+        &[
+            "send",
+            "--seat",
+            "wf-handle1111111111",
+            "--body",
+            "ambiguous handle",
+        ],
+        None,
+    );
+    assert_ne!(c, Some(0), "ambiguous handle must fail closed");
+    assert!(e.contains("conflict"), "expected conflict error: {e}");
+    assert!(
+        e.contains(&b_w1),
+        "conflict must name first binding id: {e}"
+    );
+
+    // 8. Collision with an existing named seat (`peer-pane`): enroll a child with label
+    //    `peer-pane` and verify bare `send --seat peer-pane` refuses with `conflict` (no silent
+    //    shadowing in either direction!).
+    let start_collide = br#"{"session_id":"worker-collide","transcript_path":"/tmp/wc.jsonl","cwd":"/tmp","hook_event_name":"SessionStart","source":"startup"}"#;
+    let (c, _, e) = rig.run_cli_env(
+        &[
+            ("HERDR_THREADS_SEAT_NAME", "coord-pane"),
+            ("HERDR_THREADS_CHILD", "1"),
+            ("HERDR_THREADS_CHILD_LABEL", "peer-pane"),
+            ("HT_TEST_HARNESS_PID", &pid_w2),
+        ],
+        Some(("worker-collide", None)),
+        &["hook", "claude"],
+        Some(start_collide),
+    );
+    assert_eq!(c, Some(0), "collide worker SessionStart: {e}");
+
+    let (c, _, e) = rig.run_cli_env(
+        &[
+            ("HERDR_THREADS_SEAT_NAME", "coord-pane"),
+            ("HT_TEST_HARNESS_PID", &pid_parent),
+        ],
+        Some(("coord-root", None)),
+        &["send", "--seat", "peer-pane", "--body", "collision check"],
+        None,
+    );
+    assert_ne!(
+        c,
+        Some(0),
+        "bare handle colliding with named seat must fail closed"
+    );
+    assert!(e.contains("conflict"), "expected conflict error: {e}");
+    assert!(
+        e.contains(&peer_seat),
+        "conflict must name colliding named seat: {e}"
+    );
+
+    // 9. Kill both worker processes (`sleeper_w1`, `sleeper_w2`) and wait for the real daemon
+    //    liveness worker to disconnect them -> stale handle refuses with `session_disconnected`
+    //    naming `coord_seat`!
+    let _ = sleeper_w1.kill();
+    let _ = sleeper_w1.wait();
+    let _ = sleeper_w2.kill();
+    let _ = sleeper_w2.wait();
+    let deadline = std::time::Instant::now() + Duration::from_secs(12);
+    loop {
+        let (c, out, e) = rig.run_cli_env(
+            &[
+                ("HERDR_THREADS_SEAT_NAME", "coord-pane"),
+                ("HT_TEST_HARNESS_PID", &pid_parent),
+            ],
+            Some(("coord-root", None)),
+            &[
+                "--json",
+                "seat",
+                "sessions",
+                "--label",
+                "wf-handle1111111111",
+            ],
+            None,
+        );
+        assert_eq!(c, Some(0), "poll seat sessions: {e}");
+        let v = serde_json::from_str::<serde_json::Value>(&out).unwrap();
+        let all_disconnected = v["result"]["data"]["sessions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|s| s["connected"].as_bool() == Some(false));
+        if all_disconnected {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "timed out waiting for liveness worker to disconnect exited workers: {out}"
+        );
+        std::thread::sleep(Duration::from_millis(200));
+    }
+
+    let (c, _, e) = rig.run_cli_env(
+        &[
+            ("HERDR_THREADS_SEAT_NAME", "coord-pane"),
+            ("HT_TEST_HARNESS_PID", &pid_parent),
+        ],
+        Some(("coord-root", None)),
+        &[
+            "send",
+            "--seat",
+            "wf-handle1111111111",
+            "--body",
+            "disconnected handle",
+        ],
+        None,
+    );
+    assert_ne!(c, Some(0), "disconnected handle must fail closed");
+    assert!(
+        e.contains("session_disconnected"),
+        "expected session_disconnected: {e}"
+    );
+    assert!(
+        e.contains(&coord_seat),
+        "session_disconnected must name parent seat: {e}"
+    );
+
+    // 10. Resume `worker-1` on a new PID with fresh handle `wf-resume2222222222` -> old handle
+    //     no longer resolves to `worker-1` (only disconnected w2 remains -> session_disconnected),
+    //     while new handle `wf-resume2222222222` reaches the resumed `b_w1` session!
+    let resume_w1 = br#"{"session_id":"worker-1","transcript_path":"/tmp/w1.jsonl","cwd":"/tmp","hook_event_name":"SessionStart","source":"resume"}"#;
+    let (c, _, e) = rig.run_cli_env(
+        &[
+            ("HERDR_THREADS_SEAT_NAME", "coord-pane"),
+            ("HERDR_THREADS_CHILD", "1"),
+            ("HERDR_THREADS_CHILD_LABEL", "wf-resume2222222222"),
+            ("HT_TEST_HARNESS_PID", &pid_w1_resume),
+            ("CLAUDE_PID", &pid_w1_resume),
+        ],
+        Some(("worker-1", None)),
+        &["hook", "claude"],
+        Some(resume_w1),
+    );
+    assert_eq!(c, Some(0), "w1 resume SessionStart: {e}");
+
+    let (c, out, e) = rig.run_cli_env(
+        &[
+            ("HERDR_THREADS_SEAT_NAME", "coord-pane"),
+            ("HT_TEST_HARNESS_PID", &pid_parent),
+        ],
+        Some(("coord-root", None)),
+        &[
+            "--json",
+            "send",
+            "--seat",
+            "wf-resume2222222222",
+            "--body",
+            "message after resume",
+        ],
+        None,
+    );
+    assert_eq!(
+        c,
+        Some(0),
+        "new handle after resume must succeed: {out} {e}"
+    );
+    assert!(
+        e.contains(&format!("resolved: wf-resume2222222222 -> {b_w1}")),
+        "new handle must resolve to resumed binding {b_w1}: {e}"
+    );
+
+    // Silence unused-variable warnings & ensure cleanup of remaining sleepers.
+    let _ = (coord_env, peer_env, rig_paths);
+    for mut s in [sleeper_parent, sleeper_peer, sleeper_w1_resume] {
+        let _ = s.kill();
+        let _ = s.wait();
+    }
+}
+
+#[test]
+fn t13_direct_send_canonical_routing_matches_daemon_a2() {
+    use herdr_threads::{
+        cli::commands::parse_argv_exact_seats,
+        ports::{ProcessInfo, ProcessRecord},
+        protocol::{
+            authority::COOPERATIVE_ENV_SESSION_PROVENANCE,
+            commands::SeatInspectV2Query,
+            pagination::{MAX_PAGE_BYTES, MAX_PAGE_LIMIT},
+            results::CapabilityList,
+        },
+    };
+    use std::collections::HashMap;
+
+    struct StaticProcesses(HashMap<u32, ProcessRecord>);
+    impl ProcessInfo for StaticProcesses {
+        fn process(&self, pid: u32) -> Option<ProcessRecord> {
+            self.0.get(&pid).cloned()
+        }
+    }
+
+    struct ServiceClient {
+        service: DomainService,
+        peer: PeerIdentity,
+    }
+    impl LocalClient for ServiceClient {
+        fn call(&self, command: Command, budget: &CallBudget) -> Result<CommandResult, ApiError> {
+            match self.call_definitive(command, budget)? {
+                Ok(result) => Ok(result),
+                Err(rejection) => Err(rejection),
+            }
+        }
+        fn call_with_output(
+            &self,
+            command: Command,
+            _: &OutputSpec,
+            budget: &CallBudget,
+        ) -> Result<CommandResult, ApiError> {
+            self.call(command, budget)
+        }
+        fn call_definitive(
+            &self,
+            command: Command,
+            budget: &CallBudget,
+        ) -> Result<Result<CommandResult, ApiError>, ApiError> {
+            if matches!(command, Command::Capabilities) {
+                return Ok(Ok(CommandResult::Capabilities(CapabilityList {
+                    capabilities: herdr_threads::protocol::capabilities::ADVERTISED
+                        .iter()
+                        .map(|name| (*name).into())
+                        .collect(),
+                })));
+            }
+            match self.service.handle(command, self.peer, budget) {
+                Ok(result) => Ok(Ok(result)),
+                Err(rejection) => Ok(Err(rejection)),
+            }
+        }
+    }
+
+    let mut procs = HashMap::new();
+    for (pid, parent, start, argv) in [
+        (1000_u32, None, 10_u64, vec!["codex"]),
+        (2000, None, 20, vec!["hermes"]),
+        (2100, None, 21, vec!["claude"]),
+        (2200, None, 22, vec!["hermes"]),
+        (2201, Some(2200), 23, vec!["claude"]),
+        (3000, None, 30, vec!["claude"]),
+        (3001, None, 31, vec!["claude"]),
+        (4000, None, 40, vec!["claude"]),
+        (4001, None, 41, vec!["codex"]),
+        (5000, None, 50, vec!["claude"]),
+    ] {
+        procs.insert(
+            pid,
+            ProcessRecord {
+                pid,
+                parent,
+                start,
+                argv: argv.into_iter().map(String::from).collect(),
+            },
+        );
+    }
+
+    let dir = Arc::new(ScratchDir::new("t13-direct-send-a2"));
+    let clock = Arc::new(TestClock::new(10_000));
+    let clock_dyn: Arc<dyn Clock> = clock.clone();
+    let context = StoreContext::new(dir.path().join("store.db"), clock_dyn.clone())
+        .with_test_host()
+        .with_processes(Arc::new(StaticProcesses(procs)));
+    let db = context.open_writer().expect("open writer");
+    db.execute(
+        "UPDATE herdr_hosts SET host_boot='boot-1', host_epoch=1",
+        [],
+    )
+    .unwrap();
+    let sqlite_store = Arc::new(
+        SqliteStore::new(context, test_node(), StoreSettings::default()).expect("open SqliteStore"),
+    );
+    let store_port: Arc<dyn StorePort> = sqlite_store.clone();
+    let service = DomainService::new(test_node(), store_port, clock_dyn.clone())
+        .with_operator_owner(OWNER_UID)
+        .with_cooperative_owner(OWNER_UID, Arc::new(FairWriter::new(32)));
+    let client = ServiceClient {
+        service,
+        peer: peer_identity(OWNER_UID),
+    };
+
+    let instance_uuid: herdr_threads::node::NodeUuid = test_node().parse().unwrap();
+    let hermes_harness = Harness::Agent(builtins().agent("hermes").unwrap());
+    let claude_harness = Harness::Agent(builtins().agent("claude").unwrap());
+    let codex_harness = Harness::Agent(builtins().agent("codex").unwrap());
+
+    let add_pane = |seat: &str, pane: &str| {
+        db.execute(
+            "INSERT INTO seats(id,instance_id,state,role,target_id,generation,target_generation,created_at,home_node,is_local,host_id) \
+             VALUES (?1,?2,'resolved','native',?3,1,1,?4,(SELECT id FROM local_node),1,(SELECT min(host_id) FROM herdr_hosts))",
+            params![seat, test_node(), pane, clock.utc_now().0],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO observed_targets(host_id,target_id,host_boot,epoch,generation,observation_sequence,provenance,occupancy,ui_state,top_level_occupant,observed_at,terminal_id,incarnation,incarnation_source_kind,connection_epoch) \
+             VALUES ((SELECT min(host_id) FROM herdr_hosts),?1,'boot-1',1,1,1,'fresh','unknown','unknown',0,?2,?3,?4,'coherent_enumeration',1)",
+            params![
+                pane,
+                clock.utc_now().0,
+                format!("term-{pane}"),
+                format!("inc-{pane}"),
+            ],
+        )
+        .unwrap();
+    };
+    let make_claim = |seat: &str,
+                      pane: &str,
+                      harness: Harness,
+                      session: &str,
+                      pid: u32,
+                      start: u64|
+     -> CallerClaim {
+        let exec = session_execution(instance_uuid, harness.into(), session, None);
+        CallerClaim {
+            instance: test_node(),
+            host: test_host_locator(),
+            seat: SeatId::new(seat),
+            binding_generation: 1,
+            role: CallerRole::TopLevel,
+            harness,
+            native_session: NativeSessionId::new(session),
+            execution: ExecutionId::new(exec.to_string()),
+            target: HostTargetId::new(pane),
+            agent_id: None,
+            liveness: Some(LivenessFingerprint { pid, start }),
+            auxiliary_session: false,
+            expected_binding: None,
+            child_hint: false,
+            child_label: None,
+        }
+    };
+    let enroll_top =
+        |seat: &str, pane: &str, harness: Harness, session: &str, pid: u32, start: u64| {
+            let claim = make_claim(seat, pane, harness, session, pid, start);
+            let res = client
+                .call(
+                    Command::CheckIn(CheckIn {
+                        claim,
+                        mode: CheckInMode::Lifecycle {
+                            expected_binding_generation: 1,
+                        },
+                        operation: clock.next_op("checkin"),
+                        lineage_parent: None,
+                        continuity_key: None,
+                        readonly: false,
+                    }),
+                    &CallBudget {
+                        deadline: MonoInstant(clock.monotonic_now().0 + 60_000),
+                        cancellation: Default::default(),
+                    },
+                )
+                .expect("top-level check-in must succeed");
+            assert!(matches!(res, CommandResult::CheckedIn(_)));
+        };
+
+    let journal_dir = dir.path().join("intents");
+    let journal = Journal::open(&journal_dir).unwrap();
+    let ctx_dir = dir.path().join("contexts");
+    std::fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(&ctx_dir)
+        .unwrap();
+    let state_str = dir.path().to_string_lossy().into_owned();
+    let host_str = test_host_locator().as_str().to_owned();
+
+    let send_direct = |seat: &str,
+                       pane: &str,
+                       harness: Harness,
+                       session: &str,
+                       pid: u32,
+                       start: u64,
+                       target: &str,
+                       body: &str,
+                       relays_user: bool|
+     -> Result<Value, RunError> {
+        let occupant = OccupantContext {
+            format_version: 1,
+            instance: instance_uuid,
+            seat: seat.to_owned(),
+            target: pane.to_owned(),
+            harness: harness.into(),
+            binding_generation: 1,
+            execution: session_execution(instance_uuid, harness.into(), session, None),
+            session: SessionReference::Native(session.to_owned()),
+            role: ContextRole::TopLevel,
+        };
+        let contexts = ContextJournal::open(&ctx_dir, instance_uuid, seat, Duration::from_secs(1))
+            .map(|j| j.with_host(test_host_locator()))
+            .unwrap()
+            .with_agent_caller(occupant, LivenessFingerprint { pid, start })
+            .unwrap();
+        let mut argv: Vec<&str> = vec![
+            "ht",
+            "--json",
+            "--state-dir",
+            &state_str,
+            "--host-endpoint",
+            &host_str,
+            "send",
+            "--seat",
+            target,
+            "--require-ack",
+            target,
+            "--body",
+            body,
+        ];
+        if relays_user {
+            argv.extend(["--relays-user", "--user-intent", "request"]);
+        }
+        let parsed = parse_argv_exact_seats(argv).unwrap();
+        let mut buf = Vec::new();
+        run_cooperative(
+            parsed,
+            &CooperativeContext::top_level(&journal, &contexts),
+            &client,
+            clock_dyn.as_ref(),
+            &mut buf,
+        )?;
+        Ok(serde_json::from_slice(&buf).expect("json send envelope"))
+    };
+
+    let peer_seat = "s-peer-a2";
+    add_pane(peer_seat, "w1:p1");
+    enroll_top(peer_seat, "w1:p1", codex_harness, "peer-root", 5000, 50);
+
+    // (a) Fresh unregistered same-process Codex `/side` or fork (same PID 1000 / start 10 as live
+    //     top-level Codex holder, different native_session) MUST route to ordinary `d<10>`, NOT `ds<10>`.
+    add_pane("s-side", "w1:p2");
+    enroll_top("s-side", "w1:p2", codex_harness, "codex-main", 1000, 10);
+    let side_out = send_direct(
+        "s-side",
+        "w1:p2",
+        codex_harness,
+        "codex-side",
+        1000,
+        10,
+        peer_seat,
+        "from same-process side",
+        false,
+    )
+    .expect("same-process Codex side must route to d<10>");
+    let side_thread = side_out["result"]["thread"].as_str().unwrap();
+    assert!(
+        side_thread.starts_with('d') && !is_direct_session_thread_id(side_thread),
+        "same-process Codex side/fork must route to ordinary d<10>, got {side_thread}"
+    );
+    assert!(
+        journal.page(&Default::default()).unwrap().items.is_empty(),
+        "no leftover journal intents after same-process d<10> send"
+    );
+
+    // (b1) Hermes-holder exception: live Hermes gateway on unnamed pane (PID 2000), unrelated
+    //      interactive `claude` successor (PID 2100, parent None) MUST route to ordinary `d<10>`
+    //      even though `open_binding.harness` is `hermes`.
+    add_pane("s-hermes-top", "w1:p3");
+    enroll_top(
+        "s-hermes-top",
+        "w1:p3",
+        hermes_harness,
+        "hermes-gw-1",
+        2000,
+        20,
+    );
+    let h_succ_out = send_direct(
+        "s-hermes-top",
+        "w1:p3",
+        claude_harness,
+        "claude-after-hermes",
+        2100,
+        21,
+        peer_seat,
+        "hermes exception top",
+        false,
+    )
+    .expect("Hermes-holder unrelated interactive successor must route to d<10>");
+    let h_succ_thread = h_succ_out["result"]["thread"].as_str().unwrap();
+    assert!(
+        h_succ_thread.starts_with('d') && !is_direct_session_thread_id(h_succ_thread),
+        "Hermes-holder exception must route to ordinary d<10>, got {h_succ_thread}"
+    );
+
+    // (b2) Direct descendant of a live Hermes holder (PID 2201, parent 2200) is canonically a
+    //      subagent child and MUST route to `ds<10>`.
+    add_pane("s-hermes-child", "w1:p4");
+    enroll_top(
+        "s-hermes-child",
+        "w1:p4",
+        hermes_harness,
+        "hermes-gw-2",
+        2200,
+        22,
+    );
+    let h_desc_out = send_direct(
+        "s-hermes-child",
+        "w1:p4",
+        claude_harness,
+        "claude-under-hermes",
+        2201,
+        23,
+        peer_seat,
+        "hermes descendant child",
+        false,
+    )
+    .expect("Hermes direct descendant must route to ds<10>");
+    let h_desc_thread = h_desc_out["result"]["thread"].as_str().unwrap();
+    assert!(
+        is_direct_session_thread_id(h_desc_thread),
+        "Hermes direct descendant must route to ds<10>, got {h_desc_thread}"
+    );
+    let h_desc_d10: i64 = db
+        .query_row(
+            "SELECT COUNT(*) FROM direct_threads WHERE seat_a='s-hermes-child' OR seat_b='s-hermes-child'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(
+        h_desc_d10, 0,
+        "Hermes descendant must never create a d<10> pair"
+    );
+
+    // (c) Real marker-free child past `SeatInspectV2` summary AND past the first 100-row
+    //     history page (>115 newer bindings on the seat): MUST still route cleanly to `ds<10>`!
+    add_pane("s-big", "w1:p5");
+    enroll_top("s-big", "w1:p5", claude_harness, "big-parent", 3000, 30);
+    let big_child_claim = make_claim("s-big", "w1:p5", claude_harness, "big-child", 3001, 31);
+    let _ = client
+        .call(
+            Command::AdvanceCursors(AdvanceCursors {
+                claim: big_child_claim,
+                operation: clock.next_op("enroll-big-child"),
+                displayed: vec![],
+                in_turn: false,
+                invitations: vec![],
+                alerts: vec![],
+            }),
+            &CallBudget {
+                deadline: MonoInstant(clock.monotonic_now().0 + 60_000),
+                cancellation: Default::default(),
+            },
+        )
+        .expect("enroll big-child");
+    // Insert 115 newer connected subagent bindings so both `summary.bindings` (3,584 B cap) and
+    // page 1 (`MAX_PAGE_LIMIT = 100`) of `SeatInspectV2` omit `big-child`.
+    for i in 0..115_u32 {
+        let ts = 50_000_i64 + i64::from(i);
+        db.execute(
+            "INSERT INTO occupant_bindings(binding_id,seat_id,generation,target_generation,target_id,terminal_id,incarnation,host_boot,host_epoch,harness,native_session,execution_id,observation_provenance,observed_at,registered_at,last_activity_at,role,agent_id,liveness,liveness_pid,liveness_start) \
+             VALUES (?1,'s-big',1,1,'w1:p5','term-w1:p5','inc-w1:p5','boot-1',1,'claude',?2,?3,'cooperative_env_session',?4,?4,?4,'subagent','','connected',9000,90)",
+            params![
+                format!("b-pad-{i:04}"),
+                format!("pad-sess-{i:04}"),
+                format!("00000000-0000-4000-8000-{i:012}"),
+                ts,
+            ],
+        )
+        .unwrap();
+    }
+    // Confirm `big-child` is genuinely beyond both `summary.bindings` and page 1 of `SeatInspectV2`.
+    let CommandResult::SeatInspect(insp) = client
+        .call(
+            Command::SeatInspectV2(SeatInspectV2Query {
+                seat: SeatId::new("s-big"),
+                page: PageRequest {
+                    cursor: None,
+                    limit: MAX_PAGE_LIMIT,
+                    max_bytes: MAX_PAGE_BYTES,
+                },
+                binding_details: true,
+            }),
+            &CallBudget {
+                deadline: MonoInstant(clock.monotonic_now().0 + 60_000),
+                cancellation: Default::default(),
+            },
+        )
+        .unwrap()
+    else {
+        panic!("expected SeatInspect");
+    };
+    assert!(
+        !insp
+            .summary
+            .bindings
+            .iter()
+            .any(|b| b.native_session.as_ref().map(|s| s.as_str()) == Some("big-child")),
+        "test precondition: big-child must be truncated out of summary.bindings"
+    );
+    assert!(
+        !insp.history.items.iter().any(|item| matches!(
+            item,
+            herdr_threads::protocol::results::SeatHistoryItem::Binding(b)
+                if b.native_session.as_str() == "big-child"
+        )),
+        "test precondition: big-child must be past page 1 of SeatInspectV2"
+    );
+    let big_out = send_direct(
+        "s-big",
+        "w1:p5",
+        claude_harness,
+        "big-child",
+        3001,
+        31,
+        peer_seat,
+        "past page 1 child",
+        false,
+    )
+    .expect("child past page 1 must route to ds<10>");
+    let big_thread = big_out["result"]["thread"].as_str().unwrap();
+    assert!(
+        is_direct_session_thread_id(big_thread),
+        "marker-free child past page 1 must route to ds<10>, got {big_thread}"
+    );
+    let big_d10: i64 = db
+        .query_row(
+            "SELECT COUNT(*) FROM direct_threads WHERE seat_a='s-big' OR seat_b='s-big'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(
+        big_d10, 0,
+        "marker-free child past page 1 must never create d<10>"
+    );
+    assert!(
+        journal.page(&Default::default()).unwrap().items.is_empty(),
+        "no leftover journal intents after canonical ds<10> reroute"
+    );
+
+    // (d) Fresh unregistered cross-harness marker-free child (`codex` child under `claude` parent)
+    //     on its very first CLI call -> routes to `ds<10>`, enrolls as `role='subagent'` with
+    //     `cooperative_env_session`, zero `d<10>` created.
+    add_pane("s-cross", "w1:p6");
+    enroll_top("s-cross", "w1:p6", claude_harness, "cross-parent", 4000, 40);
+    let cross_out = send_direct(
+        "s-cross",
+        "w1:p6",
+        codex_harness,
+        "cross-child",
+        4001,
+        41,
+        peer_seat,
+        "first-call cross child",
+        false,
+    )
+    .expect("unregistered cross-harness child must route to ds<10>");
+    let cross_thread = cross_out["result"]["thread"].as_str().unwrap();
+    assert!(
+        is_direct_session_thread_id(cross_thread),
+        "unregistered cross-harness child must route to ds<10>, got {cross_thread}"
+    );
+    let (cross_role, cross_prov): (String, String) = db
+        .query_row(
+            "SELECT role, observation_provenance FROM occupant_bindings WHERE seat_id='s-cross' AND native_session='cross-child'",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(cross_role, "subagent");
+    assert_eq!(cross_prov, COOPERATIVE_ENV_SESSION_PROVENANCE);
+    let cross_d10: i64 = db
+        .query_row(
+            "SELECT COUNT(*) FROM direct_threads WHERE seat_a='s-cross' OR seat_b='s-cross'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(cross_d10, 0, "cross-harness child must never create d<10>");
+
+    // (e) Marker-free child calling direct send with `--relays-user --user-intent request`
+    //     MUST refuse with `TopLevelRequired`, creating neither `d<10>` nor `ds<10>` and leaving
+    //     zero journal intents.
+    let err = send_direct(
+        "s-cross",
+        "w1:p6",
+        codex_harness,
+        "cross-child",
+        4001,
+        41,
+        peer_seat,
+        "forged relay",
+        true,
+    )
+    .expect_err("subagent direct send with --relays-user must refuse");
+    match err {
+        RunError::Api(api) => {
+            assert_eq!(api.code, ErrorCode::TopLevelRequired);
+            assert!(
+                api.restart_argv.is_none(),
+                "deterministic TopLevelRequired refusal must not leave recovery argv"
+            );
+        }
+        other => panic!("expected Api(TopLevelRequired), got {other:?}"),
+    }
+    assert!(
+        journal.page(&Default::default()).unwrap().items.is_empty(),
+        "refused --relays-user must leave zero journal intents"
     );
 }

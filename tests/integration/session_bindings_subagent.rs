@@ -3645,3 +3645,383 @@ for await (const line of rl) {
     pi_cross.finish();
     pi_parent.finish();
 }
+
+// AC2 (ht-w55z): marker-free Claude and Codex children inside an occupied unnamed Herdr pane
+// (ZERO `HERDR_THREADS_SEAT_NAME`, ZERO `HERDR_THREADS_CHILD`, ZERO `HERDR_THREADS_CONTINUITY_KEY`)
+// enroll eagerly on their first hook (`SessionStart`, and `UserPromptSubmit` even without
+// `SessionStart`) BEFORE any manual CLI call, with `provenance = cooperative_env_session`,
+// become discoverable via `seat sessions --label <handle>`, resolve via bare `<handle>` in
+// `send --seat <handle> --require-ack <handle>`, receive & auto-ACK their own `Session(self)`
+// receipts at their next hook boundary, and leave the parent's receipt untouched.
+#[test]
+fn marker_free_claude_and_codex_eager_hook_enrollment_and_handle_delivery() {
+    use serde_json::json;
+    let world = World::new(true);
+    let coord_seat = world.seat("w1:p1");
+    let _peer_seat = world.seat("w1:p2");
+
+    // 1. Live top-level parent `claude` on unnamed pane `w1:p1`, and peer `claude` on `w1:p2`.
+    for (session, pane, event) in [
+        ("mf-coord-root", "w1:p1", "ev-mf-coord"),
+        ("mf-peer-root", "w1:p2", "ev-mf-peer"),
+    ] {
+        let out = run_long_lived_cli(
+            &world,
+            "claude",
+            session,
+            session,
+            pane,
+            true,
+            &["check-in", "--lifecycle-event", event],
+        );
+        assert!(out.status.success(), "{out:?} {}", stderr(&out));
+    }
+
+    // Stage a parent-only ACK-required message on a joined thread so we verify parent isolation.
+    let parent_thread = World::data(&run_long_lived_cli(
+        &world,
+        "claude",
+        "mf-peer-root",
+        "mf-peer-root",
+        "w1:p2",
+        true,
+        &["thread", "create", "--topic", "mf parent isolation"],
+    ))
+    .as_str()
+    .unwrap()
+    .to_owned();
+    World::data(&run_long_lived_cli(
+        &world,
+        "claude",
+        "mf-peer-root",
+        "mf-peer-root",
+        "w1:p2",
+        true,
+        &["invite", &parent_thread, "--seat", &coord_seat],
+    ));
+    World::data(&run_long_lived_cli(
+        &world,
+        "claude",
+        "mf-coord-root",
+        "mf-coord-root",
+        "w1:p1",
+        true,
+        &["accept", &parent_thread],
+    ));
+    let parent_msg = World::data(&run_long_lived_cli(
+        &world,
+        "claude",
+        "mf-peer-root",
+        "mf-peer-root",
+        "w1:p2",
+        true,
+        &[
+            "send",
+            &parent_thread,
+            "--body",
+            "parent-only-ack",
+            "--require-ack",
+            &coord_seat,
+        ],
+    ))
+    .as_str()
+    .unwrap()
+    .to_owned();
+
+    // 2. Marker-free Claude child on occupied unnamed pane `w1:p1`: fires `SessionStart` ONLY
+    //    (ZERO manual CLI calls, ZERO `HERDR_THREADS_CHILD`, ZERO `HERDR_THREADS_SEAT_NAME`).
+    let claude_start = run_long_lived_hook(
+        &world,
+        "claude",
+        "mf-claude-child",
+        "mf-claude-child-proc",
+        "w1:p1",
+        &[],
+        &[("HERDR_THREADS_CHILD_LABEL", "wf-claude-eager01")],
+        &json!({
+            "hook_event_name": "SessionStart",
+            "session_id": "mf-claude-child",
+            "source": "startup",
+            "transcript_path": "/tmp/mf-claude-child.jsonl",
+            "cwd": "/tmp",
+        }),
+    );
+    assert!(
+        claude_start.status.success(),
+        "marker-free Claude SessionStart failed: {}",
+        stderr(&claude_start)
+    );
+
+    let list_c = run_long_lived_cli(
+        &world,
+        "claude",
+        "mf-coord-root",
+        "mf-coord-root",
+        "w1:p1",
+        true,
+        &["seat", "sessions", "--label", "wf-claude-eager01"],
+    );
+    assert!(list_c.status.success(), "{}", stderr(&list_c));
+    let c_sessions = World::data(&list_c)["sessions"].as_array().unwrap().clone();
+    assert_eq!(
+        c_sessions.len(),
+        1,
+        "expected 1 Claude child: {c_sessions:?}"
+    );
+    let b_claude = c_sessions[0]["binding_id"].as_str().unwrap().to_owned();
+    assert_eq!(c_sessions[0]["connected"].as_bool(), Some(true));
+    assert_eq!(c_sessions[0]["role"].as_str(), Some("subagent"));
+    assert_eq!(c_sessions[0]["harness"].as_str(), Some("claude"));
+    assert_eq!(c_sessions[0]["label"].as_str(), Some("wf-claude-eager01"));
+    assert_eq!(
+        c_sessions[0]["provenance"].as_str(),
+        Some("cooperative_env_session"),
+        "marker-free Claude child must have cooperative_env_session provenance (never cooperative_env_child)"
+    );
+
+    // Coordinator addresses Claude child by bare handle with `--require-ack`.
+    let send_c = run_long_lived_cli(
+        &world,
+        "claude",
+        "mf-coord-root",
+        "mf-coord-root",
+        "w1:p1",
+        true,
+        &[
+            "send",
+            "--seat",
+            "wf-claude-eager01",
+            "--require-ack",
+            "wf-claude-eager01",
+            "--body",
+            "CLAUDE-DIRECTIVE-EAGER",
+        ],
+    );
+    assert!(send_c.status.success(), "{}", stderr(&send_c));
+    assert!(
+        stderr(&send_c).contains(&format!("resolved: wf-claude-eager01 -> {b_claude}")),
+        "expected bare handle resolution: {}",
+        stderr(&send_c)
+    );
+    let m_claude = World::data(&send_c).as_str().unwrap().to_owned();
+
+    // Claude child's next PreToolUse hook delivers and auto-ACKs its own Session(self) receipt.
+    let claude_tool = run_long_lived_hook(
+        &world,
+        "claude",
+        "mf-claude-child",
+        "mf-claude-child-proc",
+        "w1:p1",
+        &[],
+        &[("HERDR_THREADS_CHILD_LABEL", "wf-claude-eager01")],
+        &json!({
+            "hook_event_name": "PreToolUse",
+            "session_id": "mf-claude-child",
+            "transcript_path": "/tmp/mf-claude-child.jsonl",
+            "cwd": "/tmp",
+            "tool_name": "Read",
+            "tool_use_id": "toolu_mf_claude_1",
+            "tool_input": {"file_path": "/tmp/x"},
+        }),
+    );
+    assert!(claude_tool.status.success(), "{}", stderr(&claude_tool));
+    let claude_tool_out = String::from_utf8_lossy(&claude_tool.stdout);
+    assert!(
+        claude_tool_out.contains("CLAUDE-DIRECTIVE-EAGER") && claude_tool_out.contains(&m_claude),
+        "Claude child PreToolUse must deliver directive: {claude_tool_out}"
+    );
+    let c_state: String = world
+        .db()
+        .query_row(
+            "SELECT state FROM receipt_state WHERE message_id=?1 AND seat_id=?2 AND target_binding_id=?3",
+            [&m_claude, &coord_seat, &b_claude],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(
+        c_state, "acked",
+        "Claude child receipt must settle on PreToolUse"
+    );
+
+    // 3. Marker-free Codex child on occupied unnamed pane `w1:p1`: fires `SessionStart` ONLY
+    //    (ZERO manual CLI calls, ZERO `HERDR_THREADS_CHILD`, ZERO `HERDR_THREADS_SEAT_NAME`).
+    let codex_start = run_long_lived_hook(
+        &world,
+        "codex",
+        "mf-codex-child",
+        "mf-codex-child-proc",
+        "w1:p1",
+        &[],
+        &[("HERDR_THREADS_CHILD_LABEL", "wf-codex-eager02")],
+        &json!({
+            "hook_event_name": "SessionStart",
+            "session_id": "mf-codex-child",
+            "source": "startup",
+            "transcript_path": "/tmp/mf-codex-child.jsonl",
+            "cwd": "/tmp",
+            "model": "gpt-test",
+            "permission_mode": "default",
+        }),
+    );
+    assert!(
+        codex_start.status.success(),
+        "marker-free Codex SessionStart failed: {}",
+        stderr(&codex_start)
+    );
+
+    let list_x = run_long_lived_cli(
+        &world,
+        "claude",
+        "mf-coord-root",
+        "mf-coord-root",
+        "w1:p1",
+        true,
+        &["seat", "sessions", "--label", "wf-codex-eager02"],
+    );
+    assert!(list_x.status.success(), "{}", stderr(&list_x));
+    let x_sessions = World::data(&list_x)["sessions"].as_array().unwrap().clone();
+    assert_eq!(
+        x_sessions.len(),
+        1,
+        "expected 1 Codex child: {x_sessions:?}"
+    );
+    let b_codex = x_sessions[0]["binding_id"].as_str().unwrap().to_owned();
+    assert_eq!(x_sessions[0]["connected"].as_bool(), Some(true));
+    assert_eq!(x_sessions[0]["role"].as_str(), Some("subagent"));
+    assert_eq!(x_sessions[0]["harness"].as_str(), Some("codex"));
+    assert_eq!(x_sessions[0]["label"].as_str(), Some("wf-codex-eager02"));
+    assert_eq!(
+        x_sessions[0]["provenance"].as_str(),
+        Some("cooperative_env_session"),
+        "marker-free Codex child must have cooperative_env_session provenance (never cooperative_env_child)"
+    );
+
+    // Coordinator addresses Codex child by bare handle with `--require-ack`.
+    let send_x = run_long_lived_cli(
+        &world,
+        "claude",
+        "mf-coord-root",
+        "mf-coord-root",
+        "w1:p1",
+        true,
+        &[
+            "send",
+            "--seat",
+            "wf-codex-eager02",
+            "--require-ack",
+            "wf-codex-eager02",
+            "--body",
+            "CODEX-DIRECTIVE-EAGER",
+        ],
+    );
+    assert!(send_x.status.success(), "{}", stderr(&send_x));
+    assert!(
+        stderr(&send_x).contains(&format!("resolved: wf-codex-eager02 -> {b_codex}")),
+        "expected bare handle resolution: {}",
+        stderr(&send_x)
+    );
+    let m_codex = World::data(&send_x).as_str().unwrap().to_owned();
+
+    // Codex child's next UserPromptSubmit hook delivers and auto-ACKs its own Session(self) receipt.
+    let codex_turn = run_long_lived_hook(
+        &world,
+        "codex",
+        "mf-codex-child",
+        "mf-codex-child-proc",
+        "w1:p1",
+        &[],
+        &[("HERDR_THREADS_CHILD_LABEL", "wf-codex-eager02")],
+        &json!({
+            "hook_event_name": "UserPromptSubmit",
+            "session_id": "mf-codex-child",
+            "turn_id": "turn-1",
+            "transcript_path": "/tmp/mf-codex-child.jsonl",
+            "cwd": "/tmp",
+            "model": "gpt-test",
+            "permission_mode": "default",
+            "prompt": "continue",
+        }),
+    );
+    assert!(codex_turn.status.success(), "{}", stderr(&codex_turn));
+    let codex_turn_out = String::from_utf8_lossy(&codex_turn.stdout);
+    assert!(
+        codex_turn_out.contains("CODEX-DIRECTIVE-EAGER") && codex_turn_out.contains(&m_codex),
+        "Codex child UserPromptSubmit must deliver directive: {codex_turn_out}"
+    );
+    let x_state: String = world
+        .db()
+        .query_row(
+            "SELECT state FROM receipt_state WHERE message_id=?1 AND seat_id=?2 AND target_binding_id=?3",
+            [&m_codex, &coord_seat, &b_codex],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(
+        x_state, "acked",
+        "Codex child receipt must settle on UserPromptSubmit"
+    );
+
+    // 4. Marker-free Codex child whose VERY FIRST hook is `UserPromptSubmit` (no `SessionStart`,
+    //    no manual CLI call) ALSO enrolls eagerly with its handle and `cooperative_env_session`.
+    let codex_ups_only = run_long_lived_hook(
+        &world,
+        "codex",
+        "mf-codex-ups",
+        "mf-codex-ups-proc",
+        "w1:p1",
+        &[],
+        &[("HERDR_THREADS_CHILD_LABEL", "wf-codex-ups03")],
+        &json!({
+            "hook_event_name": "UserPromptSubmit",
+            "session_id": "mf-codex-ups",
+            "turn_id": "turn-ups-1",
+            "transcript_path": "/tmp/mf-codex-ups.jsonl",
+            "cwd": "/tmp",
+            "model": "gpt-test",
+            "permission_mode": "default",
+            "prompt": "begin",
+        }),
+    );
+    assert!(
+        codex_ups_only.status.success(),
+        "{}",
+        stderr(&codex_ups_only)
+    );
+    let list_u = run_long_lived_cli(
+        &world,
+        "claude",
+        "mf-coord-root",
+        "mf-coord-root",
+        "w1:p1",
+        true,
+        &["seat", "sessions", "--label", "wf-codex-ups03"],
+    );
+    assert!(list_u.status.success(), "{}", stderr(&list_u));
+    let u_sessions = World::data(&list_u)["sessions"].as_array().unwrap().clone();
+    assert_eq!(
+        u_sessions.len(),
+        1,
+        "expected 1 UserPromptSubmit-only Codex child: {u_sessions:?}"
+    );
+    assert_eq!(u_sessions[0]["connected"].as_bool(), Some(true));
+    assert_eq!(u_sessions[0]["role"].as_str(), Some("subagent"));
+    assert_eq!(u_sessions[0]["harness"].as_str(), Some("codex"));
+    assert_eq!(
+        u_sessions[0]["provenance"].as_str(),
+        Some("cooperative_env_session")
+    );
+
+    // 5. Verify parent's own ACK-required message stayed strictly `pending` (untouched).
+    let parent_state: String = world
+        .db()
+        .query_row(
+            "SELECT state FROM receipt_state WHERE message_id=?1 AND seat_id=?2 AND target_binding_id=''",
+            [&parent_msg, &coord_seat],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(
+        parent_state, "pending",
+        "parent receipt must remain untouched by marker-free Claude/Codex child hooks"
+    );
+}

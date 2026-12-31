@@ -141,10 +141,21 @@ fn listing_parent(data: &Path, child: &str, deadline: Instant) -> Result<Option<
 /// The role of the conversation a CLI call names (`ANTIGRAVITY_CONVERSATION_ID`), from the same
 /// witnesses the hooks read: a presence lock is a top-level conversation (agy never creates one for
 /// a child); otherwise the subagent listing names its parent. Neither, or an unreadable witness,
-/// cannot be attributed and fails toward child (refused).
+/// cannot be attributed and fails toward child (refused) — except when the matched `agy` process is
+/// a standalone non-interactive invocation (for example `agy --no-server --output-format
+/// stream-json` or `agy -p`), which creates no presence lock and is classified canonically by
+/// daemon A2 Rules 1-3.
 pub(super) fn caller_session(
     conversation: &str,
     env: &dyn Fn(&str) -> Option<String>,
+) -> crate::harness::adapter::CallerSession {
+    caller_session_with_process(conversation, env, None)
+}
+
+pub(super) fn caller_session_with_process(
+    conversation: &str,
+    env: &dyn Fn(&str) -> Option<String>,
+    process: Option<&crate::ports::ProcessRecord>,
 ) -> crate::harness::adapter::CallerSession {
     use crate::harness::adapter::CallerSession;
     const BUDGET: std::time::Duration = std::time::Duration::from_millis(500);
@@ -166,6 +177,7 @@ pub(super) fn caller_session(
     }
     match listing_parent(&data, conversation, Instant::now() + BUDGET) {
         Ok(Some(parent)) => CallerSession::Subagent { parent },
+        Ok(None) if process.is_some_and(super::is_non_interactive) => CallerSession::TopLevel,
         Ok(None) => CallerSession::Unattributable(
             "agy conversation has no presence lock and no parent listing".into(),
         ),
@@ -199,6 +211,9 @@ pub(super) fn local_evidence(request: &LocalEvidenceRequest<'_>) -> LocalEvidenc
     // conversation-state file under `state_dir` is ht-poh.5's delivery cache and never an input here
     // (A2: a client-local file is not lifecycle authority).
     let known = || pane_session().as_deref() == Some(conversation);
+    let non_interactive = request
+        .harness_process
+        .is_some_and(super::is_non_interactive);
     let role = match request.home.filter(|home| !home.is_empty()) {
         None => RoleWitness {
             top_level_marker: Witness::Unreadable,
@@ -207,23 +222,42 @@ pub(super) fn local_evidence(request: &LocalEvidenceRequest<'_>) -> LocalEvidenc
         Some(home) => {
             let data = AgyRoots::from_home(Path::new(home)).data;
             let marker = regular_file(&data.join("presence").join(format!("{conversation}.lock")));
-            let listing = if marker != Witness::Present {
-                Witness::Unchecked
-            } else if known() {
-                Witness::Absent
+            if marker == Witness::Absent && non_interactive {
+                // Headless/non-interactive agy (for example `agy --no-server --output-format
+                // stream-json` or `agy -p`) writes no presence lock; once confirmed absent from
+                // subagent listings, present it as a standalone session so daemon A2 Rules 1-3
+                // classify it canonically (subagent on panes, top-level on unoccupied named seats).
+                let listing =
+                    candidate_listing(&data, conversation, pane_session(), request.deadline);
+                RoleWitness {
+                    top_level_marker: if listing == Witness::Absent {
+                        Witness::Present
+                    } else {
+                        Witness::Absent
+                    },
+                    child_listing: listing,
+                }
             } else {
-                candidate_listing(&data, conversation, pane_session(), request.deadline)
-            };
-            RoleWitness {
-                top_level_marker: marker,
-                child_listing: listing,
+                let listing = if marker != Witness::Present {
+                    Witness::Unchecked
+                } else if known() {
+                    Witness::Absent
+                } else {
+                    candidate_listing(&data, conversation, pane_session(), request.deadline)
+                };
+                RoleWitness {
+                    top_level_marker: marker,
+                    child_listing: listing,
+                }
             }
         }
     };
     let lifecycle = match event {
         AgyEvent::SessionStart => Some(startup_or_clear(pane_session(), conversation)),
         AgyEvent::PreInvocation
-            if payload.get("invocationNum").and_then(Value::as_u64) == Some(0) && !known() =>
+            if !non_interactive
+                && payload.get("invocationNum").and_then(Value::as_u64) == Some(0)
+                && !known() =>
         {
             let steps = payload.get("initialNumSteps").and_then(Value::as_u64);
             Some(if steps.is_some_and(|steps| steps > 1) {

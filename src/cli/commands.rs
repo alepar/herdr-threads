@@ -329,10 +329,6 @@ impl SeatSlot {
                     .require_ack
                     .get_mut(index)
                     .ok_or_else(|| invalid("ACK recipient slot is out of range"))? = seat;
-                if request.target_binding.is_none() {
-                    request.target_binding = Some(binding);
-                    request.session_pair = true;
-                }
                 Ok(())
             }
             (Self::ReadSeat, CliAction::Wire(WireCommand::PendingReceipts(query))) => {
@@ -2060,8 +2056,11 @@ enum SeatSub {
     },
     /// List open (or all) session bindings of a seat with their binding IDs, roles and labels.
     Sessions {
-        /// SEAT: exact ID or SPACE/TAB/PANE[@MACHINE]; defaults to the caller's seat.
+        /// SEAT: exact ID, b<tag><8>, HANDLE, SEAT/HANDLE or SPACE/TAB/PANE[@MACHINE]; defaults to the caller's seat.
         seat: Option<String>,
+        /// Filter sessions to an exact advisory child label (for example a workflow handle).
+        #[arg(long)]
+        label: Option<String>,
         /// Include ended historical session bindings.
         #[arg(long)]
         include_ended: bool,
@@ -4194,12 +4193,21 @@ fn parse_cli_in_registry(
             }
             SeatSub::Sessions {
                 seat,
+                label,
                 include_ended,
-            } => CliAction::Wire(WireCommand::SeatSessions(SeatSessionsQuery {
-                seat: seat.map(|_| placeholder_seat()),
-                binding: None,
-                include_ended,
-            })),
+            } => {
+                if let Some(label) = label.as_deref()
+                    && !crate::protocol::authority::valid_child_label(label)
+                {
+                    return Err(invalid("invalid --label (1-64 ASCII A-Za-z0-9._-)"));
+                }
+                CliAction::Wire(WireCommand::SeatSessions(SeatSessionsQuery {
+                    seat: seat.map(|_| placeholder_seat()),
+                    binding: None,
+                    include_ended,
+                    label,
+                }))
+            }
             SeatSub::Retirements(args) => {
                 CliAction::Wire(WireCommand::RetirementJobs(RetirementJobsQuery {
                     page: page(args)?,

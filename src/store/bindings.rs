@@ -1989,6 +1989,49 @@ fn plain_reconnect(
     Ok(false)
 }
 
+/// Update `occupant_bindings.label` for a standalone child binding (`role = 'subagent'`,
+/// `agent_id = ""`): set a newly presented valid `HERDR_THREADS_CHILD_LABEL` (e.g. a fresh
+/// per-launch workflow handle minted on `--resume`), and clear a stale label when a different
+/// process resumes the same native session without presenting one. Native subagents with an
+/// explicit `agent_id` never receive a child label.
+fn refresh_child_label(
+    tx: &Connection,
+    existing: &BindingRow,
+    claim: &CallerClaim,
+) -> Result<(), ApiError> {
+    if existing.role != BindingRole::Subagent
+        || !existing.agent_id.is_empty()
+        || claim.is_subagent()
+    {
+        return Ok(());
+    }
+    let presented = claim
+        .child_label
+        .as_deref()
+        .filter(|l| crate::protocol::authority::valid_child_label(l));
+    match presented {
+        Some(label) if existing.label.as_deref() != Some(label) => {
+            tx.execute(
+                "UPDATE occupant_bindings SET label=?2 WHERE binding_id=?1",
+                params![existing.binding_id.as_str(), label],
+            )
+            .map_err(store_error)?;
+        }
+        None if existing.label.is_some()
+            && claim.liveness.is_some()
+            && claim.liveness != existing.fingerprint =>
+        {
+            tx.execute(
+                "UPDATE occupant_bindings SET label=NULL WHERE binding_id=?1",
+                [existing.binding_id.as_str()],
+            )
+            .map_err(store_error)?;
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
 fn resolve_claim_inner(
     tx: &Connection,
     request: &ResolveRequest<'_>,
@@ -2077,7 +2120,30 @@ fn resolve_claim_inner(
         // A subagent binding (native or daemon-classified child harness) never runs top-level
         // lifecycle hooks or supersedes another binding.
         if existing.role == BindingRole::Subagent {
-            plain_reconnect(tx, &existing, claim, now)?;
+            // Standalone child harnesses (`agent_id == ""`, e.g. `claude -p --resume`, `codex`,
+            // `agy --no-server --resume`) cannot run `CheckIn` (`TopLevelRequired`). When a new
+            // process resumes the same native session after a prior `SessionEnd`
+            // (`liveness_end_event`), reconnect it; same-PID late calls after `SessionEnd` and
+            // `Superseded`/retired/unresolved rows stay disconnected.
+            if existing.agent_id.is_empty()
+                && existing.liveness == Liveness::Disconnected
+                && existing.disconnect_reason.as_deref()
+                    == Some(DisconnectReason::EndEvent.as_str())
+                && seat_is_resolved(tx, &existing.seat)?
+                && claim.liveness.is_some()
+                && claim.liveness != existing.fingerprint
+            {
+                connect(
+                    tx,
+                    &existing.binding_id,
+                    claim.liveness,
+                    ConnectTrigger::Lifecycle,
+                    now,
+                )?;
+            } else {
+                plain_reconnect(tx, &existing, claim, now)?;
+            }
+            refresh_child_label(tx, &existing, claim)?;
             let binding = get(tx, &existing.binding_id)?
                 .ok_or_else(|| corrupt("touched subagent binding vanished"))?;
             return Ok(Resolution::Existing {
@@ -2219,6 +2285,9 @@ fn resolve_claim_inner(
             )?;
             let provenance = if subagent { None } else { Some(top_provenance) };
             refresh_placement(tx, &ended.binding_id, request.placement, provenance)?;
+            if ended.role == BindingRole::Subagent {
+                refresh_child_label(tx, &ended, claim)?;
+            }
             Ok(((), true))
         })?;
         read_cursors::seed(tx, &ended.binding_id, SeedMode::Readopt)?;

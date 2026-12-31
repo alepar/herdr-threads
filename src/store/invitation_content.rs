@@ -263,11 +263,11 @@ fn encode<T: Serialize>(value: &T) -> Result<String, ApiError> {
 /// generations never choose a sibling's presentation slot.
 /// For `PresentationConsumer::Hook`, connected `subagent` bindings are admitted
 /// so child hook-pull harnesses can pull their own `Session(self)` receipts and `ds<10>` threads.
-pub(super) fn binding_scope(
+pub(super) fn binding_scope_with_role(
     db: &Connection,
     claim: &CallerClaim,
     consumer: PresentationConsumer,
-) -> Result<Option<BindingId>, ApiError> {
+) -> Result<Option<(BindingId, super::bindings::BindingRole)>, ApiError> {
     let allow_subagent = consumer == PresentationConsumer::Hook;
     if !allow_subagent && (claim.role != CallerRole::TopLevel || claim.is_subagent()) {
         return Ok(None);
@@ -277,12 +277,17 @@ pub(super) fn binding_scope(
     else {
         return Ok(None);
     };
-    let expected_role = if claim.is_subagent() {
-        super::bindings::BindingRole::Subagent
+    let role_ok = if claim.is_subagent() {
+        binding.role == super::bindings::BindingRole::Subagent
+    } else if allow_subagent {
+        matches!(
+            binding.role,
+            super::bindings::BindingRole::TopLevel | super::bindings::BindingRole::Subagent
+        )
     } else {
-        super::bindings::BindingRole::TopLevel
+        binding.role == super::bindings::BindingRole::TopLevel
     };
-    if binding.role != expected_role
+    if !role_ok
         || binding.liveness != super::bindings::Liveness::Connected
         || binding.ended_at.is_some()
     {
@@ -298,8 +303,16 @@ pub(super) fn binding_scope(
     let Ok(generation) = i64::try_from(claim.binding_generation) else {
         return Ok(None);
     };
-    let valid: bool = db.query_row("SELECT EXISTS(SELECT 1 FROM occupant_bindings b JOIN seats s ON s.id=b.seat_id WHERE b.binding_id=?1 AND s.id=?2 AND s.instance_id=?3 AND s.state='resolved' AND b.generation=?4 AND b.execution_id=?5 AND s.target_id=?6 AND b.target_id=s.target_id AND b.target_generation=s.target_generation AND b.ended_at IS NULL AND b.role=?7 AND b.liveness='connected' AND NOT EXISTS(SELECT 1 FROM recovery_holds h WHERE h.host_id=s.host_id AND h.target_id=s.target_id AND h.released_at IS NULL))",params![binding.binding_id.as_str(),claim.seat.as_str(),claim.instance,generation,claim.execution.as_str(),claim.target.as_str(),expected_role.as_str()],|r|r.get(0)).map_err(store_error)?;
-    Ok(valid.then_some(binding.binding_id))
+    let valid: bool = db.query_row("SELECT EXISTS(SELECT 1 FROM occupant_bindings b JOIN seats s ON s.id=b.seat_id WHERE b.binding_id=?1 AND s.id=?2 AND s.instance_id=?3 AND s.state='resolved' AND b.generation=?4 AND b.execution_id=?5 AND s.target_id=?6 AND b.target_id=s.target_id AND b.target_generation=s.target_generation AND b.ended_at IS NULL AND b.role=?7 AND b.liveness='connected' AND NOT EXISTS(SELECT 1 FROM recovery_holds h WHERE h.host_id=s.host_id AND h.target_id=s.target_id AND h.released_at IS NULL))",params![binding.binding_id.as_str(),claim.seat.as_str(),claim.instance,generation,claim.execution.as_str(),claim.target.as_str(),binding.role.as_str()],|r|r.get(0)).map_err(store_error)?;
+    Ok(valid.then_some((binding.binding_id, binding.role)))
+}
+
+pub(super) fn binding_scope(
+    db: &Connection,
+    claim: &CallerClaim,
+    consumer: PresentationConsumer,
+) -> Result<Option<BindingId>, ApiError> {
+    Ok(binding_scope_with_role(db, claim, consumer)?.map(|(id, _)| id))
 }
 
 fn load_raw(
@@ -2362,9 +2375,18 @@ pub(super) fn pull(
     }
     let claim = &input.pull.claim;
     let consumer = input.pull.consumer;
-    let is_subagent = claim.is_subagent();
-    let binding = binding_scope(db, claim, consumer)?;
-    if binding.as_ref() != Some(&input.binding_id) {
+    let Some((binding, binding_role)) = binding_scope_with_role(db, claim, consumer)? else {
+        return Ok(PresentationOutput {
+            reply: DeliveryPullReplyV2::Refused {
+                reason: crate::protocol::delivery::DeliveryRefusalReason::SessionMismatch,
+            },
+            work: PresentationWork::default(),
+            reclaimed_messages: Vec::new(),
+            ordinary_due_update: None,
+            owner_replay: Default::default(),
+        });
+    };
+    if binding != input.binding_id {
         return Ok(PresentationOutput {
             reply: DeliveryPullReplyV2::Refused {
                 reason: crate::protocol::delivery::DeliveryRefusalReason::SessionMismatch,
@@ -2375,7 +2397,7 @@ pub(super) fn pull(
             owner_replay: Default::default(),
         });
     }
-    let binding = binding.expect("canonical binding compared with admitted input");
+    let is_subagent = binding_role == super::bindings::BindingRole::Subagent;
     let readonly = super::bindings::is_readonly(db, &binding)?;
     if render_selection(db, claim, consumer)?.as_ref()
         != input.frozen_render.as_ref().map(|v| &v.identity)

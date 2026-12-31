@@ -417,7 +417,7 @@ impl DomainService {
                     host: confirm.claim.host.clone(),
                     seat: seat.clone(),
                     binding_generation: binding.generation,
-                    role: if binding.top_level {
+                    role: if binding.top_level || confirm.claim.agent_id.is_none() {
                         CallerRole::TopLevel
                     } else {
                         CallerRole::Subagent

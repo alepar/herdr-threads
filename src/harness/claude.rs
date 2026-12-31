@@ -1111,6 +1111,7 @@ impl HarnessAdapter for ClaudeAdapter {
             process_names: &["claude"],
             session_var: "CLAUDE_CODE_SESSION_ID",
             role: None,
+            role_with_process: None,
             process_match: Some(|record| {
                 record
                     .argv

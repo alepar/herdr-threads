@@ -415,7 +415,7 @@ pub fn derive(inputs: &EnvInputs<'_>) -> Result<EnvClaim, EnvRefusal> {
     let (native_session, agent_id) = if let Some(agent_id) = hook_agent {
         (native, Some(agent_id))
     } else {
-        match shape.role.map(|role| role(native.as_str(), inputs.env)) {
+        match shape.resolve_role(native.as_str(), inputs.env, Some(&ancestor)) {
             None | Some(CallerSession::TopLevel) => (native, None),
             Some(CallerSession::Subagent { parent }) => {
                 let parent = NativeSessionId::parse(parent)
@@ -477,6 +477,11 @@ pub fn harness_fingerprint(
 ) -> Result<LivenessFingerprint, EnvRefusal> {
     let (kind, ancestor) = walk(inputs, Some(harness))?;
     fingerprint_for(inputs, kind, &ancestor)
+}
+
+/// The nearest ancestor process record of the given harness, when present.
+pub fn harness_process(inputs: &EnvInputs<'_>, harness: &'static str) -> Option<ProcessRecord> {
+    walk(inputs, Some(harness)).ok().map(|(_, record)| record)
 }
 
 #[cfg(test)]

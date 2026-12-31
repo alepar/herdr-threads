@@ -366,6 +366,11 @@ pub struct CallerEnvShape {
     /// environment (cooperative, never authority: the daemon decides the claim against A2).
     /// `None`: every session is top-level.
     pub role: Option<CallerRoleWitness>,
+    /// Optional process-aware variant of [`Self::role`] for adapters whose role witnesses depend
+    /// on the matched harness process argv (for example non-interactive headless invocations that
+    /// omit interactive presence files). When `Some`, [`Self::resolve_role`] prefers it over
+    /// [`Self::role`].
+    pub role_with_process: Option<CallerRoleProcessWitness>,
     /// Other process shapes of the harness beyond the argv[0] names (argv contents, interpreter
     /// launchers).
     pub process_match: Option<fn(&crate::ports::ProcessRecord) -> bool>,
@@ -402,6 +407,21 @@ impl CallerEnvShape {
             .chain(self.pid_var)
             .chain(self.session_marker_vars.iter().copied())
     }
+
+    /// Evaluate the adapter's cooperative role witness, preferring [`Self::role_with_process`]
+    /// when declared.
+    pub fn resolve_role(
+        &self,
+        session: &str,
+        env: &dyn Fn(&str) -> Option<String>,
+        process: Option<&crate::ports::ProcessRecord>,
+    ) -> Option<CallerSession> {
+        if let Some(witness) = self.role_with_process {
+            Some(witness(session, env, process))
+        } else {
+            self.role.map(|witness| witness(session, env))
+        }
+    }
 }
 
 /// A process of a harness that has no pane, and the refusal text for a caller under it.
@@ -432,6 +452,14 @@ pub struct BindingPolicy {
 
 /// `CallerEnvShape::role`: the session id and the caller's environment lookup.
 pub type CallerRoleWitness = fn(&str, &dyn Fn(&str) -> Option<String>) -> CallerSession;
+
+/// `CallerEnvShape::role_with_process`: the session id, the caller's environment lookup, and the
+/// matched harness process record when available.
+pub type CallerRoleProcessWitness = fn(
+    &str,
+    &dyn Fn(&str) -> Option<String>,
+    Option<&crate::ports::ProcessRecord>,
+) -> CallerSession;
 
 /// What a harness's local evidence says about the session a CLI call names (spec §1).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -952,6 +980,8 @@ pub struct LocalEvidenceRequest<'a> {
     /// Lazy client-local hint (A2: selects what to ask, never authorizes): the native session of
     /// the pane's current context for this harness, or None.
     pub pane_session: &'a dyn Fn() -> Option<String>,
+    /// The nearest ancestor process record matching this hook's harness, when observable.
+    pub harness_process: Option<&'a crate::ports::ProcessRecord>,
     pub deadline: std::time::Instant,
 }
 pub trait HookStep: Send + Sync {
@@ -970,6 +1000,12 @@ pub trait HookStep: Send + Sync {
     /// realtime no-ACK delivery when invoked for a subagent or daemon-classified child harness.
     fn supports_subagent_observer_delivery(&self, _decoded: &DecodedEvent) -> bool {
         false
+    }
+    /// Whether this adapter's `Observer` step should run for a subagent or daemon-classified
+    /// child harness (for example end-of-turn confirmation hooks that do not emit delivery
+    /// fallback output). Defaults to [`Self::supports_subagent_observer_delivery`].
+    fn supports_subagent_observer_step(&self, decoded: &DecodedEvent) -> bool {
+        self.supports_subagent_observer_delivery(decoded)
     }
     /// Invoked only after all prepared stdout was written and flushed. The daemon
     /// remains pinned to the original instance and boot; failure leaves work replayable.
