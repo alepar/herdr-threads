@@ -1,5 +1,15 @@
 # Changelog
 
+## v7.0.0
+
+### Breaking changes
+
+- Local protocol 12 requires matching herdr-threads clients and daemons. The installer restarts the daemon during upgrade. Node schema 25 and the peer sync protocol are unchanged (ht-e1b7).
+
+### Added
+
+- Workers launched by super v0.52.0 can enroll and receive directed mail using the workflow environment. Existing explicit child settings take precedence, and named seats and Hermes coordinators can use ambient placement. Check `session.ambient_workflow_v1` in `doctor --json` (ht-e1b7).
+
 ## v6.2.0
 
 ### Added
