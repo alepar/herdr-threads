@@ -249,6 +249,7 @@ impl Matrix {
             liveness: Some(crate::protocol::authority::LivenessFingerprint::TEST),
             expected_binding: None,
             child_hint: false,
+            workflow_child: false,
             child_label: None,
         };
         self.lifecycle(claim, &format!("checkin-{seat}-{n}"))
@@ -1936,6 +1937,7 @@ impl Matrix {
                 liveness: Some(crate::protocol::authority::LivenessFingerprint::TEST),
                 expected_binding: None,
                 child_hint: false,
+                workflow_child: false,
                 child_label: None,
             };
             claims.push(self.lifecycle(claim, &format!("checkin-{pane}")));
@@ -2559,6 +2561,7 @@ fn resolved_never_registered_seat_registers_on_first_lifecycle_check_in_after_re
         liveness: Some(crate::protocol::authority::LivenessFingerprint::TEST),
         expected_binding: None,
         child_hint: false,
+        workflow_child: false,
         child_label: None,
     };
     let cli = m.cli_seat(&u);

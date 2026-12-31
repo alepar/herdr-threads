@@ -1813,6 +1813,7 @@ fn producer_ordering_control(
             liveness: Some(herdr_threads::protocol::authority::LivenessFingerprint::TEST),
             expected_binding: None,
             child_hint: false,
+            workflow_child: false,
             child_label: None,
         },
         receipt_targets: Vec::new(),

@@ -339,6 +339,7 @@ fn registered_service_and_native_caller_complete_required_flow_with_exact_replay
             target: HostTargetId::new("pane-pending"), agent_id: None, liveness: Some(herdr_threads::test_support::isolation::stand_in_fingerprint("codex", "session-pending")),
             expected_binding: None,
             child_hint: false,
+            workflow_child: false,
             child_label: None,
  };
         let checked = std::thread::scope(|scope| scope.spawn(|| ordinary.call(Command::CheckIn(CheckIn { readonly: false,
@@ -429,6 +430,7 @@ continuity_key: None,
             target: HostTargetId::new("pane-member-1"), agent_id: None, liveness: Some(herdr_threads::test_support::isolation::stand_in_fingerprint("codex", "session-member-1")),
             expected_binding: None,
             child_hint: false,
+            workflow_child: false,
             child_label: None,
  };
         let checked_recipient = std::thread::scope(|scope| scope.spawn(|| ordinary.call(Command::CheckIn(CheckIn { readonly: false,

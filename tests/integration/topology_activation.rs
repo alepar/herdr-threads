@@ -2120,6 +2120,7 @@ fn current_main_registered_original_caller_preserves_bootstrap_and_delivery_clai
         ),
         expected_binding: None,
         child_hint: false,
+        workflow_child: false,
         child_label: None,
     };
     let setup = f.cli(
@@ -2342,6 +2343,7 @@ fn elected_generic_refuses_fresh_and_saved_recovery_before_publication_or_effect
         liveness: Some(herdr_threads::protocol::authority::LivenessFingerprint::TEST),
         expected_binding: None,
         child_hint: false,
+        workflow_child: false,
         child_label: None,
     };
     let payload = BootstrapPayload {

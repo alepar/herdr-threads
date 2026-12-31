@@ -342,6 +342,9 @@ where
                                     || self.guarded.is_some())
                                 && (**name != crate::protocol::capabilities::SESSION_MESSAGING_V1
                                     || self.guarded.is_some())
+                                && (**name
+                                    != crate::protocol::capabilities::WORKFLOW_AMBIENT_PLACEMENT_V1
+                                    || self.guarded.is_some())
                         })
                         .copied()
                         .chain(bootstrap.then_some(

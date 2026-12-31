@@ -55,6 +55,11 @@ pub const SEAT_INSPECT_V2: &str = "seat.inspect_v2";
 /// Upstream workflow engines gate pane-child placement on this capability rather than version.
 pub const SESSION_MESSAGING_V1: &str = "session.messaging_v1";
 
+/// Local daemon and CLI support ambient workflow child placement (`SUPER_WF_PARENT` /
+/// `SUPER_WF_HANDLE`, `CallerClaim.workflow_child`) without explicit `HERDR_THREADS_CHILD=1`
+/// or `--child-handle-env` injection (ht-e1b7).
+pub const WORKFLOW_AMBIENT_PLACEMENT_V1: &str = "session.ambient_workflow_v1";
+
 /// Static capability entries whose runtime availability `ControlService` filters per call.
 /// Guarded handoff capabilities are appended separately from `DomainService::guarded_answers()`.
 pub const ADVERTISED: &[&str] = &[
@@ -67,6 +72,7 @@ pub const ADVERTISED: &[&str] = &[
     OPERATOR_OPERATION_STATUS_V1,
     SEAT_INSPECT_V2,
     SESSION_MESSAGING_V1,
+    WORKFLOW_AMBIENT_PLACEMENT_V1,
 ];
 
 /// The capability set a daemon advertised to this client session.

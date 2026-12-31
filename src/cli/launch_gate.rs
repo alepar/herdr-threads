@@ -234,10 +234,11 @@ pub fn run_with<C: LocalClient + ?Sized>(
 }
 
 /// The shim's view of its own env: only the herdr-core terminal variables count. A leaked
-/// `HERDR_*` (a seat name, a pane) must not hide the terminal behind precedence rule 1 or 3.
+/// `HERDR_*` (a seat name, a pane) or `SUPER_WF_*` must not hide the terminal behind precedence
+/// rule 1 or 3 or ambient workflow classification.
 pub fn terminal_env(lookup: impl Fn(&str) -> Option<OsString>) -> CallerEnv {
     CallerEnv::from_lookup(|name| {
-        if name.starts_with("HERDR_") {
+        if name.starts_with("HERDR_") || name.starts_with("SUPER_WF_") {
             None
         } else {
             lookup(name)

@@ -421,6 +421,7 @@ fn claim() -> crate::protocol::authority::CallerClaim {
         liveness: None,
         expected_binding: None,
         child_hint: false,
+        workflow_child: false,
         child_label: None,
 
     }
@@ -3997,6 +3998,7 @@ fn stamp_agent_id_sets_only_the_claim_agent_id() {
         liveness: None,
         expected_binding: None,
         child_hint: false,
+        workflow_child: false,
         child_label: None,
 
     };

@@ -1967,6 +1967,7 @@ impl DomainService {
                     liveness: None,
                     expected_binding: None,
                     child_hint: false,
+                    workflow_child: false,
                     child_label: None,
                 },
                 ..request.clone()
@@ -3161,6 +3162,7 @@ mod operator_tests {
             liveness: None,
             expected_binding: None,
             child_hint: false,
+            workflow_child: false,
             child_label: None,
         };
         let inbox = |claim: Option<CallerClaim>| InboxQuery {
@@ -3379,6 +3381,7 @@ mod operator_tests {
             liveness: None,
             expected_binding: None,
             child_hint: false,
+            workflow_child: false,
             child_label: None,
         };
         let budget = || CallBudget {
@@ -3470,6 +3473,7 @@ mod operator_tests {
                         liveness: None,
                         expected_binding: None,
                         child_hint: false,
+                        workflow_child: false,
                         child_label: None,
                     },
                 }),

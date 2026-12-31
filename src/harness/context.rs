@@ -441,9 +441,11 @@ pub struct ContextJournal {
     host: Option<crate::protocol::ids::HostLocator>,
     /// The continuity key this handle's check-ins present ([`Self::with_continuity_key`]).
     continuity_key: Option<crate::protocol::ids::ContinuityKey>,
-    /// Cooperative child env hints (`HERDR_THREADS_CHILD`, `HERDR_THREADS_CHILD_LABEL`), passed
-    /// explicitly by hook/CLI callers from `CallerEnv` (never read directly from process env here).
+    /// Cooperative child env hints (`HERDR_THREADS_CHILD`, `SUPER_WF_PARENT`,
+    /// `HERDR_THREADS_CHILD_LABEL` / `SUPER_WF_HANDLE`), passed explicitly by hook/CLI callers
+    /// from `CallerEnv` (never read directly from process env here).
     child_hint: bool,
+    workflow_child: bool,
     child_label: Option<String>,
 }
 /// The calling agent session, from the harness environment or hook payload (spec §1, decision
@@ -511,6 +513,7 @@ impl ContextJournal {
             host: None,
             continuity_key: None,
             child_hint: false,
+            workflow_child: false,
             child_label: None,
         })
     }
@@ -523,8 +526,14 @@ impl ContextJournal {
         self
     }
     /// Claims built through this handle carry the caller's cooperative child env hints.
-    pub(crate) fn with_child_env(mut self, child_hint: bool, child_label: Option<String>) -> Self {
+    pub(crate) fn with_child_env(
+        mut self,
+        child_hint: bool,
+        workflow_child: bool,
+        child_label: Option<String>,
+    ) -> Self {
         self.child_hint = child_hint;
+        self.workflow_child = workflow_child;
         self.child_label = child_label;
         self
     }
@@ -580,6 +589,9 @@ impl ContextJournal {
         }
         if self.child_hint {
             claim.child_hint = true;
+        }
+        if self.workflow_child {
+            claim.workflow_child = true;
         }
         if !claim.is_subagent() && self.child_label.is_some() {
             claim.child_label = self.child_label.clone();

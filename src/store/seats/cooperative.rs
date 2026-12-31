@@ -829,10 +829,38 @@ fn originated_from_managed_launch(
     .map_err(store_error)
 }
 
+/// The unique connected primary top-level agent binding on `seat`, if there is exactly one.
+fn single_primary_top_level(tx: &Connection, seat: &SeatId) -> Result<Option<BindingId>, ApiError> {
+    let mut stmt = tx
+        .prepare(
+            "SELECT binding_id FROM occupant_bindings \
+             WHERE seat_id=?1 AND ended_at IS NULL AND liveness='connected' \
+               AND role='top_level' AND auxiliary_session=0 AND readonly=0 \
+               AND observation_provenance<>?2 AND harness<>?3 \
+             ORDER BY ordinal DESC LIMIT 2",
+        )
+        .map_err(store_error)?;
+    let primaries: Vec<String> = stmt
+        .query_map(
+            params![
+                seat.as_str(),
+                crate::protocol::authority::MANAGED_LAUNCH_PROVENANCE,
+                crate::protocol::authority::HUMAN_HARNESS_STR,
+            ],
+            |r| r.get(0),
+        )
+        .map_err(store_error)?
+        .collect::<Result<_, _>>()
+        .map_err(store_error)?;
+    Ok((primaries.len() == 1).then(|| BindingId::new(&primaries[0])))
+}
+
 /// Daemon A2 occupancy classifier (TRUST-POLICY A4, Option C): decides against canonical binding
 /// state and live `/proc` whether `claim` may hold a top-level binding, must enroll/act only as a
 /// read-only `subagent` binding (`Child`), or collides with an unrelated holder on a named seat
-/// (`NamedSeatInUse`, M7). Never relies on environment markers.
+/// (`NamedSeatInUse`, M7). Evaluates explicit `child_hint` before Rules 1–3 and ambient
+/// `workflow_child` as a cooperative fallback strictly after Rules 1–3 (preserving native
+/// `cooperative_env_session` on occupied Herdr/hc seats and `managed_launch` precedence).
 pub(crate) fn classify_caller_occupancy(
     tx: &Connection,
     processes: &dyn crate::ports::ProcessInfo,
@@ -842,6 +870,7 @@ pub(crate) fn classify_caller_occupancy(
     if readonly || claim.harness == crate::protocol::authority::Harness::Human {
         return Ok(CallerOccupancy::TopLevel);
     }
+    let mut existing_from_managed_launch = false;
     if let Some(existing) =
         bindings::match_claim_or_registered_child(tx, &bindings::BindingKey::from_claim(claim))?
     {
@@ -850,9 +879,10 @@ pub(crate) fn classify_caller_occupancy(
                 parent: existing.parent_binding,
             });
         }
+        existing_from_managed_launch = originated_from_managed_launch(tx, &existing)?;
         if claim.child_hint
             && !has_open_managed_launch_placeholder(tx, &claim.seat, claim.harness.as_str())?
-            && !originated_from_managed_launch(tx, &existing)?
+            && !existing_from_managed_launch
         {
             return Err(api_error(
                 ErrorCode::Conflict,
@@ -876,141 +906,140 @@ pub(crate) fn classify_caller_occupancy(
     if claim.child_hint
         && !has_open_managed_launch_placeholder(tx, &claim.seat, claim.harness.as_str())?
     {
+        return Ok(CallerOccupancy::Child {
+            parent: single_primary_top_level(tx, &claim.seat)?,
+        });
+    }
+    let workflow_fallback_allowed = |tx: &Connection| -> Result<bool, ApiError> {
+        Ok(claim.workflow_child
+            && !existing_from_managed_launch
+            && !has_open_managed_launch_placeholder(tx, &claim.seat, claim.harness.as_str())?)
+    };
+    if let Some(caller) = claim.liveness {
+        let name: Option<String> = tx
+            .query_row(
+                "SELECT name FROM seats WHERE id=?1",
+                [claim.seat.as_str()],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(store_error)?
+            .flatten();
+        // Rule 1: live writable top-level holder on any local seat (pane, hc, or named).
+        // Skips harnesses whose process spans seats (Hermes gateway carve-out, TRUST-POLICY A4),
+        // same-process calls (same pid and start: /clear, /resume, Codex /side, Pi /fork), dead or
+        // reused pids, readonly holders, concurrent sessions, and managed_launch placeholders.
         let mut stmt = tx
             .prepare(
-                "SELECT binding_id FROM occupant_bindings \
-                 WHERE seat_id=?1 AND ended_at IS NULL AND liveness='connected' \
-                   AND role='top_level' AND auxiliary_session=0 AND readonly=0 \
-                   AND observation_provenance<>?2 AND harness<>?3 \
-                 ORDER BY ordinal DESC LIMIT 2",
+                "SELECT binding_id,harness,liveness_pid,liveness_start FROM occupant_bindings \
+                 WHERE seat_id=?1 AND ended_at IS NULL AND liveness='connected' AND role='top_level' \
+                 AND concurrent_session=0 AND readonly=0 AND liveness_pid IS NOT NULL \
+                 AND observation_provenance<>?2 \
+                 AND NOT (harness=?3 AND native_session=?4 AND agent_id='') \
+                 ORDER BY ordinal DESC",
             )
             .map_err(store_error)?;
-        let primaries: Vec<String> = stmt
+        let holders = stmt
             .query_map(
                 params![
                     claim.seat.as_str(),
                     crate::protocol::authority::MANAGED_LAUNCH_PROVENANCE,
-                    crate::protocol::authority::HUMAN_HARNESS_STR,
+                    claim.harness.as_str(),
+                    claim.native_session.as_str(),
                 ],
-                |r| r.get(0),
+                |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, i64>(2)?,
+                        r.get::<_, i64>(3)?,
+                    ))
+                },
             )
             .map_err(store_error)?
-            .collect::<Result<_, _>>()
+            .collect::<Result<Vec<_>, _>>()
             .map_err(store_error)?;
-        let parent = (primaries.len() == 1).then(|| BindingId::new(&primaries[0]));
-        return Ok(CallerOccupancy::Child { parent });
-    }
-    let Some(caller) = claim.liveness else {
-        return Ok(CallerOccupancy::TopLevel);
-    };
-    let name: Option<String> = tx
-        .query_row(
-            "SELECT name FROM seats WHERE id=?1",
-            [claim.seat.as_str()],
-            |r| r.get(0),
-        )
-        .optional()
-        .map_err(store_error)?
-        .flatten();
-    // Rule 1: live writable top-level holder on any local seat (pane, hc, or named).
-    // Skips harnesses whose process spans seats (Hermes gateway carve-out, TRUST-POLICY A4),
-    // same-process calls (same pid and start: /clear, /resume, Codex /side, Pi /fork), dead or
-    // reused pids, readonly holders, concurrent sessions, and managed_launch placeholders.
-    let mut stmt = tx
-        .prepare(
-            "SELECT binding_id,harness,liveness_pid,liveness_start FROM occupant_bindings \
-             WHERE seat_id=?1 AND ended_at IS NULL AND liveness='connected' AND role='top_level' \
-             AND concurrent_session=0 AND readonly=0 AND liveness_pid IS NOT NULL \
-             AND observation_provenance<>?2 \
-             AND NOT (harness=?3 AND native_session=?4 AND agent_id='') \
-             ORDER BY ordinal DESC",
-        )
-        .map_err(store_error)?;
-    let holders = stmt
-        .query_map(
-            params![
-                claim.seat.as_str(),
-                crate::protocol::authority::MANAGED_LAUNCH_PROVENANCE,
-                claim.harness.as_str(),
-                claim.native_session.as_str(),
-            ],
-            |r| {
-                Ok((
-                    r.get::<_, String>(0)?,
-                    r.get::<_, String>(1)?,
-                    r.get::<_, i64>(2)?,
-                    r.get::<_, i64>(3)?,
-                ))
-            },
-        )
-        .map_err(store_error)?
-        .collect::<Result<Vec<_>, _>>()
-        .map_err(store_error)?;
-    let caller_ancestors = ancestor_pids(processes, caller.pid);
-    for (binding_id, holder_harness, pid, start) in holders {
-        let (Ok(pid), Ok(start)) = (u32::try_from(pid), u64::try_from(start)) else {
-            continue;
-        };
-        let holder = crate::protocol::authority::LivenessFingerprint { pid, start };
-        if (holder.pid == caller.pid && holder.start == caller.start) || !holder.is_alive(processes)
-        {
-            continue;
-        }
-        if name.is_none() && bindings::process_spans_seats(&holder_harness) {
-            // On an unnamed pane a shared-process gateway (Hermes) stays alive across sequential
-            // switches, so an unrelated interactive successor is admitted; a direct descendant of
-            // that live holder is still its read-only child. On a named seat, the live holder
-            // guard below still applies (descendant -> Child, unrelated -> NamedSeatInUse).
-            if caller_ancestors.contains(&holder.pid) {
-                return Ok(CallerOccupancy::Child {
-                    parent: Some(BindingId::new(binding_id)),
-                });
-            }
-            continue;
-        }
-        if let Some(seat_name) = name.as_deref() {
-            if caller_ancestors.contains(&holder.pid) {
-                return Ok(CallerOccupancy::Child {
-                    parent: Some(BindingId::new(binding_id)),
-                });
-            }
-            if ancestor_pids(processes, holder.pid).contains(&caller.pid) {
+        let caller_ancestors = ancestor_pids(processes, caller.pid);
+        for (binding_id, holder_harness, pid, start) in holders {
+            let (Ok(pid), Ok(start)) = (u32::try_from(pid), u64::try_from(start)) else {
+                continue;
+            };
+            let holder = crate::protocol::authority::LivenessFingerprint { pid, start };
+            if (holder.pid == caller.pid && holder.start == caller.start)
+                || !holder.is_alive(processes)
+            {
                 continue;
             }
-            if claim.is_subagent() {
-                return Ok(CallerOccupancy::Child { parent: None });
+            if name.is_none() && bindings::process_spans_seats(&holder_harness) {
+                // On an unnamed pane a shared-process gateway (Hermes) stays alive across sequential
+                // switches, so an unrelated interactive successor is admitted; a direct descendant of
+                // that live holder is still its read-only child. On a named seat, the live holder
+                // guard below still applies (descendant -> Child, unrelated -> NamedSeatInUse).
+                if caller_ancestors.contains(&holder.pid) {
+                    return Ok(CallerOccupancy::Child {
+                        parent: Some(BindingId::new(binding_id)),
+                    });
+                }
+                continue;
             }
-            return Ok(CallerOccupancy::NamedSeatInUse {
-                name: seat_name.to_owned(),
-                pid,
+            if let Some(seat_name) = name.as_deref() {
+                if caller_ancestors.contains(&holder.pid) {
+                    return Ok(CallerOccupancy::Child {
+                        parent: Some(BindingId::new(binding_id)),
+                    });
+                }
+                if ancestor_pids(processes, holder.pid).contains(&caller.pid) {
+                    continue;
+                }
+                if claim.is_subagent() {
+                    return Ok(CallerOccupancy::Child { parent: None });
+                }
+                if workflow_fallback_allowed(tx)? {
+                    return Ok(CallerOccupancy::Child {
+                        parent: single_primary_top_level(tx, &claim.seat)?,
+                    });
+                }
+                return Ok(CallerOccupancy::NamedSeatInUse {
+                    name: seat_name.to_owned(),
+                    pid,
+                });
+            }
+            // Unnamed pane / hc seat: any distinct live writable process is a child of the pane's
+            // top-level holder (including descendants, siblings, Setsid-reparented children, and
+            // distinct-PID forks).
+            return Ok(CallerOccupancy::Child {
+                parent: Some(BindingId::new(binding_id)),
             });
         }
-        // Unnamed pane / hc seat: any distinct live writable process is a child of the pane's
-        // top-level holder (including descendants, siblings, Setsid-reparented children, and
-        // distinct-PID forks).
-        return Ok(CallerOccupancy::Child {
-            parent: Some(BindingId::new(binding_id)),
-        });
+        // Rules 2 & 3 apply only on unnamed pane / hc seats; unoccupied named seats retain headless
+        // top-level enrollment unless ambient workflow fallback demotes them below.
+        if name.is_none() {
+            // Rule 2: env-free `/proc` outer-harness ancestry walk.
+            if crate::harness::caller_env::has_outer_harness_ancestor(
+                processes,
+                caller.pid,
+                claim.harness.as_str(),
+            ) {
+                return Ok(CallerOccupancy::Child { parent: None });
+            }
+            // Rule 3: adapter-declared non-interactive invocation on an unoccupied pane without an
+            // open `managed_launch` placeholder for that harness.
+            if processes.process(caller.pid).is_some_and(|record| {
+                crate::harness::caller_env::is_non_interactive(claim.harness.as_str(), &record)
+            }) && !has_open_managed_launch_placeholder(tx, &claim.seat, claim.harness.as_str())?
+            {
+                return Ok(CallerOccupancy::Child { parent: None });
+            }
+        }
     }
-    // Rules 2 & 3 apply only on unnamed pane / hc seats; unoccupied named seats retain headless
-    // top-level enrollment.
-    if name.is_none() {
-        // Rule 2: env-free `/proc` outer-harness ancestry walk.
-        if crate::harness::caller_env::has_outer_harness_ancestor(
-            processes,
-            caller.pid,
-            claim.harness.as_str(),
-        ) {
-            return Ok(CallerOccupancy::Child { parent: None });
-        }
-        // Rule 3: adapter-declared non-interactive invocation on an unoccupied pane without an
-        // open `managed_launch` placeholder for that harness.
-        if processes.process(caller.pid).is_some_and(|record| {
-            crate::harness::caller_env::is_non_interactive(claim.harness.as_str(), &record)
-        }) && !has_open_managed_launch_placeholder(tx, &claim.seat, claim.harness.as_str())?
-        {
-            return Ok(CallerOccupancy::Child { parent: None });
-        }
+    // Ambient workflow child fallback (after native Rules 1–3, preserving `cooperative_env_session`
+    // provenance and `managed_launch` precedence): covers detached workers under Hermes
+    // `process_spans_seats`, unoccupied named coordinator seats, and unrecognized custom wrappers
+    // where native classification could not establish child.
+    if workflow_fallback_allowed(tx)? {
+        return Ok(CallerOccupancy::Child {
+            parent: single_primary_top_level(tx, &claim.seat)?,
+        });
     }
     // A standalone self-marked subagent (for example Pi `role="child"` carrying
     // `agent_id == native_session`) without a live top-level parent stays a read-only child so

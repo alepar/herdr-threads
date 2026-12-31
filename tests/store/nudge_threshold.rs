@@ -108,6 +108,7 @@ fn request(priority: Option<u8>, operation: &str) -> SendMessage {
             liveness: Some(crate::protocol::authority::LivenessFingerprint::TEST),
             expected_binding: None,
             child_hint: false,
+            workflow_child: false,
             child_label: None,
         },
         relays_user: false,

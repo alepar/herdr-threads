@@ -465,6 +465,7 @@ fn delayed_empty_named_capture_preserves_newer_current_mapping_for_admission() {
         liveness: Some(crate::protocol::authority::LivenessFingerprint::TEST),
         expected_binding: None,
         child_hint: false,
+        workflow_child: false,
         child_label: None,
     };
     let effective =
@@ -1077,6 +1078,7 @@ fn request(operation: &str, priority: Option<u8>, ack: &[&SeatId]) -> SendMessag
             liveness: Some(crate::protocol::authority::LivenessFingerprint::TEST),
             expected_binding: None,
             child_hint: false,
+            workflow_child: false,
             child_label: None,
         },
         relays_user: false,

@@ -1326,6 +1326,7 @@ pub fn registered_child_claim(
     Ok(CallerClaim {
         auxiliary_session: false,
         child_hint: false,
+        workflow_child: false,
         child_label: None,
         role: crate::protocol::authority::CallerRole::Subagent,
         native_session: child.clone(),

@@ -737,6 +737,7 @@ fn the_sessions_own_check_in_connects_the_restored_binding() {
         auxiliary_session: false,
         expected_binding: None,
         child_hint: false,
+        workflow_child: false,
         child_label: None,
     };
     let command = CheckIn {
@@ -912,6 +913,7 @@ fn a_channel_registration_for_the_restored_binding_connects_it() {
         auxiliary_session: false,
         expected_binding: None,
         child_hint: false,
+        workflow_child: false,
         child_label: None,
     };
     assert!(

@@ -440,6 +440,7 @@ fn open_direct(node: &Node, caller: &SeatId, recipient: &SeatId) -> (ThreadId, b
         liveness: None,
         expected_binding: None,
         child_hint: false,
+        workflow_child: false,
         child_label: None,
     };
     node.run(|tx, d| {

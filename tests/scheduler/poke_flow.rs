@@ -1106,6 +1106,7 @@ fn receipt_discovery_original_senders_use_actual_native_guard_and_recovery_path(
                 liveness: Some(crate::protocol::authority::LivenessFingerprint::TEST),
                 expected_binding: None,
                 child_hint: false,
+                workflow_child: false,
                 child_label: None,
             },
         };

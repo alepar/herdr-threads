@@ -45,7 +45,9 @@ use std::io::{self, Write};
 ///     `DeliveryPull`) (ht-l6qp).
 /// 11: per-session receipts, writable subagents, `ds<10>` session-pair direct threads,
 ///     `seat sessions`, `--as` caller fence, and `include_seat_mail` default filtering (ht-aulh).
-pub const PROTOCOL_VERSION: u16 = 11;
+/// 12: ambient workflow child classification (`CallerClaim.workflow_child`) and local capability
+///     `session.ambient_workflow_v1` (ht-e1b7).
+pub const PROTOCOL_VERSION: u16 = 12;
 pub const MAX_WIRE_FRAME_BYTES: usize = 1_048_576;
 /// Only replies to modern explicitly frozen-policy automatic topology requests use this envelope.
 pub const MAX_AUTOMATIC_RESPONSE_FRAME_BYTES: usize = 2 * MAX_WIRE_FRAME_BYTES;

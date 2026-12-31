@@ -312,6 +312,7 @@ impl Fixture {
             auxiliary_session: false,
             expected_binding: None,
             child_hint: false,
+            workflow_child: false,
             child_label: None,
         }
     }
@@ -2224,6 +2225,7 @@ fn t9_actor_fenced_retry_pi_no_stdout_ack_and_agy_child_confirm() {
         auxiliary_session: false,
         expected_binding: None,
         child_hint: false,
+        workflow_child: false,
         child_label: None,
     };
     let mut c1_claim = parent_claim.clone();
@@ -2377,6 +2379,7 @@ fn t9_actor_fenced_retry_pi_no_stdout_ack_and_agy_child_confirm() {
         auxiliary_session: false,
         expected_binding: None,
         child_hint: false,
+        workflow_child: false,
         child_label: None,
     };
     let c1_cli_ref = rig_journal
@@ -4774,7 +4777,9 @@ fn t12_nested_subagent_fresh_label_hooks_and_no_top_level_parent() {
 
 #[test]
 fn t12_doctor_json_daemon_capabilities_contract() {
-    use herdr_threads::protocol::capabilities::SESSION_MESSAGING_V1;
+    use herdr_threads::protocol::capabilities::{
+        SESSION_MESSAGING_V1, WORKFLOW_AMBIENT_PLACEMENT_V1,
+    };
 
     let bin = env!("CARGO_BIN_EXE_herdr-threads");
 
@@ -4859,6 +4864,11 @@ fn t12_doctor_json_daemon_capabilities_contract() {
         "live daemon capabilities must contain \"session.messaging_v1\", got: {live_cap_strs:?}"
     );
     assert_eq!(SESSION_MESSAGING_V1, "session.messaging_v1");
+    assert!(
+        live_cap_strs.contains(&"session.ambient_workflow_v1"),
+        "live daemon capabilities must contain \"session.ambient_workflow_v1\", got: {live_cap_strs:?}"
+    );
+    assert_eq!(WORKFLOW_AMBIENT_PLACEMENT_V1, "session.ambient_workflow_v1");
 
     // Case C: interpose Unix-socket proxy on the real `CARGO_BIN_EXE_herdr-threads doctor --json`!
     let rig_paths = resolve_seeded(&rig.state);
@@ -6469,6 +6479,7 @@ fn t13_direct_send_canonical_routing_matches_daemon_a2() {
             auxiliary_session: false,
             expected_binding: None,
             child_hint: false,
+            workflow_child: false,
             child_label: None,
         }
     };
@@ -6839,4 +6850,916 @@ fn t13_direct_send_canonical_routing_matches_daemon_a2() {
         journal.page(&Default::default()).unwrap().items.is_empty(),
         "refused --relays-user must leave zero journal intents"
     );
+}
+
+#[test]
+fn t14_ambient_workflow_placement_daemon_a2_matrix() {
+    use herdr_threads::{
+        harness::caller_env::{is_managed_daemon, is_non_interactive},
+        ports::{ProcessInfo, ProcessRecord},
+        protocol::authority::COOPERATIVE_ENV_SESSION_PROVENANCE,
+        protocol::commands::Leave,
+    };
+    use std::collections::HashMap;
+
+    struct StaticProcesses(HashMap<u32, ProcessRecord>);
+    impl ProcessInfo for StaticProcesses {
+        fn process(&self, pid: u32) -> Option<ProcessRecord> {
+            self.0.get(&pid).cloned()
+        }
+    }
+
+    let mut procs = HashMap::new();
+    for (pid, parent, start, argv) in [
+        // Ordinary Herdr pane coordinator + detached ambient workflow worker
+        (1000_u32, None, 10_u64, vec!["claude"]),
+        (
+            1001,
+            None,
+            11,
+            vec!["claude", "-p", "--output-format", "stream-json"],
+        ),
+        (
+            1002,
+            None,
+            12,
+            vec!["claude", "-p", "--output-format", "stream-json"],
+        ),
+        (1003, None, 13, vec!["claude"]), // CHILD=0 on occupied Herdr pane
+        (
+            1004,
+            None,
+            14,
+            vec!["claude", "-p", "--resume", "wf-worker-1"],
+        ), // in-place resume new PID
+        (1005, None, 15, vec!["claude", "-p"]), // fresh restart new PID
+        // Named seat coordinator + detached ambient workflow worker + bridge seed + CHILD=0
+        (2000, None, 20, vec!["codex"]),
+        (2001, None, 21, vec!["claude", "-p"]),
+        (2002, None, 22, vec!["claude", "-p"]),
+        (2003, None, 23, vec!["claude", "-p"]),
+        // Unoccupied named coordinator seat + ambient worker
+        (2100, None, 24, vec!["claude", "-p"]),
+        // Isolated named escape (HERDR_THREADS_SEAT_NAME == SUPER_WF_HANDLE)
+        (2200, None, 25, vec!["claude", "-p"]),
+        // Hermes process_spans_seats occupied unnamed pane + detached interactive-looking wrapper
+        (3000, None, 30, vec!["hermes"]),
+        (3001, None, 31, vec!["custom-wrapper", "--interactive"]),
+        (3002, None, 32, vec!["custom-wrapper", "--interactive"]), // CHILD=0 sequential switch
+        (3003, None, 33, vec!["claude", "-p"]),                    // CHILD=0 Rule 3 non-interactive
+        // Unoccupied unnamed pane + unrecognized custom wrapper
+        (4000, None, 40, vec!["custom-wrapper", "--run"]),
+        // Managed launch placeholder + lineage_from successor
+        (5000, None, 50, vec!["codex"]),
+        (5001, None, 51, vec!["codex"]),
+        // Codex app-server --stdio and agy acp --stdio
+        (6000, None, 60, vec!["codex", "app-server", "--stdio"]),
+        (
+            6001,
+            None,
+            61,
+            vec!["codex", "app-server", "--managed-daemon"],
+        ),
+        (6002, None, 62, vec!["agy", "acp", "--stdio"]),
+        // Peer seat
+        (7000, None, 70, vec!["codex"]),
+        // Explicit HERDR_THREADS_CHILD=1
+        (8000, None, 80, vec!["claude", "-p"]),
+    ] {
+        procs.insert(
+            pid,
+            ProcessRecord {
+                pid,
+                parent,
+                start,
+                argv: argv.into_iter().map(String::from).collect(),
+            },
+        );
+    }
+
+    // 0. Verify codex app-server --stdio and agy acp --stdio are non-interactive and NOT
+    //    refused as managed_daemon_refused (only --managed-daemon is refused).
+    assert!(is_non_interactive("codex", &procs[&6000]));
+    assert!(!is_managed_daemon(&procs[&6000]));
+    assert!(is_managed_daemon(&procs[&6001]));
+    assert!(is_non_interactive("agy", &procs[&6002]));
+
+    let named_locator = HostLocator::parse(NAMED_HOST_LOCATOR).unwrap();
+    let dir = Arc::new(ScratchDir::new("t14-ambient-workflow-a2"));
+    let clock = Arc::new(TestClock::new(10_000));
+    let clock_dyn: Arc<dyn Clock> = clock.clone();
+    let context = StoreContext::new(dir.path().join("store.db"), clock_dyn.clone())
+        .with_test_host()
+        .with_attached_host(&named_locator)
+        .with_processes(Arc::new(StaticProcesses(procs)));
+    let db = context.open_writer().expect("open writer");
+    db.execute(
+        "UPDATE herdr_hosts SET host_boot='boot-1', host_epoch=1 WHERE endpoint<>?1",
+        params![NAMED_HOST_LOCATOR],
+    )
+    .unwrap();
+    db.execute(
+        "UPDATE herdr_hosts SET kind='named', host_boot='named', host_epoch=1 WHERE endpoint=?1",
+        params![NAMED_HOST_LOCATOR],
+    )
+    .unwrap();
+    let named_host_id: i64 = db
+        .query_row(
+            "SELECT host_id FROM herdr_hosts WHERE kind='named'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    let sqlite_store = Arc::new(
+        SqliteStore::new(context, test_node(), StoreSettings::default()).expect("open SqliteStore"),
+    );
+    let store_port: Arc<dyn StorePort> = sqlite_store.clone();
+    let service = DomainService::new(test_node(), store_port, clock_dyn.clone())
+        .with_operator_owner(OWNER_UID)
+        .with_cooperative_owner(OWNER_UID, Arc::new(FairWriter::new(32)));
+
+    let instance_uuid: herdr_threads::node::NodeUuid = test_node().parse().unwrap();
+    let hermes_harness = Harness::Agent(builtins().agent("hermes").unwrap());
+    let claude_harness = Harness::Agent(builtins().agent("claude").unwrap());
+    let codex_harness = Harness::Agent(builtins().agent("codex").unwrap());
+    let agy_harness = Harness::Agent(builtins().agent("agy").unwrap());
+
+    let call = |cmd: Command| {
+        service.handle(
+            cmd,
+            peer_identity(OWNER_UID),
+            &CallBudget {
+                deadline: MonoInstant(clock.monotonic_now().0 + 60_000),
+                cancellation: Default::default(),
+            },
+        )
+    };
+    let add_pane = |seat: &str, pane: &str| {
+        db.execute(
+            "INSERT INTO seats(id,instance_id,state,role,target_id,generation,target_generation,created_at,home_node,is_local,host_id) \
+             VALUES (?1,?2,'resolved','native',?3,1,1,?4,(SELECT id FROM local_node),1,(SELECT min(host_id) FROM herdr_hosts WHERE kind<>'named'))",
+            params![seat, test_node(), pane, clock.utc_now().0],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO observed_targets(host_id,target_id,host_boot,epoch,generation,observation_sequence,provenance,occupancy,ui_state,top_level_occupant,observed_at,terminal_id,incarnation,incarnation_source_kind,connection_epoch) \
+             VALUES ((SELECT min(host_id) FROM herdr_hosts WHERE kind<>'named'),?1,'boot-1',1,1,1,'fresh','unknown','unknown',0,?2,?3,?4,'coherent_enumeration',1)",
+            params![
+                pane,
+                clock.utc_now().0,
+                format!("term-{pane}"),
+                format!("inc-{pane}"),
+            ],
+        )
+        .unwrap();
+    };
+    let add_named = |seat: &str, name: &str| {
+        db.execute(
+            "INSERT INTO seats(id,instance_id,state,role,target_id,name,generation,target_generation,created_at,home_node,is_local,host_id) \
+             VALUES (?1,?2,'resolved','native',?3,?3,1,1,?4,(SELECT id FROM local_node),1,?5)",
+            params![seat, test_node(), name, clock.utc_now().0, named_host_id],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO observed_targets(host_id,target_id,host_boot,epoch,generation,observation_sequence,provenance,occupancy,ui_state,top_level_occupant,observed_at,terminal_id,incarnation,incarnation_source_kind,connection_epoch) \
+             VALUES (?1,?2,'named',1,1,1,'fresh','unknown','unknown',0,?3,?4,'named','coherent_enumeration',1)",
+            params![
+                named_host_id,
+                name,
+                clock.utc_now().0,
+                format!("named:{name}"),
+            ],
+        )
+        .unwrap();
+    };
+    let make_claim = |seat: &str,
+                      host: HostLocator,
+                      target: &str,
+                      harness: Harness,
+                      session: &str,
+                      agent_id: Option<&str>,
+                      pid: u32,
+                      start: u64,
+                      child_hint: bool,
+                      workflow_child: bool,
+                      child_label: Option<&str>|
+     -> CallerClaim {
+        let exec = session_execution(instance_uuid, harness.into(), session, agent_id);
+        CallerClaim {
+            instance: test_node(),
+            host,
+            seat: SeatId::new(seat),
+            binding_generation: 1,
+            role: if agent_id.is_some() {
+                CallerRole::Subagent
+            } else {
+                CallerRole::TopLevel
+            },
+            harness,
+            native_session: NativeSessionId::new(session),
+            execution: ExecutionId::new(exec.to_string()),
+            target: HostTargetId::new(target),
+            agent_id: agent_id.map(AgentId::new),
+            liveness: Some(LivenessFingerprint { pid, start }),
+            auxiliary_session: false,
+            expected_binding: None,
+            child_hint,
+            workflow_child,
+            child_label: child_label.map(str::to_owned),
+        }
+    };
+    let check_in = |claim: CallerClaim| {
+        call(Command::CheckIn(CheckIn {
+            claim,
+            mode: CheckInMode::Lifecycle {
+                expected_binding_generation: 1,
+            },
+            operation: clock.next_op("checkin"),
+            lineage_parent: None,
+            continuity_key: None,
+            readonly: false,
+        }))
+    };
+    let enroll_child = |claim: CallerClaim| {
+        call(Command::AdvanceCursors(AdvanceCursors {
+            claim,
+            operation: clock.next_op("enroll-child"),
+            displayed: vec![],
+            in_turn: false,
+            invitations: vec![],
+            alerts: vec![],
+        }))
+    };
+    let binding_meta = |seat: &str,
+                        session: &str,
+                        agent: &str|
+     -> (String, String, String, Option<String>, Option<String>) {
+        db.query_row(
+            "SELECT binding_id, role, observation_provenance, parent_binding, label \
+             FROM occupant_bindings WHERE seat_id=?1 AND native_session=?2 AND agent_id=?3 AND ended_at IS NULL",
+            params![seat, session, agent],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+        )
+        .unwrap()
+    };
+
+    // Seed peer seat for directed messaging checks.
+    add_pane("s-peer", "w1:p99");
+    let peer_claim = make_claim(
+        "s-peer",
+        test_host_locator(),
+        "w1:p99",
+        codex_harness,
+        "peer-root",
+        None,
+        7000,
+        70,
+        false,
+        false,
+        None,
+    );
+    assert!(matches!(
+        check_in(peer_claim.clone()).unwrap(),
+        CommandResult::CheckedIn(_)
+    ));
+
+    // (1) Ordinary occupied Herdr pane: marker-free Rule 1 preserves `cooperative_env_session`
+    //     (NOT `cooperative_env_child`), links parent, stores SUPER_WF_HANDLE label, and refuses
+    //     top-level CheckIn.
+    add_pane("s-pane", "w1:p1");
+    let coord_claim = make_claim(
+        "s-pane",
+        test_host_locator(),
+        "w1:p1",
+        claude_harness,
+        "coord-pane",
+        None,
+        1000,
+        10,
+        false,
+        false,
+        None,
+    );
+    assert!(matches!(
+        check_in(coord_claim.clone()).unwrap(),
+        CommandResult::CheckedIn(_)
+    ));
+    let (b_coord, _, _, _, _) = binding_meta("s-pane", "coord-pane", "");
+
+    let wf_worker = make_claim(
+        "s-pane",
+        test_host_locator(),
+        "w1:p1",
+        claude_harness,
+        "wf-worker-1",
+        None,
+        1001,
+        11,
+        false,
+        true,
+        Some("wf-0123456789abcdef"),
+    );
+    assert_eq!(
+        check_in(wf_worker.clone()).unwrap_err().code,
+        ErrorCode::TopLevelRequired
+    );
+    enroll_child(wf_worker.clone()).expect("enroll ambient worker on occupied pane");
+    let (b_worker, role, prov, parent, label) = binding_meta("s-pane", "wf-worker-1", "");
+    assert_eq!(role, "subagent");
+    assert_eq!(prov, COOPERATIVE_ENV_SESSION_PROVENANCE);
+    assert_eq!(parent.as_deref(), Some(b_coord.as_str()));
+    assert_eq!(label.as_deref(), Some("wf-0123456789abcdef"));
+
+    // (1b) Explicit HERDR_THREADS_CHILD=1 still records `cooperative_env_child` (and keeps label).
+    let explicit_one = make_claim(
+        "s-pane",
+        test_host_locator(),
+        "w1:p1",
+        claude_harness,
+        "wf-explicit-1",
+        None,
+        8000,
+        80,
+        true,
+        true,
+        Some("wf-explicit11111111"),
+    );
+    enroll_child(explicit_one).expect("enroll explicit child_hint worker");
+    let (_, e_role, e_prov, _, e_label) = binding_meta("s-pane", "wf-explicit-1", "");
+    assert_eq!(e_role, "subagent");
+    assert_eq!(e_prov, COOPERATIVE_ENV_CHILD_PROVENANCE);
+    assert_eq!(e_label.as_deref(), Some("wf-explicit11111111"));
+
+    // (1c) Explicit HERDR_THREADS_CHILD=0 on occupied Herdr pane (workflow_child=false,
+    //      child_label=None): independent native Rule 1 STILL classifies as `subagent`, no label.
+    let child_zero_pane = make_claim(
+        "s-pane",
+        test_host_locator(),
+        "w1:p1",
+        claude_harness,
+        "wf-child-zero-pane",
+        None,
+        1003,
+        13,
+        false,
+        false,
+        None,
+    );
+    assert_eq!(
+        check_in(child_zero_pane.clone()).unwrap_err().code,
+        ErrorCode::TopLevelRequired
+    );
+    enroll_child(child_zero_pane).expect("enroll CHILD=0 on occupied pane under Rule 1");
+    let (_, z_role, z_prov, _, z_label) = binding_meta("s-pane", "wf-child-zero-pane", "");
+    assert_eq!(z_role, "subagent");
+    assert_eq!(z_prov, COOPERATIVE_ENV_SESSION_PROVENANCE);
+    assert_eq!(z_label, None);
+
+    // (1d) Native nested subagent of the workflow worker (same native_session, agent_id="nested-1",
+    //      workflow_child=true, child_label=None): attaches to worker via `resolve_parent` first,
+    //      keeps `label = NULL` (never steals worker's handle).
+    let nested_sub = make_claim(
+        "s-pane",
+        test_host_locator(),
+        "w1:p1",
+        claude_harness,
+        "wf-worker-1",
+        Some("nested-1"),
+        1001,
+        11,
+        false,
+        true,
+        None,
+    );
+    enroll_child(nested_sub).expect("enroll nested native subagent under workflow worker");
+    let (_, n_role, _, n_parent, n_label) = binding_meta("s-pane", "wf-worker-1", "nested-1");
+    assert_eq!(n_role, "subagent");
+    assert_eq!(n_parent.as_deref(), Some(b_worker.as_str()));
+    assert_eq!(n_label, None);
+
+    // (2) In-place resume (`--resume` same native_session, new PID 1004, fresh handle):
+    //     unread mail sent to old handle (frozen to `b_worker`) MUST still be delivered to the
+    //     resumed child, label refreshes to fresh handle, stale handle no longer matches, and
+    //     child-only overdue receipt never wakes the parent seat!
+    let CommandResult::DirectSessionThreadEnsured(ds) = call(Command::EnsureSessionDirectThread(
+        EnsureSessionDirectThread {
+            peer: SessionEndpoint::session(SeatId::new("s-pane"), BindingId::new(&b_worker)),
+            operation: clock.next_op("ds-coord-worker"),
+            claim: coord_claim.clone(),
+        },
+    ))
+    .expect("ensure coord<->worker ds<10>") else {
+        panic!("expected DirectSessionThreadEnsured");
+    };
+    let CommandResult::MessageSent(m_unread) = call(Command::SendMessage(SendMessage {
+        delivery_mode: DeliveryMode::Ordinary,
+        thread: ds.thread.clone(),
+        body: "unread-before-resume".into(),
+        direct_recipient: None,
+        invited_recipients: Vec::new(),
+        receipt_targets: vec![ReceiptTarget::session(
+            SeatId::new("s-pane"),
+            BindingId::new(&b_worker),
+        )],
+        deadline_millis: Some(30_000),
+        operation: clock.next_op("send-unread"),
+        claim: coord_claim.clone(),
+        relays_user: false,
+        user_intent: None,
+        priority: Some(DeliveryPriority::p0()),
+    }))
+    .expect("send p0 to worker before disconnect") else {
+        panic!("expected MessageSent");
+    };
+    // Disconnect worker via SessionEnd (`liveness_end_event`).
+    call(Command::BindingEvent(BindingEvent {
+        claim: wf_worker.clone(),
+        kind: BindingEventKind::SessionEnd,
+        child_session: None,
+        operation: clock.next_op("end-worker"),
+    }))
+    .expect("SessionEnd disconnects standalone worker");
+
+    // In-place resume with fresh handle on new PID 1004 reconnects SAME binding & refreshes label.
+    let wf_worker_resumed = make_claim(
+        "s-pane",
+        test_host_locator(),
+        "w1:p1",
+        claude_harness,
+        "wf-worker-1",
+        None,
+        1004,
+        14,
+        false,
+        true,
+        Some("wf-fresh22222222222"),
+    );
+    enroll_child(wf_worker_resumed.clone()).expect("in-place resume reconnects worker");
+    let (b_resumed, _, _, _, resumed_label) = binding_meta("s-pane", "wf-worker-1", "");
+    assert_eq!(
+        b_resumed, b_worker,
+        "in-place resume keeps canonical binding id"
+    );
+    assert_eq!(resumed_label.as_deref(), Some("wf-fresh22222222222"));
+
+    // Label query confirms old handle is gone and fresh handle points to `b_worker`.
+    let CommandResult::SeatSessions(old_q) = call(Command::SeatSessions(SeatSessionsQuery {
+        seat: Some(SeatId::new("s-pane")),
+        binding: None,
+        include_ended: true,
+        label: Some("wf-0123456789abcdef".into()),
+    }))
+    .unwrap() else {
+        panic!("expected SeatSessions");
+    };
+    assert!(
+        old_q.sessions.is_empty(),
+        "stale handle must no longer match"
+    );
+    let CommandResult::SeatSessions(new_q) = call(Command::SeatSessions(SeatSessionsQuery {
+        seat: Some(SeatId::new("s-pane")),
+        binding: None,
+        include_ended: false,
+        label: Some("wf-fresh22222222222".into()),
+    }))
+    .unwrap() else {
+        panic!("expected SeatSessions");
+    };
+    assert_eq!(new_q.sessions.len(), 1);
+    assert_eq!(new_q.sessions[0].binding_id.as_str(), b_worker);
+
+    // Resumed worker still receives the unread message originally addressed to the old handle
+    // and can ACK its own `Session(self)` receipt!
+    let CommandResult::InboxBatchV2(inbox_resumed) = call(Command::InboxBatchV2(InboxQuery {
+        seat: Some(SeatId::new("s-pane")),
+        thread: None,
+        claim: Some(wf_worker_resumed.clone()),
+        pushed: false,
+        seat_alerts: false,
+        include_seat_mail: false,
+        page: PageRequest {
+            cursor: None,
+            limit: DEFAULT_PAGE_LIMIT,
+            max_bytes: DEFAULT_PAGE_BYTES,
+        },
+    }))
+    .unwrap() else {
+        panic!("expected InboxBatchV2");
+    };
+    assert!(
+        inbox_resumed.items.iter().any(|item| matches!(
+            item,
+            InboxBatchV2Item::Message { message, body, .. }
+                if *message == m_unread && body.contains("unread-before-resume")
+        )),
+        "resumed worker must receive unread mail sent to its old handle: {:?}",
+        inbox_resumed.items
+    );
+    call(Command::Ack(Ack {
+        messages: vec![m_unread.clone()],
+        operation: clock.next_op("ack-resumed"),
+        claim: wf_worker_resumed.clone(),
+    }))
+    .expect("resumed worker ACKs its own Session(self) receipt");
+
+    // Child-only overdue receipt never wakes the parent seat at any threshold (`T = -1`),
+    // and a worker cannot run seat governance (`Leave`).
+    let CommandResult::MessageSent(m_overdue) = call(Command::SendMessage(SendMessage {
+        delivery_mode: DeliveryMode::Ordinary,
+        thread: ds.thread.clone(),
+        body: "child-overdue-no-parent-wake".into(),
+        direct_recipient: None,
+        invited_recipients: Vec::new(),
+        receipt_targets: vec![ReceiptTarget::session(
+            SeatId::new("s-pane"),
+            BindingId::new(&b_worker),
+        )],
+        deadline_millis: Some(10_000),
+        operation: clock.next_op("send-overdue"),
+        claim: coord_claim.clone(),
+        relays_user: false,
+        user_intent: None,
+        priority: Some(DeliveryPriority::p0()),
+    }))
+    .unwrap() else {
+        panic!("expected MessageSent");
+    };
+    // Child-only overdue receipt never wakes the parent seat at any threshold (`T = -1`),
+    // and a worker cannot run seat governance (`CreateThread`, `Leave` on a seat thread).
+    assert_eq!(
+        call(Command::CreateThread(CreateThread {
+            name: None,
+            topic: "child-forbidden-topic".into(),
+            goal: String::new(),
+            operation: clock.next_op("child-create-thread"),
+            claim: wf_worker_resumed.clone(),
+        }))
+        .unwrap_err()
+        .code,
+        ErrorCode::TopLevelRequired
+    );
+    let CommandResult::ThreadCreated(t_parent) = call(Command::CreateThread(CreateThread {
+        name: None,
+        topic: "parent-seat-thread".into(),
+        goal: String::new(),
+        operation: clock.next_op("parent-create-thread"),
+        claim: coord_claim.clone(),
+    }))
+    .unwrap() else {
+        panic!("expected ThreadCreated");
+    };
+    assert_eq!(
+        call(Command::Leave(Leave {
+            thread: t_parent,
+            operation: clock.next_op("child-leave"),
+            claim: wf_worker_resumed.clone(),
+        }))
+        .unwrap_err()
+        .code,
+        ErrorCode::TopLevelRequired
+    );
+    // Child-only p0 obligation must produce NO wake frontier on the parent seat even at T = -1.
+    let _ = m_overdue;
+    assert!(
+        wake_frontier(&db, "s-pane", NudgeThreshold::new(-1).unwrap())
+            .unwrap()
+            .is_none(),
+        "child-only receipt must never wake parent seat"
+    );
+
+    // (3) Occupied named coordinator seat (`coord-named`):
+    //     - Detached ambient worker (`workflow_child=true`, `child_hint=false`) bypasses M7 and
+    //       enrolls as `subagent` with `cooperative_env_session` and parent link + handle.
+    //     - Parent-only bridge seed (`workflow_child=true`, `child_label=None`) bypasses M7 with
+    //       `label = NULL`.
+    //     - Explicit `HERDR_THREADS_CHILD=0` (`workflow_child=false`) hits M7 `SeatNameInUse`.
+    add_named("s-named-coord", "coord-named");
+    let named_coord = make_claim(
+        "s-named-coord",
+        named_locator.clone(),
+        "coord-named",
+        codex_harness,
+        "named-coord-root",
+        None,
+        2000,
+        20,
+        false,
+        false,
+        None,
+    );
+    assert!(matches!(
+        check_in(named_coord).unwrap(),
+        CommandResult::CheckedIn(_)
+    ));
+    let (b_named_coord, _, _, _, _) = binding_meta("s-named-coord", "named-coord-root", "");
+
+    let named_worker = make_claim(
+        "s-named-coord",
+        named_locator.clone(),
+        "coord-named",
+        claude_harness,
+        "named-wf-worker",
+        None,
+        2001,
+        21,
+        false,
+        true,
+        Some("wf-named0000000001"),
+    );
+    assert_eq!(
+        check_in(named_worker.clone()).unwrap_err().code,
+        ErrorCode::TopLevelRequired
+    );
+    enroll_child(named_worker).expect("ambient worker on named seat bypasses M7");
+    let (_, nw_role, nw_prov, nw_parent, nw_label) =
+        binding_meta("s-named-coord", "named-wf-worker", "");
+    assert_eq!(nw_role, "subagent");
+    assert_eq!(nw_prov, COOPERATIVE_ENV_SESSION_PROVENANCE);
+    assert_eq!(nw_parent.as_deref(), Some(b_named_coord.as_str()));
+    assert_eq!(nw_label.as_deref(), Some("wf-named0000000001"));
+
+    let named_seed = make_claim(
+        "s-named-coord",
+        named_locator.clone(),
+        "coord-named",
+        claude_harness,
+        "named-wf-seed",
+        None,
+        2002,
+        22,
+        false,
+        true,
+        None,
+    );
+    enroll_child(named_seed).expect("parent-only bridge seed on named seat bypasses M7");
+    let (_, ns_role, ns_prov, _, ns_label) = binding_meta("s-named-coord", "named-wf-seed", "");
+    assert_eq!(ns_role, "subagent");
+    assert_eq!(ns_prov, COOPERATIVE_ENV_SESSION_PROVENANCE);
+    assert_eq!(ns_label, None);
+
+    let named_opt_out = make_claim(
+        "s-named-coord",
+        named_locator.clone(),
+        "coord-named",
+        claude_harness,
+        "named-opt-out",
+        None,
+        2003,
+        23,
+        false,
+        false,
+        None,
+    );
+    assert_eq!(
+        check_in(named_opt_out).unwrap_err().code,
+        ErrorCode::SeatNameInUse,
+        "HERDR_THREADS_CHILD=0 on occupied named seat must hit M7, never hijack coordinator"
+    );
+
+    // (4) Unoccupied named coordinator seat (`coord-empty`): ambient worker demotes to `subagent`
+    //     rather than hijacking as `top_level`.
+    add_named("s-named-empty", "coord-empty");
+    let named_empty_worker = make_claim(
+        "s-named-empty",
+        named_locator.clone(),
+        "coord-empty",
+        claude_harness,
+        "named-empty-worker",
+        None,
+        2100,
+        24,
+        false,
+        true,
+        Some("wf-empty0000000001"),
+    );
+    assert_eq!(
+        check_in(named_empty_worker.clone()).unwrap_err().code,
+        ErrorCode::TopLevelRequired
+    );
+    enroll_child(named_empty_worker).expect("ambient worker on unoccupied named seat");
+    let (_, ne_role, ne_prov, ne_parent, ne_label) =
+        binding_meta("s-named-empty", "named-empty-worker", "");
+    assert_eq!(ne_role, "subagent");
+    assert_eq!(ne_prov, COOPERATIVE_ENV_SESSION_PROVENANCE);
+    assert_eq!(ne_parent, None);
+    assert_eq!(ne_label.as_deref(), Some("wf-empty0000000001"));
+
+    // (5) Explicit named-seat escape (`HERDR_THREADS_SEAT_NAME == SUPER_WF_HANDLE`):
+    //     `CallerEnv` yields `workflow_child = false`, `child_label = None` -> enrolls `top_level`.
+    add_named("s-named-esc", "wf-escape000000001");
+    let named_escape = make_claim(
+        "s-named-esc",
+        named_locator.clone(),
+        "wf-escape000000001",
+        claude_harness,
+        "named-escape-worker",
+        None,
+        2200,
+        25,
+        false,
+        false,
+        None,
+    );
+    assert!(matches!(
+        check_in(named_escape).unwrap(),
+        CommandResult::CheckedIn(_)
+    ));
+    let (_, esc_role, _, _, esc_label) = binding_meta("s-named-esc", "named-escape-worker", "");
+    assert_eq!(esc_role, "top_level");
+    assert_eq!(esc_label, None);
+
+    // (6) Hermes `process_spans_seats` occupied unnamed pane:
+    //     - Detached custom interactive-looking wrapper with `workflow_child=true` demotes to
+    //       `subagent` linked to Hermes holder with `cooperative_env_session`.
+    //     - With `HERDR_THREADS_CHILD=0` (`workflow_child=false`): non-interactive `claude -p`
+    //       still hits Rule 3 (`subagent`), while interactive wrapper admits `top_level` switch.
+    add_pane("s-hermes", "w1:p3");
+    let hermes_coord = make_claim(
+        "s-hermes",
+        test_host_locator(),
+        "w1:p3",
+        hermes_harness,
+        "hermes-gw",
+        None,
+        3000,
+        30,
+        false,
+        false,
+        None,
+    );
+    assert!(matches!(
+        check_in(hermes_coord).unwrap(),
+        CommandResult::CheckedIn(_)
+    ));
+    let (b_hermes, _, _, _, _) = binding_meta("s-hermes", "hermes-gw", "");
+
+    let hermes_ambient = make_claim(
+        "s-hermes",
+        test_host_locator(),
+        "w1:p3",
+        claude_harness,
+        "hermes-custom-worker",
+        None,
+        3001,
+        31,
+        false,
+        true,
+        Some("wf-hermes000000001"),
+    );
+    assert_eq!(
+        check_in(hermes_ambient.clone()).unwrap_err().code,
+        ErrorCode::TopLevelRequired
+    );
+    enroll_child(hermes_ambient).expect("ambient fallback catches Hermes process_spans_seats");
+    let (_, hw_role, hw_prov, hw_parent, hw_label) =
+        binding_meta("s-hermes", "hermes-custom-worker", "");
+    assert_eq!(hw_role, "subagent");
+    assert_eq!(hw_prov, COOPERATIVE_ENV_SESSION_PROVENANCE);
+    assert_eq!(hw_parent.as_deref(), Some(b_hermes.as_str()));
+    assert_eq!(hw_label.as_deref(), Some("wf-hermes000000001"));
+
+    let hermes_opt_out_non_interactive = make_claim(
+        "s-hermes",
+        test_host_locator(),
+        "w1:p3",
+        claude_harness,
+        "hermes-opt-out-p",
+        None,
+        3003,
+        33,
+        false,
+        false,
+        None,
+    );
+    assert_eq!(
+        check_in(hermes_opt_out_non_interactive).unwrap_err().code,
+        ErrorCode::TopLevelRequired,
+        "HERDR_THREADS_CHILD=0 keeps Rule 3 non-interactive demotion"
+    );
+
+    let hermes_opt_out_interactive = make_claim(
+        "s-hermes",
+        test_host_locator(),
+        "w1:p3",
+        claude_harness,
+        "hermes-opt-out-switch",
+        None,
+        3002,
+        32,
+        false,
+        false,
+        None,
+    );
+    assert!(
+        matches!(
+            check_in(hermes_opt_out_interactive).unwrap(),
+            CommandResult::CheckedIn(_)
+        ),
+        "HERDR_THREADS_CHILD=0 restores Hermes sequential-switch carve-out for interactive wrapper"
+    );
+
+    // (7) Unrecognized custom wrapper on unoccupied unnamed pane: ambient fallback demotes to
+    //     `subagent` (`cooperative_env_session`) where Rules 1-3 could not establish child.
+    add_pane("s-wrapper", "w1:p4");
+    let wrapper_worker = make_claim(
+        "s-wrapper",
+        test_host_locator(),
+        "w1:p4",
+        agy_harness,
+        "custom-wrapper-worker",
+        None,
+        4000,
+        40,
+        false,
+        true,
+        Some("wf-wrap00000000001"),
+    );
+    assert_eq!(
+        check_in(wrapper_worker.clone()).unwrap_err().code,
+        ErrorCode::TopLevelRequired
+    );
+    enroll_child(wrapper_worker).expect("ambient fallback catches unrecognized wrapper");
+    let (_, ww_role, ww_prov, _, ww_label) = binding_meta("s-wrapper", "custom-wrapper-worker", "");
+    assert_eq!(ww_role, "subagent");
+    assert_eq!(ww_prov, COOPERATIVE_ENV_SESSION_PROVENANCE);
+    assert_eq!(ww_label.as_deref(), Some("wf-wrap00000000001"));
+
+    // (8) Managed-launch placeholder AND `lineage_from` precedence over `workflow_child = true`:
+    //     even if the pane shell inherited `SUPER_WF_PARENT`, a managed-launched top-level session
+    //     replaces the placeholder as `top_level` and retains `top_level` across subsequent calls
+    //     and reconnects.
+    add_pane("s-managed", "w1:p5");
+    call(Command::RecordManagedLaunch(RecordManagedLaunch {
+        seat: SeatId::new("s-managed"),
+        target: HostTargetId::new("w1:p5"),
+        harness: codex_harness,
+        terminal: TerminalId::new("term-w1:p5"),
+        incarnation: "inc-w1:p5".into(),
+        host_boot: HostBootId::new("boot-1"),
+        target_generation: 1,
+        fingerprint: LivenessFingerprint {
+            pid: 5000,
+            start: 50,
+        },
+    }))
+    .expect("record managed_launch placeholder");
+    let managed_claim = make_claim(
+        "s-managed",
+        test_host_locator(),
+        "w1:p5",
+        codex_harness,
+        "managed-codex-1",
+        None,
+        5000,
+        50,
+        false,
+        true,
+        Some("wf-stale-ignored01"),
+    );
+    assert!(
+        matches!(
+            check_in(managed_claim.clone()).unwrap(),
+            CommandResult::CheckedIn(_)
+        ),
+        "managed_launch placeholder must take precedence over workflow_child"
+    );
+    let (b_managed, m_role, m_prov, _, m_label) = binding_meta("s-managed", "managed-codex-1", "");
+    assert_eq!(m_role, "top_level");
+    assert_eq!(m_prov, COOPERATIVE_TOP_LEVEL_PROVENANCE);
+    assert_eq!(
+        m_label, None,
+        "top-level binding never stores a child label"
+    );
+    // Disconnect and reconnect on a new PID with inherited `workflow_child = true` ->
+    // `lineage_from` preserves `managed_launch` precedence!
+    call(Command::BindingEvent(BindingEvent {
+        claim: managed_claim,
+        kind: BindingEventKind::SessionEnd,
+        child_session: None,
+        operation: clock.next_op("end-managed"),
+    }))
+    .unwrap();
+    let managed_resumed = make_claim(
+        "s-managed",
+        test_host_locator(),
+        "w1:p5",
+        codex_harness,
+        "managed-codex-1",
+        None,
+        5001,
+        51,
+        false,
+        true,
+        Some("wf-stale-ignored02"),
+    );
+    assert!(
+        matches!(
+            check_in(managed_resumed).unwrap(),
+            CommandResult::CheckedIn(_)
+        ),
+        "managed_launch lineage_from must retain top-level precedence over workflow_child"
+    );
+    let (b_managed_after, m_role_after, _, _, _) = binding_meta("s-managed", "managed-codex-1", "");
+    assert_eq!(b_managed_after, b_managed);
+    assert_eq!(m_role_after, "top_level");
 }

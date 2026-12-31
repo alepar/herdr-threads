@@ -273,6 +273,7 @@ pub fn caller_claim(
         auxiliary_session: false,
         expected_binding: None,
         child_hint: false,
+        workflow_child: false,
         child_label: None,
         instance: context.instance.to_string(),
         host,
@@ -587,6 +588,7 @@ pub fn decode_request(request: &PendingCheckIn) -> Result<Command, ContextError>
     let mut expected = caller_claim(&request.context, check.claim.host.clone())?;
     expected.auxiliary_session = frozen.auxiliary_session;
     expected.child_hint = frozen.child_hint;
+    expected.workflow_child = frozen.workflow_child;
     expected.child_label = frozen.child_label.clone();
     if frozen != expected
         || check.operation.as_str() != request.operation_id.to_string()

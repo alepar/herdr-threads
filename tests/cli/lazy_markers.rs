@@ -434,6 +434,7 @@ fn lazy_markers_real_store_preserves_pending_delivery_and_ready_cached_summary()
         liveness: None,
         expected_binding: None,
         child_hint: false,
+        workflow_child: false,
         child_label: None,
     };
     let req = SummaryRequest {

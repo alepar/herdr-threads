@@ -19,7 +19,15 @@ use std::{
 /// Spawned children are scrubbed here; in-process callers of `cli::run` are covered by
 /// `CallerEnv::from_process`, which hides the seat name and read-only variables unless the
 /// process entrypoint ran.
-pub const SCRUBBED_PREFIXES: &[&str] = &["HERDR_", "CLAUDE", "CODEX", "ZDOTDIR", "HC_", "TMUX"];
+pub const SCRUBBED_PREFIXES: &[&str] = &[
+    "HERDR_",
+    "CLAUDE",
+    "CODEX",
+    "ZDOTDIR",
+    "HC_",
+    "TMUX",
+    "SUPER_WF_",
+];
 /// `sockaddr_un.sun_path` capacity (macOS 104, Linux 108; the smaller wins).
 pub const SUN_PATH_MAX: usize = 104;
 

@@ -469,6 +469,7 @@ fn user_intent_service_send_stays_unclassified() {
             target: HostTargetId::new("pane-worker"), agent_id: None, liveness: Some(herdr_threads::protocol::authority::LivenessFingerprint::current_process()),
             expected_binding: None,
             child_hint: false,
+            workflow_child: false,
             child_label: None,
  };
         let CommandResult::CheckedIn(checked) = native(Command::CheckIn(CheckIn { readonly: false,

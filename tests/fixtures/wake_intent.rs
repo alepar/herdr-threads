@@ -181,6 +181,7 @@ pub(crate) fn native_report(
             liveness: Some(p.target.scope.process),
             expected_binding: None,
             child_hint: false,
+            workflow_child: false,
             child_label: None,
         },
         edge,
@@ -252,6 +253,7 @@ pub(crate) fn enroll_payload(
         liveness: Some(LivenessFingerprint { pid, start: 1 }),
         expected_binding: None,
         child_hint: false,
+        workflow_child: false,
         child_label: None,
     };
     let mode = match (event.kind, event.kind.mode()) {

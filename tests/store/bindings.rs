@@ -365,6 +365,7 @@ fn binding_key_from_claim_reads_seat_harness_session_and_agent() {
         liveness: None,
         expected_binding: None,
         child_hint: false,
+        workflow_child: false,
         child_label: None,
     };
     assert_eq!(BindingKey::from_claim(&claim), key("sess-A", Some("a1")));
@@ -420,6 +421,7 @@ mod resolution {
             liveness: Some(FP),
             expected_binding: None,
             child_hint: false,
+            workflow_child: false,
             child_label: None,
         }
     }
@@ -1674,6 +1676,7 @@ mod exclusivity {
             liveness: (harness != Harness::Human).then_some(LivenessFingerprint { pid, start: 9 }),
             expected_binding: None,
             child_hint: false,
+            workflow_child: false,
             child_label: None,
         }
     }
@@ -2438,6 +2441,7 @@ mod lineage {
             liveness: Some(LivenessFingerprint { pid, start: 9 }),
             expected_binding: None,
             child_hint: false,
+            workflow_child: false,
             child_label: None,
         }
     }

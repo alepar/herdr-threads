@@ -412,6 +412,7 @@ impl DomainService {
                     auxiliary_session: false,
                     expected_binding: Some(binding.binding_id.clone()),
                     child_hint: confirm.claim.child_hint,
+                    workflow_child: confirm.claim.workflow_child,
                     child_label: confirm.claim.child_label.clone(),
                     instance: self.instance.clone(),
                     host: confirm.claim.host.clone(),

@@ -150,6 +150,7 @@ fn confirm_restored_binding(
         auxiliary_session: false,
         expected_binding: None,
         child_hint: false,
+        workflow_child: false,
         child_label: None,
     };
     connect_restored(tx, at, instance, &claim, generation, placement)
@@ -1419,6 +1420,7 @@ pub fn decide_continuity(
                 auxiliary_session: false,
                 expected_binding: None,
                 child_hint: false,
+                workflow_child: false,
                 child_label: None,
                 instance: instance.clone(),
                 host: command.host.clone(),

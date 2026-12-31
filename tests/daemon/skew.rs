@@ -39,13 +39,13 @@ use std::{
 const BIN: &str = env!("CARGO_BIN_EXE_herdr-threads");
 const FAKE_ENV: &str = "HT_FAKE_OTHER_VERSION_DAEMON";
 const FAKE_SOFTWARE: &str = "1.0.1";
-/// The previous release wire protocol; this build is protocol 11.
-const OLD_PROTOCOL: u16 = 10;
+/// The previous release wire protocol; this build is protocol 12.
+const OLD_PROTOCOL: u16 = 11;
 
 /// Kills: a protocol bump that leaves the skew tests on a synthetic pair.
 #[test]
 fn skew_tests_use_the_real_release_pair() {
-    assert_eq!(PROTOCOL_VERSION, 11);
+    assert_eq!(PROTOCOL_VERSION, 12);
     const { assert!(OLD_PROTOCOL < PROTOCOL_VERSION) };
 }
 

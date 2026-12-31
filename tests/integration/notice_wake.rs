@@ -112,6 +112,7 @@ impl Fixture {
             liveness: Some(herdr_threads::protocol::authority::LivenessFingerprint::TEST),
             expected_binding: None,
             child_hint: false,
+            workflow_child: false,
             child_label: None,
         }
     }

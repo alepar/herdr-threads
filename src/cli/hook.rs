@@ -2737,7 +2737,11 @@ impl PaneCall<'_> {
         event: &LifecycleEvent,
         pane_resolved: bool,
     ) -> Result<Installed, Reattach> {
-        if event.role != Role::TopLevel || event.agent_id.is_some() || self.caller.child_hint() {
+        if event.role != Role::TopLevel
+            || event.agent_id.is_some()
+            || self.caller.child_hint()
+            || self.caller.workflow_child()
+        {
             return Err(Reattach::Declined);
         }
         if pane_resolved && !self.probes_resolved_pane(event) {
@@ -3172,13 +3176,11 @@ impl PaneCall<'_> {
         };
         let mut claim = bridge::caller_claim(&current, contexts.claim_host().ok()?.clone()).ok()?;
         claim.liveness = hook_fingerprint(event.harness).ok();
-        claim.child_hint = self.caller.child_hint();
         if let Some(agent) = agent {
             claim.role = crate::protocol::authority::CallerRole::Subagent;
             claim.agent_id = Some(crate::protocol::ids::AgentId::parse(agent).ok()?);
-        } else {
-            claim.child_label = self.caller.child_label();
         }
+        self.caller.apply_child_fields(&mut claim, agent.is_none());
         let mark_key = crate::harness::context::attention_mark_key(
             claim.harness.as_str(),
             claim.native_session.as_str(),
@@ -3442,7 +3444,11 @@ impl PaneCall<'_> {
         };
         contexts
             .with_continuity_key(self.key(event))
-            .with_child_env(self.caller.child_hint(), self.caller.child_label())
+            .with_child_env(
+                self.caller.child_hint(),
+                self.caller.workflow_child(),
+                self.caller.child_label(),
+            )
             .with_agent_caller(current, liveness)
             .map_err(|e| Failure::Unavailable(format!("seat context: {e:?}")))
     }
@@ -4265,6 +4271,7 @@ fn run_hook_step(
                 // binding for it. Use `CallerRole::TopLevel` with `agent_id = None` (matching
                 // `claim_shape`); daemon A2 resolves and enforces the canonical `subagent` row.
                 let is_child_process = env.caller.child_hint()
+                    || env.caller.workflow_child()
                     || registration
                         .caller_env()
                         .and_then(|shape| shape.non_interactive)
@@ -4308,10 +4315,7 @@ fn run_hook_step(
             claim.role = role;
             claim.agent_id = agent_id.and_then(|id| crate::protocol::ids::AgentId::parse(id).ok());
             claim.liveness = hook_fingerprint(harness).ok();
-            claim.child_hint = env.caller.child_hint();
-            if !claim.is_subagent() {
-                claim.child_label = env.caller.child_label();
-            }
+            env.caller.apply_child_fields(&mut claim, true);
             // Enroll/reconnect and refresh `child_label` before DeliveryPullV2 on delivery-bearing
             // observer events (for example PreInvocation on first turn or `--resume` without
             // SessionStart); skip on end-of-turn confirmation-only steps (Stop).
@@ -4334,10 +4338,7 @@ fn run_hook_step(
             // The honest current process, as a CLI call of this session sends; only a re-adopting
             // pull needs it, so a failure leaves it unset.
             claim.liveness = hook_fingerprint(harness).ok();
-            claim.child_hint = env.caller.child_hint();
-            if !claim.is_subagent() {
-                claim.child_label = env.caller.child_label();
-            }
+            env.caller.apply_child_fields(&mut claim, true);
             claim
         });
     let connected = hook_runtime_context(args, &env.caller)
@@ -4617,7 +4618,6 @@ fn report_binding_event(
     };
     let host = runtime.claim_host().map_err(|_| invalid("host"))?;
     let mut claim = bridge::caller_claim(&context, host).map_err(|_| invalid("session"))?;
-    claim.child_hint = env.caller.child_hint();
     claim.liveness = match hook_fingerprint(args.harness) {
         Ok(fingerprint) => Some(fingerprint),
         Err(failure) if event.kind == BindingEventKind::SubagentStart => return Err(failure),
@@ -4628,9 +4628,9 @@ fn report_binding_event(
         claim.agent_id = Some(
             crate::protocol::ids::AgentId::parse(agent.clone()).map_err(|_| invalid("agent id"))?,
         );
-    } else {
-        claim.child_label = env.caller.child_label();
     }
+    env.caller
+        .apply_child_fields(&mut claim, event.agent_id.is_none());
     let child_session = event
         .child_session
         .as_deref()
@@ -4868,8 +4868,7 @@ fn report_turn_edge_on(
     };
     let host = runtime.claim_host().map_err(|_| invalid("host"))?;
     let mut claim = bridge::caller_claim(&context, host).map_err(|_| invalid("session"))?;
-    claim.child_hint = env.caller.child_hint();
-    claim.child_label = env.caller.child_label();
+    env.caller.apply_child_fields(&mut claim, true);
     // The harness process, not this short-lived hook, is what the tmux hint is verified for.
     claim.liveness = hook_fingerprint(args.harness).ok();
     let tmux_hint = env.caller.tmux_hint();
@@ -5043,10 +5042,7 @@ fn run_subagent_observer_delivery(
     };
     claim.role = role;
     claim.agent_id = agent_id.and_then(|id| crate::protocol::ids::AgentId::parse(id).ok());
-    claim.child_hint = env.caller.child_hint();
-    if !claim.is_subagent() {
-        claim.child_label = env.caller.child_label();
-    }
+    env.caller.apply_child_fields(&mut claim, true);
     claim.liveness = hook_fingerprint(harness).ok();
     if claim.liveness.is_some() {
         let _ = client.call(

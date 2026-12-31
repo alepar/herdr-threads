@@ -1113,6 +1113,7 @@ mod activation {
                     native_session: herdr_threads::protocol::ids::NativeSessionId::new("origin-session"), execution: herdr_threads::protocol::ids::ExecutionId::new(row.get::<_,String>(2)?), target: herdr_threads::protocol::ids::HostTargetId::new("w9:p2"), agent_id: None, liveness,
                     expected_binding: None,
                     child_hint: false,
+                    workflow_child: false,
                     child_label: None,
  })
             }).unwrap();

@@ -8791,6 +8791,7 @@ mod codex_auxiliary_entrypoint {
                     }),
                     expected_binding: None,
                     child_hint: false,
+                    workflow_child: false,
                     child_label: None,
 
                 },

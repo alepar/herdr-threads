@@ -973,6 +973,7 @@ fn stopped_daemon_is_unavailable_for_every_descriptor_read() {
         liveness: None,
         expected_binding: None,
         child_hint: false,
+        workflow_child: false,
         child_label: None,
     };
     let scope = IntentScope::Cooperative {

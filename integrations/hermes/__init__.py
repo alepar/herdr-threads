@@ -39,7 +39,8 @@ LOG = logging.getLogger(__name__)
 # Hermes 0.22.1+ filters HERDR_THREADS_CONTINUITY_KEY on both sides, so it stays empty for a gateway session.
 PANE_ENV = ("HERDR_PANE_ID", "HERDR_ENV", "HERDR_THREADS_SEAT_NAME", "HERDR_THREADS_SEAT_READONLY",
             "HC_TERMINAL_ID", "HC_TERMINAL_SOCKET", "HERDR_THREADS_CONTINUITY_KEY",
-            "HERDR_THREADS_CHILD", "HERDR_THREADS_CHILD_LABEL")
+            "HERDR_THREADS_CHILD", "HERDR_THREADS_CHILD_LABEL",
+            "SUPER_WF_PARENT", "SUPER_WF_HANDLE")
 # The once-per-session notice of a gateway session whose client sent no pane (no hook runs for it).
 # Setup helps only a client that runs in a Herdr pane, so the remedy is conditional (114 bytes).
 NO_PANE_NOTICE = 'herdr-threads: no pane; in a Herdr pane, ask your user to run "herdr-threads setup hermes" and start a new session'

@@ -93,6 +93,7 @@ fn request_for(seat: &str, op: &str, session: &str, target: &str, exec: &str) ->
             liveness: Some(herdr_threads::protocol::authority::LivenessFingerprint::TEST),
             expected_binding: None,
             child_hint: false,
+            workflow_child: false,
             child_label: None,
         },
         relays_user: false,

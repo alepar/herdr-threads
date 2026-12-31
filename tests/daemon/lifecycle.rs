@@ -1374,6 +1374,8 @@ const SCRUB_NAMES_PROBE: &[&str] = &[
     "HERDR_THREADS_SEAT_NAME",
     "HERDR_THREADS_SEAT_READONLY",
     "HERDR_THREADS_CONTINUITY_KEY",
+    "SUPER_WF_PARENT",
+    "SUPER_WF_HANDLE",
 ];
 
 #[test]
@@ -1469,6 +1471,13 @@ fn child_env_scrub_list_is_the_union() {
         .iter()
         .chain(crate::host::named::ENV_VARS)
         .chain(crate::host::hc::ENV_VARS)
+        .chain([
+            &crate::host::CONTINUITY_KEY_ENV,
+            &crate::host::CHILD_HINT_ENV,
+            &crate::host::CHILD_LABEL_ENV,
+            &crate::host::WORKFLOW_PARENT_ENV,
+            &crate::host::WORKFLOW_HANDLE_ENV,
+        ])
     {
         assert!(list.contains(name), "{name} missing");
     }

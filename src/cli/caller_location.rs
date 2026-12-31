@@ -37,7 +37,8 @@ use std::ffi::OsString;
 
 use crate::host::named::tmux;
 use crate::host::{
-    CHILD_HINT_ENV, CHILD_LABEL_ENV, HC_TERMINAL_ID_ENV, HC_TERMINAL_SOCKET_ENV, named, native,
+    CHILD_HINT_ENV, CHILD_LABEL_ENV, HC_TERMINAL_ID_ENV, HC_TERMINAL_SOCKET_ENV,
+    WORKFLOW_HANDLE_ENV, WORKFLOW_PARENT_ENV, named, native,
 };
 use crate::protocol::commands::HINT_PANE_HOST;
 use crate::protocol::ids::{
@@ -143,10 +144,25 @@ pub const M16: &str =
 pub const M17: &str =
     "herdr-threads: HC_TERMINAL_ID is set without HC_TERMINAL_SOCKET; cannot locate the terminal";
 
+/// Validates an ambient workflow parent marker (`SUPER_WF_PARENT=<harness>:<parent>`):
+/// both sides of the first `:` must be non-empty, with no control characters or whitespace.
+pub fn valid_workflow_parent(value: &str) -> bool {
+    let Some((harness, parent)) = value.split_once(':') else {
+        return false;
+    };
+    !harness.is_empty()
+        && !parent.is_empty()
+        && !value.chars().any(|c| c.is_control() || c.is_whitespace())
+}
+
 /// The caller-location variables of one process, empty values already dropped.
 #[derive(Debug, Clone, Default)]
 pub struct CallerEnv {
     vars: HashMap<&'static str, OsString>,
+    /// True when `HERDR_THREADS_CHILD_LABEL` was present in the lookup (even if empty or
+    /// malformed), so an explicit empty/malformed label never silently falls back to
+    /// `SUPER_WF_HANDLE`.
+    explicit_child_label_present: bool,
 }
 
 impl CallerEnv {
@@ -182,15 +198,23 @@ impl CallerEnv {
             &CONTINUITY_KEY_ENV,
             &CHILD_HINT_ENV,
             &CHILD_LABEL_ENV,
+            &WORKFLOW_PARENT_ENV,
+            &WORKFLOW_HANDLE_ENV,
         ]);
+        let mut explicit_child_label_present = false;
         let vars = names
             .filter_map(|&name| {
-                lookup(name)
-                    .filter(|value| !value.is_empty())
-                    .map(|value| (name, value))
+                let value = lookup(name)?;
+                if name == CHILD_LABEL_ENV {
+                    explicit_child_label_present = true;
+                }
+                (!value.is_empty()).then_some((name, value))
             })
             .collect();
-        Self { vars }
+        Self {
+            vars,
+            explicit_child_label_present,
+        }
     }
 
     fn text(&self, name: &str) -> Option<String> {
@@ -218,17 +242,76 @@ impl CallerEnv {
             .is_some_and(|value| value == "1")
     }
 
-    /// Optional advisory child label (`HERDR_THREADS_CHILD_LABEL`), validated against
-    /// `valid_child_label`.
+    /// The environment explicitly opts out of ambient workflow child fallback
+    /// (`HERDR_THREADS_CHILD=0`). Independent native Daemon A2 Rules 1–3 still apply.
+    pub fn child_hint_opt_out(&self) -> bool {
+        self.vars
+            .get(CHILD_HINT_ENV)
+            .is_some_and(|value| value == "0")
+    }
+
+    /// Validated ambient workflow process handle (`SUPER_WF_HANDLE`), validated against
+    /// `valid_child_label`. Absent or malformed values return `None` with no diagnostic.
+    pub fn workflow_handle(&self) -> Option<String> {
+        let handle = self.text(WORKFLOW_HANDLE_ENV)?;
+        crate::protocol::authority::valid_child_label(&handle).then_some(handle)
+    }
+
+    /// True when the caller explicitly placed itself onto an isolated named seat matching a valid
+    /// non-empty `SUPER_WF_HANDLE` (`HERDR_THREADS_SEAT_NAME == SUPER_WF_HANDLE`). Missing or
+    /// malformed values never match.
+    pub fn explicit_named_override(&self) -> bool {
+        matches!(
+            (self.named(), self.workflow_handle()),
+            (Some(named), Some(handle)) if named.as_str() == handle
+        )
+    }
+
+    /// Ambient workflow child classification: a valid `SUPER_WF_PARENT=<harness>:<parent>` without
+    /// explicit `HERDR_THREADS_CHILD=0` opt-out and without an explicit isolated named-seat escape
+    /// (`HERDR_THREADS_SEAT_NAME == SUPER_WF_HANDLE`).
+    pub fn workflow_child(&self) -> bool {
+        !self.child_hint_opt_out()
+            && self
+                .text(WORKFLOW_PARENT_ENV)
+                .is_some_and(|value| valid_workflow_parent(&value))
+            && !self.explicit_named_override()
+    }
+
+    /// Optional advisory child label: explicit `HERDR_THREADS_CHILD_LABEL` wins when present
+    /// (empty or malformed returns `None` with no fallback); otherwise falls back to validated
+    /// `SUPER_WF_HANDLE` only in a qualified worker context (`child_hint() || workflow_child()`).
     pub fn child_label(&self) -> Option<String> {
-        let label = self.text(CHILD_LABEL_ENV)?;
-        crate::protocol::authority::valid_child_label(&label).then_some(label)
+        if self.explicit_child_label_present {
+            let label = self.text(CHILD_LABEL_ENV)?;
+            return crate::protocol::authority::valid_child_label(&label).then_some(label);
+        }
+        if self.child_hint() || self.workflow_child() {
+            return self.workflow_handle();
+        }
+        None
+    }
+
+    /// Stamp cooperative child markers and optional advisory label onto `claim`.
+    pub(crate) fn apply_child_fields(
+        &self,
+        claim: &mut crate::protocol::authority::CallerClaim,
+        allow_label: bool,
+    ) {
+        claim.child_hint = self.child_hint();
+        claim.workflow_child = self.workflow_child();
+        claim.child_label = if allow_label && !claim.is_subagent() {
+            self.child_label()
+        } else {
+            None
+        };
     }
 
     /// The valid continuity key the environment carries; an invalid value is absent, with no
-    /// diagnostic. Ignored when `child_hint()` is set. [`caller_continuity_key`] decides whether it is presented.
+    /// diagnostic. Suppressed in qualifying child/workflow contexts (`child_hint() ||
+    /// workflow_child()`). [`caller_continuity_key`] decides whether it is presented.
     fn continuity_key(&self) -> Option<ContinuityKey> {
-        if self.child_hint() {
+        if self.child_hint() || self.workflow_child() {
             return None;
         }
         ContinuityKey::parse(self.text(CONTINUITY_KEY_ENV)?).ok()
@@ -525,7 +608,9 @@ pub fn seat_filter(
             || name == named::ENV_SEAT_READONLY
             || name == CONTINUITY_KEY_ENV
             || name == crate::host::CHILD_HINT_ENV
-            || name == crate::host::CHILD_LABEL_ENV)
+            || name == crate::host::CHILD_LABEL_ENV
+            || name == crate::host::WORKFLOW_PARENT_ENV
+            || name == crate::host::WORKFLOW_HANDLE_ENV)
     {
         return None;
     }

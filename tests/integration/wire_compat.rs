@@ -445,9 +445,9 @@ fn skewed_protocol_version_still_yields_the_stop_then_ensure_report() {
     let software = "0.2.4";
     let mut skewed = published.clone();
     skewed["software_version"] = json!(software);
-    // Immediate previous wire contract (protocol 10) against this protocol-11 CLI.
-    const OLD_PROTOCOL: u16 = 10;
-    assert_eq!(PROTOCOL_VERSION, 11);
+    // Immediate previous wire contract (protocol 11) against this protocol-12 CLI.
+    const OLD_PROTOCOL: u16 = 11;
+    assert_eq!(PROTOCOL_VERSION, 12);
     assert_eq!(OLD_PROTOCOL, PROTOCOL_VERSION - 1);
     skewed["protocol_version"] = json!(OLD_PROTOCOL);
     write_private(

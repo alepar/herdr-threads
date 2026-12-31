@@ -103,6 +103,7 @@ impl Actor {
             auxiliary_session: false,
             expected_binding: None,
             child_hint: false,
+            workflow_child: false,
             child_label: None,
             instance: self.instance.clone(),
             host: crate::test_support::test_host_locator(),

@@ -98,8 +98,7 @@ pub(super) fn current_claim<C: LocalClient + ?Sized>(
     }
     let mut claim = contexts.claim(&context).map_err(super::context_run_error)?;
     let env = super::caller_location::CallerEnv::from_process();
-    claim.child_hint = env.child_hint();
-    claim.child_label = env.child_label();
+    env.apply_child_fields(&mut claim, true);
     Ok(claim)
 }
 

@@ -804,6 +804,7 @@ fn reads_and_notify_create_no_acks() {
         liveness: Some(crate::protocol::authority::LivenessFingerprint::TEST),
         expected_binding: None,
         child_hint: false,
+        workflow_child: false,
         child_label: None,
     };
     let check_in = CheckIn {

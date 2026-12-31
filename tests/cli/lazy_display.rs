@@ -41,6 +41,7 @@ impl Fixture {
                 liveness: None,
                 expected_binding: None,
                 child_hint: false,
+                workflow_child: false,
                 child_label: None,
             },
         }
@@ -431,6 +432,7 @@ fn lazy_display_default_text_routes_v2_settles_complete_body() {
             liveness: None,
             expected_binding: None,
             child_hint: false,
+            workflow_child: false,
             child_label: None,
         }
     );

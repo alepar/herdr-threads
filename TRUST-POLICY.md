@@ -232,6 +232,26 @@ handles (`session_disconnected`); and overdue `Session(B_child)` receipt conditi
 `affected_seat_id` (`warning_wakes_seat`), while preserving sender overdue warnings. No new provenance, peer wire
 frame, or schema migration; local `SeatSessionsQuery` gains an additive `#[serde(default)] label` filter.
 
+Amended 2026-12-31 for ambient workflow child placement (`ht-e1b7`): consumes `super` >= v0.52.0 ambient process-tree
+environment variables `SUPER_WF_PARENT=<harness>:<parent>` (validated as non-empty `<harness>:<parent>` with no
+control chars or whitespace) and `SUPER_WF_HANDLE` (validated against `valid_child_label`; `SUPER_WF_CLAIM` is never
+read, logged, stored, or exposed). Explicit `HERDR_THREADS_CHILD=1` keeps `cooperative_env_child`; explicit
+`HERDR_THREADS_CHILD=0` opts out of ambient fallback, ambient continuity-key suppression, and ambient handle adoption
+while independent native Rules 1–3 still apply; an explicit named seat matching a valid non-empty `SUPER_WF_HANDLE`
+(`HERDR_THREADS_SEAT_NAME == SUPER_WF_HANDLE`, missing values never matching) escapes ambient classification under
+`Named` precedence; explicit `HERDR_THREADS_CHILD_LABEL` wins when present (empty or malformed returns `None` with no
+fallback), otherwise validated `SUPER_WF_HANDLE` is adopted only in a qualified worker context (`child_hint ||
+workflow_child`). Qualifying worker and parent-only bridge-seed contexts (`child_hint || workflow_child`) suppress
+inherited `HERDR_THREADS_CONTINUITY_KEY` and decline C1 reattachment. Daemon A2 evaluates `CallerClaim.workflow_child`
+strictly after native Rules 1–3, preserving marker-free Rule 1 `cooperative_env_session` on occupied Herdr/`hc` seats,
+`managed_launch` placeholder + `lineage_from` precedence, and nested native subagent `resolve_parent` attachment with
+`label = None`, while demoting named-holder M7, Hermes `process_spans_seats`, unoccupied named coordinator seats, and
+unrecognized custom wrappers to `role = 'subagent'` (`cooperative_env_session`, no new provenance value or DB schema
+migration). Daemon autostart and `hc` launch-gate (`child_env_scrub_list`), Hermes gateway `PANE_ENV`, `seat_filter`,
+and test `SCRUBBED_PREFIXES` scrub `SUPER_WF_PARENT` and `SUPER_WF_HANDLE`. Local IPC bumps to `PROTOCOL_VERSION = 12`
+(exact-version skew guard prevents mixed v11/v12 clients/daemons from misclassifying a workflow child) and advertises
+local capability `session.ambient_workflow_v1`; peer sync wire is unchanged.
+
 ## Abstract
 
 herdr-threads gives coding agents in Herdr panes a durable mailbox: threads, invitations, messages that an
@@ -1145,6 +1165,21 @@ model open work, and summary closure never changes receipt state or installs glo
      `brain/<parent>` subagent listings passes through as a standalone session so Rules 1–3 classify
      it canonically (`subagent` on panes, `top_level` on unoccupied named seats); interactive `agy`
      without witnesses remains fail-closed (`Unattributable`).
+  3b. **Ambient workflow child fallback (`ht-e1b7`, `SUPER_WF_PARENT` / `SUPER_WF_HANDLE`).**
+     Evaluated strictly after Rules 1–3 (and never overriding an open `managed_launch` placeholder or
+     a `managed_launch`-originated `lineage_from` binding, an already-connected `top_level` binding,
+     or a nested native subagent whose `resolve_parent` matches): when `CallerClaim.workflow_child`
+     is true (valid `SUPER_WF_PARENT=<harness>:<parent>`, neither `HERDR_THREADS_CHILD=0` nor
+     `HERDR_THREADS_SEAT_NAME == valid SUPER_WF_HANDLE`), daemon A2 demotes named-holder M7
+     (`NamedSeatInUse`), detached workers under Hermes `process_spans_seats`, unoccupied named
+     coordinator seats, and unrecognized custom wrappers to `role = 'subagent'` with
+     `cooperative_env_session` provenance and optional `parent_binding` set to the seat's unique
+     connected primary top-level agent binding (if any). Ordinary occupied Herdr/`hc` seats remain
+     classified by native Rule 1 (`cooperative_env_session`); explicit `HERDR_THREADS_CHILD=1`
+     retains `cooperative_env_child`; qualifying contexts (`child_hint || workflow_child`) suppress
+     `HERDR_THREADS_CONTINUITY_KEY`, decline C1 reattachment, and adopt validated `SUPER_WF_HANDLE`
+     as `child_label` only when `HERDR_THREADS_CHILD_LABEL` is absent. `SUPER_WF_CLAIM` is never
+     read, logged, stored, or exposed.
   4. **Enforce scoped subagent write allowlist, session-scoped receipts, realtime delivery, and lifecycle boundaries (`ht-aulh`).**
      - Seat-wide governance writes (`CheckIn`, `Join`, `Leave`, `Accept`, `Reject`, `AcceptRequired`,
        `Invite`, `CreateThread`, `SetTopic`, `SetThreadName`, `Archive`, `Reopen` of non-`ds<10>`

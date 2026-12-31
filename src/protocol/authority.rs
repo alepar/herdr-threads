@@ -41,8 +41,17 @@ pub struct CallerClaim {
     /// caller's harness.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub child_hint: bool,
-    /// Optional advisory child label (`HERDR_THREADS_CHILD_LABEL`, `1..=64` bytes
-    /// `[A-Za-z0-9._-]`). Stored on `subagent` bindings only; never authority.
+    /// Ambient workflow child marker (`SUPER_WF_PARENT=<harness>:<parent>`, without explicit
+    /// `HERDR_THREADS_CHILD=0` opt-out or an explicit matching `HERDR_THREADS_SEAT_NAME`).
+    /// Evaluated as a cooperative fallback strictly after native Daemon A2 Rules 1–3, preserving
+    /// marker-free `cooperative_env_session` on occupied Herdr/hc seats and `managed_launch`
+    /// precedence, while covering named-holder M7, Hermes `process_spans_seats`, unoccupied named
+    /// seats, and unrecognized custom wrappers.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub workflow_child: bool,
+    /// Optional advisory child label (`HERDR_THREADS_CHILD_LABEL`, or validated `SUPER_WF_HANDLE`
+    /// in a qualified worker context; `1..=64` bytes `[A-Za-z0-9._-]`). Stored on `subagent`
+    /// bindings only; never authority.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub child_label: Option<String>,
 }
@@ -657,6 +666,7 @@ mod tests {
             liveness: None,
             expected_binding: None,
             child_hint: false,
+            workflow_child: false,
             child_label: None,
         };
         let obligation = ObligationRef::CheckIn(claim.seat.clone());
@@ -738,6 +748,7 @@ mod tests {
             liveness: None,
             expected_binding: None,
             child_hint: false,
+            workflow_child: false,
             child_label: None,
         }
     }

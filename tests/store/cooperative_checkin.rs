@@ -106,6 +106,7 @@ pub(crate) fn claim() -> CallerClaim {
         liveness: Some(crate::protocol::authority::LivenessFingerprint::TEST),
         expected_binding: None,
         child_hint: false,
+        workflow_child: false,
         child_label: None,
     }
 }

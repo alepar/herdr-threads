@@ -151,7 +151,11 @@ fn gate_comes_from_the_terminal_env_even_beside_a_leaked_seat_name() {
         ("HC_TERMINAL_SOCKET", "/run/c.sock"),
         ("HERDR_THREADS_SEAT_NAME", "leaked"),
         ("HERDR_PANE_ID", "p_1"),
+        ("SUPER_WF_PARENT", "claude:leaked-parent"),
+        ("SUPER_WF_HANDLE", "wf-0123456789abcdef"),
     ]));
+    assert!(!env.workflow_child());
+    assert_eq!(env.workflow_handle(), None);
     let gate = gate_from_env("op-1:1", &env).unwrap();
     assert_eq!(
         (gate.terminal.as_str(), gate.socket.as_str()),
@@ -171,6 +175,8 @@ fn scrub_names_cover_herdr_adapters_and_gate_list_but_keep_hc_terminal_vars() {
         "HERDR_PANE_ID",
         "HERDR_THREADS_SEAT_NAME",
         "HERDR_THREADS_SEAT_READONLY",
+        "SUPER_WF_PARENT",
+        "SUPER_WF_HANDLE",
         "CLAUDE_CODE_SESSION_ID",
         "CLAUDE_PID",
         "CODEX_SESSION_ID",
@@ -334,6 +340,8 @@ const LEAKED: &[(&str, &str)] = &[
     ("CLAUDE_CODE_SESSION_ID", "leaked-session"),
     ("CLAUDE_PID", "4242"),
     ("CODEX_SESSION_ID", "leaked-codex"),
+    ("SUPER_WF_PARENT", "claude:leaked-parent"),
+    ("SUPER_WF_HANDLE", "wf-0123456789abcdef"),
 ];
 
 fn exec_env(run: &GateRun) -> BTreeMap<String, String> {

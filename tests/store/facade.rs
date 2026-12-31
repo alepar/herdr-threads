@@ -1773,6 +1773,7 @@ fn fixture_claim(seat: &str, target: &str) -> CallerClaim {
         liveness: Some(crate::protocol::authority::LivenessFingerprint::TEST),
         expected_binding: None,
         child_hint: false,
+        workflow_child: false,
         child_label: None,
     }
 }
@@ -2205,6 +2206,7 @@ fn invalid_inbox_completion_writes_no_state() {
         liveness: Some(crate::protocol::authority::LivenessFingerprint::TEST),
         expected_binding: None,
         child_hint: false,
+        workflow_child: false,
         child_label: None,
     };
     let completion = CompleteInboxDelivery {

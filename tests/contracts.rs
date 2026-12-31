@@ -382,6 +382,7 @@ fn registration_request_binds_operation_and_selected_offer_context() {
                 liveness: None,
                 expected_binding: None,
                 child_hint: false,
+                workflow_child: false,
                 child_label: None,
             },
             operation: OperationId::new("op"),
@@ -1778,6 +1779,7 @@ fn operator_boundary_only_accepts_three_administrative_commands() {
             liveness: None,
             expected_binding: None,
             child_hint: false,
+            workflow_child: false,
             child_label: None,
         },
     });

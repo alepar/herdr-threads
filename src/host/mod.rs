@@ -32,6 +32,11 @@ pub const CHILD_HINT_ENV: &str = "HERDR_THREADS_CHILD";
 /// Optional advisory child binding label (`HERDR_THREADS_CHILD_LABEL`): scrubbed alongside
 /// [`CHILD_HINT_ENV`].
 pub const CHILD_LABEL_ENV: &str = "HERDR_THREADS_CHILD_LABEL";
+/// Ambient workflow parent marker (`SUPER_WF_PARENT=<harness>:<parent>`): scrubbed from every
+/// daemon/handoff/launch child so it never leaks into a newly launched top-level seat.
+pub const WORKFLOW_PARENT_ENV: &str = "SUPER_WF_PARENT";
+/// Ambient workflow process handle (`SUPER_WF_HANDLE`): scrubbed alongside [`WORKFLOW_PARENT_ENV`].
+pub const WORKFLOW_HANDLE_ENV: &str = "SUPER_WF_HANDLE";
 
 /// The single env scrub list for every child the daemon side spawns (K5): the
 /// union of each host family's names. `spawn_detached` and handoff spawns
@@ -43,7 +48,13 @@ pub fn child_env_scrub_list() -> Vec<&'static str> {
         .iter()
         .chain(named::ENV_VARS)
         .chain(hc::ENV_VARS)
-        .chain([&CONTINUITY_KEY_ENV, &CHILD_HINT_ENV, &CHILD_LABEL_ENV])
+        .chain([
+            &CONTINUITY_KEY_ENV,
+            &CHILD_HINT_ENV,
+            &CHILD_LABEL_ENV,
+            &WORKFLOW_PARENT_ENV,
+            &WORKFLOW_HANDLE_ENV,
+        ])
     {
         if !names.contains(name) {
             names.push(name);

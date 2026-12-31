@@ -27,6 +27,7 @@ pub(super) fn identity() -> HandoffIdentity {
             liveness: None,
             expected_binding: None,
             child_hint: false,
+            workflow_child: false,
             child_label: None,
         },
         thread: Some(ThreadId::new("t")),

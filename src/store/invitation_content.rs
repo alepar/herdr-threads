@@ -3317,6 +3317,7 @@ pub(super) fn refresh(
         auxiliary_session: false,
         expected_binding: None,
         child_hint: false,
+        workflow_child: false,
         child_label: None,
         instance: instance.into(),
         host: super::hosts::seat_claim_host(db, seat.as_str()),

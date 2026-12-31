@@ -270,6 +270,7 @@ fn capability_constants_are_stable() {
     assert_eq!(OPERATOR_OPERATION_STATUS_V1, "operator.operation_status_v1");
     assert_eq!(SEAT_INSPECT_V2, "seat.inspect_v2");
     assert_eq!(SESSION_MESSAGING_V1, "session.messaging_v1");
+    assert_eq!(WORKFLOW_AMBIENT_PLACEMENT_V1, "session.ambient_workflow_v1");
     assert_eq!(
         ADVERTISED,
         &[
@@ -282,6 +283,7 @@ fn capability_constants_are_stable() {
             "operator.operation_status_v1",
             "seat.inspect_v2",
             "session.messaging_v1",
+            "session.ambient_workflow_v1",
         ]
     );
 }
@@ -314,6 +316,7 @@ fn every_advertised_capability_has_a_handler() {
             OPERATOR_OPERATION_STATUS_V1 => probe_operator_operation_status(),
             SEAT_INSPECT_V2 => probe_seat_inspect_v2(),
             SESSION_MESSAGING_V1 => probe_session_messaging_v1(),
+            WORKFLOW_AMBIENT_PLACEMENT_V1 => probe_workflow_ambient_placement_v1(),
             other => panic!("{other} is advertised but has no handler probe here"),
         }
     }
@@ -451,6 +454,7 @@ fn v10_protocol_commands_validate_and_route() {
                 liveness: None,
                 expected_binding: None,
                 child_hint: false,
+                workflow_child: false,
                 child_label: None,
             },
         });
@@ -850,6 +854,7 @@ fn v10_protocol_commands_validate_and_route() {
                 liveness: None,
                 expected_binding: None,
                 child_hint: false,
+                workflow_child: false,
                 child_label: None,
             },
             operation: crate::protocol::ids::OperationId::new("op"),
@@ -884,6 +889,7 @@ fn v10_protocol_commands_validate_and_route() {
                 liveness: None,
                 expected_binding: None,
                 child_hint: false,
+                workflow_child: false,
                 child_label: None,
             }),
             cli_hint: false,
@@ -1098,6 +1104,7 @@ fn probe_hook_context_receipts() {
             )),
             expected_binding: None,
             child_hint: false,
+            workflow_child: false,
             child_label: None,
         };
         let CommandResult::CheckedIn(checked) = call(Command::CheckIn(CheckIn {
@@ -1230,6 +1237,7 @@ fn probe_binding_cursors() {
             liveness: None,
             expected_binding: None,
             child_hint: false,
+            workflow_child: false,
             child_label: None,
         },
         operation: OperationId::new("op"),
@@ -1305,6 +1313,7 @@ fn probe_mod_watch(presentation_v2: bool) {
             liveness: None,
             expected_binding: None,
             child_hint: false,
+            workflow_child: false,
             child_label: None,
         },
     };
@@ -1988,6 +1997,7 @@ fn probe_invitation_reject() {
             liveness: None,
             expected_binding: None,
             child_hint: false,
+            workflow_child: false,
             child_label: None,
         },
     });
@@ -2359,6 +2369,7 @@ fn v2_capability_is_negotiated_only_with_recorder() {
                     && **name != OPERATOR_OPERATION_STATUS_V1
                     && **name != SEAT_INSPECT_V2
                     && **name != SESSION_MESSAGING_V1
+                    && **name != WORKFLOW_AMBIENT_PLACEMENT_V1
             })
             .copied()
             .collect::<Vec<_>>()
@@ -2958,6 +2969,7 @@ fn probe_thread_join() {
             liveness: None,
             expected_binding: None,
             child_hint: false,
+            workflow_child: false,
             child_label: None,
         },
     });
@@ -3140,6 +3152,7 @@ fn presentation_capability_routes_use_configured_domain() {
             )),
             expected_binding: None,
             child_hint: false,
+            workflow_child: false,
             child_label: None,
         };
         let CommandResult::CheckedIn(checked) = call(Command::CheckIn(CheckIn {
@@ -3614,6 +3627,7 @@ fn probe_session_messaging_v1() {
             liveness: None,
             expected_binding: None,
             child_hint: true,
+            workflow_child: false,
             child_label: Some("worker-1".into()),
         },
     });
@@ -3685,6 +3699,116 @@ fn probe_session_messaging_v1() {
             .unwrap_err()
             .code,
         ErrorCode::NotFound
+    );
+}
+
+fn probe_workflow_ambient_placement_v1() {
+    use crate::protocol::{
+        authority::{CallerClaim, CallerRole, Harness},
+        commands::EnsureSessionDirectThread,
+        ids::{
+            BindingId, ExecutionId, HostTargetId, NativeSessionId, OperationId, SeatId,
+            SessionEndpoint,
+        },
+    };
+    let mut claim = CallerClaim {
+        auxiliary_session: false,
+        host: crate::test_support::test_host_locator(),
+        instance: "34750f98bd59fcfc946da45aaabe933b".into(),
+        seat: SeatId::new("sDef12345678"),
+        binding_generation: 1,
+        role: CallerRole::TopLevel,
+        harness: Harness::Codex,
+        native_session: NativeSessionId::new("session-ambient-1"),
+        execution: ExecutionId::new("00000000-0000-4000-8000-000000000002"),
+        target: HostTargetId::new("w1:p1"),
+        agent_id: None,
+        liveness: None,
+        expected_binding: None,
+        child_hint: false,
+        workflow_child: true,
+        child_label: Some("wf-0123456789abcdef".into()),
+    };
+    let probe = Command::EnsureSessionDirectThread(EnsureSessionDirectThread {
+        peer: SessionEndpoint::session(SeatId::new("sAbc12345678"), BindingId::new("bAbc12345678")),
+        operation: OperationId::new("probe-ambient-workflow"),
+        claim: claim.clone(),
+    });
+    assert!(probe.validate().is_ok());
+    let serialized = serde_json::to_value(&probe).unwrap();
+    assert_eq!(
+        serde_json::to_value(&claim).unwrap()["workflow_child"],
+        serde_json::json!(true)
+    );
+    assert_eq!(
+        serde_json::from_value::<Command>(serialized).unwrap(),
+        probe
+    );
+    claim.workflow_child = false;
+    assert!(
+        serde_json::to_value(&claim)
+            .unwrap()
+            .get("workflow_child")
+            .is_none(),
+        "false workflow_child must be omitted on the wire"
+    );
+
+    let instance = crate::node::NodeUuid::new_v4();
+    let boot = Uuid::new_v4();
+    let bare = daemon_handler(instance, boot);
+    let CommandResult::Capabilities(bare_caps) = bare
+        .handle(
+            Command::Capabilities,
+            PeerIdentity::from_kernel(501),
+            &budget(),
+        )
+        .unwrap()
+    else {
+        panic!("expected Capabilities result");
+    };
+    assert!(
+        !Capabilities::from_list(bare_caps.capabilities).supports(WORKFLOW_AMBIENT_PLACEMENT_V1),
+        "unguarded NoDomain service must not advertise session.ambient_workflow_v1"
+    );
+
+    let isolation =
+        crate::test_support::isolation::TestIsolation::new("probe-ambient-workflow-cap");
+    let context = crate::store::connection::StoreContext::new(
+        isolation.path("store.db"),
+        Arc::new(FixedClock),
+    )
+    .with_test_host();
+    let store = Arc::new(
+        crate::store::SqliteStore::new(
+            context,
+            "34750f98bd59fcfc946da45aaabe933b",
+            Default::default(),
+        )
+        .unwrap(),
+    );
+    let domain = crate::service::dispatch::DomainService::new(
+        "34750f98bd59fcfc946da45aaabe933b".into(),
+        store,
+        Arc::new(FixedClock),
+    );
+    let guarded = ControlService::new_guarded(
+        StopController::new(instance, boot, Cancellation::default()),
+        move |_: &CallBudget| HealthInputs::unknown(instance, boot),
+        domain,
+    );
+    let CommandResult::Capabilities(advertised) = guarded
+        .handle(
+            Command::Capabilities,
+            PeerIdentity::from_kernel(501),
+            &budget(),
+        )
+        .unwrap()
+    else {
+        panic!("expected Capabilities result");
+    };
+    assert!(
+        Capabilities::from_list(advertised.capabilities).supports(WORKFLOW_AMBIENT_PLACEMENT_V1),
+        "guarded DomainService daemon must advertise session.ambient_workflow_v1"
     );
 }
 

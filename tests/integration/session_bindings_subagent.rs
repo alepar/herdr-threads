@@ -4025,3 +4025,549 @@ fn marker_free_claude_and_codex_eager_hook_enrollment_and_handle_delivery() {
         "parent receipt must remain untouched by marker-free Claude/Codex child hooks"
     );
 }
+
+#[allow(clippy::too_many_arguments)]
+fn run_long_lived_cli_env(
+    world: &World,
+    harness: &str,
+    session: &str,
+    process: &str,
+    pane: Option<&str>,
+    json: bool,
+    extra_env: &[(&str, &str)],
+    args: &[&str],
+) -> Output {
+    let mut routing = world.routing();
+    if !json {
+        routing.retain(|arg| arg != "--json");
+    }
+    let mut cmd = crate::scrubbed_command(BIN);
+    cmd.args(routing).args(args).envs(world.env());
+    if let Some(pane) = pane {
+        cmd.env("HERDR_PANE_ID", pane);
+    }
+    herdr_threads::test_support::isolation::as_agent_in(&mut cmd, harness, session, process);
+    for (k, v) in extra_env {
+        cmd.env(k, v);
+    }
+    run(cmd)
+}
+
+// End-to-end ambient workflow placement (`ht-e1b7`): real `herdr-threads` CLI + real hooks
+// consuming ONLY `SUPER_WF_PARENT` + `SUPER_WF_HANDLE` (ZERO `HERDR_THREADS_CHILD` /
+// `HERDR_THREADS_CHILD_LABEL`), verifying:
+// 1. Ordinary occupied Herdr pane: marker-free Rule 1 `cooperative_env_session`, handle adoption,
+//    continuity key suppression (no key bound to seat), `SUPER_WF_CLAIM` never stored/exposed,
+//    bare-handle addressing, child->peer `ds<10>` reply isolation, governance refusal, and scoped ACK.
+// 2. Parent-only bridge seed (`SUPER_WF_PARENT` only, no `SUPER_WF_HANDLE`): `label = NULL`,
+//    continuity key suppressed.
+// 3. Occupied named seat: ambient worker bypasses M7 `seat_name_in_use`, while `HERDR_THREADS_CHILD=0`
+//    hits M7 `seat_name_in_use`.
+// 4. Explicit isolated named escape (`HERDR_THREADS_SEAT_NAME == SUPER_WF_HANDLE`, even with
+//    `HERDR_PANE_ID` still set): enrolls `top_level` on its own named seat.
+// 5. Explicit `HERDR_THREADS_CHILD=0` in occupied Herdr pane with no drops: independent Rule 1
+//    still demotes to `subagent` with `label = NULL` (never becomes coordinator).
+// 6. Native nested subagent inheriting `SUPER_WF_PARENT`/`SUPER_WF_HANDLE`: attaches to worker
+//    binding with `label = NULL`.
+#[test]
+fn ambient_workflow_env_hooks_named_continuity_and_nested_end_to_end() {
+    use serde_json::json;
+    let world = World::new(true);
+    let coord_seat = world.seat("w1:p1");
+    let peer_seat = world.seat("w1:p2");
+
+    // 1. Top-level coordinators on w1:p1 and peer on w1:p2.
+    for (session, pane, event) in [
+        ("amb-coord-root", "w1:p1", "ev-amb-coord"),
+        ("amb-peer-root", "w1:p2", "ev-amb-peer"),
+    ] {
+        let out = run_long_lived_cli(
+            &world,
+            "claude",
+            session,
+            session,
+            pane,
+            true,
+            &["check-in", "--lifecycle-event", event],
+        );
+        assert!(out.status.success(), "{out:?} {}", stderr(&out));
+    }
+
+    // Reserve a continuity key directly in SQLite so we prove a worker/seed carrying
+    // `HERDR_THREADS_CONTINUITY_KEY` suppresses it and never binds it to the coordinator seat.
+    let db = world.db();
+    db.execute(
+        "INSERT OR IGNORE INTO service_authors(id, instance_id, created_at) \
+         VALUES ('svc-test', (SELECT id FROM local_node), 1000)",
+        [],
+    )
+    .unwrap();
+    db.execute(
+        "INSERT INTO continuity_keys(key, owner_author_id, seat_id, reserved_at, bound_at, bound_by) \
+         VALUES ('k-coord-secret', 'svc-test', NULL, 1000, NULL, NULL)",
+        [],
+    )
+    .unwrap();
+
+    // Create a parent thread + pending parent receipt to verify child isolation.
+    let parent_thread = World::data(&run_long_lived_cli(
+        &world,
+        "claude",
+        "amb-peer-root",
+        "amb-peer-root",
+        "w1:p2",
+        true,
+        &["thread", "create", "--topic", "amb parent isolation"],
+    ))
+    .as_str()
+    .unwrap()
+    .to_owned();
+    World::data(&run_long_lived_cli(
+        &world,
+        "claude",
+        "amb-peer-root",
+        "amb-peer-root",
+        "w1:p2",
+        true,
+        &["invite", &parent_thread, "--seat", &coord_seat],
+    ));
+    World::data(&run_long_lived_cli(
+        &world,
+        "claude",
+        "amb-coord-root",
+        "amb-coord-root",
+        "w1:p1",
+        true,
+        &["accept", &parent_thread],
+    ));
+    let parent_msg = World::data(&run_long_lived_cli(
+        &world,
+        "claude",
+        "amb-peer-root",
+        "amb-peer-root",
+        "w1:p2",
+        true,
+        &[
+            "send",
+            &parent_thread,
+            "--body",
+            "parent-ack-isolated",
+            "--require-ack",
+            &coord_seat,
+        ],
+    ))
+    .as_str()
+    .unwrap()
+    .to_owned();
+
+    // 2. Ambient Claude worker on occupied w1:p1 with ONLY SUPER_WF_PARENT + SUPER_WF_HANDLE
+    //    (+ inherited HERDR_THREADS_CONTINUITY_KEY + SUPER_WF_CLAIM).
+    let worker_env: &[(&str, &str)] = &[
+        ("SUPER_WF_PARENT", "claude:amb-coord-root"),
+        ("SUPER_WF_HANDLE", "wf-amb000000000001"),
+        ("SUPER_WF_CLAIM", "secretclaim999999"),
+        ("HERDR_THREADS_CONTINUITY_KEY", "k-coord-secret"),
+    ];
+    let worker_start = run_long_lived_hook(
+        &world,
+        "claude",
+        "amb-worker-1",
+        "amb-worker-1-proc",
+        "w1:p1",
+        &[],
+        worker_env,
+        &json!({
+            "hook_event_name": "SessionStart",
+            "session_id": "amb-worker-1",
+            "source": "startup",
+            "transcript_path": "/tmp/amb-worker-1.jsonl",
+            "cwd": "/tmp",
+        }),
+    );
+    assert!(
+        worker_start.status.success(),
+        "ambient SessionStart failed: {}",
+        stderr(&worker_start)
+    );
+    let key_bound: Option<String> = db
+        .query_row(
+            "SELECT seat_id FROM continuity_keys WHERE key='k-coord-secret'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(
+        key_bound, None,
+        "ambient workflow child must suppress inherited HERDR_THREADS_CONTINUITY_KEY"
+    );
+
+    let list_w = run_long_lived_cli(
+        &world,
+        "claude",
+        "amb-coord-root",
+        "amb-coord-root",
+        "w1:p1",
+        true,
+        &["seat", "sessions", "--label", "wf-amb000000000001"],
+    );
+    assert!(list_w.status.success(), "{}", stderr(&list_w));
+    let w_sessions = World::data(&list_w)["sessions"].as_array().unwrap().clone();
+    assert_eq!(w_sessions.len(), 1, "{w_sessions:?}");
+    let b_worker = w_sessions[0]["binding_id"].as_str().unwrap().to_owned();
+    assert_eq!(w_sessions[0]["role"].as_str(), Some("subagent"));
+    assert_eq!(
+        w_sessions[0]["provenance"].as_str(),
+        Some("cooperative_env_session"),
+        "ordinary occupied pane must keep marker-free cooperative_env_session provenance"
+    );
+    assert_eq!(w_sessions[0]["label"].as_str(), Some("wf-amb000000000001"));
+
+    // Verify SUPER_WF_CLAIM never appears in occupant_bindings.
+    let claim_leaks: i64 = db
+        .query_row(
+            "SELECT COUNT(*) FROM occupant_bindings WHERE label='secretclaim999999' OR native_session='secretclaim999999'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(claim_leaks, 0, "SUPER_WF_CLAIM must never be stored");
+
+    // Coordinator addresses worker by bare SUPER_WF_HANDLE; worker receives & auto-ACKs on PreToolUse.
+    let send_w = run_long_lived_cli(
+        &world,
+        "claude",
+        "amb-coord-root",
+        "amb-coord-root",
+        "w1:p1",
+        true,
+        &[
+            "send",
+            "--seat",
+            "wf-amb000000000001",
+            "--require-ack",
+            "wf-amb000000000001",
+            "--body",
+            "AMBIENT-DIRECTIVE-1",
+        ],
+    );
+    assert!(send_w.status.success(), "{}", stderr(&send_w));
+    let m_dir = World::data(&send_w).as_str().unwrap().to_owned();
+    let worker_tool = run_long_lived_hook(
+        &world,
+        "claude",
+        "amb-worker-1",
+        "amb-worker-1-proc",
+        "w1:p1",
+        &[],
+        worker_env,
+        &json!({
+            "hook_event_name": "PreToolUse",
+            "session_id": "amb-worker-1",
+            "transcript_path": "/tmp/amb-worker-1.jsonl",
+            "cwd": "/tmp",
+            "tool_name": "Read",
+            "tool_use_id": "toolu_amb_1",
+            "tool_input": {"file_path": "/tmp/x"},
+        }),
+    );
+    assert!(worker_tool.status.success(), "{}", stderr(&worker_tool));
+    let tool_out = String::from_utf8_lossy(&worker_tool.stdout);
+    assert!(
+        tool_out.contains("AMBIENT-DIRECTIVE-1") && tool_out.contains(&m_dir),
+        "PreToolUse must deliver ambient directive: {tool_out}"
+    );
+    let ack_state: String = db
+        .query_row(
+            "SELECT state FROM receipt_state WHERE message_id=?1 AND seat_id=?2 AND target_binding_id=?3",
+            [&m_dir, &coord_seat, &b_worker],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(ack_state, "acked");
+
+    // Worker sends direct message to peer -> creates ds<10> (no d<10>), peer reply stays isolated.
+    let child_to_peer = run_long_lived_cli_env(
+        &world,
+        "claude",
+        "amb-worker-1",
+        "amb-worker-1-proc",
+        Some("w1:p1"),
+        true,
+        worker_env,
+        &[
+            "send",
+            "--seat",
+            &peer_seat,
+            "--body",
+            "ambient-child-question",
+        ],
+    );
+    assert!(child_to_peer.status.success(), "{}", stderr(&child_to_peer));
+    let child_to_peer_json: serde_json::Value =
+        serde_json::from_slice(&child_to_peer.stdout).unwrap();
+    let ds_thread = child_to_peer_json["result"]["thread"]
+        .as_str()
+        .unwrap_or_else(|| panic!("expected result.thread in {child_to_peer_json}"))
+        .to_owned();
+    assert!(
+        herdr_threads::protocol::ids::is_direct_session_thread_id(&ds_thread),
+        "ambient worker direct send must open ds<10>, got {ds_thread}"
+    );
+    // Worker cannot ACK coordinator's receipt or leave coordinator's thread.
+    let bad_ack = run_long_lived_cli_env(
+        &world,
+        "claude",
+        "amb-worker-1",
+        "amb-worker-1-proc",
+        Some("w1:p1"),
+        true,
+        worker_env,
+        &["ack", &parent_msg],
+    );
+    assert!(
+        !bad_ack.status.success(),
+        "worker must not ACK parent receipt"
+    );
+    let bad_leave = run_long_lived_cli_env(
+        &world,
+        "claude",
+        "amb-worker-1",
+        "amb-worker-1-proc",
+        Some("w1:p1"),
+        true,
+        worker_env,
+        &["leave", &parent_thread],
+    );
+    assert!(
+        !bad_leave.status.success(),
+        "worker must not leave parent thread"
+    );
+
+    // 3. Parent-only bridge seed (`SUPER_WF_PARENT` only, no `SUPER_WF_HANDLE`, with continuity key).
+    let seed_start = run_long_lived_hook(
+        &world,
+        "claude",
+        "amb-bridge-seed",
+        "amb-bridge-seed-proc",
+        "w1:p1",
+        &[],
+        &[
+            ("SUPER_WF_PARENT", "claude:amb-coord-root"),
+            ("HERDR_THREADS_CONTINUITY_KEY", "k-coord-secret"),
+        ],
+        &json!({
+            "hook_event_name": "SessionStart",
+            "session_id": "amb-bridge-seed",
+            "source": "startup",
+            "transcript_path": "/tmp/amb-bridge-seed.jsonl",
+            "cwd": "/tmp",
+        }),
+    );
+    assert!(seed_start.status.success(), "{}", stderr(&seed_start));
+    let (seed_role, seed_label): (String, Option<String>) = db
+        .query_row(
+            "SELECT role, label FROM occupant_bindings WHERE seat_id=?1 AND native_session='amb-bridge-seed' AND ended_at IS NULL",
+            [&coord_seat],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(seed_role, "subagent");
+    assert_eq!(seed_label, None);
+    let key_bound_after_seed: Option<String> = db
+        .query_row(
+            "SELECT seat_id FROM continuity_keys WHERE key='k-coord-secret'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(key_bound_after_seed, None);
+
+    // 4. Native nested subagent inside the ambient worker inheriting SUPER_WF_PARENT + SUPER_WF_HANDLE:
+    //    attaches to worker binding with `label = NULL`.
+    let nested_start = run_long_lived_hook(
+        &world,
+        "claude",
+        "amb-worker-1",
+        "amb-worker-1-proc",
+        "w1:p1",
+        &[],
+        worker_env,
+        &json!({
+            "hook_event_name": "SubagentStart",
+            "session_id": "amb-worker-1",
+            "agent_id": "nested-sub-1",
+            "agent_type": "research",
+            "transcript_path": "/tmp/amb-worker-1.jsonl",
+            "cwd": "/tmp",
+        }),
+    );
+    assert!(nested_start.status.success(), "{}", stderr(&nested_start));
+    let (nested_parent, nested_label): (Option<String>, Option<String>) = db
+        .query_row(
+            "SELECT parent_binding, label FROM occupant_bindings WHERE seat_id=?1 AND native_session='amb-worker-1' AND agent_id='nested-sub-1' AND ended_at IS NULL",
+            [&coord_seat],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(nested_parent.as_deref(), Some(b_worker.as_str()));
+    assert_eq!(nested_label, None);
+
+    // 5. Explicit `HERDR_THREADS_CHILD=0` in occupied pane with NO drops: independent native Rule 1
+    //    STILL demotes to `subagent` with `label = NULL` (never becomes coordinator).
+    let opt_out_start = run_long_lived_hook(
+        &world,
+        "claude",
+        "amb-opt-out",
+        "amb-opt-out-proc",
+        "w1:p1",
+        &[],
+        &[
+            ("HERDR_THREADS_CHILD", "0"),
+            ("SUPER_WF_PARENT", "claude:amb-coord-root"),
+            ("SUPER_WF_HANDLE", "wf-optout000000001"),
+        ],
+        &json!({
+            "hook_event_name": "SessionStart",
+            "session_id": "amb-opt-out",
+            "source": "startup",
+            "transcript_path": "/tmp/amb-opt-out.jsonl",
+            "cwd": "/tmp",
+        }),
+    );
+    assert!(opt_out_start.status.success(), "{}", stderr(&opt_out_start));
+    let (oo_role, oo_label): (String, Option<String>) = db
+        .query_row(
+            "SELECT role, label FROM occupant_bindings WHERE seat_id=?1 AND native_session='amb-opt-out' AND ended_at IS NULL",
+            [&coord_seat],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(oo_role, "subagent");
+    assert_eq!(
+        oo_label, None,
+        "CHILD=0 must not adopt ambient SUPER_WF_HANDLE"
+    );
+
+    // 6. Named coordinator seat + ambient worker (bypasses M7) + CHILD=0 (hits M7) + explicit
+    //    isolated named escape (`HERDR_THREADS_SEAT_NAME == SUPER_WF_HANDLE`, even with HERDR_PANE_ID).
+    let named_coord_res = run_long_lived_cli_env(
+        &world,
+        "codex",
+        "amb-named-coord",
+        "amb-named-coord-proc",
+        None,
+        true,
+        &[("HERDR_THREADS_SEAT_NAME", "coord-amb")],
+        &["check-in", "--lifecycle-event", "ev-named-coord"],
+    );
+    assert!(
+        named_coord_res.status.success(),
+        "{}",
+        stderr(&named_coord_res)
+    );
+    let named_coord_seat: String = db
+        .query_row(
+            "SELECT id FROM seats WHERE name='coord-amb' AND state='resolved'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+
+    let named_worker_hook = run_long_lived_hook(
+        &world,
+        "claude",
+        "amb-named-worker",
+        "amb-named-worker-proc",
+        "w1:p1",
+        &[],
+        &[
+            ("HERDR_THREADS_SEAT_NAME", "coord-amb"),
+            ("SUPER_WF_PARENT", "codex:amb-named-coord"),
+            ("SUPER_WF_HANDLE", "wf-named0000000002"),
+        ],
+        &json!({
+            "hook_event_name": "SessionStart",
+            "session_id": "amb-named-worker",
+            "source": "startup",
+            "transcript_path": "/tmp/amb-named-worker.jsonl",
+            "cwd": "/tmp",
+        }),
+    );
+    assert!(
+        named_worker_hook.status.success(),
+        "ambient worker on named coordinator seat must bypass M7: {}",
+        stderr(&named_worker_hook)
+    );
+    let (nw_role, nw_prov, nw_label): (String, String, Option<String>) = db
+        .query_row(
+            "SELECT role, observation_provenance, label FROM occupant_bindings WHERE seat_id=?1 AND native_session='amb-named-worker' AND ended_at IS NULL",
+            [&named_coord_seat],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .unwrap();
+    assert_eq!(nw_role, "subagent");
+    assert_eq!(nw_prov, "cooperative_env_session");
+    assert_eq!(nw_label.as_deref(), Some("wf-named0000000002"));
+
+    let named_opt_out = run_long_lived_cli_env(
+        &world,
+        "claude",
+        "amb-named-optout",
+        "amb-named-optout-proc",
+        None,
+        true,
+        &[
+            ("HERDR_THREADS_SEAT_NAME", "coord-amb"),
+            ("HERDR_THREADS_CHILD", "0"),
+            ("SUPER_WF_PARENT", "codex:amb-named-coord"),
+            ("SUPER_WF_HANDLE", "wf-named0000000003"),
+        ],
+        &["check-in", "--lifecycle-event", "ev-named-optout"],
+    );
+    assert!(
+        !named_opt_out.status.success() && stderr(&named_opt_out).contains("seat_name_in_use"),
+        "CHILD=0 on occupied named seat must fail M7: {}",
+        stderr(&named_opt_out)
+    );
+
+    // Explicit isolated named escape with HERDR_PANE_ID still present -> Named precedence + TopLevel.
+    let named_escape = run_long_lived_cli_env(
+        &world,
+        "claude",
+        "amb-named-escape",
+        "amb-named-escape-proc",
+        Some("w1:p1"),
+        true,
+        &[
+            ("HERDR_THREADS_SEAT_NAME", "wf-escape000000004"),
+            ("SUPER_WF_PARENT", "claude:amb-coord-root"),
+            ("SUPER_WF_HANDLE", "wf-escape000000004"),
+        ],
+        &["check-in", "--lifecycle-event", "ev-named-escape"],
+    );
+    assert!(
+        named_escape.status.success(),
+        "explicit named escape must enroll top_level on own named seat: {}",
+        stderr(&named_escape)
+    );
+    let (esc_role, esc_label): (String, Option<String>) = db
+        .query_row(
+            "SELECT b.role, b.label FROM occupant_bindings b JOIN seats s ON s.id=b.seat_id \
+             WHERE s.name='wf-escape000000004' AND b.native_session='amb-named-escape' AND b.ended_at IS NULL",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(esc_role, "top_level");
+    assert_eq!(esc_label, None);
+
+    // 7. Parent receipt stayed strictly pending throughout all child hooks & commands.
+    let parent_state: String = db
+        .query_row(
+            "SELECT state FROM receipt_state WHERE message_id=?1 AND seat_id=?2 AND target_binding_id=''",
+            [&parent_msg, &coord_seat],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(parent_state, "pending");
+}

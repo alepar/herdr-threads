@@ -25,6 +25,10 @@ fn ambient(name: &str) -> Option<OsString> {
         "HERDR_THREADS_SEAT_NAME",
         "HERDR_THREADS_SEAT_READONLY",
         "HERDR_THREADS_CONTINUITY_KEY",
+        "HERDR_THREADS_CHILD",
+        "HERDR_THREADS_CHILD_LABEL",
+        "SUPER_WF_PARENT",
+        "SUPER_WF_HANDLE",
         "HERDR_PANE_ID",
     ]
     .contains(&name)
@@ -38,6 +42,10 @@ fn seat_variables_are_hidden_from_a_library_caller() {
         "HERDR_THREADS_SEAT_NAME",
         "HERDR_THREADS_SEAT_READONLY",
         "HERDR_THREADS_CONTINUITY_KEY",
+        "HERDR_THREADS_CHILD",
+        "HERDR_THREADS_CHILD_LABEL",
+        "SUPER_WF_PARENT",
+        "SUPER_WF_HANDLE",
     ] {
         assert_eq!(seat_filter(false, name, ambient), None, "{name} hidden");
         assert_eq!(
@@ -525,6 +533,10 @@ fn every_caller_location_variable_is_scrubbed() {
         .iter()
         .chain(named::ENV_VARS)
         .chain(hc::ENV_VARS)
+        .chain([
+            &herdr_threads::host::WORKFLOW_PARENT_ENV,
+            &herdr_threads::host::WORKFLOW_HANDLE_ENV,
+        ])
     {
         assert!(
             SCRUBBED_PREFIXES.iter().any(|p| name.starts_with(p)),
@@ -604,4 +616,231 @@ fn terminal_socket_is_spelled_canonically() {
         Some(Located::One(terminal(missing.to_str().unwrap(), "t1")))
     );
     std::fs::remove_dir_all(&root).unwrap();
+}
+
+#[test]
+fn ambient_workflow_parent_and_handle_validation() {
+    use herdr_threads::cli::caller_location::valid_workflow_parent;
+
+    for valid in [
+        "claude:301a48c6",
+        "codex:01a21939",
+        "generic:wf-0123456789abcdef",
+        "agy:conv:with:colon",
+    ] {
+        assert!(valid_workflow_parent(valid), "should accept {valid:?}");
+    }
+    for invalid in [
+        "",
+        "0",
+        "claude",
+        ":parent",
+        "claude:",
+        "claude: bad",
+        " claude:a",
+        "claude:a\nb",
+        "claude:a\tb",
+        "claude:a\x07b",
+    ] {
+        assert!(!valid_workflow_parent(invalid), "should reject {invalid:?}");
+    }
+
+    let ok = env(&[("SUPER_WF_HANDLE", "wf-0123456789abcdef")]);
+    assert_eq!(ok.workflow_handle().as_deref(), Some("wf-0123456789abcdef"));
+    let custom = env(&[("SUPER_WF_HANDLE", "custom.handle_1")]);
+    assert_eq!(custom.workflow_handle().as_deref(), Some("custom.handle_1"));
+    for bad in ["", "bad label", "../escape", "wf/slash", &"a".repeat(65)] {
+        assert_eq!(
+            env(&[("SUPER_WF_HANDLE", bad)]).workflow_handle(),
+            None,
+            "malformed handle {bad:?} must produce None"
+        );
+    }
+}
+
+#[test]
+fn ambient_workflow_predicates_label_precedence_and_continuity() {
+    // 1. Ordinary worker: SUPER_WF_PARENT + SUPER_WF_HANDLE, no HERDR_THREADS_CHILD.
+    let worker = env(&[
+        ("HERDR_PANE_ID", "w1:p1"),
+        ("HERDR_THREADS_CONTINUITY_KEY", "k-coord-1"),
+        ("SUPER_WF_PARENT", "claude:coord-1"),
+        ("SUPER_WF_HANDLE", "wf-0123456789abcdef"),
+        ("SUPER_WF_CLAIM", "secret-claim-token"),
+    ]);
+    assert!(!worker.child_hint());
+    assert!(!worker.child_hint_opt_out());
+    assert!(worker.workflow_child());
+    assert!(!worker.explicit_named_override());
+    assert_eq!(worker.child_label().as_deref(), Some("wf-0123456789abcdef"));
+    assert_eq!(
+        worker.locate(EnvMode::Cli),
+        Ok(Some(Located::One(pane("w1:p1"))))
+    );
+    // Continuity key suppressed in qualifying worker context.
+    let worker_no_parent = env(&[
+        ("HERDR_PANE_ID", "w1:p1"),
+        ("HERDR_THREADS_CONTINUITY_KEY", "k-coord-1"),
+        ("SUPER_WF_HANDLE", "wf-0123456789abcdef"),
+    ]);
+    assert!(!worker_no_parent.workflow_child());
+    assert_eq!(
+        worker_no_parent.child_label(),
+        None,
+        "SUPER_WF_HANDLE without SUPER_WF_PARENT or HERDR_THREADS_CHILD=1 must not be adopted"
+    );
+
+    // 2. Bridge seed / preflight probe: SUPER_WF_PARENT only, absent handle & seat name.
+    //    Must NOT trigger None == None explicit_named_override.
+    let seed = env(&[
+        ("HERDR_PANE_ID", "w1:p1"),
+        ("HERDR_THREADS_CONTINUITY_KEY", "k-coord-1"),
+        ("SUPER_WF_PARENT", "claude:coord-1"),
+    ]);
+    assert!(!seed.explicit_named_override());
+    assert!(seed.workflow_child());
+    assert_eq!(seed.child_label(), None);
+
+    // 3. Bridge seed under coordinator named seat: SUPER_WF_PARENT only, seat name set.
+    let named_seed = env(&[
+        ("HERDR_THREADS_SEAT_NAME", "coord"),
+        ("SUPER_WF_PARENT", "claude:coord-1"),
+    ]);
+    assert!(!named_seed.explicit_named_override());
+    assert!(named_seed.workflow_child());
+    assert_eq!(named_seed.child_label(), None);
+
+    // 4. Worker under coordinator named seat (different from handle): stays workflow_child.
+    let named_worker = env(&[
+        ("HERDR_THREADS_SEAT_NAME", "coord"),
+        ("SUPER_WF_PARENT", "claude:coord-1"),
+        ("SUPER_WF_HANDLE", "wf-0123456789abcdef"),
+    ]);
+    assert!(!named_worker.explicit_named_override());
+    assert!(named_worker.workflow_child());
+    assert_eq!(
+        named_worker.child_label().as_deref(),
+        Some("wf-0123456789abcdef")
+    );
+
+    // 5. Explicit named-seat escape: HERDR_THREADS_SEAT_NAME == valid SUPER_WF_HANDLE, both with
+    //    HERDR_PANE_ID dropped and with HERDR_PANE_ID still present (Named precedence wins).
+    for pairs in [
+        &[
+            ("HERDR_THREADS_SEAT_NAME", "wf-0123456789abcdef"),
+            ("SUPER_WF_PARENT", "claude:coord-1"),
+            ("SUPER_WF_HANDLE", "wf-0123456789abcdef"),
+        ][..],
+        &[
+            ("HERDR_PANE_ID", "w1:p1"),
+            ("HERDR_THREADS_SEAT_NAME", "wf-0123456789abcdef"),
+            ("SUPER_WF_PARENT", "claude:coord-1"),
+            ("SUPER_WF_HANDLE", "wf-0123456789abcdef"),
+        ][..],
+    ] {
+        let escaped = env(pairs);
+        assert!(escaped.explicit_named_override());
+        assert!(!escaped.workflow_child());
+        assert_eq!(escaped.child_label(), None);
+        assert_eq!(
+            escaped.locate(EnvMode::Cli),
+            Ok(Some(Located::One(named("wf-0123456789abcdef"))))
+        );
+    }
+
+    // 6. Explicit HERDR_THREADS_CHILD=1 + absent HERDR_THREADS_CHILD_LABEL adopts SUPER_WF_HANDLE
+    //    (even when SUPER_WF_PARENT is absent or explicit_named_override matches).
+    let explicit_one = env(&[
+        ("HERDR_THREADS_CHILD", "1"),
+        ("SUPER_WF_HANDLE", "wf-1111222233334444"),
+    ]);
+    assert!(explicit_one.child_hint());
+    assert_eq!(
+        explicit_one.child_label().as_deref(),
+        Some("wf-1111222233334444")
+    );
+
+    let explicit_one_over_named = env(&[
+        ("HERDR_THREADS_CHILD", "1"),
+        ("HERDR_THREADS_SEAT_NAME", "wf-1111222233334444"),
+        ("SUPER_WF_PARENT", "claude:coord-1"),
+        ("SUPER_WF_HANDLE", "wf-1111222233334444"),
+    ]);
+    assert!(explicit_one_over_named.child_hint());
+    assert!(explicit_one_over_named.explicit_named_override());
+    assert!(!explicit_one_over_named.workflow_child());
+    assert_eq!(
+        explicit_one_over_named.child_label().as_deref(),
+        Some("wf-1111222233334444")
+    );
+
+    // 7. Explicit HERDR_THREADS_CHILD_LABEL wins when present; empty or malformed produces None
+    //    with NO fallback to SUPER_WF_HANDLE.
+    let explicit_label = env(&[
+        ("SUPER_WF_PARENT", "claude:coord-1"),
+        ("SUPER_WF_HANDLE", "wf-0123456789abcdef"),
+        ("HERDR_THREADS_CHILD_LABEL", "explicit-label"),
+    ]);
+    assert_eq!(
+        explicit_label.child_label().as_deref(),
+        Some("explicit-label")
+    );
+
+    for bad_explicit in ["", "bad label!"] {
+        let malformed_explicit = env(&[
+            ("SUPER_WF_PARENT", "claude:coord-1"),
+            ("SUPER_WF_HANDLE", "wf-0123456789abcdef"),
+            ("HERDR_THREADS_CHILD_LABEL", bad_explicit),
+        ]);
+        assert!(malformed_explicit.workflow_child());
+        assert_eq!(
+            malformed_explicit.child_label(),
+            None,
+            "present explicit HERDR_THREADS_CHILD_LABEL={bad_explicit:?} must not fall back to SUPER_WF_HANDLE"
+        );
+    }
+
+    // 8. Explicit HERDR_THREADS_CHILD=0 opts out of ambient fallback & ambient handle adoption;
+    //    explicit HERDR_THREADS_CHILD_LABEL still works if set.
+    let opt_out = env(&[
+        ("HERDR_PANE_ID", "w1:p1"),
+        ("HERDR_THREADS_CHILD", "0"),
+        ("HERDR_THREADS_CONTINUITY_KEY", "k-coord-1"),
+        ("SUPER_WF_PARENT", "claude:coord-1"),
+        ("SUPER_WF_HANDLE", "wf-0123456789abcdef"),
+    ]);
+    assert!(!opt_out.child_hint());
+    assert!(opt_out.child_hint_opt_out());
+    assert!(!opt_out.workflow_child());
+    assert_eq!(opt_out.child_label(), None);
+
+    let opt_out_explicit_label = env(&[
+        ("HERDR_THREADS_CHILD", "0"),
+        ("HERDR_THREADS_CHILD_LABEL", "manual-label"),
+        ("SUPER_WF_PARENT", "claude:coord-1"),
+        ("SUPER_WF_HANDLE", "wf-0123456789abcdef"),
+    ]);
+    assert!(!opt_out_explicit_label.workflow_child());
+    assert_eq!(
+        opt_out_explicit_label.child_label().as_deref(),
+        Some("manual-label")
+    );
+
+    // 9. SUPER_WF_CLAIM is never read, adopted as label, or treated as handle/parent.
+    let claim_only = env(&[
+        ("SUPER_WF_PARENT", "claude:coord-1"),
+        ("SUPER_WF_CLAIM", "0123456789abcdef"),
+        ("HERDR_THREADS_SEAT_NAME", "0123456789abcdef"),
+    ]);
+    assert!(!claim_only.explicit_named_override());
+    assert!(claim_only.workflow_child());
+    assert_eq!(claim_only.child_label(), None);
+
+    // 10. Outside herdr-threads: ambient workflow vars alone locate no seat.
+    let outside = env(&[
+        ("SUPER_WF_PARENT", "claude:coord-1"),
+        ("SUPER_WF_HANDLE", "wf-0123456789abcdef"),
+    ]);
+    assert_eq!(outside.locate(EnvMode::Cli), Ok(None));
+    assert_eq!(outside.locate(EnvMode::Hook), Ok(None));
 }

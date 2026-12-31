@@ -866,6 +866,7 @@ pub(crate) fn observation_ticket_with_registry(
         auxiliary_session: false,
         expected_binding: None,
         child_hint: false,
+        workflow_child: false,
         child_label: None,
         instance: instance.into(),
         host: super::hosts::seat_claim_host(db, seat),

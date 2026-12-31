@@ -373,6 +373,7 @@ fn existing_pair_reused() {
         liveness: None,
         expected_binding: None,
         child_hint: false,
+        workflow_child: false,
         child_label: None,
     };
     let (thread, created) = w
@@ -417,6 +418,7 @@ fn crossed_create_same_id() {
         liveness: None,
         expected_binding: None,
         child_hint: false,
+        workflow_child: false,
         child_label: None,
     };
     let (sender_thread, created) = w

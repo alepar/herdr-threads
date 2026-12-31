@@ -1208,8 +1208,7 @@ fn own_session_claim(
         NativeSessionId::parse(session.to_owned()).map_err(|_| CallerFailure::Other)?;
     claim.role = crate::protocol::authority::CallerRole::TopLevel;
     claim.agent_id = None;
-    claim.child_hint = env.child_hint();
-    claim.child_label = env.child_label();
+    env.apply_child_fields(&mut claim, true);
     if liveness.is_some() {
         claim.liveness = liveness;
     }

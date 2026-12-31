@@ -5,7 +5,7 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
-const NAMES: [&str; 8] = [
+const NAMES: [&str; 11] = [
     "HERDR_PANE_ID",
     "HERDR_ENV",
     "HC_TERMINAL_ID",
@@ -14,6 +14,9 @@ const NAMES: [&str; 8] = [
     "HERDR_THREADS_SEAT_READONLY",
     "TMUX",
     "TMUX_PANE",
+    "SUPER_WF_PARENT",
+    "SUPER_WF_HANDLE",
+    "SUPER_WF_CLAIM",
 ];
 
 /// Lines of `source` holding a string literal that is exactly a caller-location

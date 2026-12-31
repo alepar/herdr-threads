@@ -301,18 +301,28 @@ pub(crate) fn caller_journal(
     generation: u64,
 ) -> Result<crate::harness::context::ContextJournal, RunError> {
     match caller::active() {
-        Some(caller::CallerOrigin::Agent(env)) => contexts
-            .with_agent_caller(
-                caller::agent_context(
-                    &env,
-                    instance,
-                    &selection.seat,
-                    &selection.target,
-                    generation,
-                ),
-                env.fingerprint,
-            )
-            .map_err(context_run_error),
+        Some(caller::CallerOrigin::Agent(env)) => {
+            let caller_env = caller_location::CallerEnv::from_process();
+            contexts
+                .with_child_env(
+                    caller_env.child_hint(),
+                    caller_env.workflow_child(),
+                    (selection.role == crate::harness::context::Role::TopLevel)
+                        .then(|| caller_env.child_label())
+                        .flatten(),
+                )
+                .with_agent_caller(
+                    caller::agent_context(
+                        &env,
+                        instance,
+                        &selection.seat,
+                        &selection.target,
+                        generation,
+                    ),
+                    env.fingerprint,
+                )
+                .map_err(context_run_error)
+        }
         _ => Ok(contexts),
     }
 }
@@ -2679,10 +2689,7 @@ pub(crate) fn role_claim(
 ) -> Result<crate::protocol::authority::CallerClaim, RunError> {
     let mut claim = contexts.claim(context).map_err(context_run_error)?;
     let env = caller_location::CallerEnv::from_process();
-    claim.child_hint = env.child_hint();
-    if role == crate::harness::context::Role::TopLevel {
-        claim.child_label = env.child_label();
-    }
+    env.apply_child_fields(&mut claim, role == crate::harness::context::Role::TopLevel);
     if let Some(expected) = expected_binding {
         claim.expected_binding = Some(expected.clone());
     }
@@ -3318,8 +3325,7 @@ pub(crate) fn run_selected<C: LocalClient + ?Sized, W: Write>(
             .ok_or_else(|| caller_not_located("handoff requires lifecycle check-in"))?;
         let mut claim = contexts.claim(saved).map_err(context_run_error)?;
         let env = caller_location::CallerEnv::from_process();
-        claim.child_hint = env.child_hint();
-        claim.child_label = env.child_label();
+        env.apply_child_fields(&mut claim, true);
         // A remote handoff (N15): the launch runs there only now, after the
         // top-level and check-in checks above; the handoff then continues as
         // `--existing --seat <launched seat>`. The launch's request id is kept

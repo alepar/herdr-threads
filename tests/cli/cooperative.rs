@@ -730,6 +730,7 @@ fn claim() -> CallerClaim {
         liveness: None,
         expected_binding: None,
         child_hint: false,
+        workflow_child: false,
         child_label: None,
     }
 }
@@ -5533,6 +5534,7 @@ fn actor_current_ack_fixture(human_route: bool, human_current: bool) {
         liveness: None,
         expected_binding: None,
         child_hint: false,
+        workflow_child: false,
         child_label: None,
     };
     struct Client<'a> {

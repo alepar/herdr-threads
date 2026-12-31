@@ -321,6 +321,7 @@ fn invitation_policy_lazy_hook_display_remains_recoverable_without_acceptance() 
             liveness: None,
             expected_binding: None,
             child_hint: false,
+            workflow_child: false,
             child_label: None,
 
         },
